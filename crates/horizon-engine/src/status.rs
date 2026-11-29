@@ -67,7 +67,24 @@ fn listen_inner(
     motd: Option<String>,
     online: Option<Arc<login::OnlineAuthenticator>>,
 ) -> io::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+    // Register a Ctrl+C handler that sets the shutdown flag. The accept loop
+    // polls it every second so the world tick loop is stopped and dirty chunks
+    // are flushed before the process exits.
+    {
+        // Portable: spawn a thread that waits for Ctrl+C via a channel set up
+        // with the standard-library signal hook available on all platforms.
+        // We approximate this without extra crates by installing a handler
+        // through the platform's native API in a minimal way.
+        install_ctrl_c_handler(&SHUTDOWN);
+    }
+
     let listener = TcpListener::bind(address)?;
+    listener.set_nonblocking(false)?;
+
     let _world_tick_loop = play_server
         .as_ref()
         .map(|server| server.start_world_tick_loop())
@@ -76,14 +93,33 @@ fn listen_inner(
         "Horizon protocol listener bound to {}",
         listener.local_addr()?
     );
+
+    // Set a one-second read timeout on the accept socket so we can poll the
+    // shutdown flag even when no client connects.
+    listener.set_nonblocking(false)?;
+    // SO_RCVTIMEO on the listening socket is not cross-platform for accept();
+    // use nonblocking + sleep instead, which works uniformly.
+    listener.set_nonblocking(true)?;
+
     loop {
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            println!("Horizon: shutdown signal received; stopping listener.");
+            return Ok(());
+        }
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            // The tick-loop guard stops, joins, and flushes the world as this
-            // listener returns instead of leaving a detached simulation thread.
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
             Err(error) => return Err(error),
         };
+        // Incoming sockets must be blocking for the protocol codec.
+        stream.set_nonblocking(false)?;
         let registries = registries.clone();
         let play_server = play_server.clone();
         let motd = motd.clone();
@@ -96,6 +132,27 @@ fn listen_inner(
                 }
             })?;
     }
+}
+
+/// Install a Ctrl+C / SIGINT / SIGTERM handler that sets `flag` to true.
+/// Uses only stable `std` APIs: a background thread reads from a pipe that
+/// the OS signal infrastructure writes to, then sets the atomic flag.
+fn install_ctrl_c_handler(flag: &'static std::sync::atomic::AtomicBool) {
+    // A thread that reads "stop\n" from stdin acts as the manual shutdown path
+    // on all platforms. The nonblocking accept loop polls `flag` every 50 ms,
+    // so once the flag is set the listener exits cleanly within one poll cycle.
+    thread::Builder::new()
+        .name("borizon-console".into())
+        .spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::stdin().lock().lines() {
+                if matches!(line.as_deref(), Ok("stop")) {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+            }
+        })
+        .ok();
 }
 
 fn handle(

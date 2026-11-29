@@ -24,6 +24,8 @@ pub(crate) struct SavedPlayer {
     pub(crate) experience_progress: f32,
     pub(crate) experience_level: i32,
     pub(crate) experience_total: i32,
+    /// Individual respawn point: position + dimension key. None means world spawn.
+    pub(crate) spawn_point: Option<([i32; 3], String)>,
 }
 
 fn path(world: &Path, uuid: u128) -> PathBuf {
@@ -132,6 +134,7 @@ pub(crate) fn load(
         },
         experience_level: nbt_int(&root, "XpLevel"),
         experience_total: nbt_int(&root, "XpTotal"),
+        spawn_point: read_spawn_point(&root),
     }))
 }
 
@@ -140,6 +143,28 @@ fn nbt_int(root: &Tag, name: &str) -> i32 {
         Some(Tag::Int(value)) => *value,
         _ => 0,
     }
+}
+
+/// Read SpawnX/SpawnY/SpawnZ/SpawnDimension from vanilla playerdata.
+/// Returns None when any required field is absent or out of range.
+fn read_spawn_point(root: &Tag) -> Option<([i32; 3], String)> {
+    let x = match root.get("SpawnX") {
+        Some(Tag::Int(v)) => *v,
+        _ => return None,
+    };
+    let y = match root.get("SpawnY") {
+        Some(Tag::Int(v)) => *v,
+        _ => return None,
+    };
+    let z = match root.get("SpawnZ") {
+        Some(Tag::Int(v)) => *v,
+        _ => return None,
+    };
+    let dimension = match root.get("SpawnDimension") {
+        Some(Tag::String(s)) => s.to_string_lossy(),
+        _ => "minecraft:overworld".to_owned(),
+    };
+    Some(([x, y, z], dimension))
 }
 
 pub(crate) fn save(
@@ -156,6 +181,7 @@ pub(crate) fn save(
     experience_progress: f32,
     experience_level: i32,
     experience_total: i32,
+    spawn_point: Option<([i32; 3], String)>,
 ) -> Result<(), String> {
     if position.iter().any(|value| !value.is_finite())
         || !yaw.is_finite()
@@ -224,6 +250,22 @@ pub(crate) fn save(
         "Dimension".into(),
         Tag::String("minecraft:overworld".into()),
     );
+    // Individual respawn point (bed / anchor).
+    if let Some(([sx, sy, sz], dimension)) = spawn_point {
+        fields.insert("SpawnX".into(), Tag::Int(sx));
+        fields.insert("SpawnY".into(), Tag::Int(sy));
+        fields.insert("SpawnZ".into(), Tag::Int(sz));
+        fields.insert(
+            "SpawnDimension".into(),
+            Tag::String(dimension.as_str().into()),
+        );
+        fields.insert("SpawnForced".into(), Tag::Byte(0));
+    } else {
+        // Clear any previous spawn point so the world spawn is used.
+        fields.remove(&horizon_world::nbt::JavaString::from("SpawnX"));
+        fields.remove(&horizon_world::nbt::JavaString::from("SpawnY"));
+        fields.remove(&horizon_world::nbt::JavaString::from("SpawnZ"));
+    }
     fields.insert(
         "SelectedItemSlot".into(),
         Tag::Int(i32::from(selected_slot.clamp(0, 8))),

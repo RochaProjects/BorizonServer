@@ -1778,7 +1778,10 @@ impl PreparedPlayWorld {
         let experience_total = saved_player
             .as_ref()
             .map_or(0, |saved| saved.experience_total);
-        let inventory = saved_player.map_or_else(PlayerInventory::default, |saved| saved.inventory);
+        let inventory = saved_player
+            .as_ref()
+            .map_or_else(PlayerInventory::default, |saved| saved.inventory.clone());
+        let saved_spawn_point = saved_player.and_then(|s| s.spawn_point);
         let view_distance = configured
             .client_information
             .as_ref()
@@ -2001,6 +2004,7 @@ impl PreparedPlayWorld {
             experience_progress,
             experience_level,
             experience_total,
+            saved_spawn_point,
             Some(self),
             view_distance,
             player_chunk,
@@ -2077,6 +2081,7 @@ impl PreparedPlayWorld {
             player.experience_progress,
             player.experience_level,
             player.experience_total,
+            player.spawn_point.clone(),
         )
     }
 
@@ -3042,6 +3047,10 @@ struct PlayerSession {
     known_item_entities: HashMap<i32, DroppedItem>,
     /// entity_id → last-seen snapshot for other players; used to send diffs.
     known_players: HashMap<i32, BroadcastedPlayer>,
+    /// Individual respawn point set by sleeping in a bed or using an anchor.
+    /// Format: [x, y, z, dimension_index] where dimension_index encodes the
+    /// dimension as 0=overworld, 1=nether, 2=end. None means world spawn.
+    spawn_point: Option<([i32; 3], String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3097,6 +3106,7 @@ impl PlayerSession {
             level_event_cursor: 0,
             known_item_entities: HashMap::new(),
             known_players: HashMap::new(),
+            spawn_point: None,
         };
         // The spawn batch is sent first, but the rest of the announced view
         // must already be queued even if the player remains in this chunk.
@@ -3233,6 +3243,7 @@ fn serve_until_disconnect(
         0.0,
         0,
         0,
+        None, // spawn_point
         world,
         view_distance,
         spawn_center,
@@ -3254,6 +3265,7 @@ fn serve_until_disconnect_with_player_data(
     experience_progress: f32,
     experience_level: i32,
     experience_total: i32,
+    spawn_point: Option<([i32; 3], String)>,
     world: Option<&PreparedPlayWorld>,
     view_distance: i32,
     spawn_center: ChunkPos,
@@ -3264,6 +3276,7 @@ fn serve_until_disconnect_with_player_data(
     player.pitch = pitch;
     player.selected_slot = selected_slot.clamp(0, 8);
     player.inventory = inventory;
+    player.spawn_point = spawn_point;
     player.health = health;
     if let Some(world) = world {
         player.health_state = Some(crate::survival::PlayerHealth::new(

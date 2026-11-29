@@ -16,9 +16,9 @@ use crate::{
     resources::ServerResources,
 };
 #[cfg(test)]
-use horizon_core::geometry::{Aabb, VoxelShape, try_resolve_step_movement};
+use horizon_core::geometry::try_resolve_step_movement;
 use horizon_core::{
-    geometry::{Direction, Vec3},
+    geometry::{Aabb, Direction, Vec3, VoxelShape},
     position::{BlockPos, ChunkPos},
     random::{LegacyRandom, RandomSource},
     ticks::TickTypeId,
@@ -1295,6 +1295,8 @@ struct BroadcastedPlayer {
     pitch: f32,
     on_ground: bool,
     game_mode: i32,
+    shared_flags: i8,
+    pose: PlayerPose,
     effects: Vec<ActiveStatusEffect>,
     equipment: Vec<(u8, Option<Stack>)>,
     using_hand: Option<i32>,
@@ -2067,6 +2069,8 @@ impl PreparedPlayWorld {
             pitch: player_pitch,
             on_ground: false,
             game_mode: self.game_mode,
+            shared_flags: 0,
+            pose: PlayerPose::Standing,
             effects: active_effects.values().cloned().collect(),
             equipment: inventory.equipment_snapshot(selected_slot),
             using_hand: None,
@@ -2295,7 +2299,10 @@ impl PreparedPlayWorld {
         fall_distance: f64,
         on_ground: bool,
         height: f64,
+        descending: bool,
+        feet_are_leather_boots: bool,
     ) -> Result<([f64; 3], bool), String> {
+        let entity_collisions = self.player_collision_shapes(entity_id)?;
         let runtime = self
             .runtime
             .lock()
@@ -2313,10 +2320,23 @@ impl PreparedPlayWorld {
             fall_distance,
             on_ground,
             height,
+            descending,
+            feet_are_leather_boots,
+            entity_collisions,
         )
     }
 
-    fn player_pose_fits(&self, entity_id: i32, position: [f64; 3], height: f64) -> bool {
+    fn player_pose_fits(
+        &self,
+        entity_id: i32,
+        position: [f64; 3],
+        height: f64,
+        descending: bool,
+        feet_are_leather_boots: bool,
+    ) -> bool {
+        let Ok(entity_collisions) = self.player_collision_shapes(entity_id) else {
+            return false;
+        };
         let runtime = self
             .runtime
             .lock()
@@ -2331,7 +2351,36 @@ impl PreparedPlayWorld {
             entity_id,
             position,
             height,
+            descending,
+            feet_are_leather_boots,
+            entity_collisions,
         )
+    }
+
+    fn player_collision_shapes(&self, entity_id: i32) -> Result<Vec<VoxelShape>, String> {
+        let mut players = self.player_broadcast.all();
+        players.sort_by_key(|player| player.entity_id);
+        players
+            .into_iter()
+            .filter(|player| player.entity_id != entity_id && player.game_mode != 3)
+            .map(|player| {
+                let half_width = 0.3;
+                let height = player.pose.collision_height();
+                VoxelShape::from_box(Aabb::new(
+                    Vec3::new(
+                        player.position[0] - half_width,
+                        player.position[1],
+                        player.position[2] - half_width,
+                    ),
+                    Vec3::new(
+                        player.position[0] + half_width,
+                        player.position[1] + height,
+                        player.position[2] + half_width,
+                    ),
+                ))
+                .map_err(|error| format!("build player entity collision shape: {error}"))
+            })
+            .collect()
     }
 
     fn request_chunk(&self, position: ChunkPos) -> Result<(), String> {
@@ -3364,6 +3413,14 @@ enum PlayerPose {
 }
 
 impl PlayerPose {
+    fn network_id(self) -> i32 {
+        match self {
+            Self::Standing => 0,
+            Self::Swimming => 3,
+            Self::Crouching => 5,
+        }
+    }
+
     fn collision_height(self) -> f64 {
         match self {
             Self::Standing => 1.8,
@@ -3384,6 +3441,9 @@ impl PlayerSession {
     fn collision_height(&self) -> f64 {
         self.pose.collision_height()
     }
+    fn shared_entity_flags(&self) -> i8 {
+        i8::from(self.input_flags & 0x20 != 0) << 1 | i8::from(self.sprinting) << 3
+    }
     fn update_pose_after_movement(&mut self, world: &PreparedPlayWorld) {
         let crouching = self.input_flags & 0x20 != 0;
         let desired = if self.swimming {
@@ -3393,8 +3453,18 @@ impl PlayerSession {
         } else {
             PlayerPose::Standing
         };
+        let descending = self.input_flags & 0x20 != 0;
+        let feet_are_leather_boots = self
+            .inventory
+            .feet_are_leather_boots(&world.resources.item_ids);
         let fits = |pose: PlayerPose| {
-            world.player_pose_fits(self.entity_id, self.position, pose.collision_height())
+            world.player_pose_fits(
+                self.entity_id,
+                self.position,
+                pose.collision_height(),
+                descending,
+                feet_are_leather_boots,
+            )
         };
         if desired == self.pose && fits(self.pose) {
             return;
@@ -4000,7 +4070,12 @@ fn process_play_packet(
             respawn_player(writer, player, world)?;
         }
         play::Serverbound::ClientTickEnd(_) => player.end_tick(),
-        play::Serverbound::PlayerInput(packet) => player.input_flags = packet.flags,
+        play::Serverbound::PlayerInput(packet) => {
+            player.input_flags = packet.flags;
+            if let Some(world) = world {
+                player.update_pose_after_movement(world);
+            }
+        }
         play::Serverbound::SetCarriedItem(packet) => {
             if (0..9).contains(&packet.slot) {
                 if player
@@ -5258,7 +5333,7 @@ fn process_use_item_on(
     };
     let eye = [
         player.position[0],
-        player.position[1] + 1.62,
+        player.position[1] + player.eye_height(),
         player.position[2],
     ];
     if !player_mining::within_block_range(eye, 5.5, action.pos) {
@@ -5465,7 +5540,7 @@ fn process_player_action(
                 stack,
                 [
                     player.position[0],
-                    player.position[1] + 1.62 - f64::from(0.3f32),
+                    player.position[1] + player.eye_height() - f64::from(0.3f32),
                     player.position[2],
                 ],
                 velocity,
@@ -5513,7 +5588,7 @@ fn process_player_action(
     let pos = BlockPos::new(action.pos[0], action.pos[1], action.pos[2]);
     let eye = [
         player.position[0],
-        player.position[1] + 1.62,
+        player.position[1] + player.eye_height(),
         player.position[2],
     ];
     let in_reach =
@@ -5816,11 +5891,19 @@ fn destroy_player_block(
                 if wears
                     && let Some(damage_per_block) =
                         world.resources.loot.tool_damage_per_block(item_name)
-                    && player.inventory.damage_hotbar_tool(
-                        player.selected_slot,
-                        damage_per_block,
-                        world.resources.loot.max_damage(item_name),
-                    )
+                    && {
+                        let mut random = world
+                            .loot_random
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        player.inventory.damage_hotbar_tool_with_unbreaking(
+                            player.selected_slot,
+                            damage_per_block,
+                            world.resources.loot.max_damage(item_name),
+                            world.resources.unbreaking_enchantment_id,
+                            &mut *random,
+                        )
+                    }
                 {
                     writer
                         .send(
@@ -6524,6 +6607,8 @@ fn publish_player_state(player: &PlayerSession, world: &PreparedPlayWorld) {
         entry.pitch = player.pitch;
         entry.on_ground = player.on_ground;
         entry.game_mode = player.game_mode;
+        entry.shared_flags = player.shared_entity_flags();
+        entry.pose = player.pose;
         entry.effects = player.active_effects.values().cloned().collect();
         entry.equipment = player.inventory.equipment_snapshot(player.selected_slot);
         entry.using_hand = player.item_use.as_ref().map(|use_state| use_state.hand);
@@ -6618,6 +6703,12 @@ fn sync_other_players(
                             })?;
                     }
                 }
+            }
+            if previous.pose != other.pose {
+                send_player_pose(writer, other.entity_id, other.pose)?;
+            }
+            if previous.shared_flags != other.shared_flags {
+                send_player_shared_flags(writer, other.entity_id, other.shared_flags)?;
             }
             for old in &previous.effects {
                 if !other.effects.iter().any(|effect| effect.id == old.id) {
@@ -6715,6 +6806,12 @@ fn sync_other_players(
             if other.using_hand.is_some() {
                 send_player_use_flags(writer, other.entity_id, other.using_hand)?;
             }
+            if other.pose != PlayerPose::Standing {
+                send_player_pose(writer, other.entity_id, other.pose)?;
+            }
+            if other.shared_flags != 0 {
+                send_player_shared_flags(writer, other.entity_id, other.shared_flags)?;
+            }
             for effect in &other.effects {
                 send_status_effect(writer, other.entity_id, effect)?;
             }
@@ -6746,6 +6843,46 @@ fn sync_other_players(
         }
     }
     Ok(())
+}
+
+fn send_player_pose(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    entity_id: i32,
+    pose: PlayerPose,
+) -> Result<(), String> {
+    writer
+        .send(
+            &play::Clientbound::SetEntityData(play::SetEntityData {
+                id: entity_id,
+                values: vec![(
+                    6,
+                    entity_data::serializer::POSE,
+                    EntityDataValue::Id(pose.network_id()),
+                )],
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("sync player {entity_id} pose: {error}"))
+}
+
+fn send_player_shared_flags(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    entity_id: i32,
+    flags: i8,
+) -> Result<(), String> {
+    writer
+        .send(
+            &play::Clientbound::SetEntityData(play::SetEntityData {
+                id: entity_id,
+                values: vec![(
+                    0,
+                    entity_data::serializer::BYTE,
+                    EntityDataValue::Byte(flags),
+                )],
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("sync player {entity_id} flags: {error}"))
 }
 
 fn advance_player_mining(
@@ -7146,6 +7283,10 @@ fn update_player_movement(
         player.fall_distance,
         flags & 1 != 0,
         player.collision_height(),
+        player.input_flags & 0x20 != 0,
+        player
+            .inventory
+            .feet_are_leather_boots(&world.resources.item_ids),
     ) {
         Ok((resolved, grounded)) => {
             let runtime = world
@@ -8083,7 +8224,16 @@ mod tests {
         ));
         assert!(
             world
-                .resolve_player_move(9, [47.5, 65.0, 0.5], [48.5, 65.0, 0.5], 0.0, false, 1.8)
+                .resolve_player_move(
+                    9,
+                    [47.5, 65.0, 0.5],
+                    [48.5, 65.0, 0.5],
+                    0.0,
+                    false,
+                    1.8,
+                    false,
+                    false,
+                )
                 .is_err(),
             "the collision resolver must still fail closed before the streaming owner loads a chunk"
         );
@@ -8162,14 +8312,32 @@ mod tests {
             Some(air)
         );
         let (through_water, _) = world
-            .resolve_player_move(9, [0.5, 65.0, 2.5], [2.5, 65.0, 2.5], 0.0, false, 1.8)
+            .resolve_player_move(
+                9,
+                [0.5, 65.0, 2.5],
+                [2.5, 65.0, 2.5],
+                0.0,
+                false,
+                1.8,
+                false,
+                false,
+            )
             .expect("resolve player-context water movement");
         assert!(
             through_water[0] > 2.49,
             "water must not block a player: {through_water:?}"
         );
         let (through_powder_snow, _) = world
-            .resolve_player_move(9, [0.5, 65.0, 3.5], [2.5, 65.0, 3.5], 0.0, false, 1.8)
+            .resolve_player_move(
+                9,
+                [0.5, 65.0, 3.5],
+                [2.5, 65.0, 3.5],
+                0.0,
+                false,
+                1.8,
+                false,
+                false,
+            )
             .expect("resolve player-context powder-snow movement");
         assert!(
             through_powder_snow[0] > 2.49,

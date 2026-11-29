@@ -36,6 +36,9 @@ pub(crate) fn resolve_player_move(
     fall_distance: f64,
     on_ground: bool,
     height: f64,
+    descending: bool,
+    feet_are_leather_boots: bool,
+    entity_collisions: Vec<VoxelShape>,
 ) -> Result<([f64; 3], bool), String> {
     resolve_entity_move(
         level,
@@ -48,6 +51,9 @@ pub(crate) fn resolve_player_move(
         on_ground,
         0.3,
         height,
+        descending,
+        feet_are_leather_boots,
+        entity_collisions,
         0.6,
         border,
     )
@@ -60,6 +66,9 @@ pub(crate) fn player_pose_fits(
     entity_id: i32,
     position: [f64; 3],
     height: f64,
+    descending: bool,
+    feet_are_leather_boots: bool,
+    entity_collisions: Vec<VoxelShape>,
 ) -> bool {
     let identity = EntityIdentity(entity_id as u32 as u64);
     let mut world = ResidentMovementWorld {
@@ -68,6 +77,8 @@ pub(crate) fn player_pose_fits(
         fall_distance: 0.0,
         half_width: 0.3,
         height,
+        feet_are_leather_boots,
+        entity_collisions,
         border,
         unloaded_chunk_seen: false,
     };
@@ -81,7 +92,7 @@ pub(crate) fn player_pose_fits(
                     identity,
                     kind: EntityContextKind::Player,
                     y: position[1],
-                    descending: false,
+                    descending,
                     main_hand: Some(CollisionItem::EMPTY),
                 },
                 false,
@@ -113,6 +124,9 @@ pub(crate) fn resolve_item_move(
         on_ground,
         0.125,
         0.25,
+        false,
+        false,
+        Vec::new(),
         0.0,
         border,
     )
@@ -138,6 +152,9 @@ pub(crate) fn resolve_experience_orb_move(
         on_ground,
         0.25,
         0.5,
+        false,
+        false,
+        Vec::new(),
         0.0,
         border,
     )
@@ -154,6 +171,9 @@ fn resolve_entity_move(
     on_ground: bool,
     half_width: f64,
     height: f64,
+    descending: bool,
+    feet_are_leather_boots: bool,
+    entity_collisions: Vec<VoxelShape>,
     max_step: f32,
     border: &BorderGeometry,
 ) -> Result<([f64; 3], bool), String> {
@@ -166,7 +186,7 @@ fn resolve_entity_move(
         identity,
         kind,
         y: from[1],
-        descending: movement.y < 0.0,
+        descending,
         main_hand: (kind == EntityContextKind::Player).then_some(CollisionItem::EMPTY),
     };
     let context = CollisionContext::for_entity(context_entity, false);
@@ -176,6 +196,8 @@ fn resolve_entity_move(
         fall_distance,
         half_width,
         height,
+        feet_are_leather_boots,
+        entity_collisions,
         border,
         unloaded_chunk_seen: false,
     };
@@ -225,6 +247,8 @@ struct ResidentMovementWorld<'a, 'r> {
     fall_distance: f64,
     half_width: f64,
     height: f64,
+    feet_are_leather_boots: bool,
+    entity_collisions: Vec<VoxelShape>,
     border: &'a BorderGeometry,
     unloaded_chunk_seen: bool,
 }
@@ -296,7 +320,7 @@ impl PowderSnowWorld for ResidentMovementWorld<'_, '_> {
     }
 
     fn feet_are_leather_boots(&mut self, _entity: EntityIdentity) -> Result<bool, Self::Error> {
-        Ok(false)
+        Ok(self.feet_are_leather_boots)
     }
 }
 impl BlockCollisionWorld for ResidentMovementWorld<'_, '_> {
@@ -359,10 +383,14 @@ impl EntityMovementWorld for ResidentMovementWorld<'_, '_> {
     fn entity_collisions(
         &mut self,
         _entity: EntityIdentity,
-        _bounds: Aabb,
+        bounds: Aabb,
     ) -> Result<Vec<VoxelShape>, Self::Error> {
-        // PLAY has no authoritative entity-position index yet.
-        Ok(Vec::new())
+        Ok(self
+            .entity_collisions
+            .iter()
+            .filter(|shape| shape.bounds().is_some_and(|other| other.intersects(bounds)))
+            .cloned()
+            .collect())
     }
 
     fn movement_border(

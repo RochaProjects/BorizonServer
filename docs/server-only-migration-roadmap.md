@@ -2,6 +2,34 @@
 
 ---
 
+### Continuação: colisão entre jogadores no movimento PLAY — 2026-11-29
+
+- [x] O resolver de movimento agora consome snapshots server-side de outros jogadores, converte cada pose em uma AABB vanilla e inclui esses volumes na consulta de colisão e no teste de espaço livre ao trocar de pose. Exclui a própria entidade e jogadores em Espectador; ordena por entity id para manter a resolução determinística.
+- [x] Comparado com o contrato de `horizon-world::EntityMovementWorld` e a coleta de entidades usada por `origin/main`; a implementação cobre somente as entidades player que o runtime atual possui. Não adiciona dependências client-side.
+- [x] `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram. Sem testes executados e sem validação multiplayer Java nesta etapa.
+- [ ] Ainda faltam colisões com mobs, projéteis e outras entidades, empurrão recíproco ao colidir, índice espacial por chunk e sincronização por dimensão; os snapshots podem estar até um tick atrasados entre sessões. Não declarar colisão vanilla completa.
+
+### Continuação: Unbreaking na durabilidade de ferramenta — 2026-11-29
+
+- [x] O engine resolve `minecraft:unbreaking` pelo registry dinâmico 26.3 e aplica o efeito vanilla `minecraft:item_damage` no desgaste de ferramenta após mineração: para cada ponto, a probabilidade restante é `1 / (nível + 1)`, usando `next_float` do RNG de mundo do runtime. Unbreakable, componentes removidos, durabilidade máxima do stack e quebra da ferramenta mantêm o comportamento existente.
+- [x] Comparado com `origin/main::horizon-items/src/enchant.rs`: o dado vanilla do efeito é `remove_binomial` com chance `nível / (nível + 1)` de remover cada ponto; o port mantém a distribuição e o número de draws para os níveis normais. Nenhum crate client-side foi adicionado.
+- [x] `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram sem warnings após a integração.
+- [ ] A avaliação ainda não consome payloads de efeitos de encantamento customizados/datapacks; não houve sessão Java para verificar desgaste, quebra e sincronização de inventário. Overrides de `minecraft:tool` recebidos no stack também não estão integrados.
+
+### Continuação: pose e metadata de jogadores replicados — 2026-11-29
+
+- [x] A caixa de colisão e a altura dos olhos server-side agora acompanham as poses em pé, agachada e nadando; a escolha valida espaço livre no mundo residente antes de assumir uma pose e recua para uma pose menor quando necessário.
+- [x] O snapshot de jogadores transmite a pose vanilla (metadata index 6) e os flags de agachamento/corrida (index 0) a outros clientes Java ao entrar ou quando mudam. A restauração após respawn retorna a pose a `STANDING`.
+- [x] A pose responde também ao pacote de input de agachamento, não depende de chegar outro pacote de posição; alcance de mineração/uso de bloco e posição vertical de item drop usam a altura dos olhos da pose atual.
+- [x] `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram. Nenhum crate client-side foi compilado; sem teste end-to-end nesta etapa.
+- [ ] A amostra de olhos/água e a escolha de pose ainda ocorrem ao receber movimento, não no tick e ordem exatos de `main`; fall-flying, spin attack, sono, escala, colisões com entidades além de players, efeitos de bloco ao aterrissar e movimentação de jogadores entre dimensões continuam pendentes. O movimento do jogador ainda não possui aceleração/gravididade autoritativa completa; não declarar paridade vanilla.
+
+### Continuação: contexto de colisão de jogador — 2026-11-29
+
+- [x] O provider de colisão agora recebe o estado de agachamento como `isDescending` (usado por scaffolding) em vez de inferi-lo da velocidade vertical. A armadura de pés é lida do inventário server-side e permite a colisão de topo de powder snow quando o jogador usa leather boots; distância de queda também chega ao cálculo contextual.
+- [x] As chamadas de movimento e pose passam esse snapshot sem depender de client crates. `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram; sem testes executados.
+- [ ] Continua faltando estado dinâmico de block entities (shulker aberto/pistão móvel), poses/efeitos que alteram colisão, stand-on-fluid por encantamento/efeito, colisão com entidades e callbacks de aterrissagem. A amostra de posição do pacote e o uso de estados mutáveis de inventário precisam de mais comparação/runtime Java.
+
 ### Continuação: estado de natação server-side — 2026-11-29
 
 - [x] PLAY agora mantém `swimming` e a amostra anterior de olhos submersos. A transição usa a regra compartilhada `horizon_world::swimming::update`: sprint + água profunda + bloco de água sob os pés inicia nado; nado ativo exige sprint e contato com água para continuar. O estado alimenta o ramo de estatística/exaustão `swim_one_cm`.
@@ -80,10 +108,10 @@
 
 ### Continuação: desgaste de ferramentas ao minerar — 2026-11-28
 
-- [x] `PlayerInventory::damage_hotbar_tool` aplica dano ao componente `DAMAGE`, usa durabilidade padrão ou `MAX_DAMAGE`, respeita `UNBREAKABLE`, preserva componentes não relacionados e remove o stack ao atingir o máximo. O caminho PLAY aplica `LootData::tool_damage_per_block` somente após quebra confirmada e sincroniza o inventário atualizado.
+- [x] `PlayerInventory::damage_hotbar_tool_with_unbreaking` aplica o efeito vanilla Unbreaking e então atualiza `DAMAGE`, usa durabilidade padrão ou `MAX_DAMAGE`, respeita `UNBREAKABLE`, preserva componentes não relacionados e remove o stack ao atingir o máximo. O caminho PLAY aplica `LootData::tool_damage_per_block` somente após quebra confirmada e sincroniza o inventário atualizado.
 - [x] Comparação com `origin/main`: `ItemStack.mineBlock` só desgasta ferramentas em blocos que não quebram instantaneamente (`hardness != 0`); `ShearsItem` desgasta em qualquer bloco exceto fogo. A integração segue essas condições e usa a tag de fogo da tabela de loot server-side.
 - [x] Testes focados do inventário: 8/8; a validação consolidada mais recente de `cargo +stable test --locked -p horizon-engine --lib` passou com 75/75 após merge e playerdata. `cargo +stable check --locked -p horizon-engine`, `cargo +stable fmt --all -- --check` e `git diff --check` passaram. Nenhum crate client-side foi compilado e não houve sessão Java.
-- [ ] Limitações: Unbreaking ainda não modifica a quantidade de desgaste, overrides de `minecraft:tool` no stack não são consultados por `LootData`, e não foi adicionada validação end-to-end com ferramentas/bloques no cliente. A regra de shears depende dos dados/tags carregados no bundle server-only.
+- [ ] Limitações supersedidas em parte pela entrada “Unbreaking na durabilidade de ferramenta” acima: overrides de `minecraft:tool` no stack não são consultados por `LootData`, e não houve validação end-to-end com ferramentas/blocos no cliente. A regra de shears depende dos dados/tags carregados no bundle server-only.
 
 ### Continuação: entity-ticking de itens e XP-orbs — 2026-11-28
 
@@ -176,10 +204,10 @@ Esta atualização supersede a nota do snapshot abaixo que ainda listava orbes d
 | Publicação de block updates para todos | ✅ |
 | Spawn point individual: cama, persistência e respawn | 🔶 persistido e usado; resolução não busca posições alternativas como vanilla |
 | XP-orbs: spawn, tick, atração, merge, coleta e replicação PLAY | 🔶 lifecycle integrado; fontes e física vanilla ainda incompletas |
-| Exaustão de movimento (terra/água/escada/planagem) | 🔶 terra e água; estado de nado ainda parcial; escada e planagem incompletos |
+| Movimento e pose de jogador | 🔶 colisão autoritativa por bloco, queda, pose/caixa em pé-agachado-nado e replicação de metadata; gravidade/aceleração próprias, entidades, escalada, planagem e ciclo exato de água/pose ainda incompletos |
 | Uso de itens (comida/arco/escudo) | 🔶 consumables default/`Raw`, efeitos e feedback de consumo; animação durante uso e famílias restantes pendentes |
 | Crafting (2×2 e mesa) | ❌ |
-| Durabilidade de ferramentas | 🔶 desgaste básico integrado; Unbreaking e overrides de ferramenta pendentes |
+| Durabilidade de ferramentas | 🔶 desgaste básico e Unbreaking integrados; overrides `minecraft:tool`, efeitos customizados e verificação Java pendentes |
 | Menus (baú/fornalha/etc.) | ❌ |
 | Block entities com tick (fornalha/spawner) | 🔶 só pistões |
 | Combate PvP/PvE | ❌ |
@@ -199,12 +227,12 @@ O lifecycle básico de XP-orbs já está integrado; não reimplementar o módulo
 
 ---
 
-### Corte 5 — Exaustão de movimento completa
+### Corte 5 — Movimento de jogador e estados de pose completos
 
 **Arquivo:** `crates/horizon-engine/src/survival.rs`, struct `MovementFood`
 
 - `eyes_in_water`, `in_water`, a transição parcial `swimming` e a tag `climbable` consultam estado server-side na posição aceita.
-- Portar atualização de pose e dimensões de swimming/crawling ao owner de colisão server-side; hoje apenas o estado de nado e exaustão são contabilizados.
+- Concluído parcialmente: dimensões de standing/crouching/swimming e metadata de pose/flags são server-owned. Portar a ordem de tick vanilla, poses fall-flying/spin/sleep e transições por efeitos/veículos.
 - Usar altura de câmera vanilla para fluidos de origem sobre faces sturdy; validar contato com água em limites de chunk.
 - Implementar memória da última posição escalável e estado de planagem antes de ligar `fall_flying`/concluir `on_climbable`.
 - Conectar os awards de estatística ao armazenamento e protocolo apropriados.

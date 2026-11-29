@@ -83,6 +83,7 @@ pub(crate) struct ServerResources {
     pub(crate) mob_effect_ids: Ids,
     pub(crate) consumable_items: HashMap<i32, ConsumableItem>,
     pub(crate) mending_enchantment_id: Option<i32>,
+    pub(crate) unbreaking_enchantment_id: Option<i32>,
     pub(crate) protection_enchantment_id: Option<i32>,
     pub(crate) fire_protection_enchantment_id: Option<i32>,
     pub(crate) blast_protection_enchantment_id: Option<i32>,
@@ -253,6 +254,8 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
     let dynamic_registries = synchronized_registries.dynamic_registries();
     let mending_enchantment_id =
         dynamic_registries.id("minecraft:enchantment", "minecraft:mending");
+    let unbreaking_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:unbreaking");
     let protection_enchantment_id =
         dynamic_registries.id("minecraft:enchantment", "minecraft:protection");
     let fire_protection_enchantment_id =
@@ -332,6 +335,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         mob_effect_ids,
         consumable_items,
         mending_enchantment_id,
+        unbreaking_enchantment_id,
         protection_enchantment_id,
         fire_protection_enchantment_id,
         blast_protection_enchantment_id,

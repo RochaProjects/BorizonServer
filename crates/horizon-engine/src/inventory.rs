@@ -94,6 +94,17 @@ impl PlayerInventory {
         self.slots[36 + slot].as_ref()
     }
 
+    pub(crate) fn feet_are_leather_boots(
+        &self,
+        item_ids: &horizon_protocol::registry::Ids,
+    ) -> bool {
+        self.slots
+            .get(5)
+            .and_then(Option::as_ref)
+            .and_then(|stack| item_ids.name(stack.item))
+            == Some("minecraft:leather_boots")
+    }
+
     pub(crate) fn hand(&self, hand: i32, selected: i16) -> Option<&Stack> {
         match hand {
             0 => self.hotbar(selected),
@@ -256,14 +267,34 @@ impl PlayerInventory {
         true
     }
 
-    /// Apply base `ItemStack.mineBlock` wear to the selected hotbar stack. The
-    /// caller resolves `Tool.damage_per_block` from server item data. Stack-
-    /// level tool overrides and Unbreaking are not handled in this slice.
+    /// Deterministic no-enchantment fixture helper. Gameplay uses
+    /// `damage_hotbar_tool_with_unbreaking` and the level random source.
+    #[cfg(test)]
     pub(crate) fn damage_hotbar_tool(
         &mut self,
         selected: i16,
         base_damage: i32,
         default_max_damage: i32,
+    ) -> bool {
+        let mut random = horizon_core::random::LegacyRandom::new(0);
+        self.damage_hotbar_tool_with_unbreaking(
+            selected,
+            base_damage,
+            default_max_damage,
+            None,
+            &mut random,
+        )
+    }
+
+    /// Apply `ItemStack.hurtAndBreak` to a tool, evaluating the vanilla
+    /// `minecraft:item_damage` Unbreaking effect over the captured stack.
+    pub(crate) fn damage_hotbar_tool_with_unbreaking(
+        &mut self,
+        selected: i16,
+        base_damage: i32,
+        default_max_damage: i32,
+        unbreaking_id: Option<i32>,
+        random: &mut impl RandomSource,
     ) -> bool {
         let Ok(selected) = usize::try_from(selected) else {
             return false;
@@ -292,7 +323,32 @@ impl PlayerInventory {
         if max_damage <= 0 {
             return false;
         }
-        let next_damage = stack.damage().max(0).saturating_add(base_damage);
+        let unbreaking_level = unbreaking_id
+            .and_then(
+                |unbreaking_id| match stack.component(component::ENCHANTMENTS) {
+                    Some(Component::Enchantments(enchantments)) => enchantments
+                        .iter()
+                        .find(|(id, level)| *id == unbreaking_id && *level > 0)
+                        .map(|(_, level)| *level),
+                    _ => None,
+                },
+            )
+            .unwrap_or(0);
+        let mut damage = 0_i32;
+        let wear_probability = if unbreaking_level > 0 {
+            1.0 / (unbreaking_level as f32 + 1.0)
+        } else {
+            1.0
+        };
+        for _ in 0..base_damage {
+            if unbreaking_level <= 0 || random.next_float() < wear_probability {
+                damage = damage.saturating_add(1);
+            }
+        }
+        if damage == 0 {
+            return false;
+        }
+        let next_damage = stack.damage().max(0).saturating_add(damage);
         if next_damage >= max_damage {
             stack.count -= 1;
             if stack.count <= 0 {

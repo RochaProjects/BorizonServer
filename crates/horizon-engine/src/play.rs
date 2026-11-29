@@ -93,6 +93,7 @@ pub(crate) struct PreparedPlayWorld {
     experience_orbs: ExperienceOrbStore,
     experience_orb_targets: Mutex<HashMap<i32, crate::experience_orb::ExperienceOrbTarget>>,
     loot_random: Mutex<LegacyRandom>,
+    player_broadcast: PlayerBroadcast,
 }
 
 struct ChunkGeneration {
@@ -1263,6 +1264,53 @@ fn encode_center_chunk(
     Ok((packet, chunk_data))
 }
 
+// ── Player broadcast store ────────────────────────────────────────────────────
+/// Snapshot of a connected player's state published into the shared store every
+/// tick so other sessions can replicate it without locking the session thread.
+#[derive(Clone, Debug)]
+struct BroadcastedPlayer {
+    entity_id: i32,
+    uuid: u128,
+    name: String,
+    position: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+    game_mode: i32,
+}
+
+#[derive(Default)]
+struct PlayerBroadcast {
+    /// entity_id → current snapshot; also used as the tab-list.
+    players: Mutex<HashMap<i32, BroadcastedPlayer>>,
+}
+
+impl PlayerBroadcast {
+    fn publish(&self, state: BroadcastedPlayer) {
+        self.players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(state.entity_id, state);
+    }
+
+    fn remove(&self, entity_id: i32) {
+        self.players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&entity_id);
+    }
+
+    fn all(&self) -> Vec<BroadcastedPlayer> {
+        self.players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+}
+
+// ── PlayServer ────────────────────────────────────────────────────────────────
 /// Shared world admission state for the PLAY listener. The resident dimension
 /// and generated chunk packet cache are shared; authoritative simulation and
 /// cross-player updates remain incomplete.
@@ -1741,6 +1789,7 @@ impl PreparedPlayWorld {
             experience_orbs: ExperienceOrbStore::with_allocator(entity_ids),
             experience_orb_targets: Mutex::new(HashMap::new()),
             loot_random: Mutex::new(LegacyRandom::new(seed)),
+            player_broadcast: PlayerBroadcast::default(),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -1975,6 +2024,18 @@ impl PreparedPlayWorld {
             "Horizon: entered initial PLAY for {} at ({:.1}, {:.1}, {:.1}); gameplay simulation is incomplete",
             configured.profile.name, player_position[0], player_position[1], player_position[2]
         );
+        // Publish this player into the shared broadcast store so other sessions
+        // can replicate them immediately on their next tick.
+        self.player_broadcast.publish(BroadcastedPlayer {
+            entity_id: player_id,
+            uuid: configured.profile.uuid,
+            name: configured.profile.name.clone(),
+            position: player_position,
+            yaw: player_yaw,
+            pitch: player_pitch,
+            on_ground: false,
+            game_mode: self.game_mode,
+        });
         let player_name = configured.profile.name.clone();
         let player_uuid = configured.profile.uuid;
         admission.release_on_drop = false;
@@ -2011,6 +2072,7 @@ impl PreparedPlayWorld {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&player_id);
+        self.player_broadcast.remove(player_id);
         let mut first_error = self.remove_player_chunk(player_id).err();
         let mut runtime = self
             .runtime
@@ -3072,6 +3134,8 @@ struct PlayerSession {
     level_event_cursor: u64,
     known_item_entities: HashMap<i32, DroppedItem>,
     known_experience_orbs: HashMap<i32, ExperienceOrb>,
+    /// entity_id → last-seen snapshot for other players; used to send diffs.
+    known_players: HashMap<i32, BroadcastedPlayer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3154,6 +3218,7 @@ impl PlayerSession {
             level_event_cursor: 0,
             known_item_entities: HashMap::new(),
             known_experience_orbs: HashMap::new(),
+            known_players: HashMap::new(),
         };
         // The spawn batch is sent first, but the rest of the announced view
         // must already be queued even if the player remains in this chunk.
@@ -3325,6 +3390,7 @@ fn serve_until_disconnect_with_player_data(
     player.pitch = pitch;
     player.selected_slot = selected_slot.clamp(0, 8);
     player.inventory = inventory;
+    player.respawn_point = respawn_point;
     player.health = health;
     if let Some(world) = world {
         player.health_state = Some(crate::survival::PlayerHealth::new(
@@ -3343,7 +3409,6 @@ fn serve_until_disconnect_with_player_data(
     player.experience_progress = experience_progress;
     player.experience_level = experience_level;
     player.experience_total = experience_total;
-    player.respawn_point = respawn_point;
     player.game_mode = world.map_or(0, |world| world.game_mode);
     player.view_distance = view_distance;
     player.chunk_center = spawn_center;
@@ -3498,6 +3563,8 @@ fn run_play_session(
                 world.stream_chunks(writer, player)?;
                 sync_item_entities(writer, player, world)?;
                 sync_experience_orbs(writer, player, world)?;
+                sync_other_players(writer, player, world)?;
+                publish_player_state(player, world);
             }
             next_tick += SERVER_TICK;
         }
@@ -3926,6 +3993,28 @@ fn process_use_item_on(
     let changes = runtime.take_block_changes();
     let events = runtime.take_level_events();
     drop(runtime);
+
+    // Detect bed interaction: if use_without_item emitted a Sleep player
+    // effect, set this player's individual respawn point to that bed position.
+    for (dim, event) in &events {
+        if dim == "minecraft:overworld" {
+            if let horizon_world::level::LevelEvent::Player {
+                pos: bed_pos,
+                effect: horizon_world::level::PlayerEffect::Sleep,
+                ..
+            } = event
+            {
+                player.respawn_point = Some(crate::player_data::RespawnPoint {
+                    dimension: "minecraft:overworld".into(),
+                    pos: [bed_pos.x, bed_pos.y, bed_pos.z],
+                    yaw: player.yaw,
+                    pitch: 0.0,
+                    forced: true,
+                });
+            }
+        }
+    }
+
     world.publish_block_changes(changes)?;
     world.publish_level_events(events)?;
     if placed {
@@ -4972,6 +5061,189 @@ fn event_pos(event: &PublishedLevelEvent) -> [i32; 3] {
     }
 }
 
+/// Publish the session's current position/rotation into the shared broadcast
+/// store every tick. Other sessions read this on their own tick to replicate
+/// the player without coupling session threads.
+fn publish_player_state(player: &PlayerSession, world: &PreparedPlayWorld) {
+    let mut store = world
+        .player_broadcast
+        .players
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = store.get_mut(&player.entity_id) {
+        entry.position = player.position;
+        entry.yaw = player.yaw;
+        entry.pitch = player.pitch;
+        entry.on_ground = player.on_ground;
+        entry.game_mode = player.game_mode;
+    }
+    // If the entry was removed by finish_player_session racing with a final
+    // tick, do not re-insert a stale snapshot.
+}
+
+/// Replicate other connected players to this session. The pattern mirrors
+/// `sync_item_entities`: new → AddEntity+PlayerInfoUpdate, moved → positional
+/// packets, gone → RemoveEntities+PlayerInfoRemove.
+fn sync_other_players(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    if !player.loaded {
+        return Ok(());
+    }
+    let others = world.player_broadcast.all();
+    let mut visible_ids = HashSet::new();
+
+    for other in others {
+        // Never replicate the session itself.
+        if other.entity_id == player.entity_id {
+            continue;
+        }
+        visible_ids.insert(other.entity_id);
+
+        if let Some(previous) = player.known_players.get(&other.entity_id) {
+            // Already known: send movement/rotation diffs only.
+            let pos_changed =
+                previous.position != other.position || previous.on_ground != other.on_ground;
+            let rot_changed = previous.yaw != other.yaw || previous.pitch != other.pitch;
+            if pos_changed || rot_changed {
+                let dx = other.position[0] - previous.position[0];
+                let dy = other.position[1] - previous.position[1];
+                let dz = other.position[2] - previous.position[2];
+                let large = dx.abs() > 7.9 || dy.abs() > 7.9 || dz.abs() > 7.9;
+                if large {
+                    writer
+                        .send(
+                            &play::Clientbound::EntityPositionSync(play::EntityPositionSync {
+                                id: other.entity_id,
+                                path: play::PositionPath::Linear(other.position),
+                                yaw: other.yaw,
+                                pitch: other.pitch,
+                                on_ground: other.on_ground,
+                            })
+                            .encode(),
+                        )
+                        .map_err(|e| format!("sync player {} position: {e}", other.entity_id))?;
+                } else {
+                    let to_delta = |d: f64| -> i16 {
+                        (d * 4096.0).clamp(i16::MIN as f64, i16::MAX as f64) as i16
+                    };
+                    let (rotation, head_yaw) = if rot_changed {
+                        let yaw_byte = (other.yaw * 256.0 / 360.0) as i8;
+                        let pitch_byte = (other.pitch * 256.0 / 360.0) as i8;
+                        (Some((yaw_byte, pitch_byte)), Some(yaw_byte))
+                    } else {
+                        (None, None)
+                    };
+                    writer
+                        .send(
+                            &play::Clientbound::MoveEntityPosRot(play::MoveEntityPosRot(
+                                play::MoveEntity {
+                                    id: other.entity_id,
+                                    delta: Some(play::VecDelta::Linear([
+                                        to_delta(dx),
+                                        to_delta(dy),
+                                        to_delta(dz),
+                                    ])),
+                                    rotation,
+                                    on_ground: other.on_ground,
+                                },
+                            ))
+                            .encode(),
+                        )
+                        .map_err(|e| format!("move player {} entity: {e}", other.entity_id))?;
+                    if let Some(yaw) = head_yaw {
+                        writer
+                            .send(
+                                &play::Clientbound::RotateHead(play::RotateHead {
+                                    id: other.entity_id,
+                                    head_yaw: yaw,
+                                })
+                                .encode(),
+                            )
+                            .map_err(|e| {
+                                format!("rotate head for player {}: {e}", other.entity_id)
+                            })?;
+                    }
+                }
+            }
+            player.known_players.insert(other.entity_id, other);
+        } else {
+            // New player: add to tab list and spawn entity.
+            let player_entity_kind = world
+                .resources
+                .builtin_registries
+                .get("minecraft:entity_type")
+                .and_then(|ids| ids.id("minecraft:player"))
+                .ok_or("registries.json has no minecraft:player entity type")?;
+            // PlayerInfoUpdate with ADD_PLAYER (1) | UPDATE_LISTED (8) | UPDATE_GAME_MODE (4).
+            writer
+                .send(
+                    &play::Clientbound::PlayerInfoUpdate(play::PlayerInfoUpdate {
+                        actions: 0x01 | 0x04 | 0x08,
+                        entries: vec![play::PlayerInfo {
+                            uuid: other.uuid,
+                            name: Some(other.name.clone()),
+                            properties: vec![],
+                            chat_session: None,
+                            game_mode: Some(other.game_mode),
+                            listed: Some(true),
+                            latency: Some(0),
+                            display_name: None,
+                            list_order: None,
+                            show_hat: None,
+                        }],
+                    })
+                    .encode(),
+                )
+                .map_err(|e| format!("add player {} to tab list: {e}", other.entity_id))?;
+            writer
+                .send(
+                    &play::Clientbound::AddEntity(play::AddEntity {
+                        id: other.entity_id,
+                        uuid: other.uuid,
+                        kind: player_entity_kind,
+                        position: other.position,
+                        velocity: [0.0; 3],
+                        pitch: (other.pitch * 256.0 / 360.0) as i8,
+                        yaw: (other.yaw * 256.0 / 360.0) as i8,
+                        head_yaw: (other.yaw * 256.0 / 360.0) as i8,
+                        data: 0,
+                    })
+                    .encode(),
+                )
+                .map_err(|e| format!("spawn player {} entity: {e}", other.entity_id))?;
+            player.known_players.insert(other.entity_id, other);
+        }
+    }
+
+    // Players that left: remove entity and tab-list entry.
+    let stale: Vec<BroadcastedPlayer> = player
+        .known_players
+        .values()
+        .filter(|p| !visible_ids.contains(&p.entity_id))
+        .cloned()
+        .collect();
+    if !stale.is_empty() {
+        let ids: Vec<i32> = stale.iter().map(|p| p.entity_id).collect();
+        let uuids: Vec<u128> = stale.iter().map(|p| p.uuid).collect();
+        writer
+            .send(
+                &play::Clientbound::RemoveEntities(play::RemoveEntities { ids: ids.clone() })
+                    .encode(),
+            )
+            .map_err(|e| format!("remove departed player entities: {e}"))?;
+        writer
+            .send(&play::Clientbound::PlayerInfoRemove(play::PlayerInfoRemove { uuids }).encode())
+            .map_err(|e| format!("remove departed players from tab list: {e}"))?;
+        for id in ids {
+            player.known_players.remove(&id);
+        }
+    }
+    Ok(())
+}
+
 fn advance_player_mining(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -5074,6 +5346,41 @@ fn resolve_forced_respawn_point(
     if !resident.level().is_loaded(feet) || !resident.level().is_loaded(head) {
         return Ok(None);
     }
+    let saved_state = resident.level().block_state(feet);
+    let saved_name = world
+        .resources
+        .registry
+        .state(saved_state)
+        .map(|state| state.name.as_ref())
+        .unwrap_or("");
+    if saved_name.ends_with("_bed") {
+        let spawn_feet = BlockPos::new(x, y.saturating_add(1), z);
+        let spawn_head = BlockPos::new(x, y.saturating_add(2), z);
+        if spawn_head.y >= resident.level().max_y()
+            || !resident.level().is_loaded(spawn_feet)
+            || !resident.level().is_loaded(spawn_head)
+        {
+            return Ok(None);
+        }
+        for pos in [spawn_feet, spawn_head] {
+            let state = resident.level().block_state(pos);
+            let state_name = world
+                .resources
+                .registry
+                .state(state)
+                .map(|state| state.name.as_ref())
+                .unwrap_or("");
+            let flags = world.resources.behaviours.facts(state).flags;
+            if !forced_respawn_block_is_allowed(state_name, flags) {
+                return Ok(None);
+            }
+        }
+        return Ok(Some((
+            [f64::from(x) + 0.5, f64::from(y) + 1.1, f64::from(z) + 0.5],
+            point.yaw,
+            point.pitch,
+        )));
+    }
     for pos in [feet, head] {
         let state = resident.level().block_state(pos);
         let state_name = world
@@ -5139,6 +5446,7 @@ fn respawn_player(
             spawn_pitch = pitch;
             initial_chunks = candidate_chunks;
         } else {
+            player.respawn_point = None;
             world.set_player_chunk(player.entity_id, default_center)?;
             initial_chunks = world.prepare_player_chunks(default_center)?;
         }
@@ -6077,6 +6385,7 @@ mod tests {
             experience_orbs: ExperienceOrbStore::with_allocator(entity_ids),
             experience_orb_targets: Mutex::new(HashMap::new()),
             loot_random: Mutex::new(LegacyRandom::new(0)),
+            player_broadcast: PlayerBroadcast::default(),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

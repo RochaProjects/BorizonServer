@@ -67,23 +67,47 @@ fn listen_inner(
     motd: Option<String>,
     online: Option<Arc<login::OnlineAuthenticator>>,
 ) -> io::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+    // This starts a console-input reader for the literal `stop` command. It is
+    // not a Ctrl+C/SIGTERM handler; signal-driven shutdown remains future work.
+    start_console_stop_reader(&SHUTDOWN);
+
     let listener = TcpListener::bind(address)?;
+
     let _world_tick_loop = play_server
         .as_ref()
         .map(|server| server.start_world_tick_loop())
         .transpose()?;
     println!(
-        "Horizon protocol listener bound to {}",
+        "Horizon protocol listener bound to {}; type `stop` in console to stop accepting connections",
         listener.local_addr()?
     );
+
+    // A nonblocking accept loop lets the console reader's stop flag be polled.
+    listener.set_nonblocking(true)?;
+
     loop {
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            println!("Horizon: stop command received; stopping listener.");
+            return Ok(());
+        }
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            // The tick-loop guard stops, joins, and flushes the world as this
-            // listener returns instead of leaving a detached simulation thread.
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
             Err(error) => return Err(error),
         };
+        // Incoming sockets must be blocking for the protocol codec.
+        stream.set_nonblocking(false)?;
         let registries = registries.clone();
         let play_server = play_server.clone();
         let motd = motd.clone();
@@ -96,6 +120,22 @@ fn listen_inner(
                 }
             })?;
     }
+}
+
+/// Spawn the manual console shutdown reader for the literal `stop` command.
+fn start_console_stop_reader(flag: &'static std::sync::atomic::AtomicBool) {
+    thread::Builder::new()
+        .name("borizon-console".into())
+        .spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::stdin().lock().lines() {
+                if matches!(line.as_deref(), Ok("stop")) {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+            }
+        })
+        .ok();
 }
 
 fn handle(

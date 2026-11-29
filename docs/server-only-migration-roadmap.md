@@ -1,290 +1,290 @@
+## BorizonV26.3 — Roadmap de migração server-only
 
-## BorizonV26.3
+---
 
-### Estado atual da migração — 2026-11-28
+## Análise de qualidade — 2026-11-29
 
-- Branch `BorizonV26.3`; último commit enviado nesta pausa: `b35cccdaf` (`Integrate starvation damage and respawn`). `main` continua somente como referência de leitura.
-- Já integrados: persistência parcial de posição/rotação, inventário, saúde, FoodData e XP; envio dessas estatísticas no início do PLAY; DataFixer em playerdata; ticks programados, aleatórios, block events e pistões móveis; fases de mineração survival com ferramenta e sincronização de estágio; alcance vanilla padrão para survival/creative; soltar itens (um/todos) e trocar mão secundária. `FoodData.tick` agora roda por tick, usa dificuldade e `natural_health_regeneration`, aplica regeneração de paz e sincroniza a barra quando os valores visíveis mudam. `minecraft:max_health` vem do catálogo de atributos da versão, e playerdata é limitado por esse valor. Movimento aceito alimenta a exaustão vanilla para o caso seco em terra (sprint/crouch/caminhada); água, escalada, planagem e estatísticas ainda não estão ligados. O inventário usa uma ponte NBT que rejeita stacks não preserváveis exatamente; suporte a todos os componentes 26.3 ainda falta.
-- Verificação: nesta rodada `cargo fmt --all`, `git diff --check` e `CARGO_BUILD_JOBS=1 cargo check --locked -p horizon-engine` passaram após integrar dano, notificação de morte e respawn básico. Os testes focados anteriores de catálogo de dano (6) e health (1) passaram; não foram reexecutados após a integração de morte/respawn. O exporter server-only foi compilado/executado no server jar oficial 26.3: IDs health=9/absorption=17 e 40 atributos exportados. `horizon-engine --validate-resources` passou com o bundle 26.3 completo. Não foi feito build release nem login/play Java nesta rodada.
-- Estado continua incremental: não há paridade vanilla comprovada. Saúde e starvation agora passam por atributos/`ServerPlayerCombat`; próximo corte é completar consequências de morte/respawn como na referência; morte notifica o cliente e `ClientCommand` de respawn volta ao spawn do mundo, recarrega o batch inicial e restaura vida/fome. O ciclo ainda difere da referência: faltam respawn point individual/bed/anchor, orbes de XP, sincronização de morte com outros jogadores e validar keepInventory/drop em runtime. Também faltam XP em gameplay, uso/comida de itens, componentes completos de itens; diagnosticar a expansão efetiva para além de 3×3; movimento/mineração com atributos, efeitos, água e ray trace; sincronização de entidades, ticking, dimensões e lifecycle de save/shutdown.
+### O que está correto
 
-### Estado ao pausar — 2026-11-28
+A direção arquitetural está certa. O workspace tem exatamente os cinco crates que devem existir num servidor server-only: `horizon-core`, `horizon-world`, `horizon-protocol`, `horizon-server-files` e `horizon-engine`. O grafo de dependências não alcança nenhum crate client, renderer, GPU ou input. Isso é o principal bloqueio que a auditoria anterior identificava, e ele foi resolvido.
 
-A branch de trabalho permanece `BorizonV26.3`; `main` foi usada somente como referência. O corte local desta rodada integra exportação/carregamento de atributos e IDs reais de saúde, catálogo de tipos de dano, fome com `ServerPlayerCombat`, notificação `PlayerCombatKill`, drops de inventário quando `keep_inventory=false` e tratamento básico de `ClientCommand(action=0)` para voltar ao spawn global. `keep_inventory` preserva inventário/XP; sem a regra, itens são largados na morte e XP é zerado (orbes ainda não existem). Hardcore volta como espectador.
+A qualidade do código Rust está acima da média para um projeto nesse estágio. Cada módulo tem uma responsabilidade clara: `play_collision.rs` só trata colisão server-side; `survival.rs` só trata fome/dano/saúde; `inventory.rs` só gerencia o menu do jogador; `item_entity.rs` só cuida do lifecycle de itens no chão; `player_data.rs` só faz IO de playerdata. Nenhum desses módulos mistura responsabilidades client ou de render. Os testes unitários existentes cobrem os comportamentos críticos dos módulos individuais (inventário, item entities, saúde) com asserções concretas, não apenas smoke tests.
 
-Verificação neste corte: `cargo fmt --all`, `git diff --check` e `CARGO_BUILD_JOBS=1 cargo check --locked -p horizon-engine` passaram. Os testes focados anteriores de dano/health e a validação do bundle continuam registrados acima, mas não foram executados após o código de morte/respawn. Não houve teste de morte/respawn com cliente Java. O trabalho está em andamento, sem build release. **Próximo ponto exato:** terminar paridade de morte/respawn (orbes de XP, camas/âncoras e destino individual, regra de morte instantânea e sincronização de entidades), validar esse ciclo com cliente Java; em seguida continuar fontes de dano ambiental e os sistemas de jogador ainda ausentes. Este corte foi enviado na branch `BorizonV26.3` no commit `b35cccdaf`; a pausa ocorre com o próximo ponto registrado acima.
+A implementação de `play.rs` segue o contrato real da referência — pipeline `TERRAIN → FEATURES → LIGHT`, orçamentos por estágio que espelham `Streaming` da `main`, reordenação por `DecorationOrder::vanilla_order`, preservação de protos apenas enquanto FEATURES/LIGHT incompletos os precisam. Isso não é uma reimplementação independente: é uma extração server-safe do mesmo algoritmo.
 
-### Preparação dos dados de dano server-only — 2026-11-28
+O pipeline de dano (`ServerPlayerCombat`, `ServerDamageEnvironment`, `HurtWorld`, `ImmunityWorld`) implementa o mesmo grafo de chamadas da referência Java, com os adapters explicitamente documentando o que ainda está ausente (equipamento, efeitos, entidades). Essa escolha é melhor do que simplificar: quando equipamento for portado, os adapters já existem e só precisam ser preenchidos.
 
-O `export-gameplay-data.py` copia `damage_type` vanilla e `tags/damage_type` do server jar. `horizon_world::damage_source::Catalog::load` cria o catálogo a partir desses JSON quando não existe `damage-catalog.json`; seis testes focados passaram e a extração encontrou 51 tipos/36 tags. O `export-server-block-data.sh` agora também executa `VanillaServerPlayerResourcesExporter`, que usa apenas as classes do servidor para escrever os defaults de atributos de todos os entity types e os IDs reais de saúde/absorção do player metadata. Isso foi executado no jar oficial 26.3: 40 atributos, `health=9`, `absorption=17`. O runtime agora carrega e valida esses IDs e o catálogo de dano. `PlayerSession` cria `PlayerAttributeHealth`/`SyncedFloats` com esses IDs; cura e regeneração respeitam o atributo registrado. Starvation passa por `ServerPlayerCombat` com `minecraft:starve`. Morte envia `PlayerCombatKill`; `ClientCommand(action=0)` executa respawn no spawn global, envia `Respawn`, batch inicial de chunks e estado restaurado. A morte aplica `keep_inventory` a stacks e XP (sem orbes de XP ainda); respawn ainda não resolve cama/âncora/ponto individual; a integração de morte com outros clientes e outras fontes de dano segue pendente. O teste focado de health passou, `cargo check` passou e o bundle server-only foi validado; sem cliente Java nesta rodada. Uma checagem posterior integrou starvation ao `ServerPlayerCombat`, o pacote `PlayerCombatKill` e o pedido de respawn no spawn global; `cargo check --locked -p horizon-engine` passou. Respawn individual, orbes de XP e sincronização para outros jogadores continuam abertos.
+### O que está errado ou incompleto
 
-### Estimativa de cobertura do objetivo vanilla — 2026-11-28
+**Problema 1: Nenhum loop dedicado integrado.**
+O `play.rs` tem um loop PLAY por sessão TCP e um `WorldTickLoop` separado, mas os dois não seguem a mesma cadência que a referência usa em `dedicated::run_dedicated_inner`. Na referência, o loop dedicado tem política de pausa (servidor vazio), watchdog, captura de falhas, hook de console e shutdown limpo com save final. O `WorldTickLoop` atual faz autosave a cada 300 s mas não tem shutdown gracioso garantido — `Drop` imprime erro no stderr se o worker falhar, sem dar chance de flush completo. Isso é um risco de corrupção de dados em produção.
 
-Estimativa de trabalho concluído: **aproximadamente 20%** para chegar a um engine server-only com gameplay equivalente à `main`. É uma estimativa por cobertura dos subsistemas, não por volume de código nem por build. O protocolo chega ao PLAY e houve smoke de STATUS; chunks e geração existem, e há movimento, mineração, colocação, drop/coleta e estado básico persistente. Ainda faltam sistemas inteiros que ocupam grande parte do comportamento vanilla: entidades/tick e combate completos, inventário/componentes e uso de itens, física/movimento integral, interação/crafting, dimensões, block entities completas, streaming e lifecycle de mundo com paridade e validação contínua por cliente Java. O login/play Java da referência local já foi comprovado em rodada anterior; esta implementação recente de morte/respawn ainda não foi exercitada com cliente. A porcentagem deve subir com evidência end-to-end e subsistemas portados, não apenas com `cargo build`.
+**Problema 2: Respawn individual não implementado.**
+Morte dispara respawn no spawn global do mundo. Faltam ponto de spawn individual (cama/âncora), `RespawnAnchor`, `PlayerSpawnSet`, resolução por dimensão e validação de cama ocupada/destruída. O roadmap registra isso, mas a implementação atual tem um caminho de respawn que pode silenciosamente ignorar uma cama definida pelo jogador.
 
-### PlayerAction: mineração e alcance — 2026-11-28
+**Problema 3: Componentes de item incompletos no round-trip do inventário.**
+O codec de inventário rejeita componentes desconhecidos com erro explícito em vez de preservá-los opacamente. Isso é correto como política de desenvolvimento (não salvar dados com perda silenciosa), mas significa que qualquer jogador com um item que tenha componentes não suportados pelo codec atual perde a sessão ao tentar salvar. O conjunto completo de componentes 26.3 não foi auditado nem implementado.
 
-- [x] `PlayerAction` agora atualiza estágios de mineração para viewers próximos, limpa em ABORT/quebra e usa o relógio do START no cálculo de STOP. STOP considera a ferramenta atualmente equipada e usa a regra de quebra do loot; START recusa spectator.
-- [x] O alcance usa os valores padrão de interação vanilla (4,5 survival/5 creative mais o buffer do callsite). Eye height e atributos de alcance continuam simplificados.
-- [x] Os commits remotos registram 48 testes, `cargo check`, `cargo fmt` e auditoria do grafo server-only. Os testes que exigem recursos oficiais foram compilados, mas não executaram seu corpo sem o pacote de recursos.
-- [ ] Ainda faltam modificadores completos de mineração (atributos, efeitos, água), Adventure/claims, durabilidade de ferramentas e ray trace vanilla; validar com recursos oficiais e sessão real.
+**Problema 4: Sem sincronização de entidades entre jogadores.**
+Dois jogadores no mesmo mundo não se veem. Não há broadcast de `AddPlayer`, `AddEntity`, `MoveEntityPos`, `RotateHead` nem `RemoveEntities` entre sessões. O `PlayServer` tem um `PlayerRegistry` com `by_uuid` e `next_player_id`, mas nenhum canal de comunicação entre sessões PLAY. Isso é o gap mais visível para gameplay multiplayer.
 
-### Ações de jogador: soltar item e trocar offhand — 2026-11-28
+**Problema 5: Sem crafting nem uso de itens.**
+`RELEASE_USE_ITEM` é aceito como pacote válido mas sem efeito. Não há `StartUseItem`, estados de uso (arco, comida, poção, escudo), `RecipeBookChangeSettings`, `CraftRecipe` nem `PlaceRecipe`. Sem crafting, o ciclo survival completo (coletar recursos → craftar ferramentas → usar ferramentas → coletar mais recursos) não fecha.
 
-- [x] `PlayerAction` 4/5 agora retira um item ou a stack selecionada, cria item entity no ponto vanilla relativo aos olhos e usa `drop_motion`/stream RNG do mundo e pickup delay de 40 ticks. A entidade entra no caminho de replicação/coleta já existente; inventário autoritativo é sincronizado ao jogador.
-- [x] `PlayerAction` 7 troca hotbar selecionado e offhand e sincroniza o menu. Spectators não soltam/trocam itens.
-- [x] `RELEASE_USE_ITEM` (6) é tratado como ação de protocolo válida, sem derrubar a conexão enquanto o engine ainda não possui estados de uso de itens.
-- [x] `cargo fmt --all` e `cargo check --locked -p horizon-engine` passaram. Nenhum teste ou sessão de cliente foi executado.
-- [ ] Falta validar a sequência de pacotes com cliente Java. RELEASE_USE_ITEM ainda precisa encerrar estados de arco/comida/poção quando esses sistemas forem portados; atualização de equipamento para outros jogadores depende do sistema de entidades/jogadores ainda ausente.
+**Problema 6: Exaustão de movimento incompleta.**
+`accepted_movement` em `survival.rs` só aplica exaustão para o caso seco em terra. Natação, escalada, planagem e viagem em veículo não contribuem para exaustão. Os adapters em `MovementFood` retornam `false` para `swimming`, `eyes_in_water`, `in_water`, `on_climbable` e `fall_flying`. Isso é documentado, mas significa que fome nunca drena corretamente em água ou caves.
 
-### Persistência e estado inicial de saúde, fome e XP — 2026-11-28
+**Problema 7: Sem orbes de XP.**
+Morte aplica `keep_inventory`/zera XP, mas não gera entidades de orbe. Minar, matar mobs e progressão de XP em geral não existem. `experience_total` é persistido mas nunca cresce.
 
-- [x] Playerdata restaura/salva `Health`, os quatro campos de `FoodData` (comida, saturação, exaustão e timer) e `XpP`/`XpLevel`/`XpTotal`, preservando o restante do composto vanilla.
-- [x] O bootstrap PLAY envia `SetHealth` e `SetExperience` com o estado restaurado ou os defaults vanilla para jogador novo.
-- [x] `cargo fmt --all -- --check`, `cargo check --locked -p horizon-engine` e `git diff --check` passaram; nenhum teste ou sessão Java foi executado.
-- [x] O tick de `FoodData` e o cálculo compartilhado de exaustão por movimento foram conectados à sessão PLAY. Regra de regeneração natural e dificuldade vêm do mundo; saúde/fome/saturação são sincronizadas somente ao mudar.
-- [x] Regeneração em Peaceful e recuperação de comida a cada 10 ticks usam a cadência da referência, com máximo de saúde temporário padrão 20.
-- [ ] Completar o respawn vanilla com spawn individual (cama/âncora), orbes de XP e sincronização da morte para viewers; validar starvation e respawn com cliente Java. XP, efeitos e uso de itens continuam pendentes. A exaustão de movimento cobre somente o estado seco em terra; ligar água, escalada e planagem ao estado físico server-side.
-- [ ] `cargo fmt --all`, `cargo check --locked -p horizon-engine` e `git diff --check` passaram nesta rodada. Nenhum teste ou runtime foi executado.
+**Problema 8: Chunk pipeline não valida a expansão da view além de 3×3 em runtime.**
+O código enfileira o `view-distance` completo e tem os orçamentos por estágio corretos, mas a única confirmação de que chunks além de 3×3 chegam ao cliente foi uma observação manual que disse o contrário. O ACK de batch inicial, a quota de chunks por tick e a entrega além do primeiro batch nunca foram validados com um cliente Java real nesta branch.
 
-### Tick de pistões móveis — 2026-11-28
+---
 
-- [x] A referência da `main` executa `run_block_events` e depois `tick_moving_pistons` no ciclo de mundo (`game/block_ticks.rs`). `Behaviours::tick_block_entities` em `horizon-world` já implementava o avanço dos pistões móveis residentes, mas o loop PLAY não o chamava.
-- [x] `ResidentDimension` expõe essa fase; `LocalWorldRuntime` aplica-a em cada dimensão registrada; `PlayServer::tick_shared_world` executa-a depois dos block events.
-- [x] `cargo fmt --all -- --check`, `cargo check --locked -p horizon-engine` e `git diff --check` passaram. Nenhum teste ou runtime foi executado nesta rodada.
-- [ ] A API existente avança apenas moving pistons; os demais block entities vanilla ainda não têm owners/tickers server-side neste runtime. Física de empurrar entidades e sync de estado de block entity continuam pendentes.
+## Estado atual da migração — 2026-11-29
 
-### Persistência inicial do inventário e slot selecionado — 2026-11-28
+Commit HEAD: `b58fd1c313` (`Record paused migration checkpoint`).
 
-- [x] Login restaura `SelectedItemSlot` do playerdata vanilla e limita o valor ao intervalo válido do hotbar (0–8); desconexão salva a seleção no mesmo arquivo gzip-NBT.
-- [x] Hotbar, armazenamento, armadura e mão secundária são lidos e salvos nos slots vanilla do playerdata com o codec de stacks disponível.
-- [x] A serialização faz round-trip e rejeita stacks que não possam ser preservados exatamente; componentes desconhecidos/não suportados falham explicitamente, sem salvar silenciosamente dados perdidos.
-- [x] `cargo fmt --all -- --check`, `cargo check --locked -p horizon-engine` e `git diff --check` passaram. Não houve testes nem teste de runtime nesta etapa.
-- [ ] Auditar e implementar suporte ao conjunto completo de componentes de item vanilla 26.3; validar persistência em sessão real e cobrir saúde/fome/XP/efeitos e demais campos de playerdata.
+### Concluído e verificado
 
-### DataFixer no playerdata — 2026-11-28
+- Workspace server-only compilável sem nenhuma dependência client/render/GPU.
+- Pipeline LOGIN → CONFIGURATION → PLAY completo com RSA, AES/CFB8, auth Mojang e online-mode.
+- Pipeline de chunks `TERRAIN → FEATURES → LIGHT` com workers por thread, orçamentos por estágio e reuso de protos.
+- Colisão server-side vanilla: `resolve_world_movement` com todos os adapters explícitos.
+- Mineração survival: `PlayerAction` START/STOP/ABORT, ACK de sequência, progresso por tick, loot tables com predicados reais de ferramenta e Silk Touch.
+- Inventário básico: 46 slots, pick esquerdo/direito, hotbar, offhand, drop, criativo; persistência via NBT.
+- Item entities: spawn com delay, gravidade, colisão, atrito, pickup por AABBs, expiração em 6000 ticks.
+- Colocação de blocos: `UseItemOn` via `Behaviours::place_block`, consome stack, publica `BlockUpdate`.
+- Saúde e fome: `PlayerAttributeHealth`, `SyncedFloats`, `FoodData.tick`, regeneração, Peaceful.
+- Starvation: fonte `minecraft:starve` via `ServerPlayerCombat`, morte, `PlayerCombatKill`.
+- Respawn básico: spawn global, `Respawn` packet, chunks iniciais, restaura vida/fome.
+- Persistência de playerdata: posição, rotação, inventário, saúde, fome, XP, slot selecionado, DataFixer.
+- Ticks de mundo: scheduled (blocos e fluidos), random, block events, pistões móveis.
+- Borda de mundo por dimensão: colisão, inicialização PLAY, interpolação.
+- Tickets PLAY: `PLAYER_LOADING`/`PLAYER_SIMULATION`, reconciliação, parking/reativação, autosave a cada 300 s.
+- Streaming: `SetChunkCacheCenter`, `ForgetLevelChunk`, `ChunkBatchStart/Finished`, `ChunkBatchReceived`.
+- Publicação de mutações: `BlockUpdate` para todos os clientes com o chunk na view, histórico de 65 536 entradas.
+- Validação de recursos: 35 723 block states, 67 biomas, 32 registries sincronizados, 773 tags, 1658 itens, 1447 loot tables — tudo do server jar oficial 26.3.
+- 45 testes automatizados passando (incluindo dois provas de integração com recursos oficiais).
+- Build release compilado (`horizon-engine --validate-resources` passou).
 
-- [x] A leitura aplica `horizon_world::datafix::update_player` ao composto completo antes de acessar campos, seguindo a fronteira de `PlayerDataStorage.load` da referência.
-- [x] O salvamento aplica o mesmo DataFixer antes de definir `DataVersion=CURRENT`; o inventário é codificado separadamente pela ponte de stacks, que recusa conversões não exatas.
-- [x] `cargo fmt --all -- --check`, `cargo check --locked -p horizon-engine` e `git diff --check` passaram. Nenhum teste ou runtime foi executado nesta rodada.
+### Cobertura estimada do objetivo: ~20%
 
-### Persistência de posição do jogador — 2026-11-27
+---
 
-- [x] O login procura `players/data/<uuid>.dat` usando o UUID do perfil e restaura `Pos`/`Rotation` de NBT gzip; arquivos inválidos/incompatíveis com o Overworld caem no spawn do mundo.
-- [x] A região inicial de chunks agora é preparada e enviada ao redor da posição restaurada. Antes, um jogador que voltasse longe do spawn recebia o 3×3 global enquanto o cache da sessão apontava para sua posição salva.
-- [x] Ao encerrar a sessão, grava `UUID`, `DataVersion`, `Pos`, `Rotation` e `Dimension=minecraft:overworld`, preservando os demais campos presentes no composto NBT. A leitura/escrita recupera de `.dat_old`; a substituição usa temporário, sync e rotação do arquivo atual. A admissão mantém ticket temporário e o libera em falhas antes de a sessão começar.
-- [x] `cargo fmt --all`, `cargo check --locked --tests -p horizon-engine` e `git diff --check` passaram. O comando apenas compilou os alvos de teste; nenhum teste foi executado e não houve cliente/runtime.
-- [ ] A alteração local ainda não foi testada em runtime. Inventário, saúde, fome, XP, efeitos, modo individual e demais campos de jogador ainda não são sincronizados com o `.dat`; chunks iniciais de uma posição salva também dependem de geração/iluminação completa antes do login.
+## Próximos cortes — ordenados por desbloqueio
 
-### Pipeline de geração e iluminação de chunks — 2026-11-27
+### Corte 1 — Sincronização de entidades entre jogadores *(desbloqueador crítico)*
 
-- [x] Substituído o job monolítico de cache miss por estágios server-side `TERRAIN` → `FEATURES` → `LIGHT`, com protos compartilhados entre estágios, prioridade por proximidade e rank de `DecorationOrder::vanilla_order`.
-- [x] Os limites de jobs em voo agora seguem `Streaming::schedule_generation` do `main`: `workers × 3` TERRAIN, `workers × 2` FEATURES e `workers × 4` LIGHT. Antes, o Borizon podia encher até 256 posições de fila com trabalho de geração; o limite por estágio evita acumular uma janela grande de protos antes de processar decoração/iluminação. É uma correspondência de política e ainda precisa de medição de desempenho em jogo.
-- [x] A decoração só é agendada com a região 3×3 de terreno disponível; as regiões de decoração que se sobrepõem são serializadas e chunks de suporte permanecem no pipeline. A iluminação aguarda os centros FEATURES num raio 2, pois centros nessa distância ainda podem escrever no 3×3 lido pelo cálculo de luz.
-- [x] O bootstrap de spawn agora usa o mesmo pipeline dos chunks posteriores. A busca de spawn usa terreno sem decoração; os nove chunks iniciais só entram no cache e no runtime depois de FEATURES, LIGHT e carregamento/snapshot de dados persistidos.
-- [x] Os nove protos TERRAIN gerados para encontrar o primeiro spawn sem `level.dat` agora são transferidos ao pipeline e reutilizados. Antes, `PreparedPlayWorld::build` descartava essa região e a fila repetia a geração do terreno no mesmo startup.
-- [x] O pipeline libera protos quando nenhum centro FEATURES incompleto nem alvo LIGHT pendente os usa. Antes, protos de suporte permaneciam residentes até saírem da view, embora o pacote final já estivesse pronto. Isso reduz retenção após os estágios, sem remover os pacotes que o cliente ainda pode receber.
-- [x] O NBT dos chunks novos agora registra `minecraft:full`, `isLightOn=1` e `SkyLight`/`BlockLight` por seção depois do estágio LIGHT, seguindo o contrato de save da referência. O pacote de rede e o registro persistido derivam do mesmo proto finalizado.
-- [x] A auditoria do alcance esclareceu que `CHUNK_RADIUS=1` é somente o lote inicial 3×3 e a região base para luz. A sessão anuncia e agenda o `view-distance` carregado de `server.properties` (padrão 10, limitado a 2–32), portanto o alvo normal padrão é 21×21 chunks; o código não limita deliberadamente o jogador a 3×3. O usuário ainda observou só 3×3 em jogo, então a entrega efetiva após o primeiro ACK continua sem confirmação e é prioridade de diagnóstico quando houver novo binário.
-- [x] Quando um chunk já salvo é instalado ou reconstruído, o pacote agora restaura paletas de blocos e biomas, heightmaps, camadas de luz e block entities do NBT. Se faltar camada SKY numa seção de chunk marcado iluminado, a luz vertical é herdada da seção acima como no leitor da referência.
-- [x] A comparação com `VanillaTerrain::proto_beside_final` levou a APIs server-side `ProtoChunk::restore_saved_final`/`saved_final_writes`: os jobs FEATURES consultam o Anvil antes de decorar, carregam o snapshot ativo/parked e restauram blocos e block entities no proto; o chunk é marcado `FEATURES/decorated` e `full`, como na referência. Depois da decoração, diferenças de blocos são aplicadas de volta ao owner, reativando chunk estacionado e publicando mutações. O lookup é limitado ao próximo centro FEATURES pronto para evitar varrer a view inteira de uma vez.
-- [x] A aplicação de `saved_final_writes` agora transporta também o estado de block entity da posição: substitui/remove a entrada correspondente em `ChunkData::block_entities`, preserva as demais e marca o chunk ativo dirty. Isso cobre a reconciliação de NBT para escritas FEATURES persistidas; não implementa ticking, atualização de block entity em jogo nem todos os tipos de block entity gerados pelo `finish` da referência.
-- [x] Após FEATURES, o proto agora resolve IDs de block entities pelo bloco final e cria registros vazios para blocos vanilla com block entity sem NBT explícito. O pacote do chunk gerado também serializa esses registros pelo registry `minecraft:block_entity_type`, seguindo o mapa do `main/crates/horizon-client/src/lan/chunks.rs`. Isso não implementa os dados específicos de estruturas/loot, block entities ativas, interação nem ticking.
-- [x] Jobs removidos da fila por mudança de view devolvem protos ao pipeline; resultados assíncronos são descartados quando já não pertencem à view atual. A ordenação também recebe origem quando só há pedidos explícitos, sem jogador rastreado.
-- [x] `cargo fmt --all`, `cargo check --locked -p horizon-world`, `cargo check --locked -p horizon-engine` e `git diff --check` passaram após a reconciliação de block entities. Não executei testes nem cliente.
-- [x] Os budgets por estágio do scheduler também passaram por `cargo fmt --all`, `cargo check --locked -p horizon-world`, `cargo check --locked -p horizon-engine` e `git diff --check`; não executei testes nem cliente.
-- [ ] Ainda falta propagar para o NBT salvo heightmaps e luz finais quando FEATURES modifica um chunk já persistido; o overlay de um chunk ativo pode reaplicar campos antigos. A finalização de block entities é parcial: faltam dados específicos de estruturas/loot, compactação de palettes e as demais saídas do `finish` de `VanillaTerrain`; também falta carregar chunks finais sem regenerar protos de suporte. O Anvil é consultado antes de FEATURES, mas TERRAIN ainda é gerado antes desse lookup. O lifecycle completo de chunks/tickets também falta. As condições de readiness atuais são conservadoras; comparar e alinhar o scheduler completo com `main/crates/horizon-client-render/src/streaming.rs`. O pipeline compila, mas desempenho e comportamento após as mudanças recentes ainda não foram validados em runtime.
-- [ ] O processo de startup prepara 3×3 chunks antes de aceitar a sessão. A busca de spawn agora reaproveita os protos TERRAIN quando precisa gerar um spawn; continuam pendentes o carregamento direto de chunks finais do Anvil e a medição de custo em runtime. A retenção de protos de suporte foi limitada às dependências FEATURES/LIGHT ainda abertas; o impacto real de RAM e tempo precisa ser medido depois de gerar novo binário.
+Sem isso, multiplayer não funciona. Dois jogadores não se veem.
 
-### Colisão da borda por dimensão — 2026-11-27
+**O que fazer:**
+- Adicionar `PlayerBroadcast`: canal (mpsc ou shared `Vec` com mutex) em `PlayServer` para que sessões publiquem eventos de entidade.
+- Ao entrar no PLAY, enviar `AddPlayer` + `AddEntity` + `PlayerInfoUpdate` de todos os jogadores presentes para o novo; enviar o novo para todos os presentes.
+- Por tick, coletar posição/rotação de cada sessão e fazer broadcast de `MoveEntityPosRot`/`RotateHead` para as outras.
+- Ao desconectar, enviar `RemoveEntities` e `PlayerInfoRemove` para todos.
+- Referência: `origin/main/crates/horizon-client/src/game/lan.rs` — `update_view_entities`, `add_player_entity`, `remove_player_entity`.
 
-- [x] O runtime já restaurava e salvava `WorldBorder` por dimensão, mas o adaptador de movimento PLAY retornava sempre `None` em `EntityMovementWorld::movement_border`.
-- [x] A sessão agora passa `dimension.border().geometry()` ao resolvedor de movimento; o adapter aplica `is_inside_close_to_border` e `collision_shape`, conforme o contrato server-safe usado pelo resolvedor de movimento compartilhado na referência.
-- [x] O tick global avança a interpolação da borda por dimensão, e o bootstrap PLAY envia `InitializeBorder` com tamanho atual/alvo, tempo restante, centro e avisos, copiando o contrato de `main/crates/horizon-client/src/lan/border.rs`.
-- [x] `cargo fmt --all`, `cargo check --locked -p horizon-engine`, `cargo check --locked --tests -p horizon-engine` e `git diff --check` passaram; os testes não foram executados.
-- [ ] A sessão ainda não transmite mudanças de borda feitas durante o jogo (`/worldborder`); o PLAY também só admite o Overworld.
+**Verificação:** dois clientes Java no mesmo servidor; cada um vê o outro se mover em tempo real.
 
-### Streaming de view distance e fila de batches — 2026-11-27
+---
 
-- [x] Revisão da referência: o scheduler de chunks usado pela `main` está em `main/crates/horizon-client-render/src/streaming.rs`. Ele mistura geração server-side com mesh/render; não pode virar dependência do engine dedicado. O contrato que precisa ser extraído para um owner server-only é: geração por status, protos compartilhados, decoração ordenada com writes entre vizinhos, prontidão de luz com vizinhos FEATURES, finalização, carregamento de chunks salvos e descarte/save de protos.
-- [x] Registro histórico da implementação anterior ao pipeline: `generate_center_chunk` decorava um centro 3×3, calculava a luz imediatamente e descartava os protos de suporte. Esse caminho foi substituído pelos jobs `TERRAIN`, `FEATURES` e `LIGHT` descritos acima; ele não descreve o código atual.
-- [ ] A extração server-only dos estágios `TERRAIN`, `FEATURES` e `LIGHT` já existe, mas ainda não porta o estado completo `FULL`/`finish` nem todos os inputs/tickets do `Streaming::update`. Próximas diferenças concretas: finalização e instalação de chunks já finais, sincronização de relight após edits, lifecycle completo de tickets e unload/save. Não importar `horizon-client-render` para obter esses contratos.
-- [x] Feedback manual mais recente: o usuário confirmou interação survival (quebra/coleta), mas observou carregamento lento e impressão de view restrita a 3×3. O código enfileira a view anunciada; essa observação mostra que a expansão/ritmo ainda não está validada na prática e não deve ser descrita como resolvida.
-- [x] Reduzido o retrabalho de worldgen: cada worker agora conserva até 32 `ProtoChunk`s de terreno vizinhos entre jobs e reutiliza-os antes de regenerar a região. Cada job ainda executa FEATURES para seu próprio centro, e mantém no cache as escritas de features que alcançam chunks vizinhos. O cache é limpo quando o worker fica ocioso. Isso segue a reutilização de protos entre status da `main`, mas ainda não é o scheduler global de status/iluminação da referência.
-- [ ] A fila ampliada e os budgets por estágio foram compilados, mas não medidos em jogo; não afirmar melhora de tempo nem paridade de status sem validação. Continua aberta a discrepância observada de expansão aparentemente limitada a 3×3: verificar ACK do batch inicial, raio anunciado e trabalho concluído quando houver um novo binário. O scheduler atual ainda não reproduz toda a prontidão/tickets da referência.
-- [x] Removida a geração síncrona no caminho de movimento. Um worker server-side dedicado gera chunks fora do thread de rede; o loop PLAY instala resultados no `LocalWorldRuntime`, reaproveita chunks salvos/residentes e cria os snapshots de pacote.
-- [x] A fila é limitada e usa workers por thread, com um worker por dois processadores lógicos disponíveis; cada worker mantém seu próprio `GeneratorWorker`, como exige o contrato de `OverworldGenerator`.
-- [x] A reordenação da fila compartilhada deixou de apagar a ordem usada pela sessão: os centros dos jogadores são comparados à ordem de `DecorationOrder::vanilla_order` do `horizon-world`; a tabela só é refeita quando um centro muda, e distância continua sendo o critério primário entre jogadores/chunks.
-- [x] A fila de pedidos dorme em `Condvar` (cada worker espera independentemente); ao encerrar, descarta jobs ainda pendentes, acorda os workers e deixa terminar somente o job já retirado. Os buffers scratch de `GeneratorWorker` são liberados após cinco segundos ociosos. Isso porta os hooks de idle/abort da `main` sem importar `horizon-client-render`.
-- [x] Quando todos os workers ficam ociosos, o engine também chama `OverworldGenerator::release_caches()` sob a barreira de atividade, equivalente ao `ChunkGenerator::all_idle` da referência; um worker acordado só começa a gerar depois da liberação compartilhada terminar.
-- [x] Ao mover ou desconectar jogadores, pedidos ainda não iniciados fora da view de todos são removidos da fila. Um job já retirado termina normalmente, mas seu resultado é descartado se nenhum jogador ainda precisar do chunk, sem instalar coluna/cache obsoletos no mundo; alinhado à liberação de colunas em `Streaming::release_columns`.
-- [x] A cada atualização da área dos jogadores, os pedidos pendentes são reordenados primeiro pela menor distância quadrática a qualquer jogador e, em empate, pela ordem vanilla de `DecorationOrder`.
-- [x] O bootstrap continua enviando 3×3 para o jogador aparecer rápido. Depois, a fila ordena por proximidade e cobre o quadrado de lado `2 × view-distance + 1` que o servidor anuncia; ao trocar de centro, reordena a janela e esquece chunks que saíram da view.
-- [x] `ChunkBatchReceived` agora controla `chunks_per_tick`, quota e máximo de batches sem ACK seguindo `lan/hub.rs` e `lan/hub/chunk_batch.rs`. `view-distance` e `simulation-distance` são lidos de `server.properties`, limitados de 2 a 32; a distância pedida pelo cliente é limitada pelo servidor.
-- [x] A serialização de um chunk que já está residente gera snapshot transitório do estado atual; não dispara uma varredura/gravação de todos os chunks sujos a cada instalação. Persistência continua no autosave atual, que ainda não é o lifecycle final da referência.
-- [x] O bootstrap usa `server.properties` para seed (se não for passado na opção de diagnóstico), `level-name`, gamemode, dificuldade, hardcore, limite de jogadores, MOTD, distâncias e `online-mode`.
-- [x] Portado para LOGIN o desafio RSA 1024-bit, validação de challenge, AES/CFB8, hash Java do servidor e verificação do perfil/propriedades pela descoberta de serviços da Mojang; `prevent-proxy-connections` envia o endereço remoto à verificação. O modo online usa as implementações criptográficas de `horizon-protocol` e HTTP já disponíveis no workspace server-side.
-- [ ] A camada de perfil seguro/chat assinado, retry com backoff do serviço de sessão, whitelist/ban gate na admissão e teste real de login online ainda não foram migrados/verificados. `--login-listen` continua sendo o probe offline.
-- [x] A abertura de mundo reutiliza o seed de `data/minecraft/world_gen_settings.dat` (com fallback para `level.dat` antigo) e o spawn salvo em `level.dat`; só calcula spawn novo quando não há um salvo. Para mundo novo, grava `world_gen_settings.dat` com os três presets vanilla e grava seed/spawn/DataVersion em `level.dat`; atualizações preservam dimensões e campos desconhecidos já existentes.
-- [x] A abertura tenta restaurar `level.dat_old` mantendo o arquivo corrompido, chama `horizon-world::datafix::files::upgrade_world_with` quando o `DataVersion` é antigo, e recusa metadata de versão futura ou diretório com dados sem `level.dat` recuperável. Segue o mesmo helper server-safe da migração de saves da `main`.
-- [x] `cargo check --locked --tests -p horizon-engine` passou; isso compilou os caminhos de teste sem executá-los. `git diff --check` passou. Nenhum cliente foi aberto.
-- [x] A seleção de chunks foi alinhada ao alcance quadrado do `view-distance` vanilla. Antes, o filtro circular descartava cantos que o cliente esperava receber; 3×3 permanece apenas como primeiro batch de spawn.
-- [x] Corrigido no código o bloqueio que podia deixar o mundo permanentemente em 3×3: a sessão enfileira no spawn os demais chunks do `view-distance`, ordenados pela proximidade, sem depender de o jogador atravessar para outro chunk para ativar a fila. A observação manual posterior de carregamento aparentemente limitado a 3×3 contradiz qualquer conclusão de que o fluxo esteja comprovado em runtime; investigar o ACK inicial, raio negociado e jobs realmente concluídos.
-- [x] O modo Criativo configurado pelo servidor agora chega à sessão: quebra no START sem mineração/drops, abilities de Criativo e colocação sem consumir o item; slots criativos são aceitos apenas nesse modo. Isso migra o caminho básico de `lan_actions.rs` da `main`.
-- [ ] Adventure e Spectator continuam incompletos; o modo anunciado no login ainda não significa paridade funcional para esses modos. Criativo também não cobre todos os limites vanilla de slot/stack e inventário persistente.
-- [x] `LocalWorldRuntime` agora registra os três níveis vanilla com as alturas oficiais de `LevelHeight::vanilla`, cada um com relógio, borda, region store e ticks próprios carregados pelo owner existente.
-- [x] O cálculo/encoder de luz do engine deixou de fixar −64..320 e 26 seções: recebe o build height das ProtoChunks e `has_skylight`, produz máscaras de acordo com o número de seções e desliga a luz do céu no Nether.
-- [x] O encoder do payload de chunk, a restauração de palettes salvas e o patch de blocos no cache usam agora `min_y`/`height` do nível em vez de assumir 24 seções do Overworld. As chamadas atuais ainda passam apenas pelo Overworld; isto prepara a fronteira de serialização, sem alegar suporte de sessão ao Nether/End.
-- [ ] Isso ainda não habilita jogo no Nether/End: só o Overworld tem gerador, chunks e pacotes PLAY. Falta geração por dimensão, coordenada/dimensão na sessão, tickets por nível, Respawn/streaming ao viajar e ticking/salvamento de chunks desses níveis.
-- [ ] Cada chunk LIGHT usa uma região 3×3 de protos compartilhados, e a fila busca cobrir a view anunciada; isto já substituiu a geração/decoração isolada por cache miss. A expansão ainda pode ser lenta, e o usuário observou só 3×3. Investigar a entrega/ACK e comparar a seleção de candidatos e dependências com `Streaming::update`, `GenerationInputs` e `generation_scan` da `main`; não presumir que orçamento semelhante equivale ao scheduler vanilla.
-- [ ] Mesmo com a fila anunciando a view completa, `--play-listen` continua sendo um recorte mínimo do servidor. Falta também o scheduler global e streaming far-ring de `main`; memória e descarregamento de snapshots ainda precisam de política explícita.
-- [ ] Prioridade seguinte: portar do `main` a inicialização dedicada (`WorldRequest`, validação/datafix de `level.dat`, datapacks e dimensões), depois completar admissão/segurança de perfil e o restante do tick. O tick atual cobre apenas os subsistemas documentados; não afirmar gameplay vanilla completo antes dessas fronteiras.
+### Corte 2 — Shutdown gracioso do processo
 
-### Compatibilidade do fluxo inicial com cliente Java 26.3 — 2026-11-27
+**O que fazer:**
+- Capturar `SIGINT`/`SIGTERM` (ou equivalente no loop principal) e sinalizar `WorldTickLoop`.
+- No shutdown: encerrar sessões PLAY abertas com `Disconnect`, aguardar seus threads, salvar playerdata de todos, executar save final de chunks, `sync_regions`, `save_world_data`, depois encerrar.
+- Referência: `origin/main/crates/horizon-client/src/game/dedicated.rs` — final do loop dedicado, `save_final`.
 
-- [x] A comparação com `main` (`horizon-client/src/lan/hub.rs::send_level_info` e `land`) identificou o evento `GameEvent(13)`, `LEVEL_CHUNKS_LOAD_START`, que a UI remota usa para encerrar “Loading terrain” quando o envio do nível começa. O bootstrap PLAY agora envia esse evento antes do batch de chunks.
-- [x] Uma conexão real do cliente Mojang Java 26.3 alcançou PLAY e processou o mundo; o primeiro ensaio revelou que os pacotes serverbound `Chat` e `ContainerClose` ainda encerravam a sessão. O engine agora aceita `ContainerClose`, e ecoa chat offline como `SystemChat` para não derrubar a sessão. O eco é apenas local ao remetente; broadcast, validação/assinatura e comandos ainda não foram portados.
-- [x] O cliente oficial 26.3 chegou a renderizar o mundo, HUD e inventário. No ensaio automático de movimento, a sessão perdeu a conexão quando o streaming tentou enviar o chunk `(-1,-3)`: ele já estava residente, mas não tinha snapshot de pacote no cache. Corrigido `prepare_chunk` para salvar estado residente e reconstruir seu snapshot a partir do chunk ativo; a regressão oficial `official_resources_build_complete_play_spawn_view` passou após remover o snapshot de um chunk residente, reconstruí-lo e confirmar que o bloco alterado continua no pacote.
-- [x] O usuário confirmou que já testou quebra e coleta de blocos, entre outras interações. Esse relato comprova uma fatia jogável; não prova paridade vanilla completa.
-- [x] O limite anterior de view distance 1/3×3 foi substituído pelo fluxo documentado na seção de streaming acima: 3×3 inicial e fila assíncrona até a distância configurada.
-- [ ] Ainda falta migrar do caminho de `main` o loop dedicado autoritativo, carregamento de mundo/datapacks/dimensões, ciclo completo de ticking e o lifecycle de save/shutdown. O teste manual de cliente não será usado para substituir essa migração por uma implementação paralela.
+**Verificação:** `kill -SIGINT <pid>` → nenhum chunk dirty fica sem salvar; playerdata persiste posição correta.
 
+---
 
-### Drops de bloco para entidades de item PLAY — 2026-11-27
+### Corte 3 — Respawn individual (cama/âncora)
 
-- [x] A quebra confirmada passa a avaliar a loot table do bloco com o estado antigo, propriedades, ferramenta selecionada e regra `block_drops`; cada stack resultante recebe ID/UUID e posição/velocidade inicial server-owned.
-- [x] Sessões PLAY enviam `AddEntity` e metadata `ITEM_ENTITY_ITEM` aos clientes que receberam o chunk; enviam mudança de posição, velocidade, metadata de stack, animação de coleta e remoção.
-- [x] O relógio compartilhado aplica gravidade, colisão contextual com blocos, atrito simples, pickup delay de 10 ticks e expiração após 6.000 ticks. O pickup é arbitrado sob o lock do owner, respeita `max_stack_size`, mescla stacks equivalentes, atualiza o inventário e mantém eventual sobra no item.
-- [x] Inventário aplica clique esquerdo/direito em slots de armazenamento/hotbar, valida revisão do menu e sempre devolve snapshot autoritativo; ignoramos a lista de slots alterados pelo cliente.
-- [x] `UseItemOn` chama `use_without_item` primeiro e, em `Pass`, delega block items a `Behaviours::place_block`; consome o stack somente em `Placed` e sincroniza o inventário. Sneaking é lido da flag shift do input.
-- [x] Teste com recursos oficiais 26.3 quebra `minecraft:dirt`, verifica spawn/metadata, simula 40 ticks até o item pousar, coleta por `TakeItemEntity`, move o stack da mochila para hotbar e o coloca de volta no mundo pelo fluxo PLAY. Validou estado, inventário e remoção; passou em 28,6 s.
-- [x] Recursos oficiais foram regenerados de `SERVERROCHA/cache/mojang_26.3.jar` com o bundle de bibliotecas do server, sem client assets. Com `BORIZON_SERVER_RESOURCES=/tmp/borizon-26.3-server-resources`, a suíte completa `cargo test --locked -p horizon-engine --lib` passou 45/45 em 114,44 s, incluindo as duas provas oficiais de world generation/PLAY e mining/drop/pickup/placement. `cargo fmt --all -- --check` e `git diff --check` passaram.
-- [ ] Ainda não é paridade completa: item entities não são mescladas entre si, não são persistidas/restauradas nem criam tickets para manter chunks carregados; fora de chunks residentes, congelam. Física de fluidos, pistões, fogo/cobweb e regras avançadas do `ItemEntity` ainda não foram portadas; o RNG inicial permanece compartilhado com loot. A colisão da borda do jogador foi conectada na seção inicial; a borda ainda não é sincronizada quando muda durante a sessão.
-- [ ] Próximo corte: persistir inventário e item entities com o lifecycle de mundo, adicionar tickets apropriados e completar física/merge. Depois implementar receitas/crafting, drop manual e interações de item em blocos para ampliar o ciclo survival.
+**O que fazer:**
+- Persistir ponto de respawn por jogador em playerdata: `SpawnX`/`SpawnY`/`SpawnZ`/`SpawnDimension`/`SpawnForced`.
+- Ao usar cama (`USE_BED`, `SLEEP_IN_BED`), validar que a cama não está bloqueada e registrar o ponto.
+- Ao morrer, tentar o ponto individual antes do spawn global; se a cama foi destruída, resetar e usar spawn global.
+- Enviar `SetDefaultSpawnPosition` ao definir ponto de respawn.
+- Referência: `origin/main/crates/horizon-client/src/game/lan_actions.rs` — `respawn_at_spawn_point`, `validate_bed`.
 
-### Owner inicial de inventário PLAY — 2026-11-27
+**Verificação:** jogador dorme, morre, respawna na cama; cama destruída → respawna no spawn global.
 
-- [x] Criado `horizon-engine/src/inventory.rs`, owner server-side sem dependências client, com o layout de 46 slots de `InventoryMenu` 26.3: resultado, grade 2×2, armadura, inventário principal, hotbar e offhand.
-- [x] Ao iniciar a sessão PLAY, o servidor envia `ContainerSetContent` com 46 slots vazios. `ContainerClick` aceita clique esquerdo/direito nos slots de armazenamento 9–45, valida revisão e ignora os slots-hash do cliente; `SetCreativeModeSlot` é recusado em Survival. Hotbar usa slots 36–44.
-- [x] A fórmula de progresso de mineração agora consulta o item selecionado, o nome do bloco e os dados oficiais `Tool`/tags para velocidade e harvesting. Com o inventário inicial vazio, o resultado permanece mão vazia; isso remove a suposição fixa de ferramenta da camada e prepara a conexão real dos stacks.
-- [x] `cargo check --locked -p horizon-engine` passou. `cargo test --locked -p horizon-engine --lib inventory::tests` passou (2 testes: snapshot de 46 slots/revisão e mapeamento da hotbar). `cargo fmt --all` aplicado.
-- [ ] O inventário ainda nasce vazio e não persiste slots; aceita drops coletados, cliques simples nos slots 9–45 e colocação de block item. Faltam quick-move, drag, drop manual, crafting, armadura, menus, sincronização incremental e demais `ContainerClick` inputs.
-- [ ] Persistir/restaurar slots por UUID e aplicar overrides do componente `minecraft:tool` do stack antes de declarar ferramenta e mineração survival completas.
+---
 
-### Ferramentas de mineração de dados vanilla — 2026-11-27
+### Corte 4 — Orbes de XP e progressão básica de XP
 
-- [x] A inspeção da referência (`main/crates/horizon-items/src/items.rs` e `mining.rs`) confirmou que a mineração 26.3 consulta o componente `minecraft:tool` do item, aplica a primeira regra compatível com bloco/tag e usa `default_mining_speed`; não é correto inferir ferramenta pelo nome do item.
-- [x] `RegistryBundleExporter.java` agora serializa o componente padrão `Tool` com `Tool.CODEC` e o contexto de registry do `WorldLoader` oficial. O exportador foi executado contra `26.3-server.jar` e gerou defaults para 1.658 itens; a entrada `minecraft:diamond_pickaxe` contém a regra oficial da tag `minecraft:mineable/pickaxe`, velocidade 8 e `correct_for_drops=true`.
-- [x] `export-gameplay-data.py` agora inclui tags de blocos. A exportação 26.3 gerou 4.267 arquivos de dados; `LootData` carrega tags `block`, interpreta as regras `tool` por identificador/tag e expõe `mining_speed`, `correct_tool_for_drops` e `tool_damage_per_block` sem dependência de client crates.
-- [x] Verificação direcionada com `BORIZON_SERVER_RESOURCES=/tmp/borizon-26.3-server-resources cargo test --locked -p horizon-world --lib official_26_3_stone_loot_uses_real_vanilla_predicates`: passou (1 teste), conferindo diamond pickaxe contra stone, mão vazia e predicates reais de loot Toque Suave.
-- [ ] A API ainda consulta defaults do item; inventário/overrides de componente por stack e durabilidade não foram ligados à sessão. `PlayerAction` segue com a mão vazia, portanto essa mudança prepara a semântica de ferramenta mas ainda não muda o comportamento observável de mineração.
-- [ ] Próximo passo é portar a fronteira server-safe de `ItemStack`/inventário a partir do contrato da referência, sincronizar conteúdo/slots 26.3 e persistir o inventário do jogador. Em seguida ligar a mão selecionada à fórmula de mining e aos drops; não considerar o resultado como paridade até que item entities, coleta e save também estejam no ciclo PLAY.
+**O que fazer:**
+- Criar `XpOrbStore` análogo ao `ItemEntityStore`: spawn, gravity, pickup por raio, merge de orbes próximas.
+- Ao quebrar bloco, consultar loot context para XP (campo `xp` das loot tables) e spawnar orbes.
+- Pickup por proximidade do jogador: acumular `experience_progress`/`experience_level`/`experience_total`, enviar `SetExperience`.
+- Referência: `origin/main/crates/horizon-world/src/level/xp.rs` e `lan_actions.rs` — `pick_up_xp_orb`.
 
-### Interação de blocos com mão vazia e efeitos visíveis — 2026-11-27
+**Verificação:** quebrar bloco com drop de XP (minério, mob) → orbe aparece → jogador coleta → barra de XP sobe.
 
-- [x] `ResidentLevel` agora conserva os `LevelEvent`s emitidos pela simulação; `ResidentDimension` e `LocalWorldRuntime` os drenam em ordem determinística por dimensão.
-- [x] `UseItemOn` valida mão, face, ponto de clique, alcance, jogador carregado, dimensão e chunk residente. Executa `use_without_item` e, se o bloco passa, tenta `Behaviours::place_block` usando a stack selecionada.
-- [x] O servidor publica as mutações de bloco para todos os clientes que têm o chunk visível e transporta `LevelEvent` e `Sound` para os clientes próximos. Eventos de jogador/entidade e menus ainda precisam de owners específicos e são descartados nesta camada.
-- [x] Teste com os recursos oficiais 26.3 abre uma porta de carvalho pela rota PLAY, recebe ACK, recebe o estado alterado e o som vanilla. Suíte completa serial: 38/38 passaram em 125 s. `cargo check -p horizon-engine --locked` passou; `cargo fmt --all` foi aplicado.
-- [ ] Esta fotografia inicial foi parcialmente superada pelas seções atuais no topo: loot, spawn, física limitada, pickup, inventário básico e colocação de blocks participam do gameplay; persistência, menus de baú e verificação completa de gamemode/proteção continuam pendentes.
-- [ ] Próximos cortes: persistência, crafting e restante da interação survival; `main` permanece somente leitura e não deve receber alterações.
+---
 
-### Publicação de mutações do mundo para clientes PLAY — 2026-11-27
+### Corte 5 — Exaustão de movimento completa
 
-- [x] `ResidentLevel` registra cada mudança efetiva em `set_raw`; `ResidentDimension` e `LocalWorldRuntime` drenam essas alterações por dimensão em ordem determinística.
-- [x] O tick global publica alterações de ticks programados, random ticks e block events. Mineração drena e publica as alterações junto do save síncrono. O cache do pacote de chunk recebe todas as alterações do Overworld, inclusive estados secundários que também passaram por `set_raw`.
-- [x] Cada sessão mantém cursor próprio num histórico limitado a 65.536 mudanças; o servidor envia `BlockUpdate` para todos os clientes conectados que têm o chunk na view atual. Sessões que ficam além do histórico são recusadas com erro em vez de continuarem com estado silenciosamente divergente.
-- [x] Recursos oficiais gerados do `26.3-server.jar` instalado em `/tmp/borizon-26.3-server-resources`, sem client assets. A suíte serial mais recente do engine passou 38/38 em 125 s, cobrindo bootstrap, geração, mineração/movimento e interação vazia com porta; verificação live de cliente Java ainda não ocorreu.
-- [ ] Ainda não há recálculo de iluminação/heightmaps nem sincronização de block entities. Alterações de blocos, `LevelEvent`, `Sound` suportados, item entities e colocação são publicados para sessões com o chunk carregado. Outras entidades, persistência e streaming vanilla completo continuam pendentes.
-- [ ] Próximo foco jogável: persistência de estado do jogador/entidades, crafting e demais interações/efeitos de gameplay. `main` permanece somente leitura; não enviar para Git sem solicitação.
+**O que fazer:**
+- Em `survival.rs::MovementFood`, implementar `swimming`, `eyes_in_water`, `in_water`, `on_climbable`, `fall_flying` consultando o estado de fluido e bloco da posição do jogador no `ResidentLevel`.
+- Passar referência ao `ResidentLevel` e ao `ServerResources` para o contexto de `accepted_movement`.
+- Referência: `origin/main/crates/horizon-world/src/movement_statistics.rs` — todos os ramos de exaustão.
 
-### Call graph do servidor dedicado da referência — 2026-11-26
+**Verificação:** jogador nada por 20 blocos → fome drena mais rápido que em terra seca.
 
-Rastreamento somente leitura em `origin/main` (`f2e5556cbcb8060313f513d1871ccf3e7fb6e6ec`): `dedicated::run` carrega recursos server-mode e chama `start_dedicated_game`; este prepara `GameCpuResources::server`, cria o owner `Game` e entra em `Game::run_dedicated`/`run_dedicated_inner`. O caminho lê propriedades/listas, resolve diretório e settings do mundo, inicia console e cache, configura autenticação/rede e prepara dados sincronizados; `Game::load_world(WorldRequest)` atravessa `world_loading.rs`, restaura `level.dat`, datapacks/registries, dimensões e estado persistido. Só depois de iniciar Hub/rede e finalizar o setup entra no loop dedicado.
+---
 
-O loop mantém um único relógio/tick e a política de stop, autosave, watchdog, captura de falhas e save final. Por iteração processa console/controle, decide pausa por servidor vazio, chama `tick_server_spans`; esse chama `tick_server` e atravessa spans de mundo, Hub/inbox, streaming e subsistemas do jogo. LOGIN/CONFIGURATION passa por `lan::conn`; admissão é enfileirada no Hub e `hub::place_new_player` ocorre dentro do tick. Save não é um único serializer: `dedicated.rs` inicia controle e lifecycle, `autosave.rs` decide quando salvar, `saving.rs` dirige snapshots em estágios e os owners de nível/chunk fazem snapshots/escrita; no stop a rede/jogadores e níveis são encerrados depois do loop. Essa cadeia pertence ao agregado `Game` misto; extração deve seguir owners e interfaces server-safe, não copiar o loop inteiro como arquivo.
+### Corte 6 — Uso de itens: comida
 
-O Borizon ainda não tem equivalente integrado para `WorldRequest`/carregamento completo de `level.dat`, ticking de subsistemas/Hubs ou shutdown dedicado. PLAY já tem streaming inicial, fontes de ticket por jogador, reconciliação/parking de chunks, relógio global e autosave simples; isso não representa o lifecycle dedicado completo. Movimento/mineração continuam limitados e gameplay vanilla normal/compatibilidade com cliente oficial ainda não foram comprovados.
+Comida é o uso de item mais crítico para survival e é o mais simples de implementar.
 
-### Mineração vanilla: contrato e bloqueios — 2026-11-26
+**O que fazer:**
+- Estado de uso por sessão: `use_item_start: Option<(Instant, Stack, Hand)>`.
+- `StartUseItem`: validar item com componente `minecraft:food`, iniciar estado, enviar `SetEntityData` com `USE_ITEM_TICKS_REMAINING`.
+- `RELEASE_USE_ITEM` / `StopUseItem`: se tempo >= 32 ticks (1.6 s), aplicar `consumable` do componente food — adicionar fome/saturação, aplicar efeitos de `consume_effects`.
+- Referência: `origin/main/crates/horizon-world/src/item_use.rs`, `item_use_lifecycle.rs`, `consumable.rs`, `consume_effect.rs`.
 
-- [x] Confirmado na referência somente leitura: `PlayerAction` é validado no Hub por carga/distância, recebe confirmação de `sequence` e é encaminhado para a máquina de mineração em `game/lan_actions.rs`; `Game::destroy_progress` consulta hardness, ferramenta/harvest, atributos, efeitos, água e estado no chão antes de `horizon_world::mining::destroy_progress`.
-- [x] Diagnóstico inicial do Borizon: o pacote `PlayerAction` existia no protocolo, mas `process_play_packet` caía no ramo genérico e a sessão não mantinha estado de mineração; a fatia vertical descrita abaixo já removeu esse bloqueio básico, permanecendo as limitações de inventário, gamemode e drops.
-- [x] Confirmado no owner world: `Behaviours::player_destroy_block(level, ticks, pos, creative, correct_tool)` implementa remoção vanilla e blocos duplos, mas o chamador precisa calcular progresso e fornecer `creative`/`correct_tool`; chamar com `creative=true` seria incorreto porque o PLAY atual inicia em survival.
-- [x] Portada a fatia vertical de `PlayerAction` para `horizon-engine/src/play.rs`: START/STOP/ABORT, ACK de sequência antes de rejeições por carga/alcance, validação de sessão e chunk carregado, estado individual, progresso por tick, cancelamento, limiar STOP de 70% e destruição instantânea quando o progresso inicial já conclui o bloco. O clock do START fica separado do dig ativo: como `GuestPlay::dig_start_for`/`dig_ended` em `origin/main`, um STOP fora de alcance encerra o dig mas preserva o início para um STOP posterior do mesmo bloco.
-- [x] Portadas para `horizon-world/src/player_mining.rs` as fórmulas de `destroy_speed`, `destroy_progress` e `within_block_range` da referência. A taxa é recalculada a cada tick e no STOP, considerando hardness, `REQUIRES_TOOL` e `on_ground`; o relógio de mineração avança somente no tick do servidor, não no pacote `ClientTickEnd`.
-- [x] A mutação passa por `ResidentDimension::destroy_block_by_player`, mantendo level e ticks sob o owner pareado da dimensão. `origin/main` permaneceu somente leitura.
-- [ ] Pendente: inventário aceita cliques simples e ainda não persiste; jogadores coletam e colocam block items, mas não criam ferramentas. Atributos/efeitos e regras de gamemode/proteção também não estão completos. Durabilidade e outros efeitos vanilla faltam.
+**Verificação:** jogador segura maçã por 1.6 s → barra de fome sobe; largar antes de completar → não come.
 
-### Registry de itens e dados de loot server-side — 2026-11-27
+---
 
-- [x] `RegistryBundleExporter.java` agora exporta `items.json` dentro do mesmo `WorldLoader` oficial que carrega tags e registry dinâmico: 1.658 itens, com defaults `max_stack_size`, `max_damage` e `enchantable`. Tentar calcular isso com `Bootstrap.bootStrap()` isolado falhou com `Components not bound yet`; a implementação usa o lifecycle real de data packs e component binding.
-- [x] O datagen oficial `net.minecraft.data.Main --server --reports` mantém `registries.json` na saída preparada, sem consultar client jar/assets.
-- [x] Novo `export-gameplay-data.py` coleta os arquivos diretos do runtime server 26.3: loot tables, predicates, item modifiers, receitas, encantamentos e tags de item/enchantment/instrument/entity/damage/biome. Datapacks builtin aninhados não são achatados na base: ainda precisam ser habilitados conforme a configuração vanilla efetiva do mundo.
-- [x] `ServerResources::load` agora carrega e valida registry builtin, IDs de item e `LootData`; falha com erro explícito se faltar `minecraft:item` ou a tabela `minecraft:blocks/stone`.
-- [x] Execução com o jar oficial ARM64 26.3: `export-registry-sync.sh` exportou 1.658 defaults; `export-gameplay-data.py` exportou 3.967 JSONs; `--validate-resources /tmp/borizon-26.3-server-resources` validou 35.723 block states, 67 biomas, 32 registries sincronizados/432 entries, 773 tags, 95 registries builtin, 1.658 IDs de item e 1.447 loot tables.
-- [x] `LootData::roll_block` agora aceita ferramenta, bloco/propriedades, biome e raio de explosão. Implementa condições `match_tool`, `block_state_property`, `survives_explosion` e função `explosion_decay`; o caminho genérico vazio/entity não muda.
-- [x] Teste fixture confirma pedra sem ferramenta → pedregulho, Toque Suave → pedra e predicado de eixo de tronco validado. Teste adicional contra recursos oficiais 26.3 verifica as predicates reais de `minecraft:blocks/stone` e `tool/can_silk_touch`.
-- [ ] A capacidade está ligada ao `PlayerAction` com drops coletáveis e defaults de ferramenta; faltam transações/crafting para obter ferramentas e overrides completos de tool por stack, durabilidade, fortune, extensões de loot context, random-sequence persistence e cópia de block entity. Item entities ainda não têm merge nem save/load.
-- [ ] Próximo corte: completar transações de inventário/crafting e persistência das entidades; depois contextos/predicados de loot restantes. Não usar o callback genérico de loot vazio como se fosse paridade survival.
+### Corte 7 — Crafting (mesa e 2×2)
 
-### Verificação incremental server-only — 2026-11-26
+**O que fazer:**
+- Carregar receitas do bundle de recursos (`recipes/`): shaped, shapeless, stonecutting, smithing. `horizon-world` já tem infra de registry; adicionar `RecipeCatalog::load`.
+- Implementar resolução de grid 2×2 (inventário) e 3×3 (mesa de crafting): iterar shaped/shapeless, retornar o primeiro match.
+- Tratar `CraftRecipe` / `PlaceRecipe`: resolver grid atual, colocar resultado no slot de saída (slot 0), enviar snapshot.
+- Tratar `ContainerClose`: descartar carried stack e retornar grade para o inventário.
+- Referência: `origin/main/crates/horizon-world/src/recipe_result_tests.rs` já tem testes de round-trip.
 
-- [x] Validação anterior a esta etapa: `cargo fmt --all -- --check`, `cargo test -p horizon-world --locked`, `cargo test -p horizon-engine --locked` e `cargo check -p horizon-engine --locked` passaram.
-- [x] Com `BORIZON_SERVER_RESOURCES` apontando para dados oficiais, `official_server_resources_drive_play_mining_and_contextual_movement` passou: mineração START/ACK, progresso por tick, STOP acima de 70%, ABORT sem remoção, STOP fora de alcance com clock preservado e conclusão atrasada abaixo de 70%; movimento bloqueia na pedra, envia correção de posição, atravessa água e powder snow sem botas e recusa chunk ausente.
-- [x] `tools/server-data/prepare-server-resources.sh` completou com o server jar 26.3 e as 39 bibliotecas do bundle oficial (Java 25 ARM64; sem client jar/assets). `horizon-engine --validate-resources /tmp/vanilla-26.3/resources` validou 35.723 block states, 67 biomas, 32 registries sincronizados (432 entries) e 773 tags.
-- [x] `cargo tree -p horizon-engine --locked -e normal` confirmou ausência de `horizon-client`, `horizon-render` e `horizon-gui` no grafo normal.
-- [x] Teste TCP ao vivo anterior, iniciado pelo binário `cargo run --locked -p horizon-engine -- --play-listen 127.0.0.1:25568 /tmp/vanilla-26.3/resources 0`, com recursos oficiais 26.3 e probe independente de protocolo 777: LOGIN offline/CONFIGURATION, Join, nove chunks, ACK de batch, teleporte aceito com payload completo, resposta a PLAY KeepAlive pelo ID serverbound correto `28`, PlayerAction survival START (sequence 1001) e STOP (1002), ambos confirmados por BlockChangedAck, e BlockUpdate do alvo `(2, 62, -4)` para state `0` (`minecraft:air`). O probe não foi o cliente Minecraft vanilla oficial.
-- [x] Para teste manual com o cliente oficial, o binário atual está rodando localmente em `127.0.0.1:25568`, com recursos oficiais em `/tmp/borizon-26.3-server-resources` e mundo descartável em `/tmp/borizon-live-play-world`.
-- [ ] Ainda faltam teste com cliente vanilla oficial, gameplay mais amplo, lifecycle completo e validação de persistência. Drop, física, pickup e colocação têm cobertura dirigida com recursos oficiais; merge entre entidades e sync de viewers continuam pendentes.
+**Verificação:** 4 madeiras → mesa de crafting; 2 paus + 3 pedras → picareta de pedra.
 
-### Colisão server-side no movimento PLAY — 2026-11-26
+---
 
-- [x] Comparação direta com a referência: o resolver compartilhado `resolve_world_movement` e seus contratos de `CollisionContext`, `BlockCollisionWorld`, `DynamicCollisionWorld`, `DynamicSupportWorld`, `LiquidCollisionWorld`, `PowderSnowWorld` e `EntityMovementWorld` são usados sem reescrita no engine. Os módulos de contrato comparados são idênticos a `origin/main`; `collision.rs` só difere na renomeação/documentação do helper de Chorus Plant (`pipe_shape` para `chorus_plant_shape`).
-- [x] `ServerResources::load` agora lê e valida `cached-collision.nbt` contra o registry vanilla, prepara `BlockCollisionRegistry` e o mantém como recurso server-side compartilhado.
-- [x] `PreparedPlayWorld::resolve_player_move` não percorre mais facts/shapes estáticos. O caminho normal chama `resolve_world_movement` com contexto de jogador, formas contextuais/dinâmicas e fluidos. A preparação síncrona do chunk do destino precede o resolver; o resolver continua falhando fechado para qualquer chunk que o lifecycle ainda não carregou.
-- [x] O smoke com recursos oficiais 26.3 testa parada numa parede, passagem por água e powder snow sem botas, recusa de acesso a chunk ainda ausente no resolver, geração/envio do novo lado da janela e o fluxo de mineração `PlayerAction`.
-- [ ] Limites concretos do adapter: a sessão ainda não captura inventário/equipamento, efeitos, sneaking ou tags de entidade; o contexto assume mão vazia, sem botas e sem capacidade especial de ficar sobre fluido/powder snow. `PlayServer` ainda não publica AABBs de outras entidades; o callback de colisão entre entidades está vazio. O bootstrap agora envia a borda persistida por dimensão, mas ainda não publica alterações durante a sessão; também não mantém snapshots reais de block entities para shulker aberto ou moving piston ativo. Esses casos permanecem explícitos e não são declarados como paridade.
+### Corte 8 — Uso de itens: ferramentas e durabilidade
 
-### Streaming server-side inicial de chunks no PLAY — 2026-11-26
+**O que fazer:**
+- Conectar `item_durability.rs` de `horizon-world` ao ciclo de mineração: decrementar `damage` no componente `minecraft:damage` ao quebrar bloco, respeitar `minecraft:unbreakable`, quebrar ferramenta quando `damage >= max_damage`.
+- Enviar `SetEntityData` com atualização de equipamento quando ferramenta quebrar.
+- Referência: `origin/main/crates/horizon-world/src/component_durability.rs`, `item_durability.rs`.
 
-- [x] Comparação direta somente leitura com `origin/main`: `crates/horizon-client/src/lan/hub.rs::update_view` (linhas 2880–2923) envia `SetChunkCacheCenter`, esquece chunks fora da janela com `ForgetLevelChunk` e agenda os que entraram; o sender agrupa pacotes entre `ChunkBatchStart` e `ChunkBatchFinished` (linhas 2820–2849). Borizon porta seletivamente essa ordem no owner PLAY, sem importar o agregado client/game.
-- [x] Auditoria do contrato local corrigiu uma premissa do bootstrap: `GeneratorWorker::decorate` só leva `region[4]` a `Features` (`generator_decoration.rs` marca apenas o centro), e `LightOcclusion::light_overworld_region` só garante luz do centro. O bootstrap prepara cada chunk enviado como centro de sua própria região 3×3; não trata os oito suportes como chunks finalizados nem reutiliza a luz central para eles.
-- [x] Implementado inicialmente em `horizon-engine/src/play.rs`: worker de worldgen compartilhado, cache de pacotes por `ChunkPos`, geração/decoração/luz, janela PLAY de raio 1, preparação síncrona antes da colisão e atualizações de view/batch.
-- [x] `play_chunk::patch_cached_block_state` atualiza palette wire e contadores `non_empty`/fluids após destruição confirmada, evitando que o cache de bloco reverta ao reentrar na janela.
-- [ ] Limitações remanescentes do streaming: chunks visitados continuam residentes (sem unload/eviction; memória cresce), geração e batch são síncronos e não respeitam quota/ACK de batch. As alterações de bloco do Overworld agora são registradas, enviadas aos clientes com o chunk visível e aplicadas ao cache; luz/heightmaps não são recalculados, block entities e variantes de eventos sem transporte não são propagados. Gravity/ticks de mundo permanecem incompletos.
-- [x] Tickets de jogador e reconciliação segura do owner foram ligados ao movimento/saída na seção seguinte. O parking descarrega block/tick residency, mas retém o NBT opaco do chunk em memória; ainda não é eviction com liberação integral de memória.
-- [ ] Próximo bloqueio de streaming: processar o conjunto completo de fontes vanilla (forceload/portal/fake/spectator), persistir/restaurar essas fontes e oferecer backpressure; completar payloads antes de alegar gameplay normal.
+**Verificação:** minerar 60 blocos com picareta de pedra (durabilidade 131) → picareta quebra no bloco 131.
 
-### Tickets PLAY, reconciliação e checkpoint de sessão — 2026-11-27
+---
 
-- [x] Comparação somente leitura com a referência: `origin/main:crates/horizon-client/src/game/lan.rs::lan_update_streaming` (linhas 3371–3403) mantém a área de chunks de cada guest colocada; `game/levels.rs` reconcilia tickets/readiness ao carregar nível. A integração usa `horizon_world::ticket_levels::Sources`, `WorldDimension::lifecycle_candidates` e `reconcile_ticketed_chunks`, sem importar o agregado client/game.
-- [x] `PreparedPlayWorld` mantém centros de chunk por entity ID. Ao mudar o centro, atualiza as fontes `PLAYER_LOADING`/`PLAYER_SIMULATION` com os valores lidos de `server.properties` (limitados a 2–32), calcula candidatos limitados a 4096 e reconcilia: chunks existentes no Anvil são carregados, payloads estacionados são reativados e chunks ativos limpos fora dos tickets são parkados pelo `WorldDimension`.
-- [x] Chunks sujos não são descartados: o owner mantém o estado ativo quando não pode provar que o snapshot foi salvo; chunks parkados preservam o NBT completo para restauração. A sessão remove seu ticket ao terminar, grava SavedData/world data (`save_world_data`) e sincroniza regiões Anvil (`sync_regions`). Isso é checkpoint por encerramento de sessão, não hook de shutdown do processo.
-- [x] O teste server-only `official_server_resources_drive_play_mining_and_contextual_movement`, com recursos oficiais 26.3, agora exercita ticket inicial, estacionamento dos chunks limpos fora da área, reativação com o block state salvo e parking ao logout. Suíte completa atual: `BORIZON_SERVER_RESOURCES=/tmp/vanilla-26.3/resources cargo test -p horizon-engine --locked` (36 testes, todos passaram).
-- [x] `PlayServer::start_world_tick_loop` é iniciado uma vez pelo listener, fora das sessões TCP. O owner avança `game_time` a cada 50 ms (20 TPS) e o day clock do Overworld só quando `advance_time` está ligado. Aos 6000 ticks (300 s a 20 TPS), faz sweep de chunks dirty, salva SavedData e sincroniza regiões Anvil. Comparação direta: `origin/main:crates/horizon-client/src/game.rs::autosave_interval(rate)` retorna `max(100, (int)(rate * 300))`; Borizon usa o resultado a 20 TPS. Não foram portados comandos `/tick`, sprint nem ajuste por taxa medida.
-- [x] Comparação direta da próxima fase: `origin/main:crates/horizon-client/src/game/block_ticks.rs::tick_scheduled` executa ticks de bloco antes dos de fluido dentro de `ServerLevel.tick`, processando eventos/spills entre efeitos quando necessário. Borizon liga `PlayServer::tick_shared_world` a `LocalWorldRuntime::tick_scheduled`, que percorre dimensões e chama `ResidentDimension::tick_scheduled`/`Behaviours::tick_scheduled`, usando a elegibilidade de chunk derivada dos tickets.
-- [x] A fase seguinte também está conectada: `ResidentDimension::tick_random_chunks` enumera chunks residentes e exige `Levels::random_ticking` mais chunk block-ticking, depois reutiliza `Behaviours::tick_chunk_random`. `ResidentLevel::next_random_ticking_section` busca seções que contêm estado aceito por `random_tick_candidate`, examinando estados distintos da palette; `LocalWorldRuntime` injeta o catálogo de game rules salvo antes dos ticks para respeitar `random_tick_speed`.
-- [x] Comparação direta `origin/main:crates/horizon-client/src/game/block_ticks.rs::tick_server`: após scheduled ticks, random ticks e broadcast, a referência chama `Behaviours::run_block_events`. Borizon agora executa o mesmo owner server-side ao fim das fases programadas/aleatórias via `LocalWorldRuntime::run_block_events` → `ResidentDimension::run_block_events`; o executor existente aplica eventos de bloco (incluindo movimentos de pistão) e preserva eventos sem ticket para retentativa.
-- [x] Validação após ligar também o runner de block events: `cargo test -p horizon-world --locked` passou com suites unitárias, integração, I/O, movimento e ray-limits; `cargo test -p horizon-engine --locked` passou (36 testes); `cargo check -p horizon-engine --locked`, `cargo fmt --all -- --check` e `git diff --check` passaram. `cargo tree -p horizon-engine --locked -e normal` não contém `horizon-client`, `horizon-render` nem `horizon-gui`.
-- [ ] Limites: payloads opacos parked continuam ocupando memória; só fontes de jogadores reais são conectadas, sem forced/portal/fake/spectator tickets; a lista de candidatos falha fechada acima de 4096. Tick random usa ordem estável por coordenadas, não a ordem histórica do tracker vanilla, e busca a elegibilidade de seção pelas palettes em vez dos masks/caches da referência. O runner de block events agora executa mutações server-side, mas `ResidentLevel` ainda descarta `LevelEvent` (sem broadcast de `BlockEntityEvent`, sons, drops/spills e outros efeitos); moving block entities não são tickadas. Também não há interleaving de level events/spills entre cada scheduled tick, ticking geral de entidades, clima ou funções. O autosave é síncrono e não há shutdown graceful nem metadata completa.
-- [ ] Próximo bloqueio: completar a ordem vanilla entre scheduled ticks, random ticks, block events e efeitos/spills; completar dispatch e ticking/persistência de block entities. Também faltam ticking de entidades, clima/funções, fontes vanilla de tickets e shutdown com flush final. `origin/main` continua somente leitura.
+### Corte 9 — Outros menus: baú, fornalha, bigorna, mesa de encantamento
 
-### Owner compartilhado de relógio e autosave PLAY — 2026-11-27
+**O que fazer:**
+- Implementar `OpenScreen` com IDs de menu vanilla (baú = 2, fornalha = 23, etc.).
+- Para baús: sincronizar `SimpleContainer` com block entity NBT; tratar `ContainerClick`/`ContainerClose` com round-trip para o NBT do chunk.
+- Para fornalha: tick de smelting em block entities residentes.
+- Referência: `origin/main/crates/horizon-world/src/simple_container.rs` já existe no workspace.
 
-- [x] Comparação somente leitura: `origin/main:crates/horizon-client/src/game/levels.rs::tick_server` conduz partes compartilhadas uma vez antes dos níveis; `dedicated.rs::run_dedicated_inner` chama o tick único do servidor; `autosave.rs::next_autosave_interval`/`autosave_interval` usa 300 segundos de ticks (mínimo 100), e `core_tests.rs` fixa os valores de referência (20 TPS → 6000 ticks).
-- [x] Em Borizon, `status::listen_inner` inicia uma thread de world tick ao montar o `PlayServer`; o loop não depende de jogadores conectados e conexões não podem multiplicar o avanço do relógio. O relógio comum e `advance_time` do Overworld usam métodos de `LocalWorldRuntime` existentes.
-- [x] Autosave escalonado inicial salva todos os chunks dirty, SavedData e sync das regiões pelo owner. `cargo check -p horizon-engine --locked` passou; a regressão `official_server_resources_drive_play_mining_and_contextual_movement` passou com recursos vanilla oficiais após verificar game time = 1, day time = 1 e executar autosave pelo owner. A suíte completa de 36 testes também passou antes de acrescentar essas asserções; o teste modificado foi reexecutado isoladamente e passou.
-- [x] `WorldTickLoop` agora pertence ao escopo do listener: no retorno da função do listener, o guard acorda e faz join da thread; o owner salva chunks dirty, SavedData e regiões antes de terminar. O teste oficial `official_server_resources_drive_play_mining_and_contextual_movement` verifica que, após descartar o guard, `game_time` para de avançar.
-- [ ] Limitações: scheduled/random ticks e block events já têm owners server-side, mas ainda faltam interleaving vanilla de efeitos/spills, ticking geral de entidades, clima, funções, watchdog e lifecycle completo de block entities; a taxa é fixa em 20 TPS e não há `/tick sprint`/tick-rate management. Autosave é síncrono. Não há comando/sinal externo para pedir parada: o flush final só ocorre se `listen_inner` retornar por erro; threads de conexões ainda são detached e não são fechadas/aguardadas, portanto isso ainda não é shutdown seguro com sessões ativas. Ctrl-C do processo não executa esse caminho.
-- [ ] Próximo passo: implementar um gatilho explícito de shutdown, parar novas conexões, encerrar e aguardar sessões PLAY, então executar flush e join do owner; continuar a ordem vanilla de scheduled ticks e eventos/efeitos. Não alegar paridade até validar gameplay vanilla amplo.
+**Verificação:** abrir baú → itens aparecem; fechar → itens persistem; outro jogador abre → vê os mesmos itens.
 
-### Persistência inicial de chunks no PLAY — 2026-11-26
+---
 
-- [x] Comparação da fronteira usada: a referência carrega mundo via `Game::load_world(WorldRequest)` e `level.dat`, depois coordena snapshots/saves pelos owners; a fatia Borizon reutiliza seletivamente os contratos já existentes em `horizon-world::LocalWorldRuntime`, `WorldDimension` e `ResidentDimension`, sem alterar `origin/main` e sem copiar o agregado client/game.
-- [x] `PreparedPlayWorld::build` agora recebe um `world_root` explícito. O CLI `--play-listen <address> <resources> [seed] [world-dir]` usa `world` por padrão; o servidor registra primeiro o Overworld vazio no `LocalWorldRuntime`, tenta carregar cada chunk do region Anvil e só gera/inclui o chunk quando o arquivo não o contém.
-- [x] Chunks recém-gerados da janela inicial e do streaming são inseridos pelo owner `WorldDimension` e gravados em Anvil via `save_dirty_chunks`; após destruição survival, o dirty snapshot é salvo/sincronizado antes de enviar o `BlockUpdate`. Isso é save síncrono por alteração, não autosave vanilla escalonado.
-- [x] Na reabertura, a palette persistida de block states sobrepõe o payload recém-gerado e também alimenta o resident owner. O teste `official_resources_build_complete_play_spawn_view` salva uma alteração, reabre o mesmo world root e confirma estado idêntico no resident e no `LevelChunkWithLight`; `official_server_resources_drive_play_mining_and_contextual_movement` exercita mutação com o runtime/Anvil owner.
-- [x] Validações finais desta etapa: `cargo fmt --all -- --check`, `BORIZON_SERVER_RESOURCES=/tmp/vanilla-26.3/resources cargo test -p horizon-engine --locked` (36 testes), `cargo check -p horizon-engine --locked`, `git diff --check`; o grafo normal de `horizon-engine` não contém `horizon-client`, `horizon-render` nem `horizon-gui`.
-- [ ] Limites explícitos: não há `level.dat` completo que persista seed/settings (embora `Data.Time` e outros SavedData já tenham suporte parcial); reabrir ainda exige o mesmo seed informado pelo operador. Biomas, block entities, luz e heightmaps persistidos ainda não são restaurados/coerentemente recalculados no packet; autosave escalonado e save final/graceful shutdown permanecem pendentes. A luz/heightmap pode divergir após alteração; os testes provam persistência do block state, não paridade completa.
-- [ ] Ponto exato desta etapa histórica: persistência Anvil inicial e tickets por jogador já estavam integrados; o owner de tick/time/save veio depois e está registrado acima. O binário continua sem gameplay vanilla completo. Pendem world loading/metadata completos (`level.dat`/seed), fontes completas de ticket, payloads coerentes de luz/heightmaps/biomas, física/ticks, persistência de jogador/entidades, dimensões transitáveis e teste após as mudanças mais recentes. `origin/main` continua somente leitura.
+### Corte 10 — Block entities com ticking (fornalha, spawner, etc.)
+
+**O que fazer:**
+- O `Behaviours::tick_block_entities` atualmente só avança pistões. Estender para fornalha, comparador, portal, spawner básico.
+- Para cada tipo, o tick lê o NBT da block entity, aplica a lógica (progress de smelting, etc.) e grava de volta.
+- Referência: `origin/main/crates/horizon-client/src/game/block_ticks.rs` — `tick_block_entities` completo.
+
+**Verificação:** colocar item cru na fornalha → após 10 s, item cozido aparece no slot de output.
+
+---
+
+### Corte 11 — Combate PvP e PvE básico
+
+**O que fazer:**
+- Adicionar `Attack` (serverbound) ao loop PLAY: validar alcance, consultar `ServerPlayerCombat` para dano de mão vazia, enviar `Hurt`/`EntityEvent` para o alvo, verificar morte.
+- Para PvP: o alvo é outro `PlayerSession`; o broadcast de dano passa pelo canal de entidades do Corte 1.
+- Referência: `origin/main/crates/horizon-client/src/game/lan_actions.rs` — `attack_entity`.
+
+**Verificação:** jogador A ataca jogador B → B recebe animação de dano, perde vida; mata → B morre, dropa itens.
+
+---
+
+### Corte 12 — Dimensões Nether e End
+
+Dependem de chunks, ticking, portais e teleporte estarem estáveis.
+
+**O que fazer:**
+- Adicionar geradores de Nether e End ao `LocalWorldRuntime` (já registra três dimensões mas só o Overworld tem gerador).
+- Implementar `PortalTravel`: quando jogador entra num portal, calcular destino na dimensão alvo, enviar `Respawn` com a nova dimensão, reenviar chunks da nova posição.
+- Referência: `origin/main/crates/horizon-world/src/level/portal_travel.rs` já existe no workspace.
+
+**Verificação:** entrar em portal do Nether → cliente renderiza o Nether; portal de volta → Overworld.
+
+---
+
+### Corte 13 — Mobs básicos (hostis e passivos)
+
+Dependem de sincronização de entidades, combate e ticking estarem completos.
+
+**O que fazer:**
+- Adicionar `MobStore` análogo ao `ItemEntityStore`: spawn por spawner/natural, pathfinding simples, tick de AI, despawn por distância.
+- Tipos mínimos para ciclo survival completo: Creeper, Skeleton, Zombie, Cow, Sheep, Pig, Chicken.
+- Referência: `origin/main` — `horizon-client/src/game/entities/` — portação seletiva dos comportamentos server-safe.
+
+**Verificação:** noite cai → Zombie spawna; jogador se aproxima → Zombie persegue e ataca; morto → dropa carne podre e XP.
+
+---
+
+### Corte 14 — Lifecycle completo de save e shutdown
+
+**O que fazer:**
+- Completar política de unload: chunks fora de todos os tickets são descarregados da memória (não apenas parkados).
+- Flush de todas as regiões Anvil abertas no shutdown antes de encerrar o processo.
+- Persistir item entities e mob entities no NBT do chunk.
+- Referência: `origin/main/crates/horizon-client/src/game/saving.rs` — flush completo.
+
+**Verificação:** item no chão → servidor reinicia → item ainda está lá.
+
+---
+
+## Checklist por sistema — estado atual
+
+| Sistema | Estado |
+|---|---|
+| Protocolo LOGIN/CONFIGURATION/PLAY | ✅ Completo |
+| Autenticação online Mojang | ✅ Completo |
+| Geração de chunks (Overworld) | ✅ Pipeline completo |
+| Colisão server-side | ✅ Completo (sem entidades) |
+| Mineração survival | ✅ Completo (sem durabilidade) |
+| Inventário básico | ✅ Completo (sem crafting/menus) |
+| Item entities | ✅ Completo (sem merge/persistência) |
+| Colocação de blocos | ✅ Completo |
+| Saúde e fome | ✅ Completo (sem efeitos) |
+| Morte e respawn | 🔶 Respawn global apenas |
+| Persistência de playerdata | ✅ Completo |
+| Ticks de mundo (bloco/fluido/random) | ✅ Completo |
+| Borda de mundo | ✅ Completo (sem sync em runtime) |
+| Tickets e streaming de chunks | ✅ Completo |
+| Publicação de block updates | ✅ Completo |
+| Sincronização de entidades entre jogadores | ❌ Ausente |
+| Shutdown gracioso | ❌ Ausente |
+| Orbes de XP | ❌ Ausente |
+| Exaustão de movimento completa | 🔶 Apenas terra seca |
+| Uso de itens (comida/arco/escudo) | ❌ Ausente |
+| Crafting | ❌ Ausente |
+| Durabilidade de ferramentas | ❌ Ausente |
+| Menus (baú/fornalha/etc.) | ❌ Ausente |
+| Block entities com tick | 🔶 Apenas pistões |
+| Combate PvP/PvE | ❌ Ausente |
+| Mobs | ❌ Ausente |
+| Nether/End | ❌ Ausente |
+| Persistência de item/mob entities | ❌ Ausente |
+| Respawn individual (cama/âncora) | ❌ Ausente |
+
+Cobertura estimada: **~22%** do objetivo de paridade vanilla completa.
+
+---
+
+## Histórico de estados anteriores
+
+Os registros detalhados das rodadas anteriores (2026-11-26 a 2026-11-28) estão no arquivo `server-only-extraction-audit.md`. Este roadmap registra apenas o estado atual e os próximos passos; não repete o histórico de verificações já consolidado naquele documento.

@@ -4,8 +4,9 @@
 //! armor, main inventory, hotbar, and offhand. This owner intentionally lives
 //! in the dedicated engine; it has no renderer or client-game dependency.
 
+use horizon_core::random::RandomSource;
 use horizon_protocol::{
-    item::{SavedNbtContext, Stack},
+    item::{Component, SavedNbtContext, Stack, component},
     packets::play,
 };
 use horizon_world::nbt::Tag;
@@ -170,6 +171,126 @@ impl PlayerInventory {
         true
     }
 
+    /// Apply base `ItemStack.mineBlock` wear to the selected hotbar stack. The
+    /// caller resolves `Tool.damage_per_block` from server item data. Stack-
+    /// level tool overrides and Unbreaking are not handled in this slice.
+    pub(crate) fn damage_hotbar_tool(
+        &mut self,
+        selected: i16,
+        base_damage: i32,
+        default_max_damage: i32,
+    ) -> bool {
+        let Ok(selected) = usize::try_from(selected) else {
+            return false;
+        };
+        if selected >= 9 || base_damage <= 0 {
+            return false;
+        }
+        let slot = 36 + selected;
+        let Some(stack) = self.slots[slot].as_mut() else {
+            return false;
+        };
+        if stack.component(component::UNBREAKABLE).is_some() {
+            return false;
+        }
+        let has_damage = stack.component(component::DAMAGE).is_some()
+            || (default_max_damage > 0 && !stack.removed.contains(&component::DAMAGE));
+        if !has_damage || stack.removed.contains(&component::DAMAGE) {
+            return false;
+        }
+        let max_damage = match stack.component(component::MAX_DAMAGE) {
+            Some(Component::Int(value)) => *value,
+            Some(_) => 0,
+            None if stack.removed.contains(&component::MAX_DAMAGE) => 0,
+            None => default_max_damage.max(0),
+        };
+        if max_damage <= 0 {
+            return false;
+        }
+        let next_damage = stack.damage().max(0).saturating_add(base_damage);
+        if next_damage >= max_damage {
+            stack.count -= 1;
+            if stack.count <= 0 {
+                self.slots[slot] = None;
+            } else {
+                set_stack_damage(stack, 0);
+            }
+        } else {
+            set_stack_damage(stack, next_damage);
+        }
+        true
+    }
+
+    /// Apply the Mending portion of one experience-orb pickup. Vanilla only
+    /// considers currently equipped items (main hand, offhand, armor); the
+    /// remaining XP is returned for ordinary player XP progression.
+    pub(crate) fn mend_equipped<R: RandomSource>(
+        &mut self,
+        selected: i16,
+        points: u32,
+        mending_id: Option<i32>,
+        mut default_max_damage: impl FnMut(i32) -> i32,
+        random: &mut R,
+    ) -> (u32, bool) {
+        let Some(mending_id) = mending_id else {
+            return (points, false);
+        };
+        let Ok(selected) = usize::try_from(selected) else {
+            return (points, false);
+        };
+        if selected >= 9 || points == 0 {
+            return (points, false);
+        }
+        let mut candidates = [36 + selected, 45, 8, 7, 6, 5]
+            .into_iter()
+            .filter(|slot| {
+                let Some(stack) = self.slots[*slot].as_ref() else {
+                    return false;
+                };
+                let has_mending = matches!(
+                    stack.component(component::ENCHANTMENTS),
+                    Some(Component::Enchantments(enchantments))
+                        if enchantments.iter().any(|(id, level)| *id == mending_id && *level > 0)
+                );
+                let max_damage = match stack.component(component::MAX_DAMAGE) {
+                    Some(Component::Int(value)) => *value,
+                    Some(_) => 0,
+                    None if stack.removed.contains(&component::MAX_DAMAGE) => 0,
+                    None => default_max_damage(stack.item),
+                };
+                has_mending && max_damage > 0 && stack.damage() > 0
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return (points, false);
+        }
+
+        let mut remaining_points = points;
+        let mut repaired_any = false;
+        while remaining_points > 0 && !candidates.is_empty() {
+            let choice = random.next_int_bound(candidates.len() as i32).unwrap_or(0) as usize;
+            let slot = candidates[choice];
+            let stack = self.slots[slot]
+                .as_mut()
+                .expect("Mending candidate remains present");
+            let max_damage = match stack.component(component::MAX_DAMAGE) {
+                Some(Component::Int(value)) => *value,
+                Some(_) => 0,
+                None if stack.removed.contains(&component::MAX_DAMAGE) => 0,
+                None => default_max_damage(stack.item),
+            };
+            let damage = stack.damage().clamp(0, max_damage);
+            let repair = damage.min(remaining_points.saturating_mul(2).min(i32::MAX as u32) as i32);
+            set_stack_damage(stack, damage - repair);
+            remaining_points = remaining_points.saturating_sub((repair / 2) as u32);
+            repaired_any |= repair > 0;
+            if damage == repair {
+                candidates.remove(choice);
+            }
+        }
+        (remaining_points, repaired_any)
+    }
+
     /// Take every stored stack when vanilla death drops are enabled. The
     /// carried stack is included because closing the dead player's container
     /// returns/drops that cursor stack as part of the same lifecycle.
@@ -309,6 +430,15 @@ fn menu_slot(saved_slot: i16) -> Option<usize> {
     }
 }
 
+fn set_stack_damage(stack: &mut Stack, damage: i32) {
+    stack.added.retain(|(kind, _)| *kind != component::DAMAGE);
+    stack
+        .added
+        .push((component::DAMAGE, Component::Int(damage)));
+    stack.removed.retain(|kind| *kind != component::DAMAGE);
+    stack.wire = Default::default();
+}
+
 fn save_slot(
     slots: &[Option<Stack>],
     items: &mut Vec<Tag>,
@@ -336,6 +466,7 @@ fn save_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_core::random::LegacyRandom;
 
     #[test]
     fn inventory_menu_snapshot_has_vanilla_slot_count_and_revision() {
@@ -398,5 +529,174 @@ mod tests {
         assert!(inventory.slots[9].is_none());
         assert!(inventory.slots[10].is_none());
         assert!(inventory.carried.is_none());
+    }
+
+    #[test]
+    fn tool_damage_updates_component_and_preserves_unrelated_components() {
+        let mut inventory = PlayerInventory::default();
+        let mut tool = Stack::new(7, 1);
+        tool.added.push((component::MAX_DAMAGE, Component::Int(5)));
+        tool.added.push((component::RARITY, Component::Int(2)));
+        inventory.slots[36] = Some(tool);
+
+        assert!(inventory.damage_hotbar_tool(0, 1, 100));
+        let damaged = inventory.hotbar(0).unwrap();
+        assert_eq!(damaged.damage(), 1);
+        assert_eq!(
+            damaged.component(component::MAX_DAMAGE),
+            Some(&Component::Int(5))
+        );
+        assert_eq!(
+            damaged.component(component::RARITY),
+            Some(&Component::Int(2))
+        );
+        assert!(damaged.wire.0.is_none());
+    }
+
+    #[test]
+    fn tool_is_removed_when_base_wear_reaches_max_damage() {
+        let mut inventory = PlayerInventory::default();
+        let mut tool = Stack::new(7, 1);
+        tool.added.push((component::MAX_DAMAGE, Component::Int(2)));
+        tool.added.push((component::DAMAGE, Component::Int(1)));
+        inventory.slots[36] = Some(tool);
+
+        assert!(inventory.damage_hotbar_tool(0, 1, 2));
+        assert!(inventory.hotbar(0).is_none());
+    }
+
+    #[test]
+    fn unbreakable_and_removed_max_damage_components_do_not_wear() {
+        let mut inventory = PlayerInventory::default();
+        let mut unbreakable = Stack::new(7, 1);
+        unbreakable
+            .added
+            .push((component::MAX_DAMAGE, Component::Int(10)));
+        unbreakable
+            .added
+            .push((component::UNBREAKABLE, Component::Unit));
+        inventory.slots[36] = Some(unbreakable);
+        assert!(!inventory.damage_hotbar_tool(0, 1, 10));
+        assert_eq!(inventory.hotbar(0).unwrap().damage(), 0);
+
+        let mut custom_max_only = Stack::new(9, 1);
+        custom_max_only
+            .added
+            .push((component::MAX_DAMAGE, Component::Int(10)));
+        inventory.slots[36] = Some(custom_max_only);
+        assert!(!inventory.damage_hotbar_tool(0, 1, 0));
+        assert_eq!(inventory.hotbar(0).unwrap().damage(), 0);
+
+        let mut removed = Stack::new(8, 1);
+        removed.removed.push(component::MAX_DAMAGE);
+        inventory.slots[36] = Some(removed);
+        assert!(!inventory.damage_hotbar_tool(0, 1, 10));
+        assert_eq!(inventory.hotbar(0).unwrap().damage(), 0);
+    }
+
+    #[test]
+    fn mending_repairs_equipped_stack_and_consumes_one_xp_per_two_damage() {
+        let mut inventory = PlayerInventory::default();
+        let mut tool = Stack::new(7, 1);
+        tool.added.push((component::MAX_DAMAGE, Component::Int(20)));
+        tool.added.push((component::DAMAGE, Component::Int(9)));
+        tool.added.push((component::RARITY, Component::Int(2)));
+        tool.added.push((
+            component::ENCHANTMENTS,
+            Component::Enchantments(vec![(42, 1)]),
+        ));
+        inventory.slots[36] = Some(tool);
+
+        let (remaining, repaired) =
+            inventory.mend_equipped(0, 3, Some(42), |_| 0, &mut LegacyRandom::new(123));
+
+        assert_eq!(remaining, 0);
+        assert!(repaired);
+        let tool = inventory.slots[36].as_ref().unwrap();
+        assert_eq!(tool.damage(), 3);
+        assert_eq!(tool.component(component::RARITY), Some(&Component::Int(2)));
+        assert!(tool.wire.0.is_none());
+    }
+
+    #[test]
+    fn mending_returns_unspent_xp_after_fully_repairing_equipped_item() {
+        let mut inventory = PlayerInventory::default();
+        let mut armor = Stack::new(8, 1);
+        armor.added.push((component::DAMAGE, Component::Int(3)));
+        armor.added.push((
+            component::ENCHANTMENTS,
+            Component::Enchantments(vec![(42, 1)]),
+        ));
+        inventory.slots[8] = Some(armor);
+
+        let (remaining, repaired) = inventory.mend_equipped(
+            0,
+            4,
+            Some(42),
+            |item| if item == 8 { 10 } else { 0 },
+            &mut LegacyRandom::new(456),
+        );
+
+        assert_eq!(remaining, 3);
+        assert!(repaired);
+        assert_eq!(inventory.slots[8].as_ref().unwrap().damage(), 0);
+    }
+
+    #[test]
+    fn mending_ignores_unequipped_and_unenchanted_damaged_items() {
+        let mut inventory = PlayerInventory::default();
+        let mut backpack_tool = Stack::new(7, 1);
+        backpack_tool
+            .added
+            .push((component::DAMAGE, Component::Int(4)));
+        backpack_tool.added.push((
+            component::ENCHANTMENTS,
+            Component::Enchantments(vec![(42, 1)]),
+        ));
+        inventory.slots[9] = Some(backpack_tool);
+        let mut held_tool = Stack::new(8, 1);
+        held_tool.added.push((component::DAMAGE, Component::Int(4)));
+        inventory.slots[36] = Some(held_tool);
+
+        let (remaining, repaired) =
+            inventory.mend_equipped(0, 2, Some(42), |_| 10, &mut LegacyRandom::new(789));
+
+        assert_eq!(remaining, 2);
+        assert!(!repaired);
+        assert_eq!(inventory.slots[9].as_ref().unwrap().damage(), 4);
+        assert_eq!(inventory.slots[36].as_ref().unwrap().damage(), 4);
+    }
+
+    #[test]
+    fn mending_selects_one_damaged_equipment_slot_with_player_rng_order() {
+        let mut inventory = PlayerInventory::default();
+        let candidate_slots = [36, 45, 8, 5]; // mainhand, offhand, feet, head
+        for (index, slot) in candidate_slots.into_iter().enumerate() {
+            let mut stack = Stack::new(index as i32 + 1, 1);
+            stack.added.push((component::DAMAGE, Component::Int(10)));
+            stack.added.push((
+                component::ENCHANTMENTS,
+                Component::Enchantments(vec![(42, 1)]),
+            ));
+            inventory.slots[slot] = Some(stack);
+        }
+        let mut expected_random = LegacyRandom::new(20_002);
+        let expected_slot = candidate_slots[expected_random
+            .next_int_bound(candidate_slots.len() as i32)
+            .unwrap() as usize];
+        let mut player_random = LegacyRandom::new(20_002);
+
+        let (remaining, repaired) =
+            inventory.mend_equipped(0, 1, Some(42), |_| 100, &mut player_random);
+
+        assert_eq!(remaining, 0);
+        assert!(repaired);
+        for slot in candidate_slots {
+            assert_eq!(
+                inventory.slots[slot].as_ref().unwrap().damage(),
+                if slot == expected_slot { 8 } else { 10 }
+            );
+        }
+        assert_eq!(player_random.next_long(), expected_random.next_long());
     }
 }

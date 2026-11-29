@@ -25,6 +25,7 @@ pub(crate) struct ServerResources {
     pub(crate) synchronized_registries: RegistryBundle,
     pub(crate) builtin_registries: Builtin,
     pub(crate) item_ids: Ids,
+    pub(crate) mending_enchantment_id: Option<i32>,
     pub(crate) player_max_health: f32,
     pub(crate) player_attributes: Arc<horizon_world::attributes::entity::Catalog>,
     pub(crate) player_float_ids: horizon_world::player_health::PlayerFloatIds,
@@ -82,10 +83,11 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         .filter(|ids| !ids.names.is_empty())
         .cloned()
         .ok_or("registries.json has no built-in minecraft:item IDs")?;
-    let saved_item_nbt = horizon_protocol::item::SavedNbtContext::new(
-        &builtin_registries,
-        &synchronized_registries.dynamic_registries(),
-    );
+    let dynamic_registries = synchronized_registries.dynamic_registries();
+    let mending_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:mending");
+    let saved_item_nbt =
+        horizon_protocol::item::SavedNbtContext::new(&builtin_registries, &dynamic_registries);
     let attribute_data: serde_json::Value =
         horizon_world::json_file::read(&root.join("attributes.json"))
             .map_err(|error| format!("load entity attributes: {error}"))?;
@@ -150,6 +152,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         synchronized_registries,
         builtin_registries,
         item_ids,
+        mending_enchantment_id,
         player_max_health,
         player_attributes,
         player_float_ids,

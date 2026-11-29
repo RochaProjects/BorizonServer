@@ -74,6 +74,31 @@ pub(crate) fn resolve_item_move(
     )
 }
 
+pub(crate) fn resolve_experience_orb_move(
+    level: &ResidentLevel<'_>,
+    border: &BorderGeometry,
+    resources: &ServerResources,
+    entity_id: i32,
+    from: [f64; 3],
+    requested: [f64; 3],
+    on_ground: bool,
+) -> Result<([f64; 3], bool), String> {
+    resolve_entity_move(
+        level,
+        resources,
+        EntityIdentity(entity_id as u32 as u64),
+        EntityContextKind::Other,
+        from,
+        requested,
+        0.0,
+        on_ground,
+        0.25,
+        0.5,
+        0.0,
+        border,
+    )
+}
+
 fn resolve_entity_move(
     level: &ResidentLevel<'_>,
     resources: &ServerResources,

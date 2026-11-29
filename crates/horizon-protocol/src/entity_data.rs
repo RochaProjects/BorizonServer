@@ -571,6 +571,8 @@ impl Codec<Vec<(u8, i32, Value)>> for EntityData {
 
 /// ItemEntity.DATA_ITEM (after the eight Entity data entries).
 pub const ITEM_ENTITY_ITEM: u8 = 8;
+/// ExperienceOrb.DATA_VALUE (after the eight Entity data entries).
+pub const EXPERIENCE_ORB_VALUE: u8 = 8;
 
 #[cfg(test)]
 mod tests {

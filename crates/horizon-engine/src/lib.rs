@@ -1,3 +1,6 @@
+mod entity_ids;
+mod experience;
+mod experience_orb;
 mod inventory;
 mod item_entity;
 mod light;

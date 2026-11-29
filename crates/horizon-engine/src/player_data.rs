@@ -24,6 +24,16 @@ pub(crate) struct SavedPlayer {
     pub(crate) experience_progress: f32,
     pub(crate) experience_level: i32,
     pub(crate) experience_total: i32,
+    pub(crate) respawn_point: Option<RespawnPoint>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RespawnPoint {
+    pub(crate) dimension: String,
+    pub(crate) pos: [i32; 3],
+    pub(crate) yaw: f32,
+    pub(crate) pitch: f32,
+    pub(crate) forced: bool,
 }
 
 fn path(world: &Path, uuid: u128) -> PathBuf {
@@ -132,7 +142,102 @@ pub(crate) fn load(
         },
         experience_level: nbt_int(&root, "XpLevel"),
         experience_total: nbt_int(&root, "XpTotal"),
+        respawn_point: load_respawn_point(&root),
     }))
+}
+
+fn load_respawn_point(root: &Tag) -> Option<RespawnPoint> {
+    if let Some(respawn) = root.get("respawn")
+        && let Some(Tag::IntArray(pos)) = respawn.get("pos")
+        && pos.len() == 3
+    {
+        let dimension = match respawn.get("dimension") {
+            Some(Tag::String(value)) => value.to_string_lossy(),
+            _ => "minecraft:overworld".to_owned(),
+        };
+        let pos = [pos[0], pos[1], pos[2]];
+        let yaw = nbt_float(respawn, "yaw").unwrap_or(0.0);
+        let pitch = nbt_float(respawn, "pitch").unwrap_or(0.0);
+        if pos[0].unsigned_abs() > 30_000_000
+            || pos[1].unsigned_abs() > 20_000_000
+            || pos[2].unsigned_abs() > 30_000_000
+            || !yaw.is_finite()
+            || !pitch.is_finite()
+        {
+            return None;
+        }
+        let forced = matches!(respawn.get("forced"), Some(Tag::Byte(value)) if *value != 0);
+        return Some(RespawnPoint {
+            dimension,
+            pos,
+            yaw,
+            pitch,
+            forced,
+        });
+    }
+
+    let dimension = match root.get("SpawnDimension") {
+        Some(Tag::String(value)) => value.to_string_lossy(),
+        _ => return None,
+    };
+    let saved_int = |name| match root.get(name) {
+        Some(Tag::Int(value)) => Some(*value),
+        _ => None,
+    };
+    let pos = [
+        saved_int("SpawnX")?,
+        saved_int("SpawnY")?,
+        saved_int("SpawnZ")?,
+    ];
+    if pos[0].unsigned_abs() > 30_000_000
+        || pos[1].unsigned_abs() > 20_000_000
+        || pos[2].unsigned_abs() > 30_000_000
+    {
+        return None;
+    }
+    let yaw = match root.get("SpawnAngle") {
+        Some(Tag::Float(value)) => f32::from_bits(*value),
+        _ => 0.0,
+    };
+    if !yaw.is_finite() {
+        return None;
+    }
+    let forced = matches!(root.get("SpawnForced"), Some(Tag::Byte(value)) if *value != 0);
+    Some(RespawnPoint {
+        dimension,
+        pos,
+        yaw,
+        pitch: 0.0,
+        forced,
+    })
+}
+
+fn nbt_float(root: &Tag, name: &str) -> Option<f32> {
+    match root.get(name) {
+        Some(Tag::Float(value)) => Some(f32::from_bits(*value)),
+        _ => None,
+    }
+}
+
+fn save_respawn_point(root: &mut Tag, point: &RespawnPoint) {
+    let mut respawn = Tag::Compound(Default::default());
+    let Tag::Compound(fields) = &mut respawn else {
+        unreachable!();
+    };
+    fields.insert(
+        "dimension".into(),
+        Tag::String(point.dimension.as_str().into()),
+    );
+    fields.insert("pos".into(), Tag::IntArray(point.pos.to_vec()));
+    fields.insert("yaw".into(), Tag::Float(point.yaw.to_bits()));
+    fields.insert("pitch".into(), Tag::Float(point.pitch.to_bits()));
+    if point.forced {
+        fields.insert("forced".into(), Tag::Byte(1));
+    }
+    let Tag::Compound(fields) = root else {
+        unreachable!("player data root was checked as a compound");
+    };
+    fields.insert("respawn".into(), respawn);
 }
 
 fn nbt_int(root: &Tag, name: &str) -> i32 {
@@ -156,6 +261,7 @@ pub(crate) fn save(
     experience_progress: f32,
     experience_level: i32,
     experience_total: i32,
+    respawn_point: Option<&RespawnPoint>,
 ) -> Result<(), String> {
     if position.iter().any(|value| !value.is_finite())
         || !yaw.is_finite()
@@ -186,6 +292,9 @@ pub(crate) fn save(
     // PlayerDataStorage applies this before mutating/saving player state. Keep
     // older player files structurally upgraded before writing DataVersion 26.3.
     horizon_world::datafix::update_player(&mut root);
+    if let Some(point) = respawn_point {
+        save_respawn_point(&mut root, point);
+    }
     let Tag::Compound(fields) = &mut root else {
         return Err(format!("player data {} is not a compound", file.display()));
     };
@@ -263,4 +372,139 @@ pub(crate) fn save(
             .map_err(|error| format!("sync player data directory {}: {error}", parent.display()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_complete_saved_respawn_point() {
+        let mut root = Tag::Compound(Default::default());
+        let Tag::Compound(fields) = &mut root else {
+            unreachable!();
+        };
+        fields.insert(
+            "SpawnDimension".into(),
+            Tag::String("minecraft:the_nether".into()),
+        );
+        fields.insert("SpawnX".into(), Tag::Int(12));
+        fields.insert("SpawnY".into(), Tag::Int(64));
+        fields.insert("SpawnZ".into(), Tag::Int(-8));
+        fields.insert("SpawnAngle".into(), Tag::Float(90.0_f32.to_bits()));
+        fields.insert("SpawnForced".into(), Tag::Byte(1));
+
+        assert_eq!(
+            load_respawn_point(&root),
+            Some(RespawnPoint {
+                dimension: "minecraft:the_nether".into(),
+                pos: [12, 64, -8],
+                yaw: 90.0,
+                pitch: 0.0,
+                forced: true,
+            })
+        );
+    }
+
+    #[test]
+    fn datafixed_respawn_compound_loads_yaw_pitch_dimension_and_forced() {
+        let mut respawn = Tag::Compound(Default::default());
+        let Tag::Compound(fields) = &mut respawn else {
+            unreachable!();
+        };
+        fields.insert(
+            "dimension".into(),
+            Tag::String("minecraft:the_nether".into()),
+        );
+        fields.insert("pos".into(), Tag::IntArray(vec![12, 64, -8]));
+        fields.insert("yaw".into(), Tag::Float(90.0_f32.to_bits()));
+        fields.insert("pitch".into(), Tag::Float(12.5_f32.to_bits()));
+        fields.insert("forced".into(), Tag::Byte(1));
+        let mut root = Tag::Compound(Default::default());
+        let Tag::Compound(fields) = &mut root else {
+            unreachable!();
+        };
+        fields.insert("respawn".into(), respawn);
+
+        assert_eq!(
+            load_respawn_point(&root),
+            Some(RespawnPoint {
+                dimension: "minecraft:the_nether".into(),
+                pos: [12, 64, -8],
+                yaw: 90.0,
+                pitch: 12.5,
+                forced: true,
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_respawn_fields_migrate_and_load_from_current_compound() {
+        let mut root = Tag::Compound(Default::default());
+        let Tag::Compound(fields) = &mut root else {
+            unreachable!();
+        };
+        fields.insert("DataVersion".into(), Tag::Int(4313));
+        fields.insert(
+            "SpawnDimension".into(),
+            Tag::String("minecraft:overworld".into()),
+        );
+        fields.insert("SpawnX".into(), Tag::Int(12));
+        fields.insert("SpawnY".into(), Tag::Int(64));
+        fields.insert("SpawnZ".into(), Tag::Int(-8));
+        fields.insert("SpawnAngle".into(), Tag::Float(37.0_f32.to_bits()));
+        fields.insert("SpawnForced".into(), Tag::Byte(1));
+
+        horizon_world::datafix::update_player(&mut root);
+
+        assert!(root.get("respawn").is_some());
+        assert_eq!(
+            load_respawn_point(&root),
+            Some(RespawnPoint {
+                dimension: "minecraft:overworld".into(),
+                pos: [12, 64, -8],
+                yaw: 37.0,
+                pitch: 0.0,
+                forced: true,
+            })
+        );
+    }
+
+    #[test]
+    fn saving_respawn_point_round_trips_complete_configuration() {
+        let point = RespawnPoint {
+            dimension: "minecraft:overworld".into(),
+            pos: [12, 64, -8],
+            yaw: 37.0,
+            pitch: -6.5,
+            forced: true,
+        };
+        let mut root = Tag::Compound(Default::default());
+
+        save_respawn_point(&mut root, &point);
+
+        assert_eq!(load_respawn_point(&root), Some(point));
+    }
+
+    #[test]
+    fn rejects_incomplete_or_out_of_bounds_respawn_data() {
+        let mut root = Tag::Compound(Default::default());
+        {
+            let Tag::Compound(fields) = &mut root else {
+                unreachable!();
+            };
+            fields.insert(
+                "SpawnDimension".into(),
+                Tag::String("minecraft:overworld".into()),
+            );
+            fields.insert("SpawnX".into(), Tag::Int(30_000_001));
+            fields.insert("SpawnY".into(), Tag::Int(64));
+        }
+        assert_eq!(load_respawn_point(&root), None);
+        let Tag::Compound(fields) = &mut root else {
+            unreachable!();
+        };
+        fields.insert("SpawnX".into(), Tag::Int(0));
+        assert_eq!(load_respawn_point(&root), None);
+    }
 }

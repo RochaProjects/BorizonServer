@@ -7,6 +7,8 @@
 //! persistence, graceful final shutdown, and full vanilla parity remain pending.
 
 use crate::{
+    entity_ids::EntityIdAllocator,
+    experience_orb::{ExperienceOrb, ExperienceOrbStore},
     inventory::PlayerInventory,
     item_entity::{DroppedItem, ItemEntityStore},
     login::ConfiguredConnection,
@@ -86,7 +88,10 @@ pub(crate) struct PreparedPlayWorld {
     player_chunks: Mutex<HashMap<i32, ChunkPos>>,
     block_updates: Mutex<BlockUpdateLog>,
     level_events: Mutex<LevelEventLog>,
+    entity_ids: EntityIdAllocator,
     item_entities: ItemEntityStore,
+    experience_orbs: ExperienceOrbStore,
+    experience_orb_targets: Mutex<HashMap<i32, crate::experience_orb::ExperienceOrbTarget>>,
     loot_random: Mutex<LegacyRandom>,
 }
 
@@ -1263,12 +1268,12 @@ fn encode_center_chunk(
 /// cross-player updates remain incomplete.
 pub(crate) struct PlayServer {
     world: Arc<PreparedPlayWorld>,
+    entity_ids: EntityIdAllocator,
     players: Mutex<PlayerRegistry>,
 }
 
 struct PlayerRegistry {
     by_uuid: HashMap<u128, i32>,
-    next_player_id: i32,
     max_players: usize,
 }
 
@@ -1276,7 +1281,6 @@ impl Default for PlayerRegistry {
     fn default() -> Self {
         Self {
             by_uuid: HashMap::new(),
-            next_player_id: 1,
             max_players: 20,
         }
     }
@@ -1312,10 +1316,11 @@ impl Drop for WorldTickLoop {
 impl PlayServer {
     pub(crate) fn new(world: Arc<PreparedPlayWorld>) -> Self {
         let max_players = world.max_players;
+        let entity_ids = world.entity_ids.clone();
         Self {
             world,
+            entity_ids,
             players: Mutex::new(PlayerRegistry {
-                next_player_id: 1,
                 max_players,
                 ..PlayerRegistry::default()
             }),
@@ -1385,6 +1390,7 @@ impl PlayServer {
     }
 
     fn tick_shared_world(world: &PreparedPlayWorld, autosave: bool) -> Result<(), String> {
+        let orb_targets = world.experience_orb_targets();
         let mut runtime = world
             .runtime
             .lock()
@@ -1406,27 +1412,66 @@ impl PlayServer {
             .dimension("minecraft:overworld")
             .expect("the PLAY Overworld is registered")
             .border();
-        world.item_entities.tick(|item, wanted| {
+        let entity_ticking = resident.chunk_tickets().levels();
+        world.item_entities.tick_with_stack(
+            |item, wanted| {
+                let block = BlockPos::new(
+                    item.position[0].floor() as i32,
+                    item.position[1].floor() as i32,
+                    item.position[2].floor() as i32,
+                );
+                if !resident.level().is_loaded(block)
+                    || !entity_ticking.entity_ticking_at(block.x, block.z)
+                {
+                    return Ok(None);
+                }
+                match crate::play_collision::resolve_item_move(
+                    resident.level(),
+                    border.geometry(),
+                    &world.resources,
+                    item.id,
+                    item.position,
+                    wanted,
+                    item.on_ground,
+                ) {
+                    Ok(moved) => Ok(Some(moved)),
+                    Err(error) if error.contains("unloaded chunk") => Ok(None),
+                    Err(error) => Err(format!("tick dropped item {}: {error}", item.id)),
+                }
+            },
+            |stack| {
+                world.resources.loot.max_stack(
+                    world
+                        .resources
+                        .item_ids
+                        .name(stack.item)
+                        .unwrap_or_default(),
+                )
+            },
+        )?;
+        world.experience_orbs.tick(&orb_targets, |orb, wanted| {
             let block = BlockPos::new(
-                item.position[0].floor() as i32,
-                item.position[1].floor() as i32,
-                item.position[2].floor() as i32,
+                orb.position[0].floor() as i32,
+                orb.position[1].floor() as i32,
+                orb.position[2].floor() as i32,
             );
-            if !resident.level().is_loaded(block) {
+            if !resident.level().is_loaded(block)
+                || !entity_ticking.entity_ticking_at(block.x, block.z)
+            {
                 return Ok(None);
             }
-            match crate::play_collision::resolve_item_move(
+            match crate::play_collision::resolve_experience_orb_move(
                 resident.level(),
                 border.geometry(),
                 &world.resources,
-                item.id,
-                item.position,
+                orb.id,
+                orb.position,
                 wanted,
-                item.on_ground,
+                orb.on_ground,
             ) {
                 Ok(moved) => Ok(Some(moved)),
                 Err(error) if error.contains("unloaded chunk") => Ok(None),
-                Err(error) => Err(format!("tick dropped item {}: {error}", item.id)),
+                Err(error) => Err(format!("tick experience orb {}: {error}", orb.id)),
             }
         })?;
         let changes = runtime.take_block_changes();
@@ -1468,7 +1513,7 @@ impl PlayServer {
         self.players
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .register(uuid, name)
+            .register(uuid, name, &self.entity_ids)
     }
 
     pub(crate) fn initialize(&self, configured: ConfiguredConnection) -> Result<(), String> {
@@ -1487,18 +1532,19 @@ impl PlayerRegistry {
         self.by_uuid.len()
     }
 
-    fn register(&mut self, uuid: u128, name: &str) -> Result<i32, String> {
+    fn register(
+        &mut self,
+        uuid: u128,
+        name: &str,
+        entity_ids: &EntityIdAllocator,
+    ) -> Result<i32, String> {
         if self.by_uuid.contains_key(&uuid) {
             return Err(format!("player {name} is already connected"));
         }
         if self.by_uuid.len() >= self.max_players {
             return Err("server is full".into());
         }
-        let id = self.next_player_id;
-        if id <= 0 {
-            return Err("server player ID space is exhausted".into());
-        }
-        self.next_player_id = id.checked_add(1).unwrap_or(0);
+        let id = entity_ids.allocate()?;
         self.by_uuid.insert(uuid, id);
         Ok(id)
     }
@@ -1671,6 +1717,7 @@ impl PreparedPlayWorld {
             .map_err(|error| format!("save PLAY world seed and spawn: {error}"))?;
         let chunk_generation =
             ChunkGeneration::start(generator, resources.clone(), initial_terrain)?;
+        let entity_ids = EntityIdAllocator::default();
         let mut prepared = Self {
             world_root: world_root.to_owned(),
             resources,
@@ -1689,7 +1736,10 @@ impl PreparedPlayWorld {
             player_chunks: Mutex::new(HashMap::new()),
             block_updates: Mutex::new(BlockUpdateLog::default()),
             level_events: Mutex::new(LevelEventLog::default()),
-            item_entities: ItemEntityStore::default(),
+            entity_ids: entity_ids.clone(),
+            item_entities: ItemEntityStore::with_allocator(entity_ids.clone()),
+            experience_orbs: ExperienceOrbStore::with_allocator(entity_ids),
+            experience_orb_targets: Mutex::new(HashMap::new()),
             loot_random: Mutex::new(LegacyRandom::new(seed)),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
@@ -1729,6 +1779,9 @@ impl PreparedPlayWorld {
         let experience_total = saved_player
             .as_ref()
             .map_or(0, |saved| saved.experience_total);
+        let respawn_point = saved_player
+            .as_ref()
+            .and_then(|saved| saved.respawn_point.clone());
         let inventory = saved_player.map_or_else(PlayerInventory::default, |saved| saved.inventory);
         let view_distance = configured
             .client_information
@@ -1940,6 +1993,7 @@ impl PreparedPlayWorld {
             experience_progress,
             experience_level,
             experience_total,
+            respawn_point,
             Some(self),
             view_distance,
             player_chunk,
@@ -1953,6 +2007,10 @@ impl PreparedPlayWorld {
     }
 
     fn finish_player_session(&self, player_id: i32) -> Result<(), String> {
+        self.experience_orb_targets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&player_id);
         let mut first_error = self.remove_player_chunk(player_id).err();
         let mut runtime = self
             .runtime
@@ -2015,7 +2073,39 @@ impl PreparedPlayWorld {
             player.experience_progress,
             player.experience_level,
             player.experience_total,
+            player.respawn_point.as_ref(),
         )
+    }
+
+    fn set_experience_orb_target(
+        &self,
+        id: i32,
+        position: [f64; 3],
+        attraction_position: [f64; 3],
+        alive: bool,
+    ) {
+        self.experience_orb_targets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                id,
+                crate::experience_orb::ExperienceOrbTarget {
+                    id,
+                    position,
+                    attraction_position,
+                    alive,
+                },
+            );
+    }
+
+    fn experience_orb_targets(&self) -> Vec<crate::experience_orb::ExperienceOrbTarget> {
+        let targets = self
+            .experience_orb_targets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut targets: Vec<_> = targets.values().copied().collect();
+        targets.sort_unstable_by_key(|target| target.id);
+        targets
     }
 
     fn set_player_chunk(&self, player_id: i32, center: ChunkPos) -> Result<(), String> {
@@ -2969,6 +3059,9 @@ struct PlayerSession {
     experience_progress: f32,
     experience_level: i32,
     experience_total: i32,
+    player_random: LegacyRandom,
+    respawn_point: Option<crate::player_data::RespawnPoint>,
+    experience_pickup_delay: u8,
     input_flags: u8,
     sprinting: bool,
     server_tick: u64,
@@ -2978,6 +3071,7 @@ struct PlayerSession {
     world_update_cursor: u64,
     level_event_cursor: u64,
     known_item_entities: HashMap<i32, DroppedItem>,
+    known_experience_orbs: HashMap<i32, ExperienceOrb>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2990,6 +3084,30 @@ struct DiggingState {
 }
 
 impl PlayerSession {
+    fn eye_height(&self) -> f64 {
+        // Vanilla `ServerPlayer.eyeHeight`: the current server session tracks
+        // standing and the sneak input; swimming/gliding poses are not yet
+        // represented by this server-only runtime.
+        f64::from(if self.input_flags & 0x20 != 0 {
+            1.27_f32
+        } else {
+            1.62_f32
+        })
+    }
+    fn death_drop_position(&self) -> [f64; 3] {
+        [
+            self.position[0],
+            self.position[1] + self.eye_height() - f64::from(0.3_f32),
+            self.position[2],
+        ]
+    }
+    fn experience_orb_attraction_position(&self) -> [f64; 3] {
+        [
+            self.position[0],
+            self.position[1] + self.eye_height() / 2.0,
+            self.position[2],
+        ]
+    }
     fn new(spawn: [f64; 3], teleport_id: i32, entity_id: i32) -> Self {
         let chunk_center = chunk_center(spawn);
         let mut player = Self {
@@ -3023,6 +3141,9 @@ impl PlayerSession {
             experience_progress: 0.0,
             experience_level: 0,
             experience_total: 0,
+            player_random: LegacyRandom::new(i64::from(entity_id)),
+            respawn_point: None,
+            experience_pickup_delay: 0,
             input_flags: 0,
             sprinting: false,
             server_tick: 0,
@@ -3032,6 +3153,7 @@ impl PlayerSession {
             world_update_cursor: 0,
             level_event_cursor: 0,
             known_item_entities: HashMap::new(),
+            known_experience_orbs: HashMap::new(),
         };
         // The spawn batch is sent first, but the rest of the announced view
         // must already be queued even if the player remains in this chunk.
@@ -3168,6 +3290,7 @@ fn serve_until_disconnect(
         0.0,
         0,
         0,
+        None,
         world,
         view_distance,
         spawn_center,
@@ -3189,11 +3312,14 @@ fn serve_until_disconnect_with_player_data(
     experience_progress: f32,
     experience_level: i32,
     experience_total: i32,
+    respawn_point: Option<crate::player_data::RespawnPoint>,
     world: Option<&PreparedPlayWorld>,
     view_distance: i32,
     spawn_center: ChunkPos,
 ) -> Result<(), String> {
     let mut player = PlayerSession::new(spawn, 1, entity_id);
+    player.player_random =
+        LegacyRandom::new((player_uuid as u64 ^ (player_uuid >> 64) as u64) as i64);
     player.name = player_name;
     player.yaw = yaw;
     player.pitch = pitch;
@@ -3217,6 +3343,7 @@ fn serve_until_disconnect_with_player_data(
     player.experience_progress = experience_progress;
     player.experience_level = experience_level;
     player.experience_total = experience_total;
+    player.respawn_point = respawn_point;
     player.game_mode = world.map_or(0, |world| world.game_mode);
     player.view_distance = view_distance;
     player.chunk_center = spawn_center;
@@ -3305,6 +3432,16 @@ fn run_play_session(
     if let Some(world) = world {
         player.world_update_cursor = world.latest_block_update();
         player.level_event_cursor = world.latest_level_event_sequence();
+        world.set_experience_orb_target(
+            player.entity_id,
+            player.position,
+            player.experience_orb_attraction_position(),
+            player.game_mode != 3
+                && player
+                    .health_state
+                    .as_ref()
+                    .is_none_or(|health| !health.is_dead()),
+        );
     }
     let mut inbox = PendingPackets::default();
     let mut next_tick = Instant::now() + SERVER_TICK;
@@ -3348,8 +3485,19 @@ fn run_play_session(
             advance_player_mining(writer, player, world)?;
             advance_player_survival(writer, player, world)?;
             if let Some(world) = world {
+                world.set_experience_orb_target(
+                    player.entity_id,
+                    player.position,
+                    player.experience_orb_attraction_position(),
+                    player.game_mode != 3
+                        && player
+                            .health_state
+                            .as_ref()
+                            .is_none_or(|health| !health.is_dead()),
+                );
                 world.stream_chunks(writer, player)?;
                 sync_item_entities(writer, player, world)?;
+                sync_experience_orbs(writer, player, world)?;
             }
             next_tick += SERVER_TICK;
         }
@@ -3402,6 +3550,7 @@ fn advance_player_survival(
             .game_rules()
             .bool("keep_inventory");
         if !keep_inventory && player.game_mode != 3 {
+            let reward = crate::experience::death_reward(player.experience_level, false);
             let drops = player.inventory.take_death_drops();
             let mut random = world
                 .loot_random
@@ -3409,16 +3558,13 @@ fn advance_player_survival(
                 .unwrap_or_else(|error| error.into_inner());
             for stack in drops {
                 let velocity = player_drop_motion(&mut random, player.yaw, player.pitch);
-                world.item_entities.spawn(
-                    stack,
-                    [
-                        player.position[0],
-                        player.position[1] + 0.2,
-                        player.position[2],
-                    ],
-                    velocity,
-                )?;
+                world
+                    .item_entities
+                    .spawn(stack, player.death_drop_position(), velocity)?;
             }
+            world
+                .experience_orbs
+                .spawn_reward(reward, player.position, &mut *random)?;
             player.experience_progress = 0.0;
             player.experience_level = 0;
             player.experience_total = 0;
@@ -4163,7 +4309,7 @@ fn destroy_player_block(
         .runtime
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let (destroyed, old_state, correct_tool, block_drops) = {
+    let (destroyed, old_state, hardness, correct_tool, block_drops) = {
         let resident = runtime
             .dimension_mut("minecraft:overworld")
             .expect("the Play Overworld is registered")
@@ -4177,7 +4323,9 @@ fn destroy_player_block(
             .registry
             .state(state)
             .ok_or("resident block state is absent from the registry")?;
-        let flags = world.resources.behaviours.facts(state).flags;
+        let facts = world.resources.behaviours.facts(state);
+        let flags = facts.flags;
+        let hardness = facts.hardness;
         let held_item = player
             .inventory
             .hotbar(player.selected_slot)
@@ -4196,7 +4344,7 @@ fn destroy_player_block(
             correct_tool,
         );
         let block_drops = runtime.game_rules().bool("block_drops");
-        (destroyed, block, correct_tool, block_drops)
+        (destroyed, block, hardness, correct_tool, block_drops)
     };
     let (changes, events) = if destroyed {
         save_runtime_dirty_chunks(&mut runtime, &world.resources)?;
@@ -4213,6 +4361,43 @@ fn destroy_player_block(
         }
         if player.game_mode != 1 && correct_tool && block_drops {
             spawn_block_loot(player, world, &old_state, pos)?;
+        }
+        spawn_block_experience(player, world, &old_state, pos, block_drops)?;
+        if player.game_mode != 1 {
+            let held_item_id = player
+                .inventory
+                .hotbar(player.selected_slot)
+                .map(|stack| stack.item);
+            if let Some(item_name) = held_item_id.and_then(|id| world.resources.item_ids.name(id)) {
+                let wears = if item_name == "minecraft:shears" {
+                    !world
+                        .resources
+                        .loot
+                        .in_tag("block", "minecraft:fire", &old_state.name)
+                } else {
+                    hardness != 0.0
+                };
+                if wears
+                    && let Some(damage_per_block) =
+                        world.resources.loot.tool_damage_per_block(item_name)
+                    && player.inventory.damage_hotbar_tool(
+                        player.selected_slot,
+                        damage_per_block,
+                        world.resources.loot.max_damage(item_name),
+                    )
+                {
+                    writer
+                        .send(
+                            &play::Clientbound::ContainerSetContent(
+                                player.inventory.content_packet(),
+                            )
+                            .encode(),
+                        )
+                        .map_err(|error| {
+                            format!("sync inventory after mining tool damage: {error}")
+                        })?;
+                }
+            }
         }
         send_crack_progress(writer, player.entity_id, digging.pos, -1)?;
     }
@@ -4292,6 +4477,57 @@ fn spawn_block_loot(
         ];
         world.item_entities.spawn(stack, position, velocity)?;
     }
+    Ok(())
+}
+
+fn player_has_enchantment(player: &PlayerSession, world: &PreparedPlayWorld, name: &str) -> bool {
+    let Some(enchantment_id) = world
+        .resources
+        .builtin_registries
+        .get("minecraft:enchantment")
+        .and_then(|registry| registry.id(name))
+    else {
+        return false;
+    };
+    player
+        .inventory
+        .hotbar(player.selected_slot)
+        .and_then(|stack| stack.component(horizon_protocol::item::component::ENCHANTMENTS))
+        .is_some_and(|component| {
+            matches!(component, ItemComponent::Enchantments(enchantments)
+                if enchantments.iter().any(|(id, level)| *id == enchantment_id && *level > 0))
+        })
+}
+
+fn spawn_block_experience(
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    block: &horizon_world::chunk::BlockState,
+    pos: BlockPos,
+    block_drops: bool,
+) -> Result<(), String> {
+    let silk_touch = player_has_enchantment(player, world, "minecraft:silk_touch");
+    let mut random = world
+        .loot_random
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(reward) = crate::experience::block_break_reward(
+        &mut *random,
+        &block.name,
+        player.game_mode == 1,
+        block_drops,
+        silk_touch,
+    ) else {
+        return Ok(());
+    };
+    let position = [
+        f64::from(pos.x) + 0.5,
+        f64::from(pos.y) + 0.5,
+        f64::from(pos.z) + 0.5,
+    ];
+    world
+        .experience_orbs
+        .spawn_reward(reward, position, &mut *random)?;
     Ok(())
 }
 
@@ -4534,6 +4770,181 @@ fn sync_item_entities(
     Ok(())
 }
 
+fn sync_experience_orbs(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    if !player.loaded {
+        return Ok(());
+    }
+    let pickup_ready = crate::experience::advance_pickup_delay(&mut player.experience_pickup_delay);
+    let alive = player
+        .health_state
+        .as_ref()
+        .is_none_or(|health| !health.is_dead());
+
+    let mut visible = HashSet::new();
+    for orb in world.experience_orbs.all() {
+        let chunk = ChunkPos::new(
+            (orb.position[0].floor() as i32).div_euclid(16),
+            (orb.position[2].floor() as i32).div_euclid(16),
+        );
+        if !player.sent_chunks.contains(&chunk) {
+            continue;
+        }
+        visible.insert(orb.id);
+        if let Some(previous) = player.known_experience_orbs.get(&orb.id) {
+            if previous.position != orb.position {
+                writer
+                    .send(
+                        &play::Clientbound::EntityPositionSync(play::EntityPositionSync {
+                            id: orb.id,
+                            path: play::PositionPath::Linear(orb.position),
+                            yaw: 0.0,
+                            pitch: 0.0,
+                            on_ground: orb.on_ground,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("sync experience orb position: {error}"))?;
+            }
+            if previous.velocity != orb.velocity {
+                writer
+                    .send(
+                        &play::Clientbound::SetEntityMotion(play::SetEntityMotion {
+                            id: orb.id,
+                            velocity: orb.velocity,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("sync experience orb velocity: {error}"))?;
+            }
+            if previous.value != orb.value {
+                send_experience_orb_value(writer, &orb)?;
+            }
+            player.known_experience_orbs.insert(orb.id, orb);
+            continue;
+        }
+        let entity_kind = world
+            .resources
+            .builtin_registries
+            .get("minecraft:entity_type")
+            .and_then(|ids| ids.id("minecraft:experience_orb"))
+            .ok_or("registries.json has no minecraft:experience_orb entity type")?;
+        writer
+            .send(
+                &play::Clientbound::AddEntity(play::AddEntity {
+                    id: orb.id,
+                    uuid: orb.uuid,
+                    kind: entity_kind,
+                    position: orb.position,
+                    velocity: orb.velocity,
+                    pitch: 0,
+                    yaw: 0,
+                    head_yaw: 0,
+                    data: 0,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("send experience orb entity spawn: {error}"))?;
+        send_experience_orb_value(writer, &orb)?;
+        player.known_experience_orbs.insert(orb.id, orb);
+    }
+    if alive && player.game_mode != 3 && pickup_ready {
+        if let Some(pickup) = world.experience_orbs.take_one_for_player(player.position) {
+            writer
+                .send(
+                    &play::Clientbound::TakeItemEntity(play::TakeItemEntity {
+                        item: pickup.id,
+                        player: player.entity_id,
+                        amount: 1,
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("send collected experience orb animation: {error}"))?;
+            let (remaining_xp, repaired) = player.inventory.mend_equipped(
+                player.selected_slot,
+                pickup.value,
+                world.resources.mending_enchantment_id,
+                |item| {
+                    world
+                        .resources
+                        .loot
+                        .max_damage(world.resources.item_ids.name(item).unwrap_or_default())
+                },
+                &mut player.player_random,
+            );
+            if repaired {
+                writer
+                    .send(
+                        &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                            .encode(),
+                    )
+                    .map_err(|error| format!("sync inventory after Mending repair: {error}"))?;
+            }
+            if remaining_xp > 0 {
+                crate::experience::give_points(
+                    &mut player.experience_level,
+                    &mut player.experience_progress,
+                    &mut player.experience_total,
+                    remaining_xp,
+                );
+            }
+            player.experience_pickup_delay = 2;
+            if remaining_xp > 0 {
+                writer
+                    .send(
+                        &play::Clientbound::SetExperience(play::SetExperience {
+                            progress: player.experience_progress,
+                            level: player.experience_level,
+                            total: player.experience_total,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("sync experience after orb pickup: {error}"))?;
+            }
+        }
+    }
+    let stale: Vec<i32> = player
+        .known_experience_orbs
+        .keys()
+        .copied()
+        .filter(|id| !visible.contains(id))
+        .collect();
+    if !stale.is_empty() {
+        writer
+            .send(
+                &play::Clientbound::RemoveEntities(play::RemoveEntities { ids: stale.clone() })
+                    .encode(),
+            )
+            .map_err(|error| format!("remove stale experience orb entities: {error}"))?;
+        for id in stale {
+            player.known_experience_orbs.remove(&id);
+        }
+    }
+    Ok(())
+}
+
+fn send_experience_orb_value(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    orb: &ExperienceOrb,
+) -> Result<(), String> {
+    writer
+        .send(
+            &play::Clientbound::SetEntityData(play::SetEntityData {
+                id: orb.id,
+                values: vec![(
+                    entity_data::EXPERIENCE_ORB_VALUE,
+                    entity_data::serializer::INT,
+                    EntityDataValue::Int(orb.value),
+                )],
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("send experience orb value metadata: {error}"))
+}
+
 fn send_item_entity_stack(
     writer: &mut horizon_protocol::connection::ConnWriter,
     item: &DroppedItem,
@@ -4628,6 +5039,63 @@ fn advance_player_mining(
     Ok(())
 }
 
+fn forced_respawn_block_is_allowed(state_name: &str, flags: u32) -> bool {
+    if state_name.ends_with("_bed") || state_name == "minecraft:respawn_anchor" {
+        return false;
+    }
+    let exception = state_name.ends_with("_banner")
+        || state_name.ends_with("_sign")
+        || state_name.ends_with("_pressure_plate");
+    flags & state_flags::LIQUID == 0 && (flags & state_flags::SOLID == 0 || exception)
+}
+
+fn resolve_forced_respawn_point(
+    world: &PreparedPlayWorld,
+    point: &crate::player_data::RespawnPoint,
+) -> Result<Option<([f64; 3], f32, f32)>, String> {
+    if !point.forced || point.dimension != "minecraft:overworld" {
+        return Ok(None);
+    }
+    let [x, y, z] = point.pos;
+    let above_y = y.saturating_add(1);
+    let mut runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let resident = runtime
+        .dimension_mut("minecraft:overworld")
+        .expect("the PLAY Overworld is registered")
+        .resident_mut();
+    if y < resident.level().min_y() || above_y >= resident.level().max_y() {
+        return Ok(None);
+    }
+    let feet = BlockPos::new(x, y, z);
+    let head = BlockPos::new(x, above_y, z);
+    if !resident.level().is_loaded(feet) || !resident.level().is_loaded(head) {
+        return Ok(None);
+    }
+    for pos in [feet, head] {
+        let state = resident.level().block_state(pos);
+        let state_name = world
+            .resources
+            .registry
+            .state(state)
+            .map(|state| state.name.as_ref())
+            .unwrap_or("");
+        // Beds and anchors require their dedicated safe-position/charge
+        // resolver; do not treat them as generic forced blocks.
+        let flags = world.resources.behaviours.facts(state).flags;
+        if !forced_respawn_block_is_allowed(state_name, flags) {
+            return Ok(None);
+        }
+    }
+    Ok(Some((
+        [f64::from(x) + 0.5, f64::from(y) + 0.1, f64::from(z) + 0.5],
+        point.yaw,
+        point.pitch,
+    )))
+}
+
 fn respawn_player(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -4644,10 +5112,40 @@ fn respawn_player(
         return Ok(());
     }
 
-    let spawn = world.spawn;
-    let center = chunk_center(spawn);
-    world.set_player_chunk(player.entity_id, center)?;
-    let initial_chunks = world.prepare_player_chunks(center)?;
+    let spawn_default = world.spawn;
+    let default_center = chunk_center(spawn_default);
+    let mut spawn = spawn_default;
+    let mut center = default_center;
+    let mut spawn_yaw = 0.0;
+    let mut spawn_pitch = 0.0;
+    let initial_chunks;
+    if let Some(point) = player
+        .respawn_point
+        .as_ref()
+        .filter(|point| point.forced && point.dimension == "minecraft:overworld")
+    {
+        let candidate = [
+            f64::from(point.pos[0]) + 0.5,
+            f64::from(point.pos[1]) + 0.1,
+            f64::from(point.pos[2]) + 0.5,
+        ];
+        let candidate_center = chunk_center(candidate);
+        world.set_player_chunk(player.entity_id, candidate_center)?;
+        let candidate_chunks = world.prepare_player_chunks(candidate_center)?;
+        if let Some((position, yaw, pitch)) = resolve_forced_respawn_point(world, point)? {
+            spawn = position;
+            center = candidate_center;
+            spawn_yaw = yaw;
+            spawn_pitch = pitch;
+            initial_chunks = candidate_chunks;
+        } else {
+            world.set_player_chunk(player.entity_id, default_center)?;
+            initial_chunks = world.prepare_player_chunks(default_center)?;
+        }
+    } else {
+        world.set_player_chunk(player.entity_id, default_center)?;
+        initial_chunks = world.prepare_player_chunks(default_center)?;
+    }
     if world.hardcore {
         player.game_mode = 3;
     }
@@ -4661,8 +5159,8 @@ fn respawn_player(
     player.death_announced = false;
     player.position = spawn;
     player.chunk_center = center;
-    player.yaw = 0.0;
-    player.pitch = 0.0;
+    player.yaw = spawn_yaw;
+    player.pitch = spawn_pitch;
     player.on_ground = false;
     player.fall_distance = 0.0;
     player.loaded = false;
@@ -4726,9 +5224,9 @@ fn respawn_player(
                 pos: play::GlobalPos {
                     dimension,
                     pos: [
-                        spawn[0].floor() as i32,
-                        spawn[1].floor() as i32,
-                        spawn[2].floor() as i32,
+                        world.spawn[0].floor() as i32,
+                        world.spawn[1].floor() as i32,
+                        world.spawn[2].floor() as i32,
                     ],
                 },
                 yaw: 0.0,
@@ -4736,7 +5234,7 @@ fn respawn_player(
             })
             .encode(),
         )
-        .map_err(|error| format!("sync spawn position after respawn: {error}"))?;
+        .map_err(|error| format!("sync world spawn after respawn: {error}"))?;
     writer
         .send(
             &play::Clientbound::GameEvent(play::GameEvent {
@@ -4898,6 +5396,46 @@ mod tests {
     use horizon_protocol::connection::{Connection, Pipe};
 
     #[test]
+    fn entity_simulation_uses_entity_ticking_ticket_range() {
+        let mut tickets = horizon_world::ticket_levels::ChunkTickets::default();
+        tickets.update(Some(ChunkTicketSources {
+            players: vec![(0, 0)],
+            view_distance: 10,
+            simulation_distance: 2,
+            ..ChunkTicketSources::default()
+        }));
+        let levels = tickets.levels();
+        assert!(levels.entity_ticking(0, 0));
+        assert!(levels.entity_ticking(2, 0));
+        assert!(!levels.entity_ticking(3, 0));
+    }
+
+    #[test]
+    fn forced_respawn_block_rule_matches_vanilla_safe_block_checks() {
+        assert!(forced_respawn_block_is_allowed("minecraft:air", 0));
+        assert!(!forced_respawn_block_is_allowed(
+            "minecraft:stone",
+            state_flags::SOLID
+        ));
+        assert!(!forced_respawn_block_is_allowed(
+            "minecraft:water",
+            state_flags::LIQUID
+        ));
+        for name in [
+            "minecraft:white_banner",
+            "minecraft:oak_wall_sign",
+            "minecraft:stone_pressure_plate",
+        ] {
+            assert!(forced_respawn_block_is_allowed(name, state_flags::SOLID));
+        }
+        assert!(!forced_respawn_block_is_allowed("minecraft:oak_bed", 0));
+        assert!(!forced_respawn_block_is_allowed(
+            "minecraft:respawn_anchor",
+            0
+        ));
+    }
+
+    #[test]
     fn block_update_log_delivers_ordered_updates_from_each_cursor() {
         let mut log = BlockUpdateLog::default();
         log.append("minecraft:overworld".into(), [1, 2, 3], 4)
@@ -4917,6 +5455,60 @@ mod tests {
         assert_eq!(latest, 2);
         assert_eq!(after_first.len(), 1);
         assert_eq!(after_first[0].pos, [1, 2, 3]);
+    }
+
+    #[test]
+    fn player_pose_eye_height_drives_drop_and_orb_attraction_positions() {
+        let mut player = PlayerSession::new([2.0, 64.0, -3.0], 0, 1);
+        assert_eq!(
+            player.experience_orb_attraction_position(),
+            [2.0, 64.0 + f64::from(1.62_f32) / 2.0, -3.0]
+        );
+        assert_eq!(
+            player.death_drop_position(),
+            [2.0, 64.0 + f64::from(1.62_f32) - f64::from(0.3_f32), -3.0]
+        );
+        player.input_flags = 0x20;
+        assert_eq!(
+            player.experience_orb_attraction_position(),
+            [2.0, 64.0 + f64::from(1.27_f32) / 2.0, -3.0]
+        );
+        assert_eq!(
+            player.death_drop_position(),
+            [2.0, 64.0 + f64::from(1.27_f32) - f64::from(0.3_f32), -3.0]
+        );
+    }
+
+    #[test]
+    fn experience_orb_metadata_uses_vanilla_index_and_int_serializer() {
+        let (server_pipe, client_pipe) = Pipe::pair();
+        let (_, mut writer) = Connection::local(server_pipe).split();
+        let mut client = Connection::local(client_pipe);
+        let orb = ExperienceOrb {
+            id: 2_000_001,
+            uuid: 17,
+            position: [1.0, 65.0, 1.0],
+            velocity: [0.0; 3],
+            value: 12,
+            count: 1,
+            age: 0,
+            on_ground: false,
+            following: None,
+        };
+
+        send_experience_orb_value(&mut writer, &orb).unwrap();
+
+        assert_eq!(
+            receive_clientbound(&mut client),
+            play::Clientbound::SetEntityData(play::SetEntityData {
+                id: orb.id,
+                values: vec![(
+                    entity_data::EXPERIENCE_ORB_VALUE,
+                    entity_data::serializer::INT,
+                    EntityDataValue::Int(12),
+                )],
+            })
+        );
     }
 
     fn receive_clientbound(client: &mut Connection) -> play::Clientbound {
@@ -5295,6 +5887,8 @@ mod tests {
             crate::resources::load(std::path::Path::new(&resources_path))
                 .expect("load official 26.3 server resources"),
         );
+        assert!(resources.mending_enchantment_id.is_some());
+        assert!(resources.loot.max_damage("minecraft:diamond_pickaxe") > 0);
         let root = test_world_root();
         let world = PreparedPlayWorld::build(resources.clone(), 0, &root)
             .expect("build the complete official-resource PLAY world");
@@ -5459,6 +6053,7 @@ mod tests {
             let wall = BlockPos::new(1, 65, 0);
             assert_eq!(resident.level_mut().set_raw(wall, stone), Some(air));
         }
+        let entity_ids = EntityIdAllocator::default();
         let mut world = PreparedPlayWorld {
             world_root: world_root.clone(),
             resources,
@@ -5477,7 +6072,10 @@ mod tests {
             player_chunks: Mutex::new(HashMap::new()),
             block_updates: Mutex::new(BlockUpdateLog::default()),
             level_events: Mutex::new(LevelEventLog::default()),
-            item_entities: ItemEntityStore::default(),
+            entity_ids: entity_ids.clone(),
+            item_entities: ItemEntityStore::with_allocator(entity_ids.clone()),
+            experience_orbs: ExperienceOrbStore::with_allocator(entity_ids),
+            experience_orb_targets: Mutex::new(HashMap::new()),
             loot_random: Mutex::new(LegacyRandom::new(0)),
         };
         PlayServer::tick_shared_world(&world, false)
@@ -6506,19 +7104,31 @@ mod tests {
 
     #[test]
     fn play_server_tracks_unique_player_admissions_and_release() {
-        let players = Mutex::new(PlayerRegistry {
-            next_player_id: 1,
-            ..PlayerRegistry::default()
-        });
-        let first_id = players.lock().unwrap().register(11, "First").unwrap();
+        let entity_ids = EntityIdAllocator::default();
+        let players = Mutex::new(PlayerRegistry::default());
+        let first_id = players
+            .lock()
+            .unwrap()
+            .register(11, "First", &entity_ids)
+            .unwrap();
         let permit = PlayerPermit {
             players: &players,
             uuid: 11,
         };
         assert_eq!(players.lock().unwrap().online(), 1);
-        assert!(players.lock().unwrap().register(11, "First").is_err());
+        assert!(
+            players
+                .lock()
+                .unwrap()
+                .register(11, "First", &entity_ids)
+                .is_err()
+        );
         assert_eq!(
-            players.lock().unwrap().register(12, "Second").unwrap(),
+            players
+                .lock()
+                .unwrap()
+                .register(12, "Second", &entity_ids)
+                .unwrap(),
             first_id + 1
         );
         drop(permit);
@@ -6528,15 +7138,31 @@ mod tests {
 
     #[test]
     fn play_server_enforces_capacity() {
-        let mut players = PlayerRegistry {
-            next_player_id: 1,
-            ..PlayerRegistry::default()
-        };
+        let mut players = PlayerRegistry::default();
+        let entity_ids = EntityIdAllocator::default();
         for uuid in 0..20 {
-            players.register(uuid, "Player").unwrap();
+            players.register(uuid, "Player", &entity_ids).unwrap();
         }
         assert_eq!(players.online(), 20);
-        assert_eq!(players.register(99, "Full").unwrap_err(), "server is full");
+        assert_eq!(
+            players.register(99, "Full", &entity_ids).unwrap_err(),
+            "server is full"
+        );
+    }
+
+    #[test]
+    fn players_items_and_experience_orbs_share_global_entity_ids() {
+        let entity_ids = EntityIdAllocator::default();
+        let player_id = PlayerRegistry::default()
+            .register(1, "Player", &entity_ids)
+            .unwrap();
+        let item_id = ItemEntityStore::with_allocator(entity_ids.clone())
+            .spawn(horizon_protocol::item::Stack::new(1, 1), [0.0; 3], [0.0; 3])
+            .unwrap();
+        let orb_id = ExperienceOrbStore::with_allocator(entity_ids)
+            .spawn_reward(1, [0.0; 3], &mut horizon_core::random::LegacyRandom::new(1))
+            .unwrap()[0];
+        assert_eq!([player_id, item_id, orb_id], [1, 2, 3]);
     }
 
     #[test]

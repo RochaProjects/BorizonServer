@@ -3860,6 +3860,40 @@ fn process_use_item_on(
     let changes = runtime.take_block_changes();
     let events = runtime.take_level_events();
     drop(runtime);
+
+    // Detect bed interaction: if use_without_item emitted a Sleep player
+    // effect, set this player's individual respawn point to that bed position.
+    for (dim, event) in &events {
+        if dim == "minecraft:overworld" {
+            if let horizon_world::level::LevelEvent::Player {
+                pos: bed_pos,
+                effect: horizon_world::level::PlayerEffect::Sleep,
+                ..
+            } = event
+            {
+                player.spawn_point = Some((
+                    [bed_pos.x, bed_pos.y, bed_pos.z],
+                    "minecraft:overworld".into(),
+                ));
+                writer
+                    .send(
+                        &play::Clientbound::SetDefaultSpawnPosition(
+                            play::SetDefaultSpawnPosition {
+                                pos: play::GlobalPos {
+                                    dimension: "minecraft:overworld".into(),
+                                    pos: [bed_pos.x, bed_pos.y, bed_pos.z],
+                                },
+                                yaw: player.yaw,
+                                pitch: 0.0,
+                            },
+                        )
+                        .encode(),
+                    )
+                    .map_err(|e| format!("send spawn point after bed use: {e}"))?;
+            }
+        }
+    }
+
     world.publish_block_changes(changes)?;
     world.publish_level_events(events)?;
     if placed {
@@ -4633,6 +4667,42 @@ fn send_item_entity_stack(
         .map_err(|error| format!("send dropped item entity stack: {error}"))
 }
 
+/// Resolve where this player should respawn. Uses the individual spawn point
+/// (set by sleeping in a bed) when it is in the Overworld and the block at
+/// that position is still a bed. Falls back to world spawn otherwise, and
+/// clears the stale spawn point so the next death also uses world spawn.
+fn resolve_respawn_position(player: &mut PlayerSession, world: &PreparedPlayWorld) -> [f64; 3] {
+    if let Some(([sx, sy, sz], ref dim)) = player.spawn_point.clone() {
+        if dim == "minecraft:overworld" {
+            let pos = BlockPos::new(sx, sy, sz);
+            let runtime = world.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let is_bed = runtime
+                .dimension("minecraft:overworld")
+                .and_then(|d| {
+                    if d.resident().level().is_loaded(pos) {
+                        let state = d.resident().level().block_state(pos);
+                        let name = world
+                            .resources
+                            .registry
+                            .state(state)
+                            .map(|s| s.name.as_str())
+                            .unwrap_or("");
+                        Some(name.contains("_bed"))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(false);
+            if is_bed {
+                return [f64::from(sx) + 0.5, f64::from(sy), f64::from(sz) + 0.5];
+            }
+            // Bed was destroyed — clear the stale point.
+            player.spawn_point = None;
+        }
+    }
+    world.spawn
+}
+
 fn event_pos(event: &PublishedLevelEvent) -> [i32; 3] {
     match event {
         PublishedLevelEvent::Level { pos, .. }
@@ -4907,7 +4977,10 @@ fn respawn_player(
         return Ok(());
     }
 
-    let spawn = world.spawn;
+    // Use the individual spawn point (bed/anchor) when it is in the Overworld
+    // and the block at that position is still a bed. Fall back to world spawn
+    // when absent, in another dimension, or the bed was destroyed.
+    let spawn = resolve_respawn_position(player, world);
     let center = chunk_center(spawn);
     world.set_player_chunk(player.entity_id, center)?;
     let initial_chunks = world.prepare_player_chunks(center)?;

@@ -5,7 +5,7 @@ use horizon_protocol::item::SavedNbtContext;
 use horizon_world::{
     datafix::files::{read_dat, write_dat},
     food::FoodData,
-    nbt::Tag,
+    nbt::{JavaString, Tag},
 };
 use std::{
     fs::{self, File},
@@ -24,7 +24,19 @@ pub(crate) struct SavedPlayer {
     pub(crate) experience_progress: f32,
     pub(crate) experience_level: i32,
     pub(crate) experience_total: i32,
+    pub(crate) active_effects: Vec<SavedStatusEffect>,
     pub(crate) respawn_point: Option<RespawnPoint>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SavedStatusEffect {
+    pub(crate) name: String,
+    pub(crate) duration: i32,
+    pub(crate) amplifier: i32,
+    pub(crate) ambient: bool,
+    pub(crate) show_particles: bool,
+    pub(crate) show_icon: bool,
+    pub(crate) hidden: Option<Box<SavedStatusEffect>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -142,8 +154,80 @@ pub(crate) fn load(
         },
         experience_level: nbt_int(&root, "XpLevel"),
         experience_total: nbt_int(&root, "XpTotal"),
+        active_effects: load_active_effects(&root),
         respawn_point: load_respawn_point(&root),
     }))
+}
+
+fn load_active_effects(root: &Tag) -> Vec<SavedStatusEffect> {
+    root.get("active_effects")
+        .and_then(|tag| match tag {
+            Tag::List(effects) => Some(effects),
+            _ => None,
+        })
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| read_status_effect(tag, 0))
+        .collect()
+}
+
+fn read_status_effect(tag: &Tag, depth: usize) -> Option<SavedStatusEffect> {
+    if depth >= 32 {
+        return None;
+    }
+    let Tag::String(name) = tag.get("id")? else {
+        return None;
+    };
+    let name = name.to_string_lossy();
+    if name.is_empty() {
+        return None;
+    }
+    let show_particles = nbt_bool(tag, "show_particles").unwrap_or(true);
+    Some(SavedStatusEffect {
+        name,
+        duration: nbt_int(tag, "duration"),
+        amplifier: nbt_byte(tag, "amplifier").unwrap_or(0),
+        ambient: nbt_bool(tag, "ambient").unwrap_or(false),
+        show_particles,
+        show_icon: nbt_bool(tag, "show_icon").unwrap_or(show_particles),
+        hidden: tag
+            .get("hidden_effect")
+            .and_then(|hidden| read_status_effect_fields(hidden, depth + 1))
+            .map(Box::new),
+    })
+}
+
+fn read_status_effect_fields(tag: &Tag, depth: usize) -> Option<SavedStatusEffect> {
+    if depth >= 32 || !matches!(tag, Tag::Compound(_)) {
+        return None;
+    }
+    let show_particles = nbt_bool(tag, "show_particles").unwrap_or(true);
+    Some(SavedStatusEffect {
+        name: String::new(),
+        duration: nbt_int(tag, "duration"),
+        amplifier: nbt_byte(tag, "amplifier").unwrap_or(0),
+        ambient: nbt_bool(tag, "ambient").unwrap_or(false),
+        show_particles,
+        show_icon: nbt_bool(tag, "show_icon").unwrap_or(show_particles),
+        hidden: tag
+            .get("hidden_effect")
+            .and_then(|hidden| read_status_effect_fields(hidden, depth + 1))
+            .map(Box::new),
+    })
+}
+
+fn nbt_byte(root: &Tag, name: &str) -> Option<i32> {
+    match root.get(name)? {
+        Tag::Byte(value) => Some(i32::from(*value as u8)),
+        Tag::Short(value) => Some(i32::from(*value as u8)),
+        Tag::Int(value) => Some(i32::from(*value as u8)),
+        Tag::Long(value) => Some(*value as u8 as i32),
+        _ => None,
+    }
+}
+
+fn nbt_bool(root: &Tag, name: &str) -> Option<bool> {
+    nbt_byte(root, name).map(|value| value != 0)
 }
 
 fn load_respawn_point(root: &Tag) -> Option<RespawnPoint> {
@@ -261,6 +345,7 @@ pub(crate) fn save(
     experience_progress: f32,
     experience_level: i32,
     experience_total: i32,
+    active_effects: &[SavedStatusEffect],
     respawn_point: Option<&RespawnPoint>,
 ) -> Result<(), String> {
     if position.iter().any(|value| !value.is_finite())
@@ -304,6 +389,14 @@ pub(crate) fn save(
     fields.insert("XpP".into(), Tag::Float(experience_progress.to_bits()));
     fields.insert("XpLevel".into(), Tag::Int(experience_level));
     fields.insert("XpTotal".into(), Tag::Int(experience_total));
+    if active_effects.is_empty() {
+        fields.remove(&JavaString::from("active_effects"));
+    } else {
+        fields.insert(
+            "active_effects".into(),
+            Tag::List(active_effects.iter().map(write_status_effect).collect()),
+        );
+    }
     fields.insert(
         "UUID".into(),
         Tag::IntArray(
@@ -372,6 +465,41 @@ pub(crate) fn save(
             .map_err(|error| format!("sync player data directory {}: {error}", parent.display()))?;
     }
     Ok(())
+}
+
+fn write_status_effect(effect: &SavedStatusEffect) -> Tag {
+    let mut fields = vec![
+        ("id", Tag::String(effect.name.as_str().into())),
+        (
+            "amplifier",
+            Tag::Byte(effect.amplifier.clamp(0, 255) as u8 as i8),
+        ),
+        ("duration", Tag::Int(effect.duration)),
+        ("ambient", Tag::Byte(i8::from(effect.ambient))),
+        ("show_particles", Tag::Byte(i8::from(effect.show_particles))),
+        ("show_icon", Tag::Byte(i8::from(effect.show_icon))),
+    ];
+    if let Some(hidden) = &effect.hidden {
+        fields.push(("hidden_effect", write_hidden_status_effect(hidden)));
+    }
+    Tag::compound(fields)
+}
+
+fn write_hidden_status_effect(effect: &SavedStatusEffect) -> Tag {
+    let mut fields = vec![
+        (
+            "amplifier",
+            Tag::Byte(effect.amplifier.clamp(0, 255) as u8 as i8),
+        ),
+        ("duration", Tag::Int(effect.duration)),
+        ("ambient", Tag::Byte(i8::from(effect.ambient))),
+        ("show_particles", Tag::Byte(i8::from(effect.show_particles))),
+        ("show_icon", Tag::Byte(i8::from(effect.show_icon))),
+    ];
+    if let Some(hidden) = &effect.hidden {
+        fields.push(("hidden_effect", write_hidden_status_effect(hidden)));
+    }
+    Tag::compound(fields)
 }
 
 #[cfg(test)]

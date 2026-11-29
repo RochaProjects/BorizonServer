@@ -184,6 +184,18 @@ impl RegistryBundle {
         self.tags.iter().map(|registry| registry.tags.len()).sum()
     }
 
+    /// Entries in a synchronized registry tag, preserving the network IDs
+    /// emitted by the vanilla server-data exporter.
+    pub fn tag_ids(&self, registry: &str, tag: &str) -> Option<&[i32]> {
+        self.tags
+            .iter()
+            .find(|candidate| candidate.registry == registry)?
+            .tags
+            .iter()
+            .find(|candidate| candidate.name == tag)
+            .map(|candidate| candidate.ids.as_slice())
+    }
+
     /// Encode the ordered `ClientboundRegistryDataPacket`s for CONFIGURATION.
     pub fn encode_packets(&self) -> impl Iterator<Item = Vec<u8>> + '_ {
         self.registries
@@ -360,7 +372,7 @@ fn registry_file(resources: &Path, registry: &str) -> PathBuf {
         .join(format!("{path}.nbt"))
 }
 
-fn valid_resource_id(id: &str) -> bool {
+pub(crate) fn valid_resource_id(id: &str) -> bool {
     let Some((namespace, path)) = id.split_once(':') else {
         return false;
     };

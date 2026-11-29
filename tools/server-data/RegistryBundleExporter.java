@@ -30,6 +30,8 @@ import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.enchantment.Enchantable;
 import net.minecraft.world.item.component.Tool;
+import net.minecraft.world.item.component.Consumable;
+import net.minecraft.world.item.component.UseRemainder;
 import net.minecraft.world.level.WorldDataConfiguration;
 
 /** Emits the exact dynamic registry payloads used by the 26.3 server's config packets. */
@@ -167,6 +169,8 @@ public final class RegistryBundleExporter {
       Integer maxDamage = stack.get(DataComponents.MAX_DAMAGE);
       Enchantable enchantable = stack.get(DataComponents.ENCHANTABLE);
       Tool tool = stack.get(DataComponents.TOOL);
+      var food = stack.get(DataComponents.FOOD);
+      var consumable = stack.get(DataComponents.CONSUMABLE);
       if (maxStack != null) components.addProperty("minecraft:max_stack_size", maxStack);
       if (maxDamage != null) components.addProperty("minecraft:max_damage", maxDamage);
       if (enchantable != null) {
@@ -180,6 +184,28 @@ public final class RegistryBundleExporter {
             Tool.CODEC.encodeStart(ops, tool)
                 .getOrThrow(exception -> new IllegalStateException(
                     "could not encode the default tool component for " + id + ": " + exception)));
+      }
+      if (food != null) {
+        var value = new JsonObject();
+        value.addProperty("nutrition", food.nutrition());
+        value.addProperty("saturation", food.saturation());
+        value.addProperty("can_always_eat", food.canAlwaysEat());
+        components.add("minecraft:food", value);
+      }
+      if (consumable != null) {
+        components.add(
+            "minecraft:consumable",
+            Consumable.CODEC.encodeStart(ops, consumable)
+                .getOrThrow(exception -> new IllegalStateException(
+                    "could not encode the default consumable component for " + id + ": " + exception)));
+      }
+      UseRemainder remainder = stack.get(DataComponents.USE_REMAINDER);
+      if (remainder != null) {
+        components.add(
+            "minecraft:use_remainder",
+            UseRemainder.CODEC.encodeStart(ops, remainder)
+                .getOrThrow(exception -> new IllegalStateException(
+                    "could not encode the default use-remainder component for " + id + ": " + exception)));
       }
       items.put(id.toString(), components);
     }

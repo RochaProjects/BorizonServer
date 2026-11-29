@@ -2,6 +2,32 @@
 
 ---
 
+### Continuação: exaustão de movimento na água — 2026-11-29
+
+- [x] Movimento aceito consulta fluidos server-side na caixa do jogador e distingue contato do corpo de olhos submersos; isso seleciona os ramos `walk_on_water` e `walk_under_water` da API compartilhada de estatísticas/exaustão.
+- [x] `on_climbable` usa a tag `minecraft:climbable` e reconhece a exceção vanilla de trapdoor aberta alinhada com ladder abaixo; o cálculo só lê recursos e estado do mundo server-side.
+- [x] `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram; sem testes nem crates client-side.
+- [ ] Ainda parcial: `swimming` continua falso porque o PLAY não calcula a pose/estado de natação vanilla; `fall_flying` e estatísticas persistentes também não estão conectados. A altura de fluido usa `FluidState` e fluido compatível acima, mas não consulta `camera_height_at`/face sturdy para fonte sobre bloco sólido. A consulta de climbable ainda não mantém a última posição escalável como o owner vanilla. Não declarar exaustão de movimento completa.
+
+---
+
+### Continuação: consumables e efeitos no PLAY — 2026-11-29
+
+- [x] `RegistryBundleExporter` exporta `food`, `consumable` pelo `Consumable.CODEC` e `use_remainder` pelo codec oficial. O runtime agora carrega todos os itens consumíveis, inclusive os que não são comida (leite e garrafa ominosa); duração omitida usa o default vanilla de 1,6 s.
+- [x] `UseItem` inicia e cancela uso por mão/slot, aplica fome e saturação quando houver `FoodProperties`, consome a pilha fora do Criativo e processa sobra na mão/inventário/drop.
+- [x] Efeitos padrão de `items.json` agora reconhecem `apply_effects`, `remove_effects`, `clear_all_effects`, `play_sound` e `teleport_randomly`. Efeitos são sincronizados ao próprio jogador e replicados aos outros jogadores conectados; são removidos ao expirar e no respawn. Duração/amplificador alimentam regeneração, veneno, wither e fome; efeitos instantâneos de cura/dano/saturação também têm caminho server-side.
+- [x] Componentes `consumable` recebidos como `Raw` agora são decodificados pelo formato de stream 26.3, incluindo efeitos `apply_effects`, `remove_effects`, `clear_all_effects`, `play_sound` (holder direto ou registrado) e `teleport_randomly`; IDs de efeito/som e tags são validados. A resolução de `remove_effects` por tag usa os IDs exportados em `registry-tags.nbt` quando presentes.
+- [x] Cadeias `MobEffectInstance.Details.hidden_effect` agora são preservadas tanto no JSON padrão quanto no componente `Raw`. A sobreposição de efeitos delega à implementação compartilhada `horizon_world::status_effect::EffectInstance::update`; os nós ocultos perdem duração junto com o efeito ativo e são promovidos/sincronizados quando o ativo expira.
+- [x] O componente mantém som configurado, animação comer/beber e `has_consume_particles` para defaults e patches `Raw`. Ao consumir, o servidor emite 16 partículas do stack com orientação/velocidade do jogador, o som e pitch de comer/beber e o burp de comida; a fila PLAY replica as partículas, sons e status de conclusão aos jogadores próximos.
+- [x] O uso com duração permanece ativo até completar ou ser cancelado; a mão selecionada, troca de slot e item removido invalidam o estado. O servidor replica aos demais jogadores a flag vanilla de item em uso e qual mão está usando.
+- [x] A replicação entre sessões inclui mão principal, mão secundária e os quatro slots de armadura; alterações de equipamento são enviadas por `SetEquipment`, tanto no primeiro spawn como nos ticks seguintes.
+- [x] Efeitos ativos são persistidos em `players/data/<uuid>.dat` no formato vanilla `active_effects`, incluindo cadeia `hidden_effect`; no login, IDs são resolvidos pelos registries, os efeitos são restaurados e enviados ao próprio cliente. Efeitos já são replicados entre jogadores.
+- [x] Chorus fruit agora respeita `diameter` e `directional_particles`, com tentativa de até 16 destinos, validação de chunk/volume e emissão do evento de partículas direcionais; a implementação foi comparada à API `TeleportConsume` da referência `main`.
+- [x] Conferência contra `main`: os flags de `LivingEntity.DATA_LIVING_ENTITY_FLAGS` usam bit 0 para item em uso e bit 1 para mão secundária; metadata index 8 é enviado aos outros clientes quando o estado muda. Os efeitos seguem o codec NBT vanilla `active_effects` / `hidden_effect`. `cargo +stable fmt --all -- --check`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram após estas alterações. Não foram executados testes nem crates client-side.
+- [ ] Limitações: o PLAY só inicia usos de consumables, ainda sem arco, escudo, tridente, spyglass, horn e crossbow; o tempo decorrido e o progresso de uso não são enviados como estado dedicado. Modificadores de atributos e absorção não estão completos, e faltam estatísticas/advancements. A busca do Chorus ainda não consulta a tag `consumable_does_not_teleport_to`, collision context completo, world border ou dimensão atual de cada jogador; o evento/som de teleporte ainda são enviados apenas ao jogador que comeu. Não declarar paridade vanilla.
+
+---
+
 ## Histórico de commits desta branch (após checkpoint b58fd1c313)
 
 ### Continuação: reparo de equipamento por Mending — 2026-11-28
@@ -87,7 +113,7 @@ Esta atualização supersede a nota do snapshot abaixo que ainda listava orbes d
 - [x] Verificação consolidada da retomada: `cargo +stable test --locked -p horizon-engine --lib` — 66 passed, 0 failed/ignored/filtered; `cargo +stable check --locked -p horizon-engine`, `cargo +stable fmt --all -- --check` e `git diff --check` passaram. Os testes cobrem sequência global player=1, item=2, orb=3, alocações concorrentes sem colisão, esgotamento em `i32::MAX` sem wraparound, parsing/validação dos dados de respawn, política de XP de mineração e limites de pickup. Nenhum crate client-side foi compilado e não houve sessão Java.
 - [ ] Limitações: sculk catalyst pode consumir XP sem suprimir o spawn local; faltam homing/atração, merge de orbes, Mending, sons/level-up e fontes de XP de mobs/itens, persistência e lifecycle/tickets de orbes, fluidos/física completa e validação end-to-end. A fonte RNG de XP de mineração não é ainda o RNG vanilla de nível. Não declarar paridade vanilla.
 
-- Branch `BorizonV26.3`; HEAD de retomada `b58fd1c313` (`Record paused migration checkpoint`), alinhado com `origin/BorizonV26.3`. `origin/main` continua somente como referência de leitura.
+- Branch `BorizonV26.3`; HEAD sincronizado `53151e95f` (`Merge pull request #3 from borizonrust/BorizonV26.3`), igual a `origin/BorizonV26.3`. `origin/main` continua somente como referência de leitura. A continuação de consumables/status effects descrita no início está em alterações locais não commitadas.
 - [x] Retomada: drops de inventário na morte agora surgem em `position + (0, eye_height - 0,3, 0)`, não perto dos pés. `origin/main::guest_die` usa `g.eye_height() - 0,3`; os valores vanilla de pose são 1,62 em pé e 1,27 agachado (`origin/main::Pose::dimensions`). A sessão atual só representa esses dois estados; natação/planagem e escala seguem pendentes. Teste focado: 1 passou; suíte `cargo +stable test --locked -p horizon-engine --lib`: 50 passaram, 0 falharam/ignorados/filtrados; `cargo +stable check --locked -p horizon-engine`, `cargo +stable fmt --all -- --check` e `git diff --check` passaram. Nenhum crate client-side nem cliente Java foram executados.
 - Já integrados: persistência parcial de posição/rotação, inventário, saúde, FoodData e XP; envio dessas estatísticas no início do PLAY; DataFixer em playerdata; ticks programados, aleatórios, block events e pistões móveis; fases de mineração survival com ferramenta e sincronização de estágio; alcance vanilla padrão para survival/creative; soltar itens (um/todos) e trocar mão secundária. `FoodData.tick` agora roda por tick, usa dificuldade e `natural_health_regeneration`, aplica regeneração de paz e sincroniza a barra quando os valores visíveis mudam. `minecraft:max_health` vem do catálogo de atributos da versão, e playerdata é limitado por esse valor. Movimento aceito alimenta a exaustão vanilla para o caso seco em terra (sprint/crouch/caminhada); água, escalada, planagem e estatísticas ainda não estão ligados. O inventário usa uma ponte NBT que rejeita stacks não preserváveis exatamente; suporte a todos os componentes 26.3 ainda falta.
 - Verificação: nesta rodada `cargo fmt --all`, `git diff --check` e `CARGO_BUILD_JOBS=1 cargo check --locked -p horizon-engine` passaram após integrar dano, notificação de morte e respawn básico. Os testes focados anteriores de catálogo de dano (6) e health (1) passaram; não foram reexecutados após a integração de morte/respawn. O exporter server-only foi compilado/executado no server jar oficial 26.3: IDs health=9/absorption=17 e 40 atributos exportados. `horizon-engine --validate-resources` passou com o bundle 26.3 completo. Não foi feito build release nem login/play Java nesta rodada.
@@ -128,7 +154,7 @@ Esta atualização supersede a nota do snapshot abaixo que ainda listava orbes d
 | Spawn point individual: cama, persistência e respawn | 🔶 persistido e usado; resolução não busca posições alternativas como vanilla |
 | XP-orbs: spawn, tick, atração, merge, coleta e replicação PLAY | 🔶 lifecycle integrado; fontes e física vanilla ainda incompletas |
 | Exaustão de movimento (água/escada/planagem) | 🔶 só terra seca |
-| Uso de itens (comida/arco/escudo) | ❌ |
+| Uso de itens (comida/arco/escudo) | 🔶 consumables default/`Raw`, efeitos e feedback de consumo; animação durante uso e famílias restantes pendentes |
 | Crafting (2×2 e mesa) | ❌ |
 | Durabilidade de ferramentas | 🔶 desgaste básico integrado; Unbreaking e overrides de ferramenta pendentes |
 | Menus (baú/fornalha/etc.) | ❌ |
@@ -138,7 +164,7 @@ Esta atualização supersede a nota do snapshot abaixo que ainda listava orbes d
 | Dimensões Nether e End | ❌ |
 | Persistência de item/mob entities no chunk | ❌ |
 
-Cobertura estimada: **~26%**
+Cobertura estimada anterior: **~26%** (estimativa registrada antes do merge #3 e desta continuação; precisa ser recalculada depois de validar gameplay end-to-end).
 
 ---
 
@@ -146,7 +172,7 @@ Cobertura estimada: **~26%**
 
 ### Próximas prioridades
 
-O lifecycle básico de XP-orbs já está integrado; não reimplementar o módulo antigo `xp_orb.rs`. Priorizar uso de itens (comida), crafting, persistência de entidades por chunk, cobertura de mobs e o fechamento seguro de sessões no shutdown. As limitações e validações de cada subsistema estão registradas nas entradas de histórico acima.
+O lifecycle básico de XP-orbs já está integrado; não reimplementar o módulo antigo `xp_orb.rs`. A replicação de equipamento, flag de uso e persistência de efeitos ativos já estão ligadas. Próximas fatias do ciclo de jogo: completar o contrato de uso de itens por família (arco/escudo/tridente/spyglass/horn/crossbow); crafting e menus; entidades e combate; fechar o shutdown aguardando sessões e salvamento. As limitações e validações de cada subsistema estão registradas nas entradas de histórico acima.
 
 ---
 
@@ -154,21 +180,22 @@ O lifecycle básico de XP-orbs já está integrado; não reimplementar o módulo
 
 **Arquivo:** `crates/horizon-engine/src/survival.rs`, struct `MovementFood`
 
-Os métodos `swimming`, `eyes_in_water`, `in_water`, `on_climbable`, `fall_flying` retornam `false` fixo. Para ligar:
-- `accepted_movement` precisa receber uma referência ao `ResidentLevel` e `ServerResources`.
-- Consultar o bloco/fluido na posição do player para determinar estado de natação/escalada.
-- Referência: `horizon-world/src/movement_statistics.rs`.
+`eyes_in_water`, `in_water` e a tag `climbable` consultam o estado server-side na posição aceita; o suporte ainda é parcial.
+- Implementar a transição de pose natação do player antes de ativar `swimming`.
+- Usar altura de câmera vanilla para fluidos de origem sobre faces sturdy; validar contato com água em limites de chunk.
+- Implementar memória da última posição escalável e estado de planagem antes de ligar `fall_flying`/concluir `on_climbable`.
+- Conectar os awards de estatística ao armazenamento e protocolo apropriados.
+- Referência: `horizon-world/src/movement_statistics.rs` e `horizon-world/src/entity_fluid.rs`.
 
 ---
 
-### Corte 6 — Uso de itens: comida
+### Corte 6 — Uso de itens: consumables (fatia parcial integrada)
 
 **Arquivo:** `crates/horizon-engine/src/play.rs`, `PlayerSession`
 
-1. Adicionar `use_item_state: Option<(u64, Stack, i32)>` — (tick_inicio, stack, mão).
-2. Tratar `play::Serverbound::UseItem` com componente `minecraft:food`: iniciar estado, enviar `SetEntityData` com `USE_ITEM_TICKS_REMAINING`.
-3. `RELEASE_USE_ITEM` já é aceito — completar: se `server_tick - tick_inicio >= 32`, aplicar `consumable`.
-4. Referência: `horizon-world/src/item_use_lifecycle.rs`, `consumable.rs`, `consume_effect.rs`, `food_properties.rs`.
+1. Concluído: `UseItem` inicia consumables pelo componente e relógio por ticks; `RELEASE_USE_ITEM`, troca de mão e slot cancelam o uso. A flag de uso e mão secundária é replicada aos demais clientes.
+2. Concluído: `FoodData` recebe nutrição/saturação, pilha decrementa fora do Criativo, `use_remainder` substitui a unidade final ou entra no inventário/cai se cheio.
+3. Concluído parcialmente: efeitos padrão e overrides `Raw` de consumables, incluindo cadeia de efeitos ocultos, emissão de sons/partículas, persistência e estado/tick de status para alguns efeitos comuns; pendem atributos, estatísticas/advancements e itens das outras famílias de uso. Equipamento (mãos/armadura) e flag de item em uso já são replicados entre jogadores.
 
 ---
 

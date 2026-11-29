@@ -102,6 +102,21 @@ impl PlayerInventory {
         }
     }
 
+    /// Equipment slots in the entity protocol's ordinal order.
+    pub(crate) fn equipment_snapshot(&self, selected: i16) -> Vec<(u8, Option<Stack>)> {
+        [
+            (0, self.hotbar(selected)),
+            (1, self.slots[45].as_ref()),
+            (2, self.slots[8].as_ref()),
+            (3, self.slots[7].as_ref()),
+            (4, self.slots[6].as_ref()),
+            (5, self.slots[5].as_ref()),
+        ]
+        .into_iter()
+        .map(|(slot, stack)| (slot, stack.cloned()))
+        .collect()
+    }
+
     pub(crate) fn set_creative_slot(&mut self, slot: i16, item: Option<Stack>) -> bool {
         let Ok(slot) = usize::try_from(slot) else {
             return false;
@@ -129,6 +144,22 @@ impl PlayerInventory {
         if stack.count <= 0 {
             self.slots[slot] = None;
         }
+        true
+    }
+
+    pub(crate) fn set_hand_if_empty(&mut self, hand: i32, selected: i16, stack: Stack) -> bool {
+        let slot = match hand {
+            0 => match usize::try_from(selected) {
+                Ok(slot) if slot < 9 => slot + 36,
+                _ => return false,
+            },
+            1 => 45,
+            _ => return false,
+        };
+        if self.slots[slot].is_some() || stack.count <= 0 {
+            return false;
+        }
+        self.slots[slot] = Some(stack);
         true
     }
 
@@ -306,7 +337,7 @@ impl PlayerInventory {
     pub(crate) fn insert_stack(&mut self, stack: &Stack, max_stack: i32) -> i32 {
         let limit = max_stack.max(1);
         let mut remaining = stack.count.max(0);
-        for slot in &mut self.slots[9..PLAYER_MENU_SLOTS] {
+        for slot in &mut self.slots[9..45] {
             let Some(existing) = slot else { continue };
             if existing.item != stack.item
                 || existing.added != stack.added
@@ -322,7 +353,7 @@ impl PlayerInventory {
                 return stack.count.max(0);
             }
         }
-        for slot in &mut self.slots[9..PLAYER_MENU_SLOTS] {
+        for slot in &mut self.slots[9..45] {
             if slot.is_some() {
                 continue;
             }

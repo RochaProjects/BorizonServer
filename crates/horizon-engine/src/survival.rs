@@ -1,6 +1,6 @@
 //! Dedicated-player hunger hooks backed by the server-safe world contracts.
 
-use horizon_core::geometry::Vec3;
+use horizon_core::{geometry::Vec3, position::BlockPos};
 use horizon_world::{
     attributes::entity::{Catalog, EntityAttributes},
     combat_rules::ArmorWorld,
@@ -90,7 +90,7 @@ impl PlayerHealth {
             .map_err(|error| format!("set player health: {error}"))
     }
 
-    fn heal(&mut self, amount: f32) -> Result<(), String> {
+    pub(crate) fn heal(&mut self, amount: f32) -> Result<(), String> {
         let mut observer = NoopHealthObserver;
         let mut health = PlayerAttributeHealth::new(
             &mut self.attributes,
@@ -593,11 +593,58 @@ pub(crate) fn tick_food(
     food.tick(&mut world)
 }
 
+pub(crate) fn hurt(
+    health: &mut PlayerHealth,
+    damage_types: &horizon_world::damage_source::Catalog,
+    damage_name: &str,
+    food: &mut FoodData,
+    difficulty: Difficulty,
+    invulnerable: bool,
+    game_time: u64,
+    amount: f32,
+) -> Result<(), String> {
+    if invulnerable || health.dead || amount <= 0.0 || !amount.is_finite() {
+        return Ok(());
+    }
+    let id = damage_types
+        .id(damage_name)
+        .ok_or_else(|| format!("damage catalog has no {damage_name}"))?;
+    let source = damage_types
+        .source::<()>(id, None, None, None)
+        .ok_or_else(|| format!("damage catalog cannot construct {damage_name}"))?;
+    let PlayerHealth {
+        attributes,
+        data,
+        ids,
+        hurt,
+        dead,
+        death_message,
+        ..
+    } = health;
+    let mut env = StarvationDamage {
+        source,
+        dead,
+        death_message,
+        invulnerable: false,
+        difficulty,
+        game_time: game_time as i64,
+    };
+    let mut combat = ServerPlayerCombat::new(attributes, data, food, *ids, &mut env)
+        .map_err(|error| format!("initialize {damage_name} combat: {error}"))?;
+    combat
+        .hurt(hurt, amount)
+        .map(|_| ())
+        .map_err(|error| format!("apply {damage_name} damage: {error}"))
+}
+
 struct MovementFood<'a> {
     food: &'a mut FoodData,
     grounded: bool,
     sprinting: bool,
     crouching: bool,
+    in_water: bool,
+    eyes_in_water: bool,
+    climbable: bool,
 }
 
 impl MovementStatisticsWorld for MovementFood<'_> {
@@ -610,13 +657,13 @@ impl MovementStatisticsWorld for MovementFood<'_> {
         Ok(false)
     }
     fn eyes_in_water(&mut self) -> Result<bool, Self::Error> {
-        Ok(false)
+        Ok(self.eyes_in_water)
     }
     fn in_water(&mut self) -> Result<bool, Self::Error> {
-        Ok(false)
+        Ok(self.in_water)
     }
     fn on_climbable(&mut self) -> Result<bool, Self::Error> {
-        Ok(false)
+        Ok(self.climbable)
     }
     fn on_ground(&mut self) -> Result<bool, Self::Error> {
         Ok(self.grounded)
@@ -641,27 +688,139 @@ impl MovementStatisticsWorld for MovementFood<'_> {
 
 pub(crate) fn accepted_movement(
     food: &mut FoodData,
+    resources: &crate::resources::ServerResources,
+    level: &impl horizon_world::level::LevelAccess,
     from: [f64; 3],
     to: [f64; 3],
     grounded: bool,
     sprinting: bool,
     crouching: bool,
+    eye_height: f64,
     invulnerable: bool,
 ) {
     if invulnerable {
         return;
     }
+    let (in_water, eyes_in_water) =
+        player_water_contact(resources, level, to, crouching, eye_height);
+    let climbable = player_on_climbable(resources, level, to);
     let mut world = MovementFood {
         food,
         grounded,
         sprinting,
         crouching,
+        in_water,
+        eyes_in_water,
+        climbable,
     };
     let delta = Vec3::new(to[0] - from[0], to[1] - from[1], to[2] - from[2]);
     match movement_statistics::check(&mut world, delta) {
         Ok(()) => {}
         Err(never) => match never {},
     }
+}
+
+fn player_on_climbable(
+    resources: &crate::resources::ServerResources,
+    level: &impl horizon_world::level::LevelAccess,
+    position: [f64; 3],
+) -> bool {
+    use horizon_world::level::classes::Class;
+
+    let pos = BlockPos::new(
+        position[0].floor() as i32,
+        position[1].floor() as i32,
+        position[2].floor() as i32,
+    );
+    if !level.is_loaded(pos) {
+        return false;
+    }
+    let state = level.block_state(pos);
+    let block = resources.behaviours.block(state);
+    if resources
+        .behaviours
+        .tag("minecraft:climbable")
+        .is_some_and(|tag| tag.contains(block))
+    {
+        return true;
+    }
+
+    let trapdoor_data = resources.behaviours.data(state);
+    if !trapdoor_data.is(Class::TrapDoor)
+        || resources
+            .registry
+            .state(state)
+            .and_then(|state| state.properties.get("open").map(String::as_str))
+            != Some("true")
+    {
+        return false;
+    }
+    let Some(trapdoor_facing) = resources
+        .registry
+        .state(state)
+        .and_then(|state| state.properties.get("facing"))
+    else {
+        return false;
+    };
+    let below = BlockPos::new(pos.x, pos.y.wrapping_sub(1), pos.z);
+    if !level.is_loaded(below) {
+        return false;
+    }
+    let ladder = level.block_state(below);
+    resources.behaviours.data(ladder).is(Class::Ladder)
+        && resources
+            .registry
+            .state(ladder)
+            .and_then(|state| state.properties.get("facing"))
+            == Some(trapdoor_facing)
+}
+
+fn player_water_contact(
+    resources: &crate::resources::ServerResources,
+    level: &impl horizon_world::level::LevelAccess,
+    position: [f64; 3],
+    crouching: bool,
+    eye_height: f64,
+) -> (bool, bool) {
+    let width = 0.6_f64;
+    let height = if crouching { 1.5 } else { 1.8 };
+    let min_x = position[0] - width / 2.0 + 0.001;
+    let max_x = position[0] + width / 2.0 - 0.001;
+    let min_z = position[2] - width / 2.0 + 0.001;
+    let max_z = position[2] + width / 2.0 - 0.001;
+    let min_y = position[1] + 0.001;
+    let max_y = position[1] + height - 0.001;
+    let eye_y = position[1] + eye_height;
+    let water_tag = resources.behaviours.fluid_tags.water;
+    let mut in_water = false;
+    let mut eyes_in_water = false;
+
+    for y in (min_y.floor() as i32)..=(max_y.floor() as i32) {
+        for z in (min_z.floor() as i32)..=(max_z.floor() as i32) {
+            for x in (min_x.floor() as i32)..=(max_x.floor() as i32) {
+                let pos = BlockPos::new(x, y, z);
+                if !level.is_loaded(pos) {
+                    continue;
+                }
+                let state = level.block_state(pos);
+                let fluid = resources.behaviours.fluid(state);
+                if fluid.kind().mask() & water_tag == 0 {
+                    continue;
+                }
+                let above = level.block_state(BlockPos::new(x, y.wrapping_add(1), z));
+                let above_fluid = resources.behaviours.fluid(above);
+                let surface = if fluid.kind().same_family(above_fluid.kind()) {
+                    1.0
+                } else {
+                    f64::from(fluid.own_height())
+                };
+                let surface_y = f64::from(y) + surface;
+                in_water |= surface_y > min_y && f64::from(y) < max_y;
+                eyes_in_water |= eye_y >= f64::from(y) && eye_y < surface_y;
+            }
+        }
+    }
+    (in_water, eyes_in_water)
 }
 
 #[cfg(test)]

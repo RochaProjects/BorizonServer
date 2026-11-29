@@ -11,7 +11,62 @@ use horizon_world::{
     registry::BlockRegistry,
     worldgen::generator::GeneratorData,
 };
-use std::{fs, path::Path, sync::Arc};
+use std::{collections::HashMap, fs, path::Path, sync::Arc};
+
+#[derive(Clone, Debug)]
+pub(crate) struct ConsumableItem {
+    pub(crate) nutrition: Option<i32>,
+    pub(crate) saturation: Option<f32>,
+    pub(crate) can_always_eat: bool,
+    pub(crate) consume_ticks: i32,
+    pub(crate) is_drink: bool,
+    pub(crate) sound: SoundEventRef,
+    pub(crate) has_consume_particles: bool,
+    pub(crate) remainder: Option<(i32, i32)>,
+    pub(crate) effects: Vec<ConsumeEffect>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ConsumeEffect {
+    ApplyStatus {
+        effects: Vec<StatusEffectSpec>,
+        probability: f32,
+    },
+    RemoveStatus(StatusEffectSet),
+    ClearStatus,
+    PlaySound(SoundEventRef),
+    TeleportRandomly {
+        diameter: f32,
+        directional_particles: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum StatusEffectSet {
+    Ids(Vec<i32>),
+    Tag(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum SoundEventRef {
+    Registry(i32),
+    Direct {
+        name: String,
+        fixed_range: Option<f32>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StatusEffectSpec {
+    pub(crate) id: i32,
+    pub(crate) name: String,
+    pub(crate) duration: i32,
+    pub(crate) amplifier: i32,
+    pub(crate) ambient: bool,
+    pub(crate) show_particles: bool,
+    pub(crate) show_icon: bool,
+    pub(crate) hidden: Option<Box<StatusEffectSpec>>,
+}
 
 /// Immutable vanilla data shared by dimensions and chunk-generation workers.
 ///
@@ -25,6 +80,8 @@ pub(crate) struct ServerResources {
     pub(crate) synchronized_registries: RegistryBundle,
     pub(crate) builtin_registries: Builtin,
     pub(crate) item_ids: Ids,
+    pub(crate) mob_effect_ids: Ids,
+    pub(crate) consumable_items: HashMap<i32, ConsumableItem>,
     pub(crate) mending_enchantment_id: Option<i32>,
     pub(crate) player_max_health: f32,
     pub(crate) player_attributes: Arc<horizon_world::attributes::entity::Catalog>,
@@ -83,6 +140,111 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         .filter(|ids| !ids.names.is_empty())
         .cloned()
         .ok_or("registries.json has no built-in minecraft:item IDs")?;
+    let mob_effect_ids = builtin_registries
+        .get("minecraft:mob_effect")
+        .filter(|ids| !ids.names.is_empty())
+        .cloned()
+        .ok_or("registries.json has no built-in minecraft:mob_effect IDs")?;
+    let sound_event_ids = builtin_registries
+        .get("minecraft:sound_event")
+        .filter(|ids| !ids.names.is_empty())
+        .cloned()
+        .ok_or("registries.json has no built-in minecraft:sound_event IDs")?;
+    let item_defaults: serde_json::Value = horizon_world::json_file::read(&root.join("items.json"))
+        .map_err(|error| format!("load item default components: {error}"))?;
+    let mut consumable_items = HashMap::new();
+    let defaults = item_defaults
+        .as_object()
+        .ok_or("items.json must contain an item component object")?;
+    for (name, components) in defaults {
+        // Some items are consumable without being food (milk buckets), while
+        // food components can exist for breeding without a player consumable.
+        let Some(consumable) = components.get("minecraft:consumable") else {
+            continue;
+        };
+        let item_id = item_ids
+            .id(name)
+            .ok_or_else(|| format!("food item {name} has no built-in item ID"))?;
+        let food = components.get("minecraft:food");
+        let nutrition = food
+            .map(|food| {
+                food["nutrition"]
+                    .as_i64()
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or_else(|| format!("food item {name} has invalid nutrition"))
+            })
+            .transpose()?;
+        let saturation = food
+            .map(|food| {
+                food["saturation"]
+                    .as_f64()
+                    .map(|value| value as f32)
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| format!("food item {name} has invalid saturation"))
+            })
+            .transpose()?;
+        let can_always_eat = food
+            .and_then(|food| food["can_always_eat"].as_bool())
+            .unwrap_or(true);
+        let consume_seconds = consumable["consume_seconds"].as_f64().unwrap_or(1.6) as f32;
+        if !consume_seconds.is_finite() {
+            return Err(format!("food item {name} has invalid consumable duration"));
+        }
+        let consume_ticks = (consume_seconds * 20.0) as i32;
+        let is_drink = consumable["animation"].as_str() == Some("drink");
+        let default_sound = if is_drink {
+            "minecraft:entity.generic.drink"
+        } else {
+            "minecraft:entity.generic.eat"
+        };
+        let sound_value = consumable
+            .get("sound")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let sound = parse_sound_event(&sound_value, default_sound, &sound_event_ids, name)?;
+        let has_consume_particles = consumable["has_consume_particles"]
+            .as_bool()
+            .unwrap_or(true);
+        let remainder = components
+            .get("minecraft:use_remainder")
+            .and_then(|remainder| remainder["id"].as_str())
+            .map(|remainder| {
+                let item_id = item_ids.id(remainder).ok_or_else(|| {
+                    format!("food item {name} has unknown remainder item {remainder}")
+                })?;
+                let count = components["minecraft:use_remainder"]["count"]
+                    .as_i64()
+                    .map(i32::try_from)
+                    .transpose()
+                    .map_err(|_| format!("food item {name} has invalid remainder count"))?
+                    .unwrap_or(1);
+                if count <= 0 {
+                    return Err(format!("food item {name} has nonpositive remainder count"));
+                }
+                Ok((item_id, count))
+            })
+            .transpose()?;
+        let effects = parse_consume_effects(
+            consumable.get("on_consume_effects"),
+            &mob_effect_ids,
+            &sound_event_ids,
+            name,
+        )?;
+        consumable_items.insert(
+            item_id,
+            ConsumableItem {
+                nutrition,
+                saturation,
+                can_always_eat,
+                consume_ticks,
+                is_drink,
+                sound,
+                has_consume_particles,
+                remainder,
+                effects,
+            },
+        );
+    }
     let dynamic_registries = synchronized_registries.dynamic_registries();
     let mending_enchantment_id =
         dynamic_registries.id("minecraft:enchantment", "minecraft:mending");
@@ -152,6 +314,8 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         synchronized_registries,
         builtin_registries,
         item_ids,
+        mob_effect_ids,
+        consumable_items,
         mending_enchantment_id,
         player_max_health,
         player_attributes,
@@ -160,5 +324,215 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         saved_item_nbt,
         loot,
         light_occlusion,
+    })
+}
+
+impl ServerResources {
+    pub(crate) fn mob_effect_name(&self, id: i32) -> Option<&str> {
+        self.mob_effect_ids.name(id)
+    }
+}
+
+fn parse_consume_effects(
+    value: Option<&serde_json::Value>,
+    mob_effect_ids: &Ids,
+    sound_event_ids: &Ids,
+    item_name: &str,
+) -> Result<Vec<ConsumeEffect>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let effects = value
+        .as_array()
+        .ok_or_else(|| format!("consumable effects for {item_name} must be an array"))?;
+    effects
+        .iter()
+        .map(|effect| {
+            let kind = effect["type"]
+                .as_str()
+                .ok_or_else(|| format!("consumable effect for {item_name} has no type"))?;
+            match kind {
+                "minecraft:apply_effects" => {
+                    let specs = effect["effects"].as_array().ok_or_else(|| {
+                        format!("apply_effects for {item_name} has no effect list")
+                    })?;
+                    let effects = specs
+                        .iter()
+                        .map(|spec| {
+                            let name = spec["id"].as_str().ok_or_else(|| {
+                                format!("status effect for {item_name} has no ID")
+                            })?;
+                            let id = mob_effect_ids.id(name).ok_or_else(|| {
+                                format!("status effect {name} for {item_name} is unknown")
+                            })?;
+                            parse_status_effect_spec(spec, id, name, item_name, 0)
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
+                    let probability = effect["probability"].as_f64().unwrap_or(1.0) as f32;
+                    if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
+                        return Err(format!(
+                            "apply_effects for {item_name} has invalid probability {probability}"
+                        ));
+                    }
+                    Ok(ConsumeEffect::ApplyStatus {
+                        effects,
+                        probability,
+                    })
+                }
+                "minecraft:remove_effects" => {
+                    let names: Vec<&str> = match &effect["effects"] {
+                        serde_json::Value::String(name) if name.starts_with('#') => {
+                            return Ok(ConsumeEffect::RemoveStatus(StatusEffectSet::Tag(
+                                normalize_tag_name(name),
+                            )));
+                        }
+                        serde_json::Value::String(name) => vec![name],
+                        serde_json::Value::Array(names) => names
+                            .iter()
+                            .map(|name| {
+                                name.as_str().ok_or_else(|| {
+                                    format!("remove_effects for {item_name} has an invalid ID")
+                                })
+                            })
+                            .collect::<Result<_, _>>()?,
+                        _ => {
+                            return Err(format!(
+                                "remove_effects for {item_name} has no effect ID(s)"
+                            ));
+                        }
+                    };
+                    let ids = names
+                        .into_iter()
+                        .map(|name| {
+                            mob_effect_ids.id(name).ok_or_else(|| {
+                                format!("status effect {name} for {item_name} is unknown")
+                            })
+                        })
+                        .collect::<Result<_, _>>()?;
+                    Ok(ConsumeEffect::RemoveStatus(StatusEffectSet::Ids(ids)))
+                }
+                "minecraft:clear_all_effects" => Ok(ConsumeEffect::ClearStatus),
+                "minecraft:play_sound" => {
+                    let name = effect["sound"]
+                        .as_str()
+                        .ok_or_else(|| format!("play_sound for {item_name} has no sound ID"))?;
+                    let id = sound_event_ids
+                        .id(name)
+                        .ok_or_else(|| format!("sound event {name} for {item_name} is unknown"))?;
+                    Ok(ConsumeEffect::PlaySound(SoundEventRef::Registry(id)))
+                }
+                "minecraft:teleport_randomly" => {
+                    let diameter = effect["diameter"].as_f64().unwrap_or(16.0) as f32;
+                    if !diameter.is_finite() || diameter < 0.0 {
+                        return Err(format!(
+                            "teleport_randomly for {item_name} has invalid diameter {diameter}"
+                        ));
+                    }
+                    Ok(ConsumeEffect::TeleportRandomly {
+                        diameter,
+                        directional_particles: effect["directional_particles"]
+                            .as_bool()
+                            .unwrap_or(false),
+                    })
+                }
+                _ => Err(format!(
+                    "unsupported consumable effect {kind} on {item_name}"
+                )),
+            }
+        })
+        .collect()
+}
+
+fn parse_sound_event(
+    value: &serde_json::Value,
+    default: &str,
+    sound_ids: &Ids,
+    item_name: &str,
+) -> Result<SoundEventRef, String> {
+    let (name, fixed_range, direct) = match value {
+        serde_json::Value::String(name) => (name.as_str(), None, false),
+        serde_json::Value::Object(sound) => {
+            let name = sound
+                .get("sound_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(default);
+            let range = sound
+                .get("range")
+                .and_then(serde_json::Value::as_f64)
+                .map(|value| value as f32);
+            if range.is_some_and(|value| !value.is_finite() || value < 0.0) {
+                return Err(format!("consumable sound range for {item_name} is invalid"));
+            }
+            (name, range, true)
+        }
+        _ => (default, None, false),
+    };
+    let id = sound_ids
+        .id(name)
+        .ok_or_else(|| format!("consumable sound {name} for {item_name} is unknown"))?;
+    if direct {
+        Ok(SoundEventRef::Direct {
+            name: name.to_owned(),
+            fixed_range,
+        })
+    } else {
+        Ok(SoundEventRef::Registry(id))
+    }
+}
+
+fn normalize_tag_name(name: &str) -> String {
+    let name = name.strip_prefix('#').unwrap_or(name);
+    if name.contains(':') {
+        name.to_owned()
+    } else {
+        format!("minecraft:{name}")
+    }
+}
+
+fn parse_status_effect_spec(
+    spec: &serde_json::Value,
+    id: i32,
+    name: &str,
+    item_name: &str,
+    depth: usize,
+) -> Result<StatusEffectSpec, String> {
+    if depth > 64 {
+        return Err(format!(
+            "status effect {name} for {item_name} is nested too deeply"
+        ));
+    }
+    let duration = spec["duration"]
+        .as_i64()
+        .map(i32::try_from)
+        .transpose()
+        .map_err(|_| format!("status effect {name} for {item_name} has invalid duration"))?
+        .unwrap_or(-1);
+    let amplifier = spec["amplifier"]
+        .as_i64()
+        .map(i32::try_from)
+        .transpose()
+        .map_err(|_| format!("status effect {name} for {item_name} has invalid amplifier"))?
+        .unwrap_or(0)
+        .clamp(0, 255);
+    if duration == 0 || duration < -1 {
+        return Err(format!(
+            "status effect {name} for {item_name} has invalid duration {duration}"
+        ));
+    }
+    let hidden = spec
+        .get("hidden_effect")
+        .filter(|value| !value.is_null())
+        .map(|value| parse_status_effect_spec(value, id, name, item_name, depth + 1))
+        .transpose()?
+        .map(Box::new);
+    Ok(StatusEffectSpec {
+        id,
+        name: name.to_owned(),
+        duration,
+        amplifier,
+        ambient: spec["ambient"].as_bool().unwrap_or(false),
+        show_particles: spec["show_particles"].as_bool().unwrap_or(true),
+        show_icon: spec["show_icon"].as_bool().unwrap_or(true),
+        hidden,
     })
 }

@@ -24,6 +24,7 @@ use horizon_core::{
     ticks::TickTypeId,
 };
 use horizon_protocol::{
+    buf::Codec,
     entity_data::{self, Value as EntityDataValue},
     item::{Component as ItemComponent, Stack},
     packets::{configuration::KeepAlive, play},
@@ -1012,6 +1013,23 @@ enum PublishedLevelEvent {
         volume: f32,
         pitch: f32,
     },
+    PlayerSound {
+        position: [f64; 3],
+        sound: crate::resources::SoundEventRef,
+        volume: f32,
+        pitch: f32,
+        source: i32,
+    },
+    ItemParticle {
+        position: [f64; 3],
+        velocity: [f32; 3],
+        stack: Stack,
+    },
+    EntityStatus {
+        entity_id: i32,
+        position: [f64; 3],
+        event: i8,
+    },
     Crack {
         entity_id: i32,
         pos: [i32; 3],
@@ -1277,6 +1295,9 @@ struct BroadcastedPlayer {
     pitch: f32,
     on_ground: bool,
     game_mode: i32,
+    effects: Vec<ActiveStatusEffect>,
+    equipment: Vec<(u8, Option<Stack>)>,
+    using_hand: Option<i32>,
 }
 
 #[derive(Default)]
@@ -1831,6 +1852,17 @@ impl PreparedPlayWorld {
         let respawn_point = saved_player
             .as_ref()
             .and_then(|saved| saved.respawn_point.clone());
+        let active_effects = saved_player
+            .as_ref()
+            .map(|saved| {
+                saved
+                    .active_effects
+                    .iter()
+                    .filter_map(|effect| restore_status_effect(effect, &self.resources, None))
+                    .map(|effect| (effect.id, effect))
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
         let inventory = saved_player.map_or_else(PlayerInventory::default, |saved| saved.inventory);
         let view_distance = configured
             .client_information
@@ -2035,6 +2067,9 @@ impl PreparedPlayWorld {
             pitch: player_pitch,
             on_ground: false,
             game_mode: self.game_mode,
+            effects: active_effects.values().cloned().collect(),
+            equipment: inventory.equipment_snapshot(selected_slot),
+            using_hand: None,
         });
         let player_name = configured.profile.name.clone();
         let player_uuid = configured.profile.uuid;
@@ -2054,6 +2089,7 @@ impl PreparedPlayWorld {
             experience_progress,
             experience_level,
             experience_total,
+            active_effects.into_values().collect(),
             respawn_point,
             Some(self),
             view_distance,
@@ -2121,6 +2157,11 @@ impl PreparedPlayWorld {
     }
 
     fn save_player_position(&self, uuid: u128, player: &PlayerSession) -> Result<(), String> {
+        let active_effects = player
+            .active_effects
+            .values()
+            .map(persist_status_effect)
+            .collect::<Vec<_>>();
         crate::player_data::save(
             &self.world_root,
             uuid,
@@ -2135,6 +2176,7 @@ impl PreparedPlayWorld {
             player.experience_progress,
             player.experience_level,
             player.experience_total,
+            &active_effects,
             player.respawn_point.as_ref(),
         )
     }
@@ -2782,6 +2824,67 @@ impl PreparedPlayWorld {
             )
     }
 
+    fn publish_player_sound(
+        &self,
+        position: [f64; 3],
+        sound: crate::resources::SoundEventRef,
+        volume: f32,
+        pitch: f32,
+        source: i32,
+    ) -> Result<(), String> {
+        self.level_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append(
+                "minecraft:overworld".into(),
+                PublishedLevelEvent::PlayerSound {
+                    position,
+                    sound,
+                    volume,
+                    pitch,
+                    source,
+                },
+            )
+    }
+
+    fn publish_item_particle(
+        &self,
+        position: [f64; 3],
+        velocity: [f32; 3],
+        stack: Stack,
+    ) -> Result<(), String> {
+        self.level_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append(
+                "minecraft:overworld".into(),
+                PublishedLevelEvent::ItemParticle {
+                    position,
+                    velocity,
+                    stack,
+                },
+            )
+    }
+
+    fn publish_entity_status(
+        &self,
+        entity_id: i32,
+        position: [f64; 3],
+        event: i8,
+    ) -> Result<(), String> {
+        self.level_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append(
+                "minecraft:overworld".into(),
+                PublishedLevelEvent::EntityStatus {
+                    entity_id,
+                    position,
+                    event,
+                },
+            )
+    }
+
     fn level_events_since(&self, cursor: u64) -> Result<(Vec<WorldLevelEvent>, u64), String> {
         self.level_events
             .lock()
@@ -3117,6 +3220,8 @@ struct PlayerSession {
     health_state: Option<crate::survival::PlayerHealth>,
     death_announced: bool,
     food: horizon_world::food::FoodData,
+    item_use: Option<FoodUseState>,
+    active_effects: HashMap<i32, ActiveStatusEffect>,
     last_health_sync: Option<(f32, i32, f32)>,
     experience_progress: f32,
     experience_level: i32,
@@ -3136,6 +3241,86 @@ struct PlayerSession {
     known_experience_orbs: HashMap<i32, ExperienceOrb>,
     /// entity_id → last-seen snapshot for other players; used to send diffs.
     known_players: HashMap<i32, BroadcastedPlayer>,
+}
+
+#[derive(Clone, Debug)]
+struct FoodUseState {
+    item_id: i32,
+    hand: i32,
+    started_at: u64,
+    food: crate::resources::ConsumableItem,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ActiveStatusEffect {
+    id: i32,
+    name: String,
+    duration: i32,
+    amplifier: i32,
+    ambient: bool,
+    show_particles: bool,
+    show_icon: bool,
+    hidden: Option<Box<ActiveStatusEffect>>,
+}
+
+fn restore_status_effect(
+    saved: &crate::player_data::SavedStatusEffect,
+    resources: &ServerResources,
+    inherited_id: Option<i32>,
+) -> Option<ActiveStatusEffect> {
+    let id = if saved.name.is_empty() {
+        inherited_id?
+    } else {
+        resources.mob_effect_ids.id(&saved.name)?
+    };
+    Some(ActiveStatusEffect {
+        id,
+        name: resources.mob_effect_name(id)?.to_owned(),
+        duration: saved.duration,
+        amplifier: saved.amplifier,
+        ambient: saved.ambient,
+        show_particles: saved.show_particles,
+        show_icon: saved.show_icon,
+        hidden: saved
+            .hidden
+            .as_deref()
+            .and_then(|hidden| restore_status_effect(hidden, resources, Some(id)))
+            .map(Box::new),
+    })
+}
+
+fn persist_status_effect(effect: &ActiveStatusEffect) -> crate::player_data::SavedStatusEffect {
+    crate::player_data::SavedStatusEffect {
+        name: effect.name.clone(),
+        duration: effect.duration,
+        amplifier: effect.amplifier,
+        ambient: effect.ambient,
+        show_particles: effect.show_particles,
+        show_icon: effect.show_icon,
+        hidden: effect
+            .hidden
+            .as_deref()
+            .map(persist_hidden_status_effect)
+            .map(Box::new),
+    }
+}
+
+fn persist_hidden_status_effect(
+    effect: &ActiveStatusEffect,
+) -> crate::player_data::SavedStatusEffect {
+    crate::player_data::SavedStatusEffect {
+        name: String::new(),
+        duration: effect.duration,
+        amplifier: effect.amplifier,
+        ambient: effect.ambient,
+        show_particles: effect.show_particles,
+        show_icon: effect.show_icon,
+        hidden: effect
+            .hidden
+            .as_deref()
+            .map(persist_hidden_status_effect)
+            .map(Box::new),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3201,6 +3386,8 @@ impl PlayerSession {
             health_state: None,
             death_announced: false,
             food: horizon_world::food::FoodData::default(),
+            item_use: None,
+            active_effects: HashMap::new(),
             last_health_sync: None,
             experience_progress: 0.0,
             experience_level: 0,
@@ -3355,6 +3542,7 @@ fn serve_until_disconnect(
         0.0,
         0,
         0,
+        Vec::new(),
         None,
         world,
         view_distance,
@@ -3377,6 +3565,7 @@ fn serve_until_disconnect_with_player_data(
     experience_progress: f32,
     experience_level: i32,
     experience_total: i32,
+    active_effects: Vec<ActiveStatusEffect>,
     respawn_point: Option<crate::player_data::RespawnPoint>,
     world: Option<&PreparedPlayWorld>,
     view_distance: i32,
@@ -3391,6 +3580,10 @@ fn serve_until_disconnect_with_player_data(
     player.selected_slot = selected_slot.clamp(0, 8);
     player.inventory = inventory;
     player.respawn_point = respawn_point;
+    player.active_effects = active_effects
+        .into_iter()
+        .map(|effect| (effect.id, effect))
+        .collect();
     player.health = health;
     if let Some(world) = world {
         player.health_state = Some(crate::survival::PlayerHealth::new(
@@ -3414,6 +3607,9 @@ fn serve_until_disconnect_with_player_data(
     player.chunk_center = spawn_center;
     requeue_chunks(&mut player, spawn_center);
     let (reader, mut writer) = configured.connection.split();
+    for effect in player.active_effects.values() {
+        send_status_effect(&mut writer, player.entity_id, effect)?;
+    }
     reader
         .set_read_timeout(None)
         .map_err(|error| format!("configure PLAY network reader: {error}"))?;
@@ -3579,6 +3775,8 @@ fn advance_player_survival(
     let Some(world) = world else {
         return Ok(());
     };
+    advance_food_use(writer, player, world)?;
+    advance_status_effects(writer, player, world)?;
     let natural_regeneration = world
         .runtime
         .lock()
@@ -3733,6 +3931,14 @@ fn process_play_packet(
         play::Serverbound::PlayerInput(packet) => player.input_flags = packet.flags,
         play::Serverbound::SetCarriedItem(packet) => {
             if (0..9).contains(&packet.slot) {
+                if player
+                    .item_use
+                    .as_ref()
+                    .is_some_and(|state| state.hand == 0)
+                {
+                    player.item_use = None;
+                    send_player_use_flags(writer, player.entity_id, None)?;
+                }
                 player.selected_slot = packet.slot;
             } else {
                 writer
@@ -3756,14 +3962,7 @@ fn process_play_packet(
             process_use_item_on(writer, player, packet, world)?;
         }
         play::Serverbound::UseItem(packet) => {
-            writer
-                .send(
-                    &play::Clientbound::BlockChangedAck(play::BlockChangedAck {
-                        sequence: packet.sequence,
-                    })
-                    .encode(),
-                )
-                .map_err(|error| format!("acknowledge empty-hand use: {error}"))?;
+            start_food_use(writer, player, packet, world)?;
         }
         play::Serverbound::Chat(packet) => {
             // Secure chat is disabled for this offline listener. Keep the
@@ -3877,6 +4076,1046 @@ fn process_play_packet(
                 packet.name()
             ));
         }
+    }
+    Ok(())
+}
+
+fn food_use_for_stack(
+    stack: &Stack,
+    resources: &ServerResources,
+) -> Option<crate::resources::ConsumableItem> {
+    const FOOD_COMPONENT: i32 = 23;
+    let default = resources.consumable_items.get(&stack.item).cloned();
+    if stack.removed.contains(&FOOD_COMPONENT)
+        || stack
+            .removed
+            .contains(&horizon_protocol::item::component::CONSUMABLE)
+    {
+        return None;
+    }
+    let component_consumable = match stack.component(horizon_protocol::item::component::CONSUMABLE)
+    {
+        Some(ItemComponent::Raw(bytes)) => Some(decode_consumable_component(bytes, resources)?),
+        Some(_) => return None,
+        None => None,
+    };
+    let food = match stack.component(FOOD_COMPONENT) {
+        Some(ItemComponent::Raw(bytes)) => {
+            let mut reader = horizon_protocol::buf::Reader::new(bytes);
+            let nutrition = reader.varint().ok()?;
+            let saturation = reader.f32().ok()?;
+            let can_always_eat = reader.bool().ok()?;
+            if reader.remaining() != 0 || !saturation.is_finite() {
+                return None;
+            }
+            crate::resources::ConsumableItem {
+                nutrition: Some(nutrition),
+                saturation: Some(saturation),
+                can_always_eat,
+                consume_ticks: component_consumable
+                    .as_ref()
+                    .map(|component| component.consume_ticks)
+                    .or_else(|| default.as_ref().map(|item| item.consume_ticks))?,
+                is_drink: component_consumable
+                    .as_ref()
+                    .map(|component| component.is_drink)
+                    .or_else(|| default.as_ref().map(|item| item.is_drink))
+                    .unwrap_or(false),
+                sound: component_consumable
+                    .as_ref()
+                    .map(|component| component.sound.clone())
+                    .or_else(|| default.as_ref().map(|item| item.sound.clone()))?,
+                has_consume_particles: component_consumable
+                    .as_ref()
+                    .map(|component| component.has_consume_particles)
+                    .or_else(|| default.as_ref().map(|item| item.has_consume_particles))
+                    .unwrap_or(true),
+                remainder: default.as_ref().and_then(|item| item.remainder),
+                effects: component_consumable
+                    .as_ref()
+                    .map(|component| component.effects.clone())
+                    .or_else(|| default.as_ref().map(|item| item.effects.clone()))
+                    .unwrap_or_default(),
+            }
+        }
+        Some(_) => return None,
+        None => match (default, component_consumable.as_ref()) {
+            (Some(default), _) => default,
+            (None, Some(component)) => component.clone(),
+            (None, None) => return None,
+        },
+    };
+    let consume_ticks = component_consumable
+        .as_ref()
+        .map(|component| component.consume_ticks)
+        .unwrap_or(food.consume_ticks);
+    const USE_REMAINDER_COMPONENT: i32 = 25;
+    let remainder = match stack.component(USE_REMAINDER_COMPONENT) {
+        Some(ItemComponent::Raw(bytes)) => {
+            let mut reader = horizon_protocol::buf::Reader::new(bytes);
+            let remainder = horizon_protocol::item::Template::read(&mut reader).ok()?;
+            if reader.remaining() != 0 || remainder.count <= 0 {
+                return None;
+            }
+            Some((remainder.item, remainder.count))
+        }
+        Some(_) => return None,
+        None if stack.removed.contains(&USE_REMAINDER_COMPONENT) => None,
+        None => food.remainder,
+    };
+    Some(crate::resources::ConsumableItem {
+        consume_ticks,
+        remainder,
+        ..food
+    })
+}
+
+fn decode_consumable_component(
+    bytes: &[u8],
+    resources: &ServerResources,
+) -> Option<crate::resources::ConsumableItem> {
+    let mut reader = horizon_protocol::buf::Reader::new(bytes);
+    let seconds = reader.f32().ok()?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    let animation = reader.varint().ok()?;
+    let sound = read_sound_holder(&mut reader, &resources.builtin_registries)?;
+    let has_consume_particles = reader.bool().ok()?;
+    let count = reader.count(65_536).ok()?;
+    let mut effects = Vec::with_capacity(count);
+    for _ in 0..count {
+        effects.push(read_consume_effect(&mut reader, resources)?);
+    }
+    if reader.remaining() != 0 {
+        return None;
+    }
+    Some(crate::resources::ConsumableItem {
+        nutrition: None,
+        saturation: None,
+        can_always_eat: true,
+        consume_ticks: (seconds * 20.0) as i32,
+        is_drink: animation == 2,
+        sound,
+        has_consume_particles,
+        remainder: None,
+        effects,
+    })
+}
+
+fn read_sound_holder(
+    reader: &mut horizon_protocol::buf::Reader<'_>,
+    registries: &horizon_protocol::registry::Builtin,
+) -> Option<crate::resources::SoundEventRef> {
+    match reader.varint().ok()? {
+        0 => {
+            let name = reader.string(32_767).ok()?;
+            if !crate::registry_sync::valid_resource_id(&name) {
+                return None;
+            }
+            let fixed_range = if reader.bool().ok()? {
+                let range = reader.f32().ok()?;
+                if !range.is_finite() || range < 0.0 {
+                    return None;
+                }
+                Some(range)
+            } else {
+                None
+            };
+            Some(crate::resources::SoundEventRef::Direct { name, fixed_range })
+        }
+        id => {
+            let id = id.checked_sub(1)?;
+            registries.get("minecraft:sound_event")?.name(id)?;
+            Some(crate::resources::SoundEventRef::Registry(id))
+        }
+    }
+}
+
+fn read_consume_effect(
+    reader: &mut horizon_protocol::buf::Reader<'_>,
+    resources: &ServerResources,
+) -> Option<crate::resources::ConsumeEffect> {
+    use crate::resources::{ConsumeEffect, StatusEffectSet};
+    match reader.varint().ok()? {
+        0 => {
+            let count = reader.count(65_536).ok()?;
+            let mut effects = Vec::with_capacity(count);
+            for _ in 0..count {
+                let id = reader.varint().ok()?;
+                let name = resources.mob_effect_name(id)?.to_owned();
+                effects.push(read_effect_details(reader, id, &name, resources, 0)?);
+            }
+            let probability = reader.f32().ok()?;
+            if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
+                return None;
+            }
+            Some(ConsumeEffect::ApplyStatus {
+                effects,
+                probability,
+            })
+        }
+        1 => match reader.varint().ok()? {
+            0 => {
+                let tag = reader.string(32_767).ok()?;
+                if !crate::registry_sync::valid_resource_id(&tag) {
+                    return None;
+                }
+                Some(ConsumeEffect::RemoveStatus(StatusEffectSet::Tag(tag)))
+            }
+            encoded_count => {
+                let count = usize::try_from(encoded_count.checked_sub(1)?).ok()?;
+                if count > reader.remaining() {
+                    return None;
+                }
+                let ids = (0..count)
+                    .map(|_| reader.varint().ok())
+                    .collect::<Option<Vec<_>>>()?;
+                if ids
+                    .iter()
+                    .any(|id| resources.mob_effect_name(*id).is_none())
+                {
+                    return None;
+                }
+                Some(ConsumeEffect::RemoveStatus(StatusEffectSet::Ids(ids)))
+            }
+        },
+        2 => Some(ConsumeEffect::ClearStatus),
+        3 => {
+            let diameter = reader.f32().ok()?;
+            let directional_particles = reader.bool().ok()?;
+            if !diameter.is_finite() || diameter < 0.0 {
+                return None;
+            }
+            Some(ConsumeEffect::TeleportRandomly {
+                diameter,
+                directional_particles,
+            })
+        }
+        4 => Some(ConsumeEffect::PlaySound(read_sound_holder(
+            reader,
+            &resources.builtin_registries,
+        )?)),
+        _ => None,
+    }
+}
+
+fn read_effect_details(
+    reader: &mut horizon_protocol::buf::Reader<'_>,
+    id: i32,
+    name: &str,
+    resources: &ServerResources,
+    depth: usize,
+) -> Option<crate::resources::StatusEffectSpec> {
+    if depth >= 64 {
+        return None;
+    }
+    let amplifier = reader.varint().ok()?.clamp(0, 255);
+    let duration = reader.varint().ok()?;
+    if duration == 0 || duration < -1 {
+        return None;
+    }
+    let ambient = reader.bool().ok()?;
+    let show_particles = reader.bool().ok()?;
+    let show_icon = reader.bool().ok()?;
+    let hidden = if reader.bool().ok()? {
+        Some(Box::new(read_effect_details(
+            reader,
+            id,
+            name,
+            resources,
+            depth + 1,
+        )?))
+    } else {
+        None
+    };
+    Some(crate::resources::StatusEffectSpec {
+        id,
+        name: name.to_owned(),
+        duration,
+        amplifier,
+        ambient,
+        show_particles,
+        show_icon,
+        hidden,
+    })
+}
+
+fn start_food_use(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::UseItem,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    writer
+        .send(
+            &play::Clientbound::BlockChangedAck(play::BlockChangedAck {
+                sequence: packet.sequence,
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("acknowledge item use: {error}"))?;
+    player.item_use = None;
+    if !packet.yaw.is_finite() || !packet.pitch.is_finite() {
+        send_player_use_flags(writer, player.entity_id, None)?;
+        return Ok(());
+    }
+    player.yaw = wrap_degrees(packet.yaw);
+    player.pitch = wrap_degrees(packet.pitch).clamp(-90.0, 90.0);
+    if !player.loaded || player.awaiting_teleport.is_some() || player.game_mode == 3 {
+        send_player_use_flags(writer, player.entity_id, None)?;
+        return Ok(());
+    }
+    let Some(world) = world else {
+        send_player_use_flags(writer, player.entity_id, None)?;
+        return Ok(());
+    };
+    let Some(stack) = player.inventory.hand(packet.hand, player.selected_slot) else {
+        send_player_use_flags(writer, player.entity_id, None)?;
+        return Ok(());
+    };
+    let Some(food) = food_use_for_stack(stack, &world.resources) else {
+        send_player_use_flags(writer, player.entity_id, None)?;
+        return Ok(());
+    };
+    let item_id = stack.item;
+    if food.nutrition.is_some() && !food.can_always_eat && !player.food.needs_food() {
+        send_player_use_flags(writer, player.entity_id, None)?;
+        return Ok(());
+    }
+    player.item_use = None;
+    if food.consume_ticks <= 0 {
+        finish_food_use(writer, player, world, packet.hand, item_id, food)?;
+    } else {
+        player.item_use = Some(FoodUseState {
+            item_id,
+            hand: packet.hand,
+            started_at: player.server_tick,
+            food,
+        });
+        send_player_use_flags(writer, player.entity_id, Some(packet.hand))?;
+    }
+    Ok(())
+}
+
+fn finish_food_use(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    hand: i32,
+    item_id: i32,
+    food: crate::resources::ConsumableItem,
+) -> Result<(), String> {
+    let Some(held) = player.inventory.hand(hand, player.selected_slot) else {
+        send_player_use_flags(writer, player.entity_id, None)?;
+        return Ok(());
+    };
+    if held.item != item_id {
+        send_player_use_flags(writer, player.entity_id, None)?;
+        return Ok(());
+    }
+    let held_count = held.count;
+    emit_consumable_feedback(world, player, held.clone(), &food)?;
+    if let (Some(nutrition), Some(saturation)) = (food.nutrition, food.saturation) {
+        player.food.eat_properties(nutrition, saturation);
+        let burp_pitch = 0.9 + player.player_random.next_float() * 0.1;
+        if let Some(id) = world
+            .resources
+            .builtin_registries
+            .get("minecraft:sound_event")
+            .and_then(|ids| ids.id("minecraft:entity.player.burp"))
+        {
+            world.publish_player_sound(
+                player.position,
+                crate::resources::SoundEventRef::Registry(id),
+                0.5,
+                burp_pitch,
+                7,
+            )?;
+        }
+    }
+    apply_consume_effects(writer, player, world, &food.effects)?;
+    if player.game_mode != 1 {
+        player.inventory.consume_hand(hand, player.selected_slot);
+        if let Some((remainder_id, remainder_count)) = food.remainder {
+            let mut remainder = Stack::new(remainder_id, remainder_count);
+            if held_count == 1
+                && player
+                    .inventory
+                    .set_hand_if_empty(hand, player.selected_slot, remainder.clone())
+            {
+                remainder.count = 0;
+            } else {
+                let remainder_name = world.resources.item_ids.name(remainder_id);
+                let max_stack = remainder_name
+                    .map(|name| world.resources.loot.max_stack(name))
+                    .unwrap_or(64);
+                let accepted = player.inventory.insert_stack(&remainder, max_stack);
+                remainder.count -= accepted;
+                if remainder.count > 0 {
+                    let velocity = {
+                        let mut random = world
+                            .loot_random
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        player_drop_motion(&mut random, player.yaw, player.pitch)
+                    };
+                    world.item_entities.spawn_with_pickup_delay(
+                        remainder,
+                        player.death_drop_position(),
+                        velocity,
+                        40,
+                    )?;
+                }
+            }
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after consuming food: {error}"))?;
+    }
+    writer
+        .send(
+            &play::Clientbound::EntityEvent(play::EntityEvent {
+                id: player.entity_id,
+                event: 9,
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("finish food use animation: {error}"))?;
+    send_player_use_flags(writer, player.entity_id, None)?;
+    world.publish_entity_status(player.entity_id, player.position, 9)?;
+    Ok(())
+}
+
+fn emit_consumable_feedback(
+    world: &PreparedPlayWorld,
+    player: &mut PlayerSession,
+    stack: Stack,
+    consumable: &crate::resources::ConsumableItem,
+) -> Result<(), String> {
+    let eat_volume = if player.player_random.next_boolean() {
+        0.5
+    } else {
+        1.0
+    };
+    let eat_pitch = player.player_random.triangle_float(1.0, 0.2);
+    let drink_pitch = 0.9 + player.player_random.next_float() * 0.1;
+    let (volume, pitch) = if consumable.is_drink {
+        (0.5, drink_pitch)
+    } else {
+        (eat_volume, eat_pitch)
+    };
+
+    if consumable.has_consume_particles {
+        let pitch_radians = -player.pitch * (std::f32::consts::PI / 180.0);
+        let yaw_radians = -player.yaw * (std::f32::consts::PI / 180.0);
+        let eye_y = player.position[1] + player.eye_height();
+        for _ in 0..16 {
+            let velocity = Vec3::new(
+                (f64::from(player.player_random.next_float()) - 0.5) * 0.1,
+                f64::from(player.player_random.next_float()) * 0.1 + 0.1,
+                0.0,
+            )
+            .rotate_x(pitch_radians)
+            .rotate_y(yaw_radians);
+            let y = f64::from(-player.player_random.next_float()) * 0.6 - 0.3;
+            let offset = Vec3::new(
+                (f64::from(player.player_random.next_float()) - 0.5) * 0.3,
+                y,
+                0.6,
+            )
+            .rotate_x(pitch_radians)
+            .rotate_y(yaw_radians);
+            world.publish_item_particle(
+                [
+                    offset.x + player.position[0],
+                    offset.y + eye_y,
+                    offset.z + player.position[2],
+                ],
+                [
+                    velocity.x as f32,
+                    velocity.y as f32 + 0.05,
+                    velocity.z as f32,
+                ],
+                stack.clone(),
+            )?;
+        }
+    }
+    world.publish_player_sound(player.position, consumable.sound.clone(), volume, pitch, 7)
+}
+
+fn send_status_effect(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    entity_id: i32,
+    effect: &ActiveStatusEffect,
+) -> Result<(), String> {
+    let flags = i8::from(effect.ambient)
+        | (i8::from(effect.show_particles) << 1)
+        | (i8::from(effect.show_icon) << 2);
+    writer
+        .send(
+            &play::Clientbound::UpdateMobEffect(play::UpdateMobEffect {
+                id: entity_id,
+                effect: effect.id,
+                amplifier: effect.amplifier,
+                duration: effect.duration,
+                flags,
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("sync status effect {}: {error}", effect.name))
+}
+
+fn send_player_use_flags(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    entity_id: i32,
+    hand: Option<i32>,
+) -> Result<(), String> {
+    let flags = hand.map_or(0, |hand| 1 | (i32::from(hand == 1) << 1)) as i8;
+    writer
+        .send(
+            &play::Clientbound::SetEntityData(play::SetEntityData {
+                id: entity_id,
+                values: vec![(
+                    8,
+                    entity_data::serializer::BYTE,
+                    EntityDataValue::Byte(flags),
+                )],
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("sync player item-use flags: {error}"))
+}
+
+fn remove_status_effect(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    entity_id: i32,
+    effect_id: i32,
+) -> Result<(), String> {
+    writer
+        .send(
+            &play::Clientbound::RemoveMobEffect(play::RemoveMobEffect {
+                id: entity_id,
+                effect: effect_id,
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("remove status effect {effect_id}: {error}"))
+}
+
+fn add_status_effect(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    spec: &crate::resources::StatusEffectSpec,
+) -> Result<(), String> {
+    if spec.name == "minecraft:instant_health" {
+        if let Some(health) = player.health_state.as_mut() {
+            let amount = 4.0 * 2.0_f32.powi(spec.amplifier.min(30));
+            health.heal(amount)?;
+            player.health = health.health();
+        }
+        return Ok(());
+    }
+    if spec.name == "minecraft:instant_damage" {
+        if let Some(health) = player.health_state.as_mut() {
+            let amount = 6.0 * 2.0_f32.powi(spec.amplifier.min(30));
+            let difficulty = match world.difficulty {
+                0 => horizon_world::food::Difficulty::Peaceful,
+                1 => horizon_world::food::Difficulty::Easy,
+                2 => horizon_world::food::Difficulty::Normal,
+                _ => horizon_world::food::Difficulty::Hard,
+            };
+            crate::survival::hurt(
+                health,
+                &world.resources.damage_sources,
+                "minecraft:magic",
+                &mut player.food,
+                difficulty,
+                matches!(player.game_mode, 1 | 3),
+                player.server_tick,
+                amount,
+            )?;
+            player.health = health.health();
+        }
+        return Ok(());
+    }
+    if spec.name == "minecraft:saturation" {
+        let amount = spec.amplifier.saturating_add(1);
+        player.food.eat_properties(amount, (amount * 2) as f32);
+        return Ok(());
+    }
+
+    let incoming = ActiveStatusEffect {
+        id: spec.id,
+        name: spec.name.clone(),
+        duration: spec.duration,
+        amplifier: spec.amplifier,
+        ambient: spec.ambient,
+        show_particles: spec.show_particles,
+        show_icon: spec.show_icon,
+        hidden: spec
+            .hidden
+            .as_deref()
+            .map(active_status_effect_from_spec)
+            .map(Box::new),
+    };
+    let update = match player.active_effects.get_mut(&spec.id) {
+        Some(current) => {
+            let before = (
+                current.duration,
+                current.amplifier,
+                current.ambient,
+                current.show_particles,
+                current.show_icon,
+            );
+            let current_instance = active_status_effect_to_shared(current);
+            let incoming_instance = active_status_effect_to_shared(&incoming);
+            current_instance.update(&incoming_instance);
+            *current = active_status_effect_from_shared(spec.id, &current_instance);
+            before
+                != (
+                    current.duration,
+                    current.amplifier,
+                    current.ambient,
+                    current.show_particles,
+                    current.show_icon,
+                )
+        }
+        None => {
+            player.active_effects.insert(spec.id, incoming);
+            true
+        }
+    };
+    if update {
+        send_status_effect(
+            writer,
+            player.entity_id,
+            player
+                .active_effects
+                .get(&spec.id)
+                .expect("effect inserted"),
+        )?;
+    }
+    Ok(())
+}
+
+fn active_status_effect_from_spec(spec: &crate::resources::StatusEffectSpec) -> ActiveStatusEffect {
+    ActiveStatusEffect {
+        id: spec.id,
+        name: spec.name.clone(),
+        duration: spec.duration,
+        amplifier: spec.amplifier,
+        ambient: spec.ambient,
+        show_particles: spec.show_particles,
+        show_icon: spec.show_icon,
+        hidden: spec
+            .hidden
+            .as_deref()
+            .map(active_status_effect_from_spec)
+            .map(Box::new),
+    }
+}
+
+fn active_status_effect_to_shared(
+    effect: &ActiveStatusEffect,
+) -> horizon_world::status_effect::EffectInstance<String> {
+    use horizon_world::status_effect::{Details, EffectInstance};
+    EffectInstance::new(
+        effect.name.clone(),
+        Details {
+            duration: effect.duration,
+            amplifier: effect.amplifier,
+            ambient: effect.ambient,
+            visible: effect.show_particles,
+            show_icon: effect.show_icon,
+        },
+        effect.hidden.as_deref().map(active_status_effect_to_shared),
+    )
+}
+
+fn active_status_effect_from_shared(
+    id: i32,
+    effect: &horizon_world::status_effect::EffectInstance<String>,
+) -> ActiveStatusEffect {
+    let data = effect.read();
+    let name = data.effect.clone();
+    let details = data.details;
+    let hidden = data.hidden.clone();
+    drop(data);
+    ActiveStatusEffect {
+        id,
+        name,
+        duration: details.duration,
+        amplifier: details.amplifier,
+        ambient: details.ambient,
+        show_particles: details.visible,
+        show_icon: details.show_icon,
+        hidden: hidden
+            .as_ref()
+            .map(|hidden| active_status_effect_from_shared(id, hidden))
+            .map(Box::new),
+    }
+}
+
+fn tick_down_status_effect(effect: &mut ActiveStatusEffect) {
+    if let Some(hidden) = effect.hidden.as_deref_mut() {
+        tick_down_status_effect(hidden);
+    }
+    if effect.duration != -1 && effect.duration != 0 {
+        effect.duration = effect.duration.wrapping_sub(1);
+    }
+}
+
+fn apply_consume_effects(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    effects: &[crate::resources::ConsumeEffect],
+) -> Result<(), String> {
+    for effect in effects {
+        match effect {
+            crate::resources::ConsumeEffect::ApplyStatus {
+                effects,
+                probability,
+            } => {
+                // ApplyStatusEffectsConsumeEffect draws once even for p=1.
+                if player.player_random.next_float() < *probability {
+                    for effect in effects {
+                        add_status_effect(writer, player, world, effect)?;
+                    }
+                }
+            }
+            crate::resources::ConsumeEffect::RemoveStatus(targets) => {
+                let ids: Vec<i32> = match targets {
+                    crate::resources::StatusEffectSet::Ids(ids) => ids.clone(),
+                    crate::resources::StatusEffectSet::Tag(tag) => world
+                        .resources
+                        .synchronized_registries
+                        .tag_ids("minecraft:mob_effect", tag)
+                        .unwrap_or_default()
+                        .to_vec(),
+                };
+                for id in ids {
+                    if player.active_effects.remove(&id).is_some() {
+                        remove_status_effect(writer, player.entity_id, id)?;
+                    }
+                }
+            }
+            crate::resources::ConsumeEffect::ClearStatus => {
+                let ids: Vec<_> = player.active_effects.drain().map(|(id, _)| id).collect();
+                for id in ids {
+                    remove_status_effect(writer, player.entity_id, id)?;
+                }
+            }
+            crate::resources::ConsumeEffect::PlaySound(sound) => {
+                let x = (player.position[0] * 8.0) as i32;
+                let y = (player.position[1] * 8.0) as i32;
+                let z = (player.position[2] * 8.0) as i32;
+                let sound = match sound {
+                    crate::resources::SoundEventRef::Registry(id) => (*id, None),
+                    crate::resources::SoundEventRef::Direct { name, fixed_range } => {
+                        (-1, Some((name.clone(), *fixed_range)))
+                    }
+                };
+                writer
+                    .send(
+                        &play::Clientbound::Sound(play::Sound {
+                            sound,
+                            source: 7,
+                            x,
+                            y,
+                            z,
+                            volume: 1.0,
+                            pitch: 1.0,
+                            seed: player.player_random.next_long(),
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("play consume-effect sound: {error}"))?;
+            }
+            crate::resources::ConsumeEffect::TeleportRandomly {
+                diameter,
+                directional_particles,
+            } => {
+                chorus_fruit_teleport(writer, player, world, *diameter, *directional_particles)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn chorus_fruit_teleport(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    diameter: f32,
+    directional_particles: bool,
+) -> Result<(), String> {
+    if !player.loaded || player.awaiting_teleport.is_some() || player.game_mode == 3 {
+        return Ok(());
+    }
+    let runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let resident = runtime
+        .dimension("minecraft:overworld")
+        .expect("the Play Overworld is registered")
+        .resident();
+    let level = resident.level();
+    let min_y = level.min_y();
+    let max_y = level.max_y();
+
+    let old_position = player.position;
+    for _ in 0..16 {
+        let x =
+            player.position[0] + (player.player_random.next_double() - 0.5) * f64::from(diameter);
+        let y = (player.position[1]
+            + (player.player_random.next_double() - 0.5) * f64::from(diameter))
+        .clamp(f64::from(min_y), f64::from(max_y - 1));
+        let z =
+            player.position[2] + (player.player_random.next_double() - 0.5) * f64::from(diameter);
+        let mut support = BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
+        if !level.is_loaded(support) {
+            continue;
+        }
+        let mut landing_y = None;
+        while support.y > min_y {
+            support.y -= 1;
+            if !level.is_loaded(support) {
+                break;
+            }
+            let facts = world.resources.behaviours.facts(level.block_state(support));
+            if facts.flags & state_flags::FULL_COLLISION != 0
+                && facts.flags & state_flags::LIQUID == 0
+            {
+                landing_y = Some(support.y.saturating_add(1));
+                break;
+            }
+        }
+        let Some(landing_y) = landing_y else {
+            continue;
+        };
+        // Validate the player's standing volume at all intersected block
+        // cells. The current PLAY owner has no world-border owner yet.
+        let target = [x, f64::from(landing_y), z];
+        let min_x = (target[0] - 0.3).floor() as i32;
+        let max_x = (target[0] + 0.3).floor() as i32;
+        let min_z = (target[2] - 0.3).floor() as i32;
+        let max_z = (target[2] + 0.3).floor() as i32;
+        let min_body_y = target[1].floor() as i32;
+        let max_body_y = (target[1] + 1.8).floor() as i32;
+        let mut clear = true;
+        'body: for block_x in min_x..=max_x {
+            for block_y in min_body_y..=max_body_y {
+                for block_z in min_z..=max_z {
+                    let pos = BlockPos::new(block_x, block_y, block_z);
+                    if !level.is_loaded(pos) {
+                        clear = false;
+                        break 'body;
+                    }
+                    let facts = world.resources.behaviours.facts(level.block_state(pos));
+                    if facts.flags & state_flags::COLLISION_EMPTY == 0
+                        || facts.flags & state_flags::LIQUID != 0
+                    {
+                        clear = false;
+                        break 'body;
+                    }
+                }
+            }
+        }
+        if !clear {
+            continue;
+        }
+        drop(runtime);
+        player.send_correction(writer, target)?;
+        player.fall_distance = 0.0;
+        writer
+            .send(
+                &play::Clientbound::EntityEvent(play::EntityEvent {
+                    id: player.entity_id,
+                    event: 46,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("send chorus-fruit teleport event: {error}"))?;
+        if directional_particles {
+            let origin = BlockPos::new(
+                old_position[0].floor() as i32,
+                old_position[1].floor() as i32,
+                old_position[2].floor() as i32,
+            );
+            let destination = BlockPos::new(
+                target[0].floor() as i32,
+                target[1].floor() as i32,
+                target[2].floor() as i32,
+            );
+            let axis = |from: i32, to: i32| to.wrapping_sub(from).clamp(-127, 127) + 127;
+            let offset = (axis(origin.x, destination.x) << 16)
+                | (axis(origin.y, destination.y) << 8)
+                | axis(origin.z, destination.z);
+            writer
+                .send(
+                    &play::Clientbound::LevelEvent(play::LevelEvent {
+                        kind: 2017,
+                        pos: [origin.x, origin.y, origin.z],
+                        data: offset,
+                        global: false,
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("send chorus-fruit particles: {error}"))?;
+        }
+        if let Some(sound) = world
+            .resources
+            .builtin_registries
+            .get("minecraft:sound_event")
+            .and_then(|ids| ids.id("minecraft:item.chorus_fruit.teleport"))
+        {
+            writer
+                .send(
+                    &play::Clientbound::Sound(play::Sound {
+                        sound: (sound, None),
+                        source: 7,
+                        x: (target[0] * 8.0) as i32,
+                        y: (target[1] * 8.0) as i32,
+                        z: (target[2] * 8.0) as i32,
+                        volume: 1.0,
+                        pitch: 1.0,
+                        seed: player.player_random.next_long(),
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("play chorus-fruit teleport sound: {error}"))?;
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn advance_status_effects(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    let difficulty = match world.difficulty {
+        0 => horizon_world::food::Difficulty::Peaceful,
+        1 => horizon_world::food::Difficulty::Easy,
+        2 => horizon_world::food::Difficulty::Normal,
+        _ => horizon_world::food::Difficulty::Hard,
+    };
+    let mut expired = Vec::new();
+    for (&id, effect) in &mut player.active_effects {
+        let duration = effect.duration;
+        if duration == 0 {
+            if let Some(hidden) = effect.hidden.take() {
+                *effect = *hidden;
+                send_status_effect(writer, player.entity_id, effect)?;
+            } else {
+                expired.push(id);
+            }
+            continue;
+        }
+        let periodic_interval = match effect.name.as_str() {
+            "minecraft:regeneration" => Some(50_i32),
+            "minecraft:poison" => Some(25_i32),
+            "minecraft:wither" => Some(40_i32),
+            _ => None,
+        };
+        if let Some(base_interval) = periodic_interval {
+            let interval = base_interval
+                .checked_shr(effect.amplifier as u32)
+                .unwrap_or(0)
+                .max(1);
+            if duration > 0 && duration % interval == 0 {
+                match effect.name.as_str() {
+                    "minecraft:regeneration" => {
+                        if let Some(health) = player.health_state.as_mut() {
+                            health.heal(1.0)?;
+                            player.health = health.health();
+                        }
+                    }
+                    "minecraft:poison" if player.health > 1.0 => {
+                        if let Some(health) = player.health_state.as_mut() {
+                            crate::survival::hurt(
+                                health,
+                                &world.resources.damage_sources,
+                                "minecraft:magic",
+                                &mut player.food,
+                                difficulty,
+                                matches!(player.game_mode, 1 | 3),
+                                player.server_tick,
+                                1.0,
+                            )?;
+                            player.health = health.health();
+                        }
+                    }
+                    "minecraft:wither" => {
+                        if let Some(health) = player.health_state.as_mut() {
+                            crate::survival::hurt(
+                                health,
+                                &world.resources.damage_sources,
+                                "minecraft:wither",
+                                &mut player.food,
+                                difficulty,
+                                matches!(player.game_mode, 1 | 3),
+                                player.server_tick,
+                                1.0,
+                            )?;
+                            player.health = health.health();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if effect.name == "minecraft:hunger" {
+            player
+                .food
+                .add_exhaustion(0.005 * (effect.amplifier + 1) as f32);
+        }
+        tick_down_status_effect(effect);
+        if effect.duration == 0 {
+            if let Some(hidden) = effect.hidden.take() {
+                *effect = *hidden;
+                send_status_effect(writer, player.entity_id, effect)?;
+            } else {
+                expired.push(id);
+            }
+        } else if effect.duration > 0 && effect.duration % 600 == 0 {
+            send_status_effect(writer, player.entity_id, effect)?;
+        }
+    }
+    for id in expired {
+        player.active_effects.remove(&id);
+        remove_status_effect(writer, player.entity_id, id)?;
+    }
+    Ok(())
+}
+
+fn advance_food_use(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    let Some(state) = player.item_use.take() else {
+        return Ok(());
+    };
+    if player
+        .inventory
+        .hand(state.hand, player.selected_slot)
+        .is_none_or(|stack| stack.item != state.item_id)
+    {
+        send_player_use_flags(writer, player.entity_id, None)?;
+        return Ok(());
+    }
+    if player.server_tick.wrapping_sub(state.started_at) >= state.food.consume_ticks as u64 {
+        finish_food_use(writer, player, world, state.hand, state.item_id, state.food)?;
+    } else {
+        player.item_use = Some(state);
     }
     Ok(())
 }
@@ -4134,10 +5373,10 @@ fn process_player_action(
         }
         return Ok(());
     }
-    // ServerGamePacketListenerImpl handles this action after ending any item
-    // use. Item-use state is not implemented yet, but the inventory swap itself
-    // is authoritative and must not disconnect an otherwise valid client.
+    // ServerGamePacketListenerImpl stops item use before swapping hands.
     if action.action == 7 {
+        player.item_use = None;
+        send_player_use_flags(writer, player.entity_id, None)?;
         if player.game_mode != 3 && player.inventory.swap_offhand(player.selected_slot) {
             writer
                 .send(
@@ -4148,10 +5387,11 @@ fn process_player_action(
         }
         return Ok(());
     }
-    // RELEASE_USE_ITEM has no active effect to release until bow/food/potion
-    // use-state handling is ported. It is a valid protocol action, not a
-    // malformed PlayerAction.
+    // Food use is cancelled when the client releases before the vanilla
+    // consume duration. Other release-driven items are not wired yet.
     if action.action == 6 {
+        player.item_use = None;
+        send_player_use_flags(writer, player.entity_id, None)?;
         return Ok(());
     }
     if !matches!(action.action, 0 | 2 | 3) {
@@ -4656,11 +5896,9 @@ fn send_pending_level_events(
         if !player.sent_chunks.contains(&chunk) {
             continue;
         }
+        let location = event_location(&event.event);
         let distance_squared = (0..3)
-            .map(|axis| {
-                let center = f64::from(pos[axis]) + 0.5;
-                (player.position[axis] - center).powi(2)
-            })
+            .map(|axis| (player.position[axis] - location[axis]).powi(2))
             .sum::<f64>();
         match event.event {
             PublishedLevelEvent::Crack {
@@ -4726,6 +5964,92 @@ fn send_pending_level_events(
                         .encode(),
                     )
                     .map_err(|error| format!("send PLAY block sound: {error}"))?;
+            }
+            PublishedLevelEvent::PlayerSound {
+                position,
+                sound,
+                volume,
+                pitch,
+                source,
+            } => {
+                let range = if volume > 1.0 { volume * 16.0 } else { 16.0 };
+                if distance_squared > f64::from(range).powi(2) {
+                    continue;
+                }
+                let sound = match sound {
+                    crate::resources::SoundEventRef::Registry(id) => (id, None),
+                    crate::resources::SoundEventRef::Direct { name, fixed_range } => {
+                        (-1, Some((name, fixed_range)))
+                    }
+                };
+                writer
+                    .send(
+                        &play::Clientbound::Sound(play::Sound {
+                            sound,
+                            source,
+                            x: (position[0] * 8.0) as i32,
+                            y: (position[1] * 8.0) as i32,
+                            z: (position[2] * 8.0) as i32,
+                            volume,
+                            pitch,
+                            seed: event.sequence as i64,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send PLAY consumable sound: {error}"))?;
+            }
+            PublishedLevelEvent::ItemParticle {
+                position,
+                velocity,
+                stack,
+            } => {
+                if distance_squared > 32.0 * 32.0 {
+                    continue;
+                }
+                let Some(particle_id) = world
+                    .resources
+                    .builtin_registries
+                    .get("minecraft:particle_type")
+                    .and_then(|ids| ids.id("minecraft:item"))
+                else {
+                    continue;
+                };
+                writer
+                    .send(
+                        &play::Clientbound::LevelParticles(play::LevelParticles {
+                            particle: horizon_protocol::entity_data::Particle {
+                                id: particle_id,
+                                data: Some(horizon_protocol::entity_data::ParticleData::Item(
+                                    stack,
+                                )),
+                            },
+                            override_limiter: false,
+                            always_show: false,
+                            pos: position,
+                            dist: velocity,
+                            max_speed: [1.0; 3],
+                            count: 0,
+                            randomization: 0,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send PLAY consumable particle: {error}"))?;
+            }
+            PublishedLevelEvent::EntityStatus {
+                entity_id, event, ..
+            } => {
+                if entity_id == player.entity_id || distance_squared > 64.0 * 64.0 {
+                    continue;
+                }
+                writer
+                    .send(
+                        &play::Clientbound::EntityEvent(play::EntityEvent {
+                            id: entity_id,
+                            event,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send PLAY entity status: {error}"))?;
             }
         }
     }
@@ -5058,6 +6382,23 @@ fn event_pos(event: &PublishedLevelEvent) -> [i32; 3] {
         PublishedLevelEvent::Level { pos, .. }
         | PublishedLevelEvent::Sound { pos, .. }
         | PublishedLevelEvent::Crack { pos, .. } => *pos,
+        PublishedLevelEvent::PlayerSound { position, .. }
+        | PublishedLevelEvent::ItemParticle { position, .. }
+        | PublishedLevelEvent::EntityStatus { position, .. } => {
+            position.map(|value| value.floor() as i32)
+        }
+    }
+}
+
+fn event_location(event: &PublishedLevelEvent) -> [f64; 3] {
+    match event {
+        PublishedLevelEvent::Level { pos, .. } | PublishedLevelEvent::Sound { pos, .. } => {
+            pos.map(|value| f64::from(value) + 0.5)
+        }
+        PublishedLevelEvent::Crack { pos, .. } => pos.map(f64::from),
+        PublishedLevelEvent::PlayerSound { position, .. }
+        | PublishedLevelEvent::ItemParticle { position, .. }
+        | PublishedLevelEvent::EntityStatus { position, .. } => *position,
     }
 }
 
@@ -5076,6 +6417,9 @@ fn publish_player_state(player: &PlayerSession, world: &PreparedPlayWorld) {
         entry.pitch = player.pitch;
         entry.on_ground = player.on_ground;
         entry.game_mode = player.game_mode;
+        entry.effects = player.active_effects.values().cloned().collect();
+        entry.equipment = player.inventory.equipment_snapshot(player.selected_slot);
+        entry.using_hand = player.item_use.as_ref().map(|use_state| use_state.hand);
     }
     // If the entry was removed by finish_player_session racing with a final
     // tick, do not re-insert a stale snapshot.
@@ -5168,6 +6512,44 @@ fn sync_other_players(
                     }
                 }
             }
+            for old in &previous.effects {
+                if !other.effects.iter().any(|effect| effect.id == old.id) {
+                    remove_status_effect(writer, other.entity_id, old.id)?;
+                }
+            }
+            for effect in &other.effects {
+                if previous.effects.iter().find(|old| old.id == effect.id) != Some(effect) {
+                    send_status_effect(writer, other.entity_id, effect)?;
+                }
+            }
+            let changed_equipment = other
+                .equipment
+                .iter()
+                .filter(|(slot, stack)| {
+                    previous
+                        .equipment
+                        .iter()
+                        .find(|(old_slot, _)| old_slot == slot)
+                        .is_none_or(|(_, old_stack)| old_stack != stack)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if !changed_equipment.is_empty() {
+                writer
+                    .send(
+                        &play::Clientbound::SetEquipment(play::SetEquipment {
+                            id: other.entity_id,
+                            slots: changed_equipment,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| {
+                        format!("sync player {} equipment: {error}", other.entity_id)
+                    })?;
+            }
+            if previous.using_hand != other.using_hand {
+                send_player_use_flags(writer, other.entity_id, other.using_hand)?;
+            }
             player.known_players.insert(other.entity_id, other);
         } else {
             // New player: add to tab list and spawn entity.
@@ -5214,6 +6596,21 @@ fn sync_other_players(
                     .encode(),
                 )
                 .map_err(|e| format!("spawn player {} entity: {e}", other.entity_id))?;
+            writer
+                .send(
+                    &play::Clientbound::SetEquipment(play::SetEquipment {
+                        id: other.entity_id,
+                        slots: other.equipment.clone(),
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("sync initial player equipment: {error}"))?;
+            if other.using_hand.is_some() {
+                send_player_use_flags(writer, other.entity_id, other.using_hand)?;
+            }
+            for effect in &other.effects {
+                send_status_effect(writer, other.entity_id, effect)?;
+            }
             player.known_players.insert(other.entity_id, other);
         }
     }
@@ -5463,6 +6860,11 @@ fn respawn_player(
         .as_mut()
         .expect("PLAY health state is initialized")
         .respawn(player.health)?;
+    let active_effect_ids: Vec<_> = player.active_effects.drain().map(|(id, _)| id).collect();
+    for id in active_effect_ids {
+        remove_status_effect(writer, player.entity_id, id)?;
+    }
+    player.item_use = None;
     player.food = horizon_world::food::FoodData::default();
     player.death_announced = false;
     player.position = spawn;
@@ -5517,6 +6919,7 @@ fn respawn_player(
             .encode(),
         )
         .map_err(|error| format!("sync respawned player abilities: {error}"))?;
+    send_player_use_flags(writer, player.entity_id, None)?;
     writer
         .send(
             &play::Clientbound::ChangeDifficulty(play::ChangeDifficulty {
@@ -5634,15 +7037,28 @@ fn update_player_movement(
         flags & 1 != 0,
     ) {
         Ok((resolved, grounded)) => {
+            let runtime = world
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let resident = runtime
+                .dimension("minecraft:overworld")
+                .expect("the Play Overworld is registered")
+                .resident();
+            let eye_height = player.eye_height();
             crate::survival::accepted_movement(
                 &mut player.food,
+                &world.resources,
+                resident.level(),
                 start,
                 resolved,
                 grounded || flags & 1 != 0,
                 player.sprinting,
                 player.input_flags & 0x20 != 0,
+                eye_height,
                 matches!(player.game_mode, 1 | 3),
             );
+            drop(runtime);
             player.position = resolved;
             player.on_ground = grounded || flags & 1 != 0;
             if grounded {

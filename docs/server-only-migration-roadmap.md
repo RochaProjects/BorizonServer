@@ -2,12 +2,35 @@
 
 ---
 
+### Continuação: estado de natação server-side — 2026-11-29
+
+- [x] PLAY agora mantém `swimming` e a amostra anterior de olhos submersos. A transição usa a regra compartilhada `horizon_world::swimming::update`: sprint + água profunda + bloco de água sob os pés inicia nado; nado ativo exige sprint e contato com água para continuar. O estado alimenta o ramo de estatística/exaustão `swim_one_cm`.
+- [x] A consulta usa posição já aceita, tag de fluidos de água e limites de chunk carregado; não lê renderer/input/client crates. `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram sem warnings após remover argumento obsoleto. Sem testes.
+- [ ] A amostra anterior de olhos é atualizada na chegada de movimento, não no tick-base vanilla. A pose/caixa de colisão ainda não muda para swimming/crawling, a abilidade de voo não bloqueia o nado, entidades/passengers não existem e estatísticas continuam sem persistência. Não declarar natação vanilla completa.
+
+### Continuação: dano de queda no PLAY — 2026-11-29
+
+- [x] O acumulador de queda já existente agora é consumido quando a colisão server-side confirma aterrissagem. O dano usa `minecraft:safe_fall_distance` e `minecraft:fall_damage_multiplier` do catálogo de atributos, com defaults vanilla 3 e 1 apenas se o bundle não contiver essas entradas.
+- [x] A regra global `fall_damage` desativa o dano; água e modos Criativo/Espectador também o suprimem. Dano restante passa por `ServerPlayerCombat` usando `minecraft:fall`, atualiza a saúde autoritativa e será sincronizado no ciclo PLAY.
+- [x] `cargo +stable fmt --all` e `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` passaram. Não foram executados testes, builds release ou crates client-side.
+- [x] A redução de encantamentos agora consulta os slots de armadura e os tags do tipo de dano: Protection soma nível, Fire/Blast/Projectile Protection somam 2 por nível quando o tipo pertence ao tag correspondente, e Feather Falling soma 3 por nível para `minecraft:fall`. O total é limitado a 20 e aplicado pelo redutor compartilhado `ServerPlayerCombat`; IDs vêm do registry dinâmico 26.3.
+- [x] O efeito Resistência agora fornece seu amplificador ao redutor compartilhado. A regra `bypasses_resistance` do tipo de dano continua sendo respeitada pelo código comum; o dado ativo é usado em queda, dano mágico/veneno, wither e dano por fome.
+- [x] A consulta de encantamentos foi conectada aos caminhos de dano já ativos: queda, dano mágico/veneno e wither. O adapter do tick de fome continua sem equipamento; os tipos de dano ainda ausentes do PLAY não são cobertos por esta conexão.
+- [x] `cargo +stable fmt --all` e `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` passaram após esta integração; sem testes, build release ou crates client-side.
+- [ ] Ainda falta usar o callback vanilla de aterrissagem por bloco: slime, feno, mel e neve fofa, além de sons/partículas e efeitos de bloco. Durabilidade da armadura e chamadas de dano de futuras famílias de gameplay ainda precisam ser ligadas ao equipamento. O acúmulo depende do movimento PLAY aceito e o fluxo não foi validado end-to-end com cliente Java. Não declarar dano de queda plenamente vanilla.
+
+### Estado do checkout verificado — 2026-11-29
+
+- Branch de trabalho `BorizonV26.3`; HEAD local verificado: `7af31c085f6a7230d1f10b2c2ba4383d0c99c267` (`Continue server-side PLAY survival gameplay`).
+- `origin/main` permanece referência somente de leitura. Esta etapa alterou apenas `crates/horizon-engine/src/survival.rs`, `crates/horizon-engine/src/play.rs` e este roadmap; sem push.
+- A continuação local ainda não foi commitada. Além dos módulos PLAY/saúde, esta etapa alterou `inventory.rs` e `resources.rs` para ler encantamentos dos slots e IDs dinâmicos. O snapshot/checklist histórico abaixo não representa por si só o estado atual completo; consulte entradas datadas e confirme código antes de estimar paridade.
+
 ### Continuação: exaustão de movimento na água — 2026-11-29
 
 - [x] Movimento aceito consulta fluidos server-side na caixa do jogador e distingue contato do corpo de olhos submersos; isso seleciona os ramos `walk_on_water` e `walk_under_water` da API compartilhada de estatísticas/exaustão.
 - [x] `on_climbable` usa a tag `minecraft:climbable` e reconhece a exceção vanilla de trapdoor aberta alinhada com ladder abaixo; o cálculo só lê recursos e estado do mundo server-side.
 - [x] `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram; sem testes nem crates client-side.
-- [ ] Ainda parcial: `swimming` continua falso porque o PLAY não calcula a pose/estado de natação vanilla; `fall_flying` e estatísticas persistentes também não estão conectados. A altura de fluido usa `FluidState` e fluido compatível acima, mas não consulta `camera_height_at`/face sturdy para fonte sobre bloco sólido. A consulta de climbable ainda não mantém a última posição escalável como o owner vanilla. Não declarar exaustão de movimento completa.
+- [ ] Snapshot histórico supersedido pela entrada “estado de natação server-side” acima: `swimming` já tem transição parcial. `fall_flying` e estatísticas persistentes continuam desconectados. A altura de fluido usa `FluidState` e fluido compatível acima, mas não consulta `camera_height_at`/face sturdy para fonte sobre bloco sólido; a consulta de climbable ainda não mantém a última posição escalável como o owner vanilla. Não declarar exaustão de movimento completa.
 
 ---
 
@@ -153,7 +176,7 @@ Esta atualização supersede a nota do snapshot abaixo que ainda listava orbes d
 | Publicação de block updates para todos | ✅ |
 | Spawn point individual: cama, persistência e respawn | 🔶 persistido e usado; resolução não busca posições alternativas como vanilla |
 | XP-orbs: spawn, tick, atração, merge, coleta e replicação PLAY | 🔶 lifecycle integrado; fontes e física vanilla ainda incompletas |
-| Exaustão de movimento (água/escada/planagem) | 🔶 só terra seca |
+| Exaustão de movimento (terra/água/escada/planagem) | 🔶 terra e água; estado de nado ainda parcial; escada e planagem incompletos |
 | Uso de itens (comida/arco/escudo) | 🔶 consumables default/`Raw`, efeitos e feedback de consumo; animação durante uso e famílias restantes pendentes |
 | Crafting (2×2 e mesa) | ❌ |
 | Durabilidade de ferramentas | 🔶 desgaste básico integrado; Unbreaking e overrides de ferramenta pendentes |
@@ -172,7 +195,7 @@ Cobertura estimada anterior: **~26%** (estimativa registrada antes do merge #3 e
 
 ### Próximas prioridades
 
-O lifecycle básico de XP-orbs já está integrado; não reimplementar o módulo antigo `xp_orb.rs`. A replicação de equipamento, flag de uso e persistência de efeitos ativos já estão ligadas. Próximas fatias do ciclo de jogo: completar o contrato de uso de itens por família (arco/escudo/tridente/spyglass/horn/crossbow); crafting e menus; entidades e combate; fechar o shutdown aguardando sessões e salvamento. As limitações e validações de cada subsistema estão registradas nas entradas de histórico acima.
+O lifecycle básico de XP-orbs já está integrado; não reimplementar o módulo antigo `xp_orb.rs`. A replicação de equipamento, flag de uso e persistência de efeitos ativos já estão ligadas. Próximas fatias: terminar movimento de jogador (pose/caixa natação, escalada e planagem), reações completas de aterrissagem; completar uso de itens por família (arco/escudo/tridente/spyglass/horn/crossbow); crafting e menus; entidades e combate; fechar shutdown aguardando sessões e salvamento. As limitações e validações de cada subsistema estão registradas nas entradas datadas acima.
 
 ---
 
@@ -180,8 +203,8 @@ O lifecycle básico de XP-orbs já está integrado; não reimplementar o módulo
 
 **Arquivo:** `crates/horizon-engine/src/survival.rs`, struct `MovementFood`
 
-`eyes_in_water`, `in_water` e a tag `climbable` consultam o estado server-side na posição aceita; o suporte ainda é parcial.
-- Implementar a transição de pose natação do player antes de ativar `swimming`.
+- `eyes_in_water`, `in_water`, a transição parcial `swimming` e a tag `climbable` consultam estado server-side na posição aceita.
+- Portar atualização de pose e dimensões de swimming/crawling ao owner de colisão server-side; hoje apenas o estado de nado e exaustão são contabilizados.
 - Usar altura de câmera vanilla para fluidos de origem sobre faces sturdy; validar contato com água em limites de chunk.
 - Implementar memória da última posição escalável e estado de planagem antes de ligar `fall_flying`/concluir `on_climbable`.
 - Conectar os awards de estatística ao armazenamento e protocolo apropriados.

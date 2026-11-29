@@ -2294,6 +2294,7 @@ impl PreparedPlayWorld {
         requested: [f64; 3],
         fall_distance: f64,
         on_ground: bool,
+        height: f64,
     ) -> Result<([f64; 3], bool), String> {
         let runtime = self
             .runtime
@@ -2311,6 +2312,25 @@ impl PreparedPlayWorld {
             requested,
             fall_distance,
             on_ground,
+            height,
+        )
+    }
+
+    fn player_pose_fits(&self, entity_id: i32, position: [f64; 3], height: f64) -> bool {
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let dimension = runtime
+            .dimension("minecraft:overworld")
+            .expect("the Play Overworld is registered");
+        crate::play_collision::player_pose_fits(
+            dimension.resident().level(),
+            dimension.border().geometry(),
+            &self.resources,
+            entity_id,
+            position,
+            height,
         )
     }
 
@@ -3231,6 +3251,9 @@ struct PlayerSession {
     experience_pickup_delay: u8,
     input_flags: u8,
     sprinting: bool,
+    swimming: bool,
+    pose: PlayerPose,
+    was_eye_in_water: bool,
     server_tick: u64,
     digging: Option<DiggingState>,
     delayed_dig: Option<DiggingState>,
@@ -3332,16 +3355,60 @@ struct DiggingState {
     last_stage: i32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PlayerPose {
+    #[default]
+    Standing,
+    Crouching,
+    Swimming,
+}
+
+impl PlayerPose {
+    fn collision_height(self) -> f64 {
+        match self {
+            Self::Standing => 1.8,
+            Self::Crouching => 1.5,
+            Self::Swimming => 0.6,
+        }
+    }
+}
+
 impl PlayerSession {
     fn eye_height(&self) -> f64 {
-        // Vanilla `ServerPlayer.eyeHeight`: the current server session tracks
-        // standing and the sneak input; swimming/gliding poses are not yet
-        // represented by this server-only runtime.
-        f64::from(if self.input_flags & 0x20 != 0 {
-            1.27_f32
-        } else {
-            1.62_f32
+        f64::from(match self.pose {
+            PlayerPose::Standing => 1.62_f32,
+            PlayerPose::Crouching => 1.27_f32,
+            PlayerPose::Swimming => 0.4_f32,
         })
+    }
+    fn collision_height(&self) -> f64 {
+        self.pose.collision_height()
+    }
+    fn update_pose_after_movement(&mut self, world: &PreparedPlayWorld) {
+        let crouching = self.input_flags & 0x20 != 0;
+        let desired = if self.swimming {
+            PlayerPose::Swimming
+        } else if crouching {
+            PlayerPose::Crouching
+        } else {
+            PlayerPose::Standing
+        };
+        let fits = |pose: PlayerPose| {
+            world.player_pose_fits(self.entity_id, self.position, pose.collision_height())
+        };
+        if desired == self.pose && fits(self.pose) {
+            return;
+        }
+        if !fits(PlayerPose::Swimming) {
+            return;
+        }
+        if self.game_mode == 3 || fits(desired) {
+            self.pose = desired;
+        } else if fits(PlayerPose::Crouching) {
+            self.pose = PlayerPose::Crouching;
+        } else {
+            self.pose = PlayerPose::Swimming;
+        }
     }
     fn death_drop_position(&self) -> [f64; 3] {
         [
@@ -3397,6 +3464,9 @@ impl PlayerSession {
             experience_pickup_delay: 0,
             input_flags: 0,
             sprinting: false,
+            swimming: false,
+            pose: PlayerPose::Standing,
+            was_eye_in_water: false,
             server_tick: 0,
             digging: None,
             delayed_dig: None,
@@ -3789,6 +3859,7 @@ fn advance_player_survival(
         2 => horizon_world::food::Difficulty::Normal,
         _ => horizon_world::food::Difficulty::Hard,
     };
+    let resistance_amplifier = player_effect_amplifier(player, "minecraft:resistance");
     if let Some(health) = player.health_state.as_mut() {
         crate::survival::tick_food(
             health,
@@ -3797,6 +3868,7 @@ fn advance_player_survival(
             difficulty,
             natural_regeneration,
             matches!(player.game_mode, 1 | 3),
+            resistance_amplifier,
             player.server_tick,
         )?;
         player.health = health.health();
@@ -4620,6 +4692,8 @@ fn add_status_effect(
         return Ok(());
     }
     if spec.name == "minecraft:instant_damage" {
+        let protection = player_damage_protection(player, &world.resources, "minecraft:magic");
+        let resistance_amplifier = player_effect_amplifier(player, "minecraft:resistance");
         if let Some(health) = player.health_state.as_mut() {
             let amount = 6.0 * 2.0_f32.powi(spec.amplifier.min(30));
             let difficulty = match world.difficulty {
@@ -4636,6 +4710,8 @@ fn add_status_effect(
                 difficulty,
                 matches!(player.game_mode, 1 | 3),
                 player.server_tick,
+                protection,
+                resistance_amplifier,
                 amount,
             )?;
             player.health = health.health();
@@ -4767,6 +4843,30 @@ fn tick_down_status_effect(effect: &mut ActiveStatusEffect) {
     if effect.duration != -1 && effect.duration != 0 {
         effect.duration = effect.duration.wrapping_sub(1);
     }
+}
+
+fn player_damage_protection(
+    player: &PlayerSession,
+    resources: &ServerResources,
+    damage_name: &str,
+) -> f32 {
+    player.inventory.damage_protection(
+        damage_name,
+        &resources.damage_sources,
+        resources.protection_enchantment_id,
+        resources.fire_protection_enchantment_id,
+        resources.blast_protection_enchantment_id,
+        resources.projectile_protection_enchantment_id,
+        resources.feather_falling_enchantment_id,
+    )
+}
+
+fn player_effect_amplifier(player: &PlayerSession, effect_name: &str) -> Option<i32> {
+    player
+        .active_effects
+        .values()
+        .find(|effect| effect.name == effect_name && effect.duration > 0)
+        .map(|effect| effect.amplifier.max(0))
 }
 
 fn apply_consume_effects(
@@ -5007,6 +5107,9 @@ fn advance_status_effects(
         2 => horizon_world::food::Difficulty::Normal,
         _ => horizon_world::food::Difficulty::Hard,
     };
+    let magic_protection = player_damage_protection(player, &world.resources, "minecraft:magic");
+    let wither_protection = player_damage_protection(player, &world.resources, "minecraft:wither");
+    let resistance_amplifier = player_effect_amplifier(player, "minecraft:resistance");
     let mut expired = Vec::new();
     for (&id, effect) in &mut player.active_effects {
         let duration = effect.duration;
@@ -5048,6 +5151,8 @@ fn advance_status_effects(
                                 difficulty,
                                 matches!(player.game_mode, 1 | 3),
                                 player.server_tick,
+                                magic_protection,
+                                resistance_amplifier,
                                 1.0,
                             )?;
                             player.health = health.health();
@@ -5063,6 +5168,8 @@ fn advance_status_effects(
                                 difficulty,
                                 matches!(player.game_mode, 1 | 3),
                                 player.server_tick,
+                                wither_protection,
+                                resistance_amplifier,
                                 1.0,
                             )?;
                             player.health = health.health();
@@ -6873,6 +6980,9 @@ fn respawn_player(
     player.pitch = spawn_pitch;
     player.on_ground = false;
     player.fall_distance = 0.0;
+    player.swimming = false;
+    player.was_eye_in_water = false;
+    player.pose = PlayerPose::Standing;
     player.loaded = false;
     player.sprinting = false;
     player.digging = None;
@@ -7035,6 +7145,7 @@ fn update_player_movement(
         requested,
         player.fall_distance,
         flags & 1 != 0,
+        player.collision_height(),
     ) {
         Ok((resolved, grounded)) => {
             let runtime = world
@@ -7046,26 +7157,78 @@ fn update_player_movement(
                 .expect("the Play Overworld is registered")
                 .resident();
             let eye_height = player.eye_height();
-            crate::survival::accepted_movement(
+            let crouching_pose = player.pose == PlayerPose::Crouching;
+            let crouching_input = player.input_flags & 0x20 != 0;
+            let (swimming, in_water, eyes_in_water) = crate::survival::update_swimming(
+                &world.resources,
+                resident.level(),
+                resolved,
+                crouching_pose,
+                eye_height,
+                player.sprinting,
+                player.swimming,
+                player.was_eye_in_water,
+            );
+            player.swimming = swimming;
+            player.was_eye_in_water = eyes_in_water;
+            let in_water = crate::survival::accepted_movement(
                 &mut player.food,
                 &world.resources,
                 resident.level(),
                 start,
                 resolved,
                 grounded || flags & 1 != 0,
+                swimming,
+                in_water,
+                eyes_in_water,
                 player.sprinting,
-                player.input_flags & 0x20 != 0,
-                eye_height,
+                crouching_input,
                 matches!(player.game_mode, 1 | 3),
             );
+            let fall_damage_enabled = runtime.game_rules().bool("fall_damage");
             drop(runtime);
             player.position = resolved;
             player.on_ground = grounded || flags & 1 != 0;
             if grounded {
+                if player.fall_distance > 0.0
+                    && !in_water
+                    && fall_damage_enabled
+                    && !matches!(player.game_mode, 1 | 3)
+                {
+                    let protection =
+                        player_damage_protection(player, &world.resources, "minecraft:fall");
+                    let resistance_amplifier =
+                        player_effect_amplifier(player, "minecraft:resistance");
+                    if let Some(health) = player.health_state.as_mut() {
+                        let damage = health.fall_damage(player.fall_distance);
+                        if damage > 0.0 {
+                            let difficulty = match world.difficulty {
+                                0 => horizon_world::food::Difficulty::Peaceful,
+                                1 => horizon_world::food::Difficulty::Easy,
+                                2 => horizon_world::food::Difficulty::Normal,
+                                _ => horizon_world::food::Difficulty::Hard,
+                            };
+                            crate::survival::hurt(
+                                health,
+                                &world.resources.damage_sources,
+                                "minecraft:fall",
+                                &mut player.food,
+                                difficulty,
+                                false,
+                                player.server_tick,
+                                protection,
+                                resistance_amplifier,
+                                damage,
+                            )?;
+                            player.health = health.health();
+                        }
+                    }
+                }
                 player.fall_distance = 0.0;
             } else if resolved[1] < start[1] {
                 player.fall_distance += start[1] - resolved[1];
             }
+            player.update_pose_after_movement(world);
             if (0..3).any(|axis| (resolved[axis] - requested[axis]).abs() > 1.0e-4) {
                 player.send_correction(writer, resolved)?;
             }
@@ -7920,7 +8083,7 @@ mod tests {
         ));
         assert!(
             world
-                .resolve_player_move(9, [47.5, 65.0, 0.5], [48.5, 65.0, 0.5], 0.0, false)
+                .resolve_player_move(9, [47.5, 65.0, 0.5], [48.5, 65.0, 0.5], 0.0, false, 1.8)
                 .is_err(),
             "the collision resolver must still fail closed before the streaming owner loads a chunk"
         );
@@ -7999,14 +8162,14 @@ mod tests {
             Some(air)
         );
         let (through_water, _) = world
-            .resolve_player_move(9, [0.5, 65.0, 2.5], [2.5, 65.0, 2.5], 0.0, false)
+            .resolve_player_move(9, [0.5, 65.0, 2.5], [2.5, 65.0, 2.5], 0.0, false, 1.8)
             .expect("resolve player-context water movement");
         assert!(
             through_water[0] > 2.49,
             "water must not block a player: {through_water:?}"
         );
         let (through_powder_snow, _) = world
-            .resolve_player_move(9, [0.5, 65.0, 3.5], [2.5, 65.0, 3.5], 0.0, false)
+            .resolve_player_move(9, [0.5, 65.0, 3.5], [2.5, 65.0, 3.5], 0.0, false, 1.8)
             .expect("resolve player-context powder-snow movement");
         assert!(
             through_powder_snow[0] > 2.49,

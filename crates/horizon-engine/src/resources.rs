@@ -83,6 +83,11 @@ pub(crate) struct ServerResources {
     pub(crate) mob_effect_ids: Ids,
     pub(crate) consumable_items: HashMap<i32, ConsumableItem>,
     pub(crate) mending_enchantment_id: Option<i32>,
+    pub(crate) protection_enchantment_id: Option<i32>,
+    pub(crate) fire_protection_enchantment_id: Option<i32>,
+    pub(crate) blast_protection_enchantment_id: Option<i32>,
+    pub(crate) projectile_protection_enchantment_id: Option<i32>,
+    pub(crate) feather_falling_enchantment_id: Option<i32>,
     pub(crate) player_max_health: f32,
     pub(crate) player_attributes: Arc<horizon_world::attributes::entity::Catalog>,
     pub(crate) player_float_ids: horizon_world::player_health::PlayerFloatIds,
@@ -248,6 +253,16 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
     let dynamic_registries = synchronized_registries.dynamic_registries();
     let mending_enchantment_id =
         dynamic_registries.id("minecraft:enchantment", "minecraft:mending");
+    let protection_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:protection");
+    let fire_protection_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:fire_protection");
+    let blast_protection_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:blast_protection");
+    let projectile_protection_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:projectile_protection");
+    let feather_falling_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:feather_falling");
     let saved_item_nbt =
         horizon_protocol::item::SavedNbtContext::new(&builtin_registries, &dynamic_registries);
     let attribute_data: serde_json::Value =
@@ -317,6 +332,11 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         mob_effect_ids,
         consumable_items,
         mending_enchantment_id,
+        protection_enchantment_id,
+        fire_protection_enchantment_id,
+        blast_protection_enchantment_id,
+        projectile_protection_enchantment_id,
+        feather_falling_enchantment_id,
         player_max_health,
         player_attributes,
         player_float_ids,

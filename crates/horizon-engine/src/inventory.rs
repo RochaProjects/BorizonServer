@@ -102,6 +102,60 @@ impl PlayerInventory {
         }
     }
 
+    /// Vanilla enchantment damage reduction comes from the four equipped
+    /// armor slots. Resolve applicability by the damage type tags exported
+    /// from the running Minecraft registry rather than a hard-coded ID list.
+    pub(crate) fn damage_protection(
+        &self,
+        damage_name: &str,
+        damage_types: &horizon_world::damage_source::Catalog,
+        protection_id: Option<i32>,
+        fire_protection_id: Option<i32>,
+        blast_protection_id: Option<i32>,
+        projectile_protection_id: Option<i32>,
+        feather_falling_id: Option<i32>,
+    ) -> f32 {
+        let Some(damage_type) = damage_types.id(damage_name) else {
+            return 0.0;
+        };
+        let is_fire = damage_types.in_tag(damage_type, "minecraft:is_fire");
+        let is_explosion = damage_types.in_tag(damage_type, "minecraft:is_explosion");
+        let is_projectile = damage_types.in_tag(damage_type, "minecraft:is_projectile");
+        let is_fall = damage_name == "minecraft:fall";
+        let mut protection = 0_i32;
+        for slot in 5..=8 {
+            let Some(stack) = self.slots[slot].as_ref() else {
+                continue;
+            };
+            let Some(Component::Enchantments(enchantments)) =
+                stack.component(component::ENCHANTMENTS)
+            else {
+                continue;
+            };
+            for (id, level) in enchantments {
+                if *level <= 0 {
+                    continue;
+                }
+                if Some(*id) == protection_id {
+                    protection = protection.saturating_add(*level);
+                }
+                if is_fire && Some(*id) == fire_protection_id {
+                    protection = protection.saturating_add(level.saturating_mul(2));
+                }
+                if is_explosion && Some(*id) == blast_protection_id {
+                    protection = protection.saturating_add(level.saturating_mul(2));
+                }
+                if is_projectile && Some(*id) == projectile_protection_id {
+                    protection = protection.saturating_add(level.saturating_mul(2));
+                }
+                if is_fall && Some(*id) == feather_falling_id {
+                    protection = protection.saturating_add(level.saturating_mul(3));
+                }
+            }
+        }
+        protection.clamp(0, 20) as f32
+    }
+
     /// Equipment slots in the entity protocol's ordinal order.
     pub(crate) fn equipment_snapshot(&self, selected: i16) -> Vec<(u8, Option<Stack>)> {
         [

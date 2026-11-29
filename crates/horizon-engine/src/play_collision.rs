@@ -18,7 +18,10 @@ use horizon_world::{
     level::{LevelAccess, ResidentLevel},
     liquid_collision::LiquidCollisionWorld,
     powder_snow_collision::{PowderSnowEntity, PowderSnowWorld},
-    world_movement::{EntityMovementWorld, MovementRequest, resolve_world_movement},
+    world_movement::{
+        CollisionCheckRequest, EntityMovementWorld, MovementRequest, no_world_collision,
+        resolve_world_movement,
+    },
 };
 
 const COLLISION_CANDIDATE_BUDGET: usize = 16_384;
@@ -32,6 +35,7 @@ pub(crate) fn resolve_player_move(
     requested: [f64; 3],
     fall_distance: f64,
     on_ground: bool,
+    height: f64,
 ) -> Result<([f64; 3], bool), String> {
     resolve_entity_move(
         level,
@@ -43,10 +47,50 @@ pub(crate) fn resolve_player_move(
         fall_distance,
         on_ground,
         0.3,
-        1.8,
+        height,
         0.6,
         border,
     )
+}
+
+pub(crate) fn player_pose_fits(
+    level: &ResidentLevel<'_>,
+    border: &BorderGeometry,
+    resources: &ServerResources,
+    entity_id: i32,
+    position: [f64; 3],
+    height: f64,
+) -> bool {
+    let identity = EntityIdentity(entity_id as u32 as u64);
+    let mut world = ResidentMovementWorld {
+        level,
+        resources,
+        fall_distance: 0.0,
+        half_width: 0.3,
+        height,
+        border,
+        unloaded_chunk_seen: false,
+    };
+    let bounds = entity_box(position, 0.3, height).deflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
+    no_world_collision(
+        &mut world,
+        CollisionCheckRequest {
+            entity: identity,
+            context: CollisionContext::for_entity(
+                CollisionEntity {
+                    identity,
+                    kind: EntityContextKind::Player,
+                    y: position[1],
+                    descending: false,
+                    main_hand: Some(CollisionItem::EMPTY),
+                },
+                false,
+            ),
+            bounds,
+            candidate_budget: COLLISION_CANDIDATE_BUDGET,
+        },
+    )
+    .is_ok_and(|fits| fits && !world.unloaded_chunk_seen)
 }
 
 pub(crate) fn resolve_item_move(

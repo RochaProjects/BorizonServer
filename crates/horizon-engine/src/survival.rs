@@ -75,6 +75,29 @@ impl PlayerHealth {
             .expect("validated player health data ID")
     }
 
+    pub(crate) fn fall_damage(&mut self, distance: f64) -> f32 {
+        let attribute_value = |attributes: &mut EntityAttributes, name: &str, fallback| {
+            attributes
+                .catalog()
+                .id(name)
+                .filter(|id| attributes.has(*id))
+                .and_then(|id| attributes.value(id).ok())
+                .filter(|value| value.is_finite())
+                .unwrap_or(fallback)
+        };
+        let safe_distance =
+            attribute_value(&mut self.attributes, "minecraft:safe_fall_distance", 3.0);
+        let multiplier = attribute_value(
+            &mut self.attributes,
+            "minecraft:fall_damage_multiplier",
+            1.0,
+        );
+        let damage = ((distance + 1.0e-6 - safe_distance).max(0.0) * multiplier)
+            .floor()
+            .clamp(0.0, f64::from(f32::MAX));
+        damage as f32
+    }
+
     fn set_health(&mut self, value: f32) -> Result<(), String> {
         let mut observer = NoopHealthObserver;
         let mut health = PlayerAttributeHealth::new(
@@ -163,6 +186,7 @@ struct FoodTick<'a> {
     natural_regeneration: bool,
     invulnerable: bool,
     game_time: i64,
+    resistance_amplifier: Option<i32>,
 }
 
 impl FoodWorld for FoodTick<'_> {
@@ -230,6 +254,8 @@ impl FoodWorld for FoodTick<'_> {
             invulnerable: false,
             difficulty: self.difficulty,
             game_time: self.game_time,
+            damage_protection: 0.0,
+            resistance_amplifier: self.resistance_amplifier,
         };
         let mut combat = ServerPlayerCombat::new(attributes, data, food, *ids, &mut env)
             .map_err(|error| format!("initialize starvation combat: {error}"))?;
@@ -251,6 +277,8 @@ struct StarvationDamage<'a> {
     invulnerable: bool,
     difficulty: Difficulty,
     game_time: i64,
+    damage_protection: f32,
+    resistance_amplifier: Option<i32>,
 }
 
 impl Observer for StarvationDamage<'_> {
@@ -285,10 +313,10 @@ impl ServerDamageEnvironment for StarvationDamage<'_> {
         Ok(())
     }
     fn has_resistance(&mut self) -> Result<bool, Infallible> {
-        Ok(false)
+        Ok(self.resistance_amplifier.is_some())
     }
     fn resistance_amplifier(&mut self) -> Result<i32, Infallible> {
-        Ok(0)
+        Ok(self.resistance_amplifier.unwrap_or(0))
     }
     fn award_resisted(&mut self, _: i32) -> Result<(), Infallible> {
         Ok(())
@@ -300,7 +328,7 @@ impl ServerDamageEnvironment for StarvationDamage<'_> {
         Ok(())
     }
     fn damage_protection(&mut self, _: ()) -> Result<f32, Infallible> {
-        Ok(0.0)
+        Ok(self.damage_protection)
     }
     fn award_self(&mut self, _: DamageStat, _: i32) -> Result<(), Infallible> {
         Ok(())
@@ -566,6 +594,7 @@ pub(crate) fn tick_food(
     difficulty: Difficulty,
     natural_regeneration: bool,
     invulnerable: bool,
+    resistance_amplifier: Option<i32>,
     server_tick: u64,
 ) -> Result<(), String> {
     // ServerPlayer.tickRegeneration runs before the ordinary FoodData tick.
@@ -588,6 +617,7 @@ pub(crate) fn tick_food(
         difficulty,
         natural_regeneration,
         invulnerable,
+        resistance_amplifier,
         game_time: server_tick as i64,
     };
     food.tick(&mut world)
@@ -601,6 +631,8 @@ pub(crate) fn hurt(
     difficulty: Difficulty,
     invulnerable: bool,
     game_time: u64,
+    damage_protection: f32,
+    resistance_amplifier: Option<i32>,
     amount: f32,
 ) -> Result<(), String> {
     if invulnerable || health.dead || amount <= 0.0 || !amount.is_finite() {
@@ -628,6 +660,8 @@ pub(crate) fn hurt(
         invulnerable: false,
         difficulty,
         game_time: game_time as i64,
+        damage_protection,
+        resistance_amplifier,
     };
     let mut combat = ServerPlayerCombat::new(attributes, data, food, *ids, &mut env)
         .map_err(|error| format!("initialize {damage_name} combat: {error}"))?;
@@ -640,6 +674,7 @@ pub(crate) fn hurt(
 struct MovementFood<'a> {
     food: &'a mut FoodData,
     grounded: bool,
+    swimming: bool,
     sprinting: bool,
     crouching: bool,
     in_water: bool,
@@ -654,7 +689,7 @@ impl MovementStatisticsWorld for MovementFood<'_> {
         Ok(false)
     }
     fn swimming(&mut self) -> Result<bool, Self::Error> {
-        Ok(false)
+        Ok(self.swimming)
     }
     fn eyes_in_water(&mut self) -> Result<bool, Self::Error> {
         Ok(self.eyes_in_water)
@@ -693,20 +728,21 @@ pub(crate) fn accepted_movement(
     from: [f64; 3],
     to: [f64; 3],
     grounded: bool,
+    swimming: bool,
+    in_water: bool,
+    eyes_in_water: bool,
     sprinting: bool,
     crouching: bool,
-    eye_height: f64,
     invulnerable: bool,
-) {
+) -> bool {
     if invulnerable {
-        return;
+        return false;
     }
-    let (in_water, eyes_in_water) =
-        player_water_contact(resources, level, to, crouching, eye_height);
     let climbable = player_on_climbable(resources, level, to);
     let mut world = MovementFood {
         food,
         grounded,
+        swimming,
         sprinting,
         crouching,
         in_water,
@@ -718,6 +754,46 @@ pub(crate) fn accepted_movement(
         Ok(()) => {}
         Err(never) => match never {},
     }
+    in_water
+}
+
+/// Apply the shared vanilla `Entity.updateSwimming` state transition using
+/// the accepted server position and the previous eye-in-water sample.
+pub(crate) fn update_swimming(
+    resources: &crate::resources::ServerResources,
+    level: &impl horizon_world::level::LevelAccess,
+    position: [f64; 3],
+    crouching: bool,
+    eye_height: f64,
+    sprinting: bool,
+    swimming: bool,
+    was_eye_in_water: bool,
+) -> (bool, bool, bool) {
+    let (in_water, eyes_in_water) =
+        player_water_contact(resources, level, position, crouching, eye_height);
+    let under_water = was_eye_in_water && in_water;
+    let block_position = BlockPos::new(
+        position[0].floor() as i32,
+        position[1].floor() as i32,
+        position[2].floor() as i32,
+    );
+    let water_at_position = if level.is_loaded(block_position) {
+        resources
+            .behaviours
+            .fluid(level.block_state(block_position))
+            .kind()
+            .mask()
+            & resources.behaviours.fluid_tags.water
+            != 0
+    } else {
+        false
+    };
+    let swimming = if swimming {
+        sprinting && in_water
+    } else {
+        sprinting && under_water && water_at_position
+    };
+    (swimming, in_water, eyes_in_water)
 }
 
 fn player_on_climbable(

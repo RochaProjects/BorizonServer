@@ -10,6 +10,7 @@ pub mod registry_sync;
 mod resources;
 mod status;
 mod survival;
+mod xp_orb;
 
 use horizon_protocol::{buf::Reader, packets::play as play_packets};
 use std::{

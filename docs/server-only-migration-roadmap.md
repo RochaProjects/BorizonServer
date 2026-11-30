@@ -2,6 +2,56 @@
 
 ---
 
+### Continuação: callbacks de mineração e recipe unlocks — 2026-11-30
+
+- [x] O fluxo PLAY chama `TurtleEggBlock.playerDestroy` após drops/XP e chama `IceBlock.playerDestroy` com a verificação de Silk Touch. O primeiro reduz a quantidade de ovos restantes e emite os eventos vanilla; o segundo converte gelo em água quando a dimensão/apoio permitem. Alterações e eventos resultantes são salvos e publicados.
+- [x] Recipe unlocks cobrem os triggers `tick`, `inventory_changed` (itens, contagem e slots ocupados), `recipe_unlocked` e entrada do jogador na água (`enter_block` para os barcos).
+- [x] `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram; nenhum teste ou build release foi executado.
+- [ ] Persistem lacunas: estados individuais de critérios de advancements não são salvos; callbacks especiais de outros blocos e o contexto completo de loot (bioma, block entity, luck/entidade e sequências dedicadas) ainda não acompanham a referência.
+
+### Continuação: modificadores da mineração survival — 2026-11-30
+
+- [x] O cálculo de progresso de mineração agora inclui o atributo `minecraft:mining_efficiency`, o nível de Efficiency da ferramenta (`nível² + 1`), `minecraft:block_break_speed`, Haste, Conduit Power e Fadiga de Mineração.
+- [x] Também aplica velocidade submersa com `minecraft:submerged_mining_speed` e Aqua Affinity no capacete; o estado de olhos submersos usa a amostra PLAY existente. Nomes de encantamento são resolvidos no registry dinâmico 26.3.
+- [x] Comparado à ordem de `Game::destroy_progress` em `main/crates/horizon-client/src/game/hand.rs`, atributos em `game/enchant_effects.rs` e `PlayerEffects::mining_speed_factor` em `main/crates/horizon-sim-data/src/effects.rs`; Fadiga usa `horizon_core::jmath::pow` como a referência. `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram; sem testes ou dependências client-side.
+- [ ] Ainda faltam atributos e efeitos vindos de equipamento/modificadores em geral, regras de ferramenta sobrescritas no stack, ordem exata de amostragem dos olhos no tick, validações de proteção de spawn/world border no início da mineração e conferência end-to-end com cliente Java.
+
+### Continuação: baús simples e duplos com NBT autoritativo — 2026-11-30
+
+- [x] O código de interação com baú vanilla, trapped chest e copper chest resolve metades pelo estado (`type`, `facing` e bloco igual), envia `minecraft:generic_9x3` ou `minecraft:generic_9x6` e mantém a ordem da `ChestMenu` (metade direita antes da esquerda).
+- [x] Click esquerdo/direito e shift-click transferem stacks entre 27/54 slots do baú e o inventário do jogador. Cada metade persiste `Items` em seu chunk via `WorldDimension::update_block_entities`; funciona também se as metades estiverem em chunks diferentes. Fechar/desconectar devolve o cursor ao inventário ou o ejeta como item drop.
+- [x] Antes de cada click e após movimento aceito, o servidor confirma que o menu ainda corresponde às mesmas metades do baú e que todas continuam no alcance vanilla de interação (`reach + 4`, medido da posição dos olhos até a caixa do bloco). Se inválido, fecha a tela, devolve o cursor e sincroniza o inventário sem escrever no baú.
+- [x] `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram; não foram executados testes nem sessão Java para validar esses menus em runtime.
+- [ ] Ainda falta validar pairing, NBT e fechamento com uma sessão Java. A checagem de alcance acompanha a referência, que usa alcance geométrico e não exige linha de visão. Também faltam trava `Lock`, openers/animação e sinal redstone do trapped chest. Shift-click não replica ainda toda a ordenação de slots do `ChestMenu`; crafting/furnace/etc. continuam sem menu.
+
+### Continuação: perigos ambientais básicos do jogador — 2026-11-30
+
+- [x] O carregamento server-side agora vincula o `SuffocationRegistry` compartilhado aos dados vanilla de colisão e ao tag `minecraft:causes_suffocation`; as exceções para farmland/path, pistões, folhas, vidro, copper grate e shulker seguem o mapeamento do owner da `main`.
+- [x] O adapter de colisão deixou de rejeitar consultas de sufocamento. A cada tick de sobrevivência, PLAY verifica se a forma sufocante intersecta a caixa fina dos olhos (`width * 0,8`, altura `1e-6`) e aplica `minecraft:in_wall` pelo pipeline comum de dano. Criativo e Espectador são imunes conforme o modo; resistência e cooldown permanecem no pipeline compartilhado.
+- [x] O pacote `damage_type` precisa conter `minecraft:in_wall`; ausência agora é detectada ao carregar os recursos, não no primeiro dano em jogo. `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram. Sem testes ou crates client-side.
+- [x] O mesmo tick também aplica `minecraft:out_of_world` com 4 pontos por tick abaixo de `Level.getMinY() - 64`; Espectador é imune, mas Criativo continua recebendo dano do void conforme a referência. Os dois tipos de dano são validados durante o carregamento do bundle.
+- [x] O tick consulta fogo normal/fogo das almas, acompanha `fire_ticks` e `burning_time`, aplica `in_fire`, `on_fire` a cada 20 ticks e lava a cada tick; o toque em água apaga o fogo, Espectador não queima e Resistência ao Fogo/encantamentos passam pelo tratamento server-side. O bit de fogo da metadata é atualizado no próprio cliente e nos snapshots dos outros jogadores.
+- [x] Afogamento agora acompanha o ar (300 máximo, +4 ao respirar, Respiração/`oxygen_bonus`, Water Breathing, bubble column e gamerule `drowning_damage`), aplica `minecraft:drown` a cada ciclo de 20 ticks sem ar e envia metadata de ar ao jogador. `Air` e `Fire` também são lidos/salvos em `playerdata`.
+- [x] Contato de survival também aplica dano de cactus, campfire/soul campfire acesa, magma ao pisar sem agachar e sweet berry bush madura enquanto o movimento horizontal do tick alcança o limite vanilla. Frost Walker nas botas protege de magma e campfire. Os tipos passam pelo pipeline comum de armadura, resistência e cooldown e são validados na inicialização.
+- [x] O contato com lava cauldron aplica o mesmo dano/ignição de lava; water cauldron e powder snow cauldron apagam fogo. A interseção atual usa o bloco ocupado pelo jogador, não o volume de conteúdo da cauldron.
+- [x] O jogador acumula 1 `TicksFrozen` por tick dentro de powder snow até 140, descongela 2 por tick fora/imerso por armadura imune, zera ao tocar fogo/lava e recebe dano `minecraft:freeze` a cada 40 ticks já totalmente congelado. A tag `freeze_immune_wearables` é consultada pelos slots de armadura; `TicksFrozen` persiste no playerdata e na metadata de si e dos outros jogadores (index 7).
+- [ ] Ainda faltam congelamento por temperatura/chuva, callbacks completos de powder snow (afundar, movimento e partículas), tracker completo `EntityFluidInteraction`, fluidos customizados e troca de dimensão. O contato atual considera ocupação de células do corpo; cauldron ainda não testa o volume de conteúdo. A ordem combinada dos danos não foi validada tick a tick contra o owner dedicado da `main`; sem verificação end-to-end com cliente Java.
+- [x] `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram após essa fatia. Sem testes ou crates client-side.
+
+### Continuação: crafting 2×2 no inventário do jogador — 2026-11-30
+
+- [x] `LootData` mantém as receitas `crafting_shaped` e `crafting_shapeless` em ordem determinística, incluindo o overlay de data packs já carregado no recurso server-side.
+- [x] O matcher de receitas agora recebe grade e dimensões explicitamente, aceita grades vanilla de até 3×3 e mantém o uso atual da grade 2×2. Isso prepara a mesma implementação de receitas para a mesa, sem duplicar o parser.
+- [x] A interação abre `minecraft:crafting`; cada sessão mantém sua grade 3×3, calcula resultado no servidor e trata clicks básicos nos ingredientes/inventário e retirada do resultado. A distância e a permanência do bloco são verificadas em movimento e a cada tick.
+- [x] Ao fechar ou desconectar, a grade da mesa volta ao inventário e excesso vira item no mundo; na morte respeita `keep_inventory` e envia o fechamento do menu.
+- [x] Shift-click da saída fabrica repetidamente enquanto a receita segue válida e o resultado inteiro cabe no inventário; shift-click de ingrediente/inventário move stacks entre grade e storage.
+- [x] Quick-craft por arraste na mesa reconhece os estágios do protocolo e os modos vanilla de distribuição uniforme, um por slot e preenchimento no Criativo; slots duplicados/incompatíveis são recusados e uma ação comum interrompendo o arraste o cancela.
+- [ ] Recipe book anuncia e coloca receitas shaped/shapeless suportadas em grades 2×2/3×3 e persiste as quatro opções vanilla de abrir/filtrar; ainda faltam `CraftRecipe`, unlocks de receitas por advancement, receitas especiais, resultados com componentes e suporte completo a predicados/componentes de ingrediente. Sem validação com sessão Java.
+- [x] O grid 2×2 do inventário aceita clicks autoritativos nos slots 1–4. O servidor recalcula o resultado das receitas por item/tag e rejeita o slot de resultado enviado pelo cliente como fonte de verdade; click esquerdo retira o resultado, consome um item de cada slot usado e sincroniza de novo o conteúdo.
+- [x] Itens que ficam no grid ao desconectar voltam ao inventário; o excedente vira item drop server-side em vez de desaparecer.
+- [ ] O suporte atual cobre receitas shaped/shapeless com resultados sem componentes, incluindo placement do recipe book com tags de ingrediente expandidas contra os recursos carregados. Faltam componentes/predicados de ingrediente e saída e receitas especiais. Condições de mod não são avaliadas; receitas com `neoforge:conditions` são ignoradas.
+- [x] `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram. Sem testes e sem crates client-side.
+
 ### Continuação: colisão entre jogadores no movimento PLAY — 2026-11-29
 
 - [x] O resolver de movimento agora consome snapshots server-side de outros jogadores, converte cada pose em uma AABB vanilla e inclui esses volumes na consulta de colisão e no teste de espaço livre ao trocar de pose. Exclui a própria entidade e jogadores em Espectador; ordena por entity id para manter a resolução determinística.
@@ -206,16 +256,16 @@ Esta atualização supersede a nota do snapshot abaixo que ainda listava orbes d
 | XP-orbs: spawn, tick, atração, merge, coleta e replicação PLAY | 🔶 lifecycle integrado; fontes e física vanilla ainda incompletas |
 | Movimento e pose de jogador | 🔶 colisão autoritativa por bloco, queda, pose/caixa em pé-agachado-nado e replicação de metadata; gravidade/aceleração próprias, entidades, escalada, planagem e ciclo exato de água/pose ainda incompletos |
 | Uso de itens (comida/arco/escudo) | 🔶 consumables default/`Raw`, efeitos e feedback de consumo; animação durante uso e famílias restantes pendentes |
-| Crafting (2×2 e mesa) | ❌ |
+| Crafting (2×2 e mesa) | 🔶 grades 2×2/3×3, clicks, shift-click, quick-craft, remainders, placement shaped/shapeless e unlock parcial por advancements; receitas especiais, critérios persistidos e componentes ainda pendentes |
 | Durabilidade de ferramentas | 🔶 desgaste básico e Unbreaking integrados; overrides `minecraft:tool`, efeitos customizados e verificação Java pendentes |
-| Menus (baú/fornalha/etc.) | ❌ |
+| Menus (baú/fornalha/etc.) | 🔶 baú simples/duplo com inventário persistido; outros menus e lifecycle vanilla pendentes |
 | Block entities com tick (fornalha/spawner) | 🔶 só pistões |
 | Combate PvP/PvE | ❌ |
 | Mobs | ❌ |
 | Dimensões Nether e End | ❌ |
 | Persistência de item/mob entities no chunk | ❌ |
 
-Cobertura estimada anterior: **~26%** (estimativa registrada antes do merge #3 e desta continuação; precisa ser recalculada depois de validar gameplay end-to-end).
+Progresso estimado para “servidor vanilla 26.3 jogável com paridade ampla com `main`”: **~36%** (estimativa de engenharia, não métrica automática). A base aceita cliente Java e cobre chunks, mineração, inventário, survival básico, crafting 2×2/mesa e baús persistidos; movimento, itens, loot e advancements seguem parciais. Mobs/IA, combate, dimensões/portais, block entities, várias famílias de itens e o ciclo completo de persistência/shutdown ainda pesam bastante. Não é percentual de build nem de crates migrados, e não substitui validação end-to-end.
 
 ---
 
@@ -223,7 +273,7 @@ Cobertura estimada anterior: **~26%** (estimativa registrada antes do merge #3 e
 
 ### Próximas prioridades
 
-O lifecycle básico de XP-orbs já está integrado; não reimplementar o módulo antigo `xp_orb.rs`. A replicação de equipamento, flag de uso e persistência de efeitos ativos já estão ligadas. Próximas fatias: terminar movimento de jogador (pose/caixa natação, escalada e planagem), reações completas de aterrissagem; completar uso de itens por família (arco/escudo/tridente/spyglass/horn/crossbow); crafting e menus; entidades e combate; fechar shutdown aguardando sessões e salvamento. As limitações e validações de cada subsistema estão registradas nas entradas datadas acima.
+O lifecycle básico de XP-orbs, crafting 2×2/mesa, remainders e placement de receita pelo recipe book já estão integrados parcialmente; não reimplementar esses owners. Próximas fatias: terminar movimento de jogador (pose/caixa de natação, escalada e planagem) e reações de aterrissagem; completar uso de itens por família (arco/escudo/tridente/spyglass/horn/crossbow); integrar unlocks de receitas por advancement e tratar receitas especiais; portar entidades e combate; fechar shutdown aguardando sessões e salvamento. As limitações e validações de cada subsistema estão registradas nas entradas datadas acima.
 
 ---
 
@@ -254,11 +304,24 @@ O lifecycle básico de XP-orbs já está integrado; não reimplementar o módulo
 
 **Arquivo novo:** `crates/horizon-engine/src/crafting.rs`
 
-1. Carregar receitas do bundle (`recipes/`): shaped e shapeless via `horizon-world`.
-2. Slots 1–4 do inventário = grade 2×2; slot 0 = resultado.
-3. Tratar `CraftRecipe` / `PlaceRecipe`: resolver grid, colocar no slot 0, enviar `ContainerSetContent`.
-4. `ContainerClose` com grade não vazia: devolver itens ao inventário.
-5. Referência: `horizon-world/src/recipe_result_tests.rs`, `horizon-world/src/loot.rs`.
+1. **Parcial:** receitas shaped e shapeless do bundle em `LootData`; crafting 2×2 e mesa 3×3 básica no PLAY. A mesa tem menu/grade por sessão, resultado recalculado no servidor, validação do bloco/alcance e devolução no close/disconnect.
+2. **Parcial, integrado:** remainders vanilla fixos (baldes e garrafas) e `minecraft:crafting_remainder` de componentes. O consumo do resultado e ingredientes usa snapshot transacional; remainders vão para o slot liberado, inventário e, se necessário, viram item drop server-side. A lista vanilla foi comparada a `CRAFT_REMAINDERS` em `horizon-items/src/items.rs` da referência.
+3. Pendente: resultado de receita com componentes e condições de datapack/mod.
+4. Recipe book anuncia e coloca receitas shaped/shapeless compatíveis. Os unlocks persistem em `recipeBook.recipes` e `recipeBook.toBeDisplayed`; critérios `inventory_changed` por itens/contagem, slots ocupados, `recipe_unlocked` e `tick` são avaliados a partir dos advancements vanilla 26.3 carregados em `LootData`.
+5. Referência: `main/crates/horizon-client/src/crafting.rs`, `main/crates/horizon-client/src/lan/recipes.rs`, `horizon-items/src/items.rs`, `horizon-world/src/loot.rs`.
+
+#### Atualização 2026-11-30 — recipe book de crafting
+
+- Integrado envio de `RecipeBookSettings` e `RecipeBookAdd` durante o bootstrap PLAY. A lista é gerada de `LootData::crafting_recipes()` e anuncia receitas vanilla shaped/shapeless compatíveis, com IDs de display determinísticos por ordem do bundle, categorias de crafting, estações e displays de ingredientes/resultados.
+- A lista anunciada e o crafting manual usam o mesmo conjunto de recursos do servidor; receitas condicionais, resultados com componentes não suportados e tipos especiais são omitidos em vez de aparecerem como receitas que o matcher não consegue concluir.
+- `ServerboundPlaceRecipe` agora resolve o ID de exibição para os dados autoritativos do servidor, expande alternativas/tag de ingredientes, centraliza padrões shaped e coloca ingredientes existentes no inventário. `use_max` consome somente o número de receitas suportado pelos stacks concretos; falhas preservam o inventário/grade sem aplicação parcial e grades sem ingredientes recebem `PlaceGhostRecipe`.
+- Desbloqueios do livro agora são calculados pelo conjunto de advancements de receitas do bundle 26.3, propagados até ponto fixo por `recipe_unlocked` e sincronizados incrementalmente. O primeiro `tick` libera a receita da mesa de trabalho; o gatilho de inventário considera itens, contagens e slots ocupados, incluindo o requisito de dez slots para a receita do baú.
+- A transição server-side de fora para dentro da água dispara o trigger `enter_block` dos advancements de receita, liberando os barcos conforme os critérios do bundle. A detecção usa o contato corporal de fluido calculado na movimentação aceita e também vale para Criativo/Espectador.
+- Conferência do bundle oficial 26.3: há 2.042 definições de receitas em 22 tipos; 827 são `crafting_shaped` e 375 `crafting_shapeless`. As duas famílias são a base atual do matcher; crafting especial/transmute/dye/imbue e as estações de fornalha, defumador, fogueira, pedra de corte, brewing e smithing continuam sem execução server-side.
+- Verificação desta etapa: `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram. Nenhum teste ou build release foi executado.
+- [ ] Ainda pendem triggers de avanço que dependem de eventos/transições além da entrada na água, critérios de advancements não relacionados a receitas e persistência de progresso geral de advancements. Critérios de inventário com predicados de slots além de `occupied`, item predicates com componentes e triggers não implementados não devem ser tratados como suportados. O estado prévio de critérios individuais ainda não é persistido, então combinações AND que dependam de eventos passados precisam do armazenamento de advancement state. Sem paridade completa do recipe book.
+- As quatro opções vanilla open/filter são lidas e salvas no compound `recipeBook` do playerdata. Ainda pendem unlocks de receitas por advancement, `CraftRecipe`, receitas especiais e ingredientes/resultados com componentes/predicados. O PLAY anuncia todas as receitas suportadas para todos os jogadores, ainda sem o unlock progressivo vanilla. Sem teste com cliente Java; a interação precisa de validação no runtime.
+- Validação nesta etapa: `cargo +stable fmt --all` e `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` passaram; `git diff --check` passou. Nenhum teste ou cliente Java foi executado.
 
 ---
 
@@ -266,9 +329,8 @@ O lifecycle básico de XP-orbs já está integrado; não reimplementar o módulo
 
 **Arquivo:** `crates/horizon-engine/src/play.rs`, `destroy_player_block`
 
-- `horizon-world/src/component_durability.rs` e `item_durability.rs` já existem.
-- Em `destroy_player_block`: após quebrar, decrementar `damage` no componente do stack selecionado, respeitar `minecraft:unbreakable`, remover ferramenta quando `damage >= max_damage`.
-- Enviar `ContainerSetContent` atualizado após mudança de durabilidade.
+- **Implementado parcialmente** em `inventory.rs`/`play.rs`: mineração aplica desgaste por `minecraft:tool.damage_per_block`, `minecraft:unbreakable`, durabilidade padrão/override e Unbreaking; remove a ferramenta ao quebrar e sincroniza o inventário.
+- Pendente: durabilidade por uso de item, combate e armadura; outros modificadores de durabilidade em encantamentos ainda não estão ligados ao owner PLAY.
 
 ---
 
@@ -276,11 +338,7 @@ O lifecycle básico de XP-orbs já está integrado; não reimplementar o módulo
 
 **Arquivo:** `crates/horizon-engine/src/play.rs`, `process_use_item_on`
 
-- `horizon-world/src/simple_container.rs` já existe.
-- Detectar `PlayerEffect::OpenMenu` em `use_without_item` para blocos de baú.
-- Enviar `OpenScreen` (id=2) + `ContainerSetContent` com itens da block entity.
-- Rotear `ContainerClick` com `container != 0` para o container aberto.
-- `ContainerClose`: salvar de volta no NBT, fechar.
+- **Parcial, integrado:** baú simples/duplo abre e envia NBT; click e shift-click atualizam `Items` nos chunks; cursor volta ao inventário no close/disconnect. Ver limitações datadas acima.
 
 ---
 

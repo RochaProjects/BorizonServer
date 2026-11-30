@@ -13,6 +13,7 @@ use crate::{
     compression::Compression,
     nbt::Limits,
     region::RegionFile,
+    registry::BlockStateId,
     ticket_levels::{ChunkTickets, Sources},
 };
 use horizon_core::{
@@ -196,6 +197,33 @@ impl<'registry> ResidentDimension<'registry> {
             creative,
             correct_tool,
         )
+    }
+
+    /// Run `TurtleEggBlock.playerDestroy` after the normal player-break drops.
+    pub fn turtle_egg_destroyed_by_player(
+        &mut self,
+        behaviours: &Behaviours,
+        pos: BlockPos,
+        destroyed: BlockStateId,
+    ) {
+        behaviours.turtle_egg_destroyed_by_player(&mut self.level, &mut self.ticks, pos, destroyed);
+    }
+
+    /// Run `IceBlock.playerDestroy` after the normal player-break drops.
+    pub fn ice_destroyed_by_player(
+        &mut self,
+        behaviours: &Behaviours,
+        pos: BlockPos,
+        destroyed: BlockStateId,
+        prevents_melting: bool,
+    ) {
+        behaviours.ice_destroyed_by_player(
+            &mut self.level,
+            &mut self.ticks,
+            pos,
+            destroyed,
+            prevents_melting,
+        );
     }
 
     /// Load a persisted chunk into both owners. If either tick list cannot be

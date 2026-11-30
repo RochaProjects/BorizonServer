@@ -8,6 +8,7 @@ use horizon_world::{
     nbt::{JavaString, Tag},
 };
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     path::{Path, PathBuf},
 };
@@ -21,12 +22,28 @@ pub(crate) struct SavedPlayer {
     pub(crate) inventory: PlayerInventory,
     pub(crate) health: f32,
     pub(crate) food: FoodData,
+    pub(crate) fire_ticks: i32,
+    pub(crate) air: i32,
+    pub(crate) frozen_ticks: i32,
     pub(crate) experience_progress: f32,
     pub(crate) experience_level: i32,
     pub(crate) experience_total: i32,
     pub(crate) active_effects: Vec<SavedStatusEffect>,
     pub(crate) respawn_point: Option<RespawnPoint>,
+    pub(crate) recipe_book_settings: [(bool, bool); 4],
+    pub(crate) known_recipes: BTreeSet<String>,
+    pub(crate) recipes_to_display: BTreeSet<String>,
 }
+
+const RECIPE_BOOK_SETTING_KEYS: [(&str, &str); 4] = [
+    ("isGuiOpen", "isFilteringCraftable"),
+    ("isFurnaceGuiOpen", "isFurnaceFilteringCraftable"),
+    (
+        "isBlastingFurnaceGuiOpen",
+        "isBlastingFurnaceFilteringCraftable",
+    ),
+    ("isSmokerGuiOpen", "isSmokerFilteringCraftable"),
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SavedStatusEffect {
@@ -147,6 +164,21 @@ pub(crate) fn load(
         inventory,
         health,
         food,
+        fire_ticks: root
+            .get("Fire")
+            .and_then(nbt_short)
+            .map(i32::from)
+            .unwrap_or(0),
+        air: root
+            .get("Air")
+            .and_then(nbt_short)
+            .map(i32::from)
+            .unwrap_or(300),
+        frozen_ticks: root
+            .get("TicksFrozen")
+            .and_then(nbt_int_opt)
+            .unwrap_or(0)
+            .clamp(0, 140),
         experience_progress: if experience_progress.is_finite() {
             experience_progress
         } else {
@@ -156,7 +188,47 @@ pub(crate) fn load(
         experience_total: nbt_int(&root, "XpTotal"),
         active_effects: load_active_effects(&root),
         respawn_point: load_respawn_point(&root),
+        recipe_book_settings: load_recipe_book_settings(&root),
+        known_recipes: load_known_recipes(&root),
+        recipes_to_display: load_recipe_list(&root, "toBeDisplayed"),
     }))
+}
+
+fn load_recipe_book_settings(root: &Tag) -> [(bool, bool); 4] {
+    let Some(book) = root.get("recipeBook") else {
+        return [(false, false); 4];
+    };
+    RECIPE_BOOK_SETTING_KEYS.map(|(open, filtering)| {
+        let read = |key: &str| matches!(book.get(key), Some(Tag::Byte(value)) if *value != 0);
+        (read(open), read(filtering))
+    })
+}
+
+fn load_known_recipes(root: &Tag) -> BTreeSet<String> {
+    load_recipe_list(root, "recipes")
+}
+
+fn load_recipe_list(root: &Tag, name: &str) -> BTreeSet<String> {
+    root.get("recipeBook")
+        .and_then(|book| book.get(name))
+        .and_then(|recipes| match recipes {
+            Tag::List(list) => Some(list),
+            _ => None,
+        })
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| match entry {
+            Tag::String(id) => Some(id.to_string_lossy()),
+            _ => None,
+        })
+        .map(|id| {
+            if id.contains(':') {
+                id
+            } else {
+                format!("minecraft:{id}")
+            }
+        })
+        .collect()
 }
 
 fn load_active_effects(root: &Tag) -> Vec<SavedStatusEffect> {
@@ -331,6 +403,20 @@ fn nbt_int(root: &Tag, name: &str) -> i32 {
     }
 }
 
+fn nbt_int_opt(tag: &Tag) -> Option<i32> {
+    match tag {
+        Tag::Int(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn nbt_short(tag: &Tag) -> Option<i16> {
+    match tag {
+        Tag::Short(value) => Some(*value),
+        _ => None,
+    }
+}
+
 pub(crate) fn save(
     world: &Path,
     uuid: u128,
@@ -342,11 +428,17 @@ pub(crate) fn save(
     item_nbt: &SavedNbtContext,
     health: f32,
     food: FoodData,
+    fire_ticks: i32,
+    air: i32,
+    frozen_ticks: i32,
     experience_progress: f32,
     experience_level: i32,
     experience_total: i32,
     active_effects: &[SavedStatusEffect],
     respawn_point: Option<&RespawnPoint>,
+    recipe_book_settings: [(bool, bool); 4],
+    known_recipes: &BTreeSet<String>,
+    recipes_to_display: &BTreeSet<String>,
 ) -> Result<(), String> {
     if position.iter().any(|value| !value.is_finite())
         || !yaw.is_finite()
@@ -385,10 +477,75 @@ pub(crate) fn save(
     };
     fields.insert("Inventory".into(), inventory.save_nbt(item_nbt)?);
     fields.insert("Health".into(), Tag::Float(health.to_bits()));
+    fields.insert(
+        "Fire".into(),
+        Tag::Short(fire_ticks.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16),
+    );
+    fields.insert(
+        "Air".into(),
+        Tag::Short(air.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16),
+    );
+    fields.insert("TicksFrozen".into(), Tag::Int(frozen_ticks.clamp(0, 140)));
     food.write_nbt(fields);
     fields.insert("XpP".into(), Tag::Float(experience_progress.to_bits()));
     fields.insert("XpLevel".into(), Tag::Int(experience_level));
     fields.insert("XpTotal".into(), Tag::Int(experience_total));
+    let mut recipe_book = match fields.remove(&JavaString::from("recipeBook")) {
+        Some(Tag::Compound(book)) => Tag::Compound(book),
+        _ => Tag::compound([
+            ("recipes", Tag::List(Vec::new())),
+            ("toBeDisplayed", Tag::List(Vec::new())),
+        ]),
+    };
+    if let Tag::Compound(book) = &mut recipe_book {
+        for (index, (open_key, filtering_key)) in RECIPE_BOOK_SETTING_KEYS.iter().enumerate() {
+            for (key, value) in [
+                (*open_key, recipe_book_settings[index].0),
+                (*filtering_key, recipe_book_settings[index].1),
+            ] {
+                if value {
+                    book.insert(key.into(), Tag::Byte(1));
+                } else {
+                    book.remove(&JavaString::from(key));
+                }
+            }
+        }
+        book.entry("recipes".into())
+            .and_modify(|tag| {
+                *tag = Tag::List(
+                    known_recipes
+                        .iter()
+                        .map(|id| Tag::String(id.as_str().into()))
+                        .collect(),
+                );
+            })
+            .or_insert_with(|| {
+                Tag::List(
+                    known_recipes
+                        .iter()
+                        .map(|id| Tag::String(id.as_str().into()))
+                        .collect(),
+                )
+            });
+        book.entry("toBeDisplayed".into())
+            .and_modify(|tag| {
+                *tag = Tag::List(
+                    recipes_to_display
+                        .iter()
+                        .map(|id| Tag::String(id.as_str().into()))
+                        .collect(),
+                );
+            })
+            .or_insert_with(|| {
+                Tag::List(
+                    recipes_to_display
+                        .iter()
+                        .map(|id| Tag::String(id.as_str().into()))
+                        .collect(),
+                )
+            });
+    }
+    fields.insert("recipeBook".into(), recipe_book);
     if active_effects.is_empty() {
         fields.remove(&JavaString::from("active_effects"));
     } else {

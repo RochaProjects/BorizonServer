@@ -98,6 +98,38 @@ impl PlayerHealth {
         damage as f32
     }
 
+    pub(crate) fn burning_time(&mut self) -> f64 {
+        self.attributes
+            .catalog()
+            .id("minecraft:burning_time")
+            .filter(|id| self.attributes.has(*id))
+            .and_then(|id| self.attributes.value(id).ok())
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(1.0)
+    }
+
+    pub(crate) fn oxygen_bonus(&mut self) -> f64 {
+        self.attributes
+            .catalog()
+            .id("minecraft:oxygen_bonus")
+            .filter(|id| self.attributes.has(*id))
+            .and_then(|id| self.attributes.value(id).ok())
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0)
+    }
+
+    /// Read an already-instantiated player attribute for gameplay formulas
+    /// whose vanilla owner shares the same attribute set (for example mining).
+    pub(crate) fn attribute_value(&mut self, name: &str, fallback: f64) -> f64 {
+        self.attributes
+            .catalog()
+            .id(name)
+            .filter(|id| self.attributes.has(*id))
+            .and_then(|id| self.attributes.value(id).ok())
+            .filter(|value| value.is_finite())
+            .unwrap_or(fallback)
+    }
+
     fn set_health(&mut self, value: f32) -> Result<(), String> {
         let mut observer = NoopHealthObserver;
         let mut health = PlayerAttributeHealth::new(
@@ -897,6 +929,154 @@ fn player_water_contact(
         }
     }
     (in_water, eyes_in_water)
+}
+
+pub(crate) struct PlayerEnvironmentalContact {
+    pub(crate) touching_water: bool,
+    pub(crate) eyes_in_drowning_water: bool,
+    pub(crate) touching_lava: bool,
+    pub(crate) fire_damage: f32,
+    pub(crate) cactus: bool,
+    pub(crate) campfire_damage: f32,
+    pub(crate) magma_block_below: bool,
+    pub(crate) sweet_berry_bush: bool,
+    pub(crate) lava_cauldron: bool,
+    pub(crate) extinguishes_fire: bool,
+    pub(crate) in_powder_snow: bool,
+}
+
+pub(crate) fn player_environmental_contact(
+    resources: &crate::resources::ServerResources,
+    level: &impl horizon_world::level::LevelAccess,
+    position: [f64; 3],
+    crouching: bool,
+    eye_height: f64,
+    on_ground: bool,
+    moved_horizontally: bool,
+) -> PlayerEnvironmentalContact {
+    let (touching_water, eyes_in_water) =
+        player_water_contact(resources, level, position, crouching, eye_height);
+    let eye_block = BlockPos::new(
+        position[0].floor() as i32,
+        (position[1] + eye_height).floor() as i32,
+        position[2].floor() as i32,
+    );
+    let bubble_column = level.is_loaded(eye_block)
+        && resources
+            .registry
+            .state(level.block_state(eye_block))
+            .is_some_and(|state| state.name == "minecraft:bubble_column");
+    let width = 0.6_f64;
+    let height = if crouching { 1.5 } else { 1.8 };
+    let min_x = position[0] - width / 2.0 + 0.001;
+    let max_x = position[0] + width / 2.0 - 0.001;
+    let min_z = position[2] - width / 2.0 + 0.001;
+    let max_z = position[2] + width / 2.0 - 0.001;
+    let min_y = position[1] + 0.001;
+    let max_y = position[1] + height - 0.001;
+    let lava_tag = resources.behaviours.fluid_tags.lava;
+    let mut touching_lava = false;
+    let mut fire_damage = 0.0_f32;
+    let mut cactus = false;
+    let mut campfire_damage = 0.0_f32;
+    let mut sweet_berry_bush = false;
+    let mut lava_cauldron = false;
+    let mut extinguishes_fire = false;
+    let mut in_powder_snow = false;
+
+    for y in min_y.floor() as i32..=max_y.floor() as i32 {
+        for z in min_z.floor() as i32..=max_z.floor() as i32 {
+            for x in min_x.floor() as i32..=max_x.floor() as i32 {
+                let pos = BlockPos::new(x, y, z);
+                if !level.is_loaded(pos) {
+                    continue;
+                }
+                let state = level.block_state(pos);
+                let name = resources
+                    .registry
+                    .state(state)
+                    .map(|state| state.name.as_str())
+                    .unwrap_or("");
+                fire_damage = fire_damage.max(match name {
+                    "minecraft:fire" => 1.0,
+                    "minecraft:soul_fire" => 2.0,
+                    _ => 0.0,
+                });
+                cactus |= name == "minecraft:cactus";
+                if name == "minecraft:campfire" || name == "minecraft:soul_campfire" {
+                    let lit = resources
+                        .registry
+                        .state(state)
+                        .and_then(|state| state.properties.get("lit"))
+                        .is_some_and(|value| value == "true");
+                    if lit {
+                        campfire_damage = campfire_damage.max(if name == "minecraft:campfire" {
+                            1.0
+                        } else {
+                            2.0
+                        });
+                    }
+                }
+                if name == "minecraft:sweet_berry_bush" && moved_horizontally {
+                    sweet_berry_bush |= resources
+                        .registry
+                        .state(state)
+                        .and_then(|state| state.properties.get("age"))
+                        .and_then(|age| age.parse::<u8>().ok())
+                        .is_some_and(|age| age > 0);
+                }
+                lava_cauldron |= name == "minecraft:lava_cauldron";
+                extinguishes_fire |= matches!(
+                    name,
+                    "minecraft:water_cauldron" | "minecraft:powder_snow_cauldron"
+                );
+                in_powder_snow |= name == "minecraft:powder_snow";
+
+                let fluid = resources.behaviours.fluid(state);
+                if fluid.kind().mask() & lava_tag == 0 {
+                    continue;
+                }
+                let above = level.block_state(BlockPos::new(x, y.wrapping_add(1), z));
+                let above_fluid = resources.behaviours.fluid(above);
+                let surface = if fluid.kind().same_family(above_fluid.kind()) {
+                    1.0
+                } else {
+                    f64::from(fluid.own_height())
+                };
+                let surface_y = f64::from(y) + surface;
+                touching_lava |= surface_y > min_y && f64::from(y) < max_y;
+            }
+        }
+    }
+
+    let magma_block_below = if on_ground && !crouching {
+        let feet = BlockPos::new(
+            position[0].floor() as i32,
+            (position[1] - 0.2).floor() as i32,
+            position[2].floor() as i32,
+        );
+        level.is_loaded(feet)
+            && resources
+                .registry
+                .state(level.block_state(feet))
+                .is_some_and(|state| state.name == "minecraft:magma_block")
+    } else {
+        false
+    };
+
+    PlayerEnvironmentalContact {
+        touching_water,
+        eyes_in_drowning_water: eyes_in_water && !bubble_column,
+        touching_lava,
+        fire_damage,
+        cactus,
+        campfire_damage,
+        magma_block_below,
+        sweet_berry_bush,
+        lava_cauldron,
+        extinguishes_fire,
+        in_powder_snow,
+    }
 }
 
 #[cfg(test)]

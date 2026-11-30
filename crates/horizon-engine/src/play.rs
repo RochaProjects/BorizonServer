@@ -44,7 +44,7 @@ use horizon_world::{
     worldgen::generator::{GeneratorWorker, OverworldGenerator, ProtoChunk, SavedFinalWrite},
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     sync::{Arc, Condvar, Mutex},
@@ -1296,6 +1296,7 @@ struct BroadcastedPlayer {
     on_ground: bool,
     game_mode: i32,
     shared_flags: i8,
+    frozen_ticks: i32,
     pose: PlayerPose,
     effects: Vec<ActiveStatusEffect>,
     equipment: Vec<(u8, Option<Stack>)>,
@@ -1842,6 +1843,18 @@ impl PreparedPlayWorld {
         let food = saved_player
             .as_ref()
             .map_or_else(horizon_world::food::FoodData::default, |saved| saved.food);
+        let fire_ticks = saved_player.as_ref().map_or(0, |saved| saved.fire_ticks);
+        let air = saved_player.as_ref().map_or(300, |saved| saved.air);
+        let frozen_ticks = saved_player.as_ref().map_or(0, |saved| saved.frozen_ticks);
+        let recipe_book_settings = saved_player
+            .as_ref()
+            .map_or([(false, false); 4], |saved| saved.recipe_book_settings);
+        let known_recipes = saved_player
+            .as_ref()
+            .map_or_else(BTreeSet::new, |saved| saved.known_recipes.clone());
+        let recipes_to_display = saved_player
+            .as_ref()
+            .map_or_else(BTreeSet::new, |saved| saved.recipes_to_display.clone());
         let experience_progress = saved_player
             .as_ref()
             .map_or(0.0, |saved| saved.experience_progress);
@@ -2021,6 +2034,36 @@ impl PreparedPlayWorld {
         configured
             .connection
             .send(
+                &play::Clientbound::RecipeBookSettings(
+                    horizon_protocol::packets::recipes::RecipeBookSettings {
+                        books: recipe_book_settings,
+                    },
+                )
+                .encode(),
+            )
+            .map_err(|error| format!("send initial recipe book settings: {error}"))?;
+        let recipes = crate::crafting::recipe_book_entries(
+            self.resources.loot.crafting_recipes(),
+            &self.resources.item_ids,
+            &self.resources.builtin_registries,
+            &known_recipes,
+            &recipes_to_display,
+        );
+        configured
+            .connection
+            .send(
+                &play::Clientbound::RecipeBookAdd(
+                    horizon_protocol::packets::recipes::RecipeBookAdd {
+                        entries: recipes,
+                        replace: true,
+                    },
+                )
+                .encode(),
+            )
+            .map_err(|error| format!("send initial crafting recipes: {error}"))?;
+        configured
+            .connection
+            .send(
                 &play::Clientbound::SetHealth(play::SetHealth {
                     health,
                     food: food.food,
@@ -2070,6 +2113,7 @@ impl PreparedPlayWorld {
             on_ground: false,
             game_mode: self.game_mode,
             shared_flags: 0,
+            frozen_ticks,
             pose: PlayerPose::Standing,
             effects: active_effects.values().cloned().collect(),
             equipment: inventory.equipment_snapshot(selected_slot),
@@ -2090,11 +2134,17 @@ impl PreparedPlayWorld {
             inventory,
             health,
             food,
+            fire_ticks,
+            air,
+            frozen_ticks,
             experience_progress,
             experience_level,
             experience_total,
             active_effects.into_values().collect(),
             respawn_point,
+            recipe_book_settings,
+            known_recipes,
+            recipes_to_display,
             Some(self),
             view_distance,
             player_chunk,
@@ -2177,11 +2227,17 @@ impl PreparedPlayWorld {
             &self.resources.saved_item_nbt,
             player.health,
             player.food,
+            player.fire_ticks,
+            player.air,
+            player.frozen_ticks,
             player.experience_progress,
             player.experience_level,
             player.experience_total,
             &active_effects,
             player.respawn_point.as_ref(),
+            player.recipe_book_settings,
+            &player.known_recipes,
+            &player.recipes_to_display,
         )
     }
 
@@ -3282,9 +3338,12 @@ struct PlayerSession {
     awaiting_teleport: Option<(i32, [f64; 3])>,
     loaded: bool,
     position_packet_this_tick: bool,
+    moved_horizontally_this_tick: bool,
     game_mode: i32,
     selected_slot: i16,
     inventory: PlayerInventory,
+    open_chest: Option<OpenChestMenu>,
+    crafting_table: Option<OpenCraftingTable>,
     health: f32,
     health_state: Option<crate::survival::PlayerHealth>,
     death_announced: bool,
@@ -3297,12 +3356,19 @@ struct PlayerSession {
     experience_total: i32,
     player_random: LegacyRandom,
     respawn_point: Option<crate::player_data::RespawnPoint>,
+    recipe_book_settings: [(bool, bool); 4],
+    known_recipes: BTreeSet<String>,
+    recipes_to_display: BTreeSet<String>,
     experience_pickup_delay: u8,
     input_flags: u8,
     sprinting: bool,
     swimming: bool,
     pose: PlayerPose,
+    fire_ticks: i32,
+    air: i32,
+    frozen_ticks: i32,
     was_eye_in_water: bool,
+    was_in_water: bool,
     server_tick: u64,
     digging: Option<DiggingState>,
     delayed_dig: Option<DiggingState>,
@@ -3313,6 +3379,23 @@ struct PlayerSession {
     known_experience_orbs: HashMap<i32, ExperienceOrb>,
     /// entity_id → last-seen snapshot for other players; used to send diffs.
     known_players: HashMap<i32, BroadcastedPlayer>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OpenChestMenu {
+    container: i32,
+    positions: [BlockPos; 2],
+    part_count: usize,
+    state_id: i32,
+}
+
+#[derive(Clone, Debug)]
+struct OpenCraftingTable {
+    container: i32,
+    position: BlockPos,
+    grid: [Option<Stack>; 9],
+    state_id: i32,
+    quick_craft: crate::inventory::QuickCraftState,
 }
 
 #[derive(Clone, Debug)]
@@ -3442,7 +3525,9 @@ impl PlayerSession {
         self.pose.collision_height()
     }
     fn shared_entity_flags(&self) -> i8 {
-        i8::from(self.input_flags & 0x20 != 0) << 1 | i8::from(self.sprinting) << 3
+        i8::from(self.fire_ticks > 0)
+            | (i8::from(self.input_flags & 0x20 != 0) << 1)
+            | (i8::from(self.sprinting) << 3)
     }
     fn update_pose_after_movement(&mut self, world: &PreparedPlayWorld) {
         let crouching = self.input_flags & 0x20 != 0;
@@ -3516,9 +3601,12 @@ impl PlayerSession {
             awaiting_teleport: Some((teleport_id, spawn)),
             loaded: false,
             position_packet_this_tick: false,
+            moved_horizontally_this_tick: false,
             game_mode: 0,
             selected_slot: 0,
             inventory: PlayerInventory::default(),
+            open_chest: None,
+            crafting_table: None,
             health: 20.0,
             health_state: None,
             death_announced: false,
@@ -3531,12 +3619,19 @@ impl PlayerSession {
             experience_total: 0,
             player_random: LegacyRandom::new(i64::from(entity_id)),
             respawn_point: None,
+            recipe_book_settings: [(false, false); 4],
+            known_recipes: BTreeSet::new(),
+            recipes_to_display: BTreeSet::new(),
             experience_pickup_delay: 0,
             input_flags: 0,
             sprinting: false,
             swimming: false,
             pose: PlayerPose::Standing,
+            fire_ticks: 0,
+            air: 300,
+            frozen_ticks: 0,
             was_eye_in_water: false,
+            was_in_water: false,
             server_tick: 0,
             digging: None,
             delayed_dig: None,
@@ -3679,6 +3774,9 @@ fn serve_until_disconnect(
         PlayerInventory::default(),
         20.0,
         horizon_world::food::FoodData::default(),
+        0,
+        300,
+        0,
         0.0,
         0,
         0,
@@ -3702,11 +3800,17 @@ fn serve_until_disconnect_with_player_data(
     inventory: PlayerInventory,
     health: f32,
     food: horizon_world::food::FoodData,
+    fire_ticks: i32,
+    air: i32,
+    frozen_ticks: i32,
     experience_progress: f32,
     experience_level: i32,
     experience_total: i32,
     active_effects: Vec<ActiveStatusEffect>,
     respawn_point: Option<crate::player_data::RespawnPoint>,
+    recipe_book_settings: [(bool, bool); 4],
+    known_recipes: BTreeSet<String>,
+    recipes_to_display: BTreeSet<String>,
     world: Option<&PreparedPlayWorld>,
     view_distance: i32,
     spawn_center: ChunkPos,
@@ -3720,11 +3824,17 @@ fn serve_until_disconnect_with_player_data(
     player.selected_slot = selected_slot.clamp(0, 8);
     player.inventory = inventory;
     player.respawn_point = respawn_point;
+    player.recipe_book_settings = recipe_book_settings;
+    player.known_recipes = known_recipes;
+    player.recipes_to_display = recipes_to_display;
     player.active_effects = active_effects
         .into_iter()
         .map(|effect| (effect.id, effect))
         .collect();
     player.health = health;
+    player.fire_ticks = fire_ticks;
+    player.air = air;
+    player.frozen_ticks = frozen_ticks.clamp(0, 140);
     if let Some(world) = world {
         player.health_state = Some(crate::survival::PlayerHealth::new(
             world.resources.player_attributes.clone(),
@@ -3750,6 +3860,9 @@ fn serve_until_disconnect_with_player_data(
     for effect in player.active_effects.values() {
         send_status_effect(&mut writer, player.entity_id, effect)?;
     }
+    if player.frozen_ticks != 0 {
+        send_player_frozen_ticks(&mut writer, player.entity_id, player.frozen_ticks)?;
+    }
     reader
         .set_read_timeout(None)
         .map_err(|error| format!("configure PLAY network reader: {error}"))?;
@@ -3764,6 +3877,73 @@ fn serve_until_disconnect_with_player_data(
     let result = run_play_session(&mut writer, received, &mut player, world);
     closer.close();
     let _ = network_reader.join();
+    if let Some(world) = world {
+        if let Some(menu) = player.crafting_table.take() {
+            for mut stack in menu.grid.into_iter().flatten() {
+                let max_stack = world
+                    .resources
+                    .item_ids
+                    .name(stack.item)
+                    .map(|name| world.resources.loot.max_stack(name))
+                    .unwrap_or(64);
+                let inserted = player.inventory.insert_stack(&stack, max_stack);
+                stack.count -= inserted;
+                if stack.count > 0 {
+                    world.item_entities.spawn_with_pickup_delay(
+                        stack,
+                        [
+                            player.position[0],
+                            player.position[1] + 0.25,
+                            player.position[2],
+                        ],
+                        [0.0; 3],
+                        10,
+                    )?;
+                }
+            }
+        }
+        for mut stack in player.inventory.take_crafting_grid() {
+            let max_stack = world
+                .resources
+                .item_ids
+                .name(stack.item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64);
+            let inserted = player.inventory.insert_stack(&stack, max_stack);
+            stack.count -= inserted;
+            if stack.count > 0 {
+                world.item_entities.spawn_with_pickup_delay(
+                    stack,
+                    [
+                        player.position[0],
+                        player.position[1] + 0.25,
+                        player.position[2],
+                    ],
+                    [0.0; 3],
+                    10,
+                )?;
+            }
+        }
+        if let Some(stack) = player.inventory.return_carried_to_storage(|item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        }) {
+            world.item_entities.spawn_with_pickup_delay(
+                stack,
+                [
+                    player.position[0],
+                    player.position[1] + 0.25,
+                    player.position[2],
+                ],
+                [0.0; 3],
+                10,
+            )?;
+        }
+    }
     let saved = world.map_or(Ok(()), |world| {
         world.save_player_position(player_uuid, &player)
     });
@@ -3831,6 +4011,9 @@ fn run_play_session(
         .send(&play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode())
         .map_err(|error| format!("send initial player inventory: {error}"))?;
     if let Some(world) = world {
+        refresh_recipe_unlocks(writer, player, world, false)?;
+    }
+    if let Some(world) = world {
         player.world_update_cursor = world.latest_block_update();
         player.level_event_cursor = world.latest_level_event_sequence();
         world.set_experience_orb_target(
@@ -3845,6 +4028,7 @@ fn run_play_session(
         );
     }
     let mut inbox = PendingPackets::default();
+    let mut previous_inventory = player.inventory.clone();
     let mut next_tick = Instant::now() + SERVER_TICK;
     loop {
         let now = Instant::now();
@@ -3883,6 +4067,9 @@ fn run_play_session(
                     world,
                 )?;
             }
+            if let Some(world) = world {
+                validate_open_menus(writer, player, world)?;
+            }
             advance_player_mining(writer, player, world)?;
             advance_player_survival(writer, player, world)?;
             if let Some(world) = world {
@@ -3898,6 +4085,10 @@ fn run_play_session(
                 );
                 world.stream_chunks(writer, player)?;
                 sync_item_entities(writer, player, world)?;
+                if player.inventory != previous_inventory {
+                    refresh_recipe_unlocks(writer, player, world, false)?;
+                    previous_inventory = player.inventory.clone();
+                }
                 sync_experience_orbs(writer, player, world)?;
                 sync_other_players(writer, player, world)?;
                 publish_player_state(player, world);
@@ -3905,6 +4096,48 @@ fn run_play_session(
             next_tick += SERVER_TICK;
         }
     }
+}
+
+fn refresh_recipe_unlocks(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    entered_water: bool,
+) -> Result<(), String> {
+    let inventory = player.inventory.item_counts(&world.resources.item_ids);
+    let unlocked = crate::crafting::unlock_recipes_from_inventory(
+        world.resources.loot.advancements(),
+        &inventory,
+        player.inventory.occupied_inventory_slots(),
+        entered_water,
+        &player.known_recipes,
+        &world.resources.loot,
+    );
+    if unlocked.is_empty() {
+        return Ok(());
+    }
+    let additions = unlocked.iter().cloned().collect::<BTreeSet<_>>();
+    player.recipes_to_display.extend(additions.iter().cloned());
+    player.known_recipes.extend(unlocked);
+    let mut entries = crate::crafting::recipe_book_entries(
+        world.resources.loot.crafting_recipes(),
+        &world.resources.item_ids,
+        &world.resources.builtin_registries,
+        &additions,
+        &additions,
+    );
+    for entry in &mut entries {
+        entry.flags = 3;
+    }
+    writer
+        .send(
+            &play::Clientbound::RecipeBookAdd(horizon_protocol::packets::recipes::RecipeBookAdd {
+                entries,
+                replace: false,
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("send newly unlocked crafting recipes: {error}"))
 }
 
 fn advance_player_survival(
@@ -3917,12 +4150,16 @@ fn advance_player_survival(
     };
     advance_food_use(writer, player, world)?;
     advance_status_effects(writer, player, world)?;
-    let natural_regeneration = world
-        .runtime
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .game_rules()
-        .bool("natural_health_regeneration");
+    let (natural_regeneration, drowning_damage_enabled) = {
+        let runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (
+            runtime.game_rules().bool("natural_health_regeneration"),
+            runtime.game_rules().bool("drowning_damage"),
+        )
+    };
     let difficulty = match world.difficulty {
         0 => horizon_world::food::Difficulty::Peaceful,
         1 => horizon_world::food::Difficulty::Easy,
@@ -3930,6 +4167,211 @@ fn advance_player_survival(
         _ => horizon_world::food::Difficulty::Hard,
     };
     let resistance_amplifier = player_effect_amplifier(player, "minecraft:resistance");
+    let was_on_fire = player.fire_ticks > 0;
+    let was_frozen_ticks = player.frozen_ticks;
+    let (below_world_y, in_wall, environment_contact) = {
+        let runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let level = runtime
+            .dimension("minecraft:overworld")
+            .ok_or("player world has no minecraft:overworld dimension")?
+            .resident()
+            .level();
+        let below_world_y = f64::from(level.min_y()) - 64.0;
+        let in_wall = player.game_mode != 3
+            && player.position[1] >= below_world_y
+            && crate::play_collision::player_is_in_wall(
+                level,
+                &world.resources,
+                player.entity_id,
+                player.position,
+                player.eye_height(),
+            )?;
+        let environment_contact = crate::survival::player_environmental_contact(
+            &world.resources,
+            level,
+            player.position,
+            player.pose == PlayerPose::Crouching,
+            player.eye_height(),
+            player.on_ground,
+            player.moved_horizontally_this_tick,
+        );
+        (below_world_y, in_wall, environment_contact)
+    };
+    if player.game_mode == 3 {
+        player.fire_ticks = 0;
+    } else {
+        if player.fire_ticks > 0 {
+            if player.fire_ticks % 20 == 0 && !environment_contact.touching_lava {
+                hurt_player_environmentally(player, world, difficulty, "minecraft:on_fire", 1.0)?;
+            }
+            player.fire_ticks -= 1;
+        }
+        if environment_contact.touching_water {
+            player.fire_ticks = player.fire_ticks.min(0);
+        }
+        if environment_contact.fire_damage > 0.0 {
+            if !environment_contact.touching_water {
+                if player.fire_ticks < 0 {
+                    player.fire_ticks += 1;
+                } else {
+                    player.fire_ticks += 1 + player
+                        .player_random
+                        .next_int_bound(2)
+                        .map_err(|error| format!("roll fire ignition duration: {error}"))?;
+                }
+                if player.fire_ticks >= 0 {
+                    let burning_time = player
+                        .health_state
+                        .as_mut()
+                        .map(crate::survival::PlayerHealth::burning_time)
+                        .unwrap_or(1.0);
+                    player.fire_ticks = player.fire_ticks.max((160.0 * burning_time).ceil() as i32);
+                }
+            }
+            hurt_player_environmentally(
+                player,
+                world,
+                difficulty,
+                "minecraft:in_fire",
+                environment_contact.fire_damage,
+            )?;
+        } else if player.fire_ticks <= 0 {
+            player.fire_ticks = -20;
+        }
+        if environment_contact.touching_lava {
+            player.fire_ticks = player.fire_ticks.max(300);
+            hurt_player_environmentally(player, world, difficulty, "minecraft:lava", 4.0)?;
+        }
+        if environment_contact.lava_cauldron {
+            player.fire_ticks = player.fire_ticks.max(300);
+            hurt_player_environmentally(player, world, difficulty, "minecraft:lava", 4.0)?;
+        }
+        if environment_contact.extinguishes_fire {
+            player.fire_ticks = player.fire_ticks.min(0);
+        }
+        if player.game_mode != 3 {
+            let burn_from_stepping_immune = player
+                .inventory
+                .boots_enchantment_level(world.resources.frost_walker_enchantment_id)
+                > 0;
+            if environment_contact.cactus {
+                hurt_player_environmentally(player, world, difficulty, "minecraft:cactus", 1.0)?;
+            }
+            if environment_contact.campfire_damage > 0.0 && !burn_from_stepping_immune {
+                hurt_player_environmentally(
+                    player,
+                    world,
+                    difficulty,
+                    "minecraft:campfire",
+                    environment_contact.campfire_damage,
+                )?;
+            }
+            if environment_contact.magma_block_below && !burn_from_stepping_immune {
+                hurt_player_environmentally(player, world, difficulty, "minecraft:hot_floor", 1.0)?;
+            }
+            if environment_contact.sweet_berry_bush {
+                hurt_player_environmentally(
+                    player,
+                    world,
+                    difficulty,
+                    "minecraft:sweet_berry_bush",
+                    1.0,
+                )?;
+            }
+        }
+        player.moved_horizontally_this_tick = false;
+    }
+    let freeze_immune = player.game_mode == 3
+        || player
+            .inventory
+            .has_freeze_immune_armor(&world.resources.item_ids, &world.resources.loot);
+    if environment_contact.fire_damage > 0.0
+        || environment_contact.touching_lava
+        || environment_contact.lava_cauldron
+    {
+        player.frozen_ticks = 0;
+    } else if environment_contact.in_powder_snow && !freeze_immune {
+        player.frozen_ticks = player.frozen_ticks.saturating_add(1).min(140);
+    } else {
+        player.frozen_ticks = player.frozen_ticks.saturating_sub(2).max(0);
+    }
+    if player.frozen_ticks >= 140 && player.server_tick.is_multiple_of(40) {
+        hurt_player_environmentally(player, world, difficulty, "minecraft:freeze", 1.0)?;
+    }
+    let previous_air = player.air;
+    let can_drown = environment_contact.eyes_in_drowning_water
+        && player.game_mode != 1
+        && player.game_mode != 3
+        && player_effect_amplifier(player, "minecraft:water_breathing").is_none();
+    if can_drown {
+        let respiration = player
+            .inventory
+            .helmet_enchantment_level(world.resources.respiration_enchantment_id);
+        let oxygen_bonus = player
+            .health_state
+            .as_mut()
+            .map(crate::survival::PlayerHealth::oxygen_bonus)
+            .unwrap_or(0.0)
+            .max(f64::from(respiration));
+        let consumes_air =
+            oxygen_bonus <= 0.0 || player.player_random.next_double() < 1.0 / (oxygen_bonus + 1.0);
+        if consumes_air {
+            player.air = player.air.saturating_sub(1);
+        }
+        if player.air <= -20 {
+            player.air = 0;
+            if drowning_damage_enabled {
+                hurt_player_environmentally(player, world, difficulty, "minecraft:drown", 2.0)?;
+            }
+        }
+    } else {
+        player.air = player.air.saturating_add(4).min(300);
+    }
+    if player.air != previous_air {
+        send_player_air_supply(writer, player.entity_id, player.air)?;
+    }
+    if was_on_fire != (player.fire_ticks > 0) {
+        send_player_shared_flags(writer, player.entity_id, player.shared_entity_flags())?;
+    }
+    if was_frozen_ticks != player.frozen_ticks {
+        send_player_frozen_ticks(writer, player.entity_id, player.frozen_ticks)?;
+    }
+    if player.position[1] < below_world_y
+        && player.game_mode != 3
+        && let Some(health) = player.health_state.as_mut()
+    {
+        crate::survival::hurt(
+            health,
+            &world.resources.damage_sources,
+            "minecraft:out_of_world",
+            &mut player.food,
+            difficulty,
+            false,
+            player.server_tick,
+            0.0,
+            resistance_amplifier,
+            4.0,
+        )?;
+        player.health = health.health();
+    }
+    if in_wall && let Some(health) = player.health_state.as_mut() {
+        crate::survival::hurt(
+            health,
+            &world.resources.damage_sources,
+            "minecraft:in_wall",
+            &mut player.food,
+            difficulty,
+            player.game_mode == 1,
+            player.server_tick,
+            0.0,
+            resistance_amplifier,
+            1.0,
+        )?;
+        player.health = health.health();
+    }
     if let Some(health) = player.health_state.as_mut() {
         crate::survival::tick_food(
             health,
@@ -3958,7 +4400,18 @@ fn advance_player_survival(
             .bool("keep_inventory");
         if !keep_inventory && player.game_mode != 3 {
             let reward = crate::experience::death_reward(player.experience_level, false);
-            let drops = player.inventory.take_death_drops();
+            let mut drops = player.inventory.take_death_drops();
+            if let Some(menu) = player.crafting_table.take() {
+                writer
+                    .send(
+                        &play::Clientbound::ContainerClose(play::ContainerClose {
+                            container: menu.container,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("close crafting table on death: {error}"))?;
+                drops.extend(menu.grid.into_iter().flatten());
+            }
             let mut random = world
                 .loot_random
                 .lock()
@@ -3991,6 +4444,8 @@ fn advance_player_survival(
                     .encode(),
                 )
                 .map_err(|error| format!("sync experience after death: {error}"))?;
+        } else if player.crafting_table.is_some() {
+            close_crafting_table_menu(writer, player, Some(world), true)?;
         }
         use horizon_world::nbt::{JavaString, Tag};
         let death_message_key = player
@@ -4127,22 +4582,113 @@ fn process_play_packet(
                 .map_err(|error| format!("echo offline PLAY chat: {error}"))?;
         }
         play::Serverbound::ChatAck(_) => {}
-        play::Serverbound::RecipeBookChangeSettings(_) => {}
-        play::Serverbound::ContainerClick(packet) if packet.container == 0 => {
+        play::Serverbound::RecipeBookChangeSettings(packet) => {
+            if let Ok(index) = usize::try_from(packet.book_type)
+                && let Some(settings) = player.recipe_book_settings.get_mut(index)
+            {
+                *settings = (packet.open, packet.filtering);
+            }
+        }
+        play::Serverbound::RecipeBookSeenRecipe(packet) => {
+            if let Some(world) = world
+                && let Some(id) = crate::crafting::recipe_id_for_display(
+                    world.resources.loot.crafting_recipes(),
+                    packet.recipe,
+                    &player.known_recipes,
+                    &world.resources.item_ids,
+                )
+            {
+                player.recipes_to_display.remove(id);
+            }
+        }
+        play::Serverbound::PlaceRecipe(packet) => {
+            process_place_recipe(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClick(packet)
+            if player
+                .crafting_table
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_crafting_table_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClick(packet)
+            if packet.container == 0
+                && player.open_chest.is_none()
+                && player.crafting_table.is_none() =>
+        {
             if packet.state == player.inventory.state_id() {
-                player
-                    .inventory
-                    .click_storage(packet.slot, packet.button, packet.input, |item| {
-                        world
-                            .and_then(|world| {
-                                world
+                let overflow = if packet.slot == 0 && packet.input == 0 && packet.button == 0 {
+                    world.and_then(|world| {
+                        let (result, consumed, remainders) = crate::crafting::player_recipe(
+                            world.resources.loot.crafting_recipes(),
+                            &player.inventory.crafting_grid(),
+                            2,
+                            2,
+                            &world.resources.item_ids,
+                            &world.resources.loot,
+                        )?;
+                        let max_stack = world
+                            .resources
+                            .item_ids
+                            .name(result.item)
+                            .map(|name| world.resources.loot.max_stack(name))
+                            .unwrap_or(64);
+                        let remainders = remainders
+                            .into_iter()
+                            .map(|(slot, stack)| {
+                                let max_stack = world
                                     .resources
                                     .item_ids
-                                    .name(item)
+                                    .name(stack.item)
                                     .map(|name| world.resources.loot.max_stack(name))
+                                    .unwrap_or(64);
+                                (slot, stack, max_stack)
                             })
-                            .unwrap_or(64)
-                    });
+                            .collect::<Vec<_>>();
+                        player.inventory.take_crafting_result(
+                            result,
+                            &consumed,
+                            max_stack,
+                            &remainders,
+                        )
+                    })
+                } else {
+                    None
+                };
+                if let Some(overflow) = &overflow
+                    && let Some(world) = world
+                {
+                    for stack in overflow {
+                        world.item_entities.spawn(
+                            stack.clone(),
+                            player.death_drop_position(),
+                            [0.0, 0.1, 0.0],
+                        )?;
+                    }
+                }
+                let crafted = overflow.is_some();
+                if packet.slot != 0 {
+                    player.inventory.click_storage(
+                        packet.slot,
+                        packet.button,
+                        packet.input,
+                        |item| {
+                            world
+                                .and_then(|world| {
+                                    world
+                                        .resources
+                                        .item_ids
+                                        .name(item)
+                                        .map(|name| world.resources.loot.max_stack(name))
+                                })
+                                .unwrap_or(64)
+                        },
+                    );
+                }
+                if crafted || (1..=4).contains(&packet.slot) {
+                    refresh_player_crafting_result(player, world);
+                }
             }
             writer
                 .send(
@@ -4151,9 +4697,56 @@ fn process_play_packet(
                 )
                 .map_err(|error| format!("sync player inventory after click: {error}"))?;
         }
+        play::Serverbound::ContainerClick(packet)
+            if player
+                .open_chest
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_chest_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .open_chest
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            player.open_chest = None;
+            if let Some(world) = world {
+                if let Some(stack) = player.inventory.return_carried_to_storage(|item| {
+                    world
+                        .resources
+                        .item_ids
+                        .name(item)
+                        .map(|name| world.resources.loot.max_stack(name))
+                        .unwrap_or(64)
+                }) {
+                    world.item_entities.spawn(
+                        stack,
+                        player.death_drop_position(),
+                        [0.0, 0.1, 0.0],
+                    )?;
+                }
+                writer
+                    .send(
+                        &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                            .encode(),
+                    )
+                    .map_err(|error| format!("return cursor item after closing chest: {error}"))?;
+            }
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .crafting_table
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            close_crafting_table_menu(writer, player, world, false)?;
+        }
         play::Serverbound::SetCreativeModeSlot(packet) => {
-            if player.game_mode == 1 {
+            if player.game_mode == 1 && packet.slot != 0 {
                 player.inventory.set_creative_slot(packet.slot, packet.item);
+            }
+            if (0..=4).contains(&packet.slot) {
+                refresh_player_crafting_result(player, world);
             }
             writer
                 .send(
@@ -4165,7 +4758,6 @@ fn process_play_packet(
         play::Serverbound::Punch(_)
         | play::Serverbound::ClientCommand(_)
         | play::Serverbound::ChatSessionUpdate(_)
-        | play::Serverbound::RecipeBookSeenRecipe(_)
         | play::Serverbound::SeenAdvancements(_)
         | play::Serverbound::ContainerClose(_)
         | play::Serverbound::ContainerClick(_)
@@ -4225,6 +4817,21 @@ fn process_play_packet(
         }
     }
     Ok(())
+}
+
+fn refresh_player_crafting_result(player: &mut PlayerSession, world: Option<&PreparedPlayWorld>) {
+    let result = world.and_then(|world| {
+        crate::crafting::player_recipe(
+            world.resources.loot.crafting_recipes(),
+            &player.inventory.crafting_grid(),
+            2,
+            2,
+            &world.resources.item_ids,
+            &world.resources.loot,
+        )
+        .map(|(result, _, _)| result)
+    });
+    player.inventory.set_crafting_result(result);
 }
 
 fn food_use_for_stack(
@@ -4736,6 +5343,38 @@ fn send_player_use_flags(
         .map_err(|error| format!("sync player item-use flags: {error}"))
 }
 
+fn send_player_air_supply(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    entity_id: i32,
+    air: i32,
+) -> Result<(), String> {
+    writer
+        .send(
+            &play::Clientbound::SetEntityData(play::SetEntityData {
+                id: entity_id,
+                values: vec![(1, entity_data::serializer::INT, EntityDataValue::Int(air))],
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("sync player air supply: {error}"))
+}
+
+fn send_player_frozen_ticks(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    entity_id: i32,
+    ticks: i32,
+) -> Result<(), String> {
+    writer
+        .send(
+            &play::Clientbound::SetEntityData(play::SetEntityData {
+                id: entity_id,
+                values: vec![(7, entity_data::serializer::INT, EntityDataValue::Int(ticks))],
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("sync player frozen ticks: {error}"))
+}
+
 fn remove_status_effect(
     writer: &mut horizon_protocol::connection::ConnWriter,
     entity_id: i32,
@@ -4934,6 +5573,44 @@ fn player_damage_protection(
         resources.projectile_protection_enchantment_id,
         resources.feather_falling_enchantment_id,
     )
+}
+
+fn hurt_player_environmentally(
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    difficulty: horizon_world::food::Difficulty,
+    damage_name: &str,
+    amount: f32,
+) -> Result<(), String> {
+    if matches!(player.game_mode, 1 | 3) {
+        return Ok(());
+    }
+    let damage_types = &world.resources.damage_sources;
+    if player_effect_amplifier(player, "minecraft:fire_resistance").is_some()
+        && damage_types
+            .id(damage_name)
+            .is_some_and(|id| damage_types.in_tag(id, "minecraft:is_fire"))
+    {
+        return Ok(());
+    }
+    let protection = player_damage_protection(player, &world.resources, damage_name);
+    let resistance_amplifier = player_effect_amplifier(player, "minecraft:resistance");
+    if let Some(health) = player.health_state.as_mut() {
+        crate::survival::hurt(
+            health,
+            damage_types,
+            damage_name,
+            &mut player.food,
+            difficulty,
+            false,
+            player.server_tick,
+            protection,
+            resistance_amplifier,
+            amount,
+        )?;
+        player.health = health.health();
+    }
+    Ok(())
 }
 
 fn player_effect_amplifier(player: &PlayerSession, effect_name: &str) -> Option<i32> {
@@ -5415,6 +6092,44 @@ fn process_use_item_on(
     let events = runtime.take_level_events();
     drop(runtime);
 
+    let chest_to_open = events.iter().find_map(|(dimension, event)| {
+        let horizon_world::level::LevelEvent::Player {
+            pos,
+            state,
+            effect: horizon_world::level::PlayerEffect::OpenMenu,
+        } = event
+        else {
+            return None;
+        };
+        if dimension != "minecraft:overworld"
+            || !world
+                .resources
+                .registry
+                .state(*state)
+                .is_some_and(|block| is_chest_block(&block.name))
+        {
+            return None;
+        }
+        Some(*pos)
+    });
+    let crafting_table_to_open = events.iter().find_map(|(dimension, event)| {
+        let horizon_world::level::LevelEvent::Player {
+            pos,
+            state,
+            effect: horizon_world::level::PlayerEffect::OpenMenu,
+        } = event
+        else {
+            return None;
+        };
+        (dimension == "minecraft:overworld"
+            && world
+                .resources
+                .registry
+                .state(*state)
+                .is_some_and(|block| block.name == "minecraft:crafting_table"))
+        .then_some(*pos)
+    });
+
     // Detect bed interaction: if use_without_item emitted a Sleep player
     // effect, set this player's individual respawn point to that bed position.
     for (dim, event) in &events {
@@ -5438,6 +6153,12 @@ fn process_use_item_on(
 
     world.publish_block_changes(changes)?;
     world.publish_level_events(events)?;
+    if let Some(pos) = chest_to_open {
+        open_chest_menu(writer, player, world, pos)?;
+    }
+    if let Some(pos) = crafting_table_to_open {
+        open_crafting_table_menu(writer, player, world, pos)?;
+    }
     if placed {
         writer
             .send(
@@ -5448,11 +6169,898 @@ fn process_use_item_on(
     Ok(())
 }
 
-/// The reference's `Game::destroy_progress` order, using the held item's
-/// vanilla default `Tool` component. Stack-level component patches, effects,
-/// attributes and water modifiers still need their own session owners.
-fn player_destroy_progress(
+fn is_chest_block(name: &str) -> bool {
+    name == "minecraft:chest" || name == "minecraft:trapped_chest" || name.ends_with("copper_chest")
+}
+
+fn nbt_int(tag: &horizon_world::nbt::Tag, key: &str) -> Option<i32> {
+    use horizon_world::nbt::Tag;
+    match tag.get(key)? {
+        Tag::Byte(value) => Some(i32::from(*value)),
+        Tag::Short(value) => Some(i32::from(*value)),
+        Tag::Int(value) => Some(*value),
+        Tag::Long(value) => i32::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+fn read_chest_block_entity(
+    root: &horizon_world::nbt::Tag,
+    pos: BlockPos,
+) -> Option<horizon_world::nbt::Compound> {
+    let horizon_world::nbt::Tag::List(entities) = root.get("block_entities")? else {
+        return None;
+    };
+    entities.iter().find_map(|entity| {
+        (nbt_int(entity, "x") == Some(pos.x)
+            && nbt_int(entity, "y") == Some(pos.y)
+            && nbt_int(entity, "z") == Some(pos.z))
+        .then(|| match entity {
+            horizon_world::nbt::Tag::Compound(fields) => Some(fields.clone()),
+            _ => None,
+        })
+        .flatten()
+    })
+}
+
+fn chest_menu_positions(
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<([BlockPos; 2], usize), String> {
+    let runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let resident = runtime
+        .dimension("minecraft:overworld")
+        .ok_or("the Play Overworld is not registered")?
+        .resident();
+    let state = resident.level().block_state(pos);
+    let Some(block) = world.resources.registry.state(state) else {
+        return Ok(([pos, pos], 1));
+    };
+    if !is_chest_block(&block.name) {
+        return Ok(([pos, pos], 1));
+    }
+    let Some(kind) = block.properties.get("type").map(String::as_str) else {
+        return Ok(([pos, pos], 1));
+    };
+    let Some(facing) = block.properties.get("facing").map(String::as_str) else {
+        return Ok(([pos, pos], 1));
+    };
+    let (fx, fz) = match facing {
+        "north" => (0, -1),
+        "south" => (0, 1),
+        "west" => (-1, 0),
+        "east" => (1, 0),
+        _ => return Ok(([pos, pos], 1)),
+    };
+    let (dx, dz) = match kind {
+        "left" => (-fz, fx),
+        "right" => (fz, -fx),
+        _ => return Ok(([pos, pos], 1)),
+    };
+    let other = BlockPos::new(pos.x + dx, pos.y, pos.z + dz);
+    let other_state = resident.level().block_state(other);
+    let Some(other) = world.resources.registry.state(other_state) else {
+        return Ok(([pos, pos], 1));
+    };
+    let other_kind = other.properties.get("type").map(String::as_str);
+    let other_facing = other.properties.get("facing").map(String::as_str);
+    let paired = other.name == block.name
+        && other_facing == Some(facing)
+        && other_kind.is_some_and(|other_kind| {
+            other_kind != "single" && other_kind != kind && matches!(other_kind, "left" | "right")
+        });
+    if !paired {
+        return Ok(([pos, pos], 1));
+    }
+    // ChestMenu's DoubleBlockCombiner stores the right half before the left.
+    let positions = if kind == "right" {
+        [pos, other_pos(pos, dx, dz)]
+    } else {
+        [other_pos(pos, dx, dz), pos]
+    };
+    Ok((positions, 2))
+}
+
+fn other_pos(pos: BlockPos, dx: i32, dz: i32) -> BlockPos {
+    BlockPos::new(pos.x + dx, pos.y, pos.z + dz)
+}
+
+fn load_chest_menu_slots(
+    world: &PreparedPlayWorld,
+    positions: [BlockPos; 2],
+    part_count: usize,
+) -> Result<Vec<Option<Stack>>, String> {
+    use horizon_world::nbt::{JavaString, Tag};
+    let runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dimension = runtime
+        .dimension("minecraft:overworld")
+        .ok_or("the Play Overworld is not registered")?;
+    let mut menu_slots = Vec::with_capacity(part_count * 27);
+    for pos in positions.into_iter().take(part_count) {
+        let chunk = dimension.retained_chunk_data(pos.chunk()).ok_or_else(|| {
+            format!(
+                "chest chunk for ({},{},{}) is not retained",
+                pos.x, pos.y, pos.z
+            )
+        })?;
+        let block_entity = read_chest_block_entity(&chunk.root().tag, pos);
+        let mut slots = vec![None; 27];
+        if let Some(Tag::List(items)) = block_entity
+            .as_ref()
+            .and_then(|entity| entity.get(&JavaString::from("Items")))
+        {
+            for item in items {
+                let Some(slot) = nbt_int(item, "Slot").and_then(|slot| usize::try_from(slot).ok())
+                else {
+                    continue;
+                };
+                if slot >= slots.len() {
+                    continue;
+                }
+                if let Ok(stack) = world.resources.saved_item_nbt.read(item)
+                    && stack.count > 0
+                {
+                    slots[slot] = Some(stack);
+                }
+            }
+        }
+        menu_slots.extend(slots);
+    }
+    Ok(menu_slots)
+}
+
+fn save_chest_menu_slots(
+    world: &PreparedPlayWorld,
+    positions: [BlockPos; 2],
+    part_count: usize,
+    slots: &[Option<Stack>],
+) -> Result<(), String> {
+    use horizon_world::nbt::{Compound, JavaString, Tag};
+    let mut runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dimension = runtime
+        .dimension_mut("minecraft:overworld")
+        .ok_or("the Play Overworld is not registered")?;
+    for (part, pos) in positions.into_iter().take(part_count).enumerate() {
+        let chunk = dimension.retained_chunk_data(pos.chunk()).ok_or_else(|| {
+            format!(
+                "chest chunk for ({},{},{}) is not retained",
+                pos.x, pos.y, pos.z
+            )
+        })?;
+        let mut block_entity =
+            read_chest_block_entity(&chunk.root().tag, pos).unwrap_or_else(|| {
+                let mut fields = Compound::new();
+                let state = dimension.resident().level().block_state(pos);
+                let name = world
+                    .resources
+                    .registry
+                    .state(state)
+                    .map(|block| block.name.as_str())
+                    .filter(|name| is_chest_block(name))
+                    .unwrap_or("minecraft:chest");
+                fields.insert(JavaString::from("id"), Tag::String(JavaString::from(name)));
+                fields.insert(JavaString::from("x"), Tag::Int(pos.x));
+                fields.insert(JavaString::from("y"), Tag::Int(pos.y));
+                fields.insert(JavaString::from("z"), Tag::Int(pos.z));
+                fields
+            });
+        let mut items = Vec::new();
+        let start = part * 27;
+        for (slot, stack) in slots.iter().skip(start).take(27).enumerate() {
+            let Some(stack) = stack.as_ref().filter(|stack| stack.count > 0) else {
+                continue;
+            };
+            let mut saved = world
+                .resources
+                .saved_item_nbt
+                .write(stack)
+                .map_err(|error| format!("encode chest slot {slot}: {error}"))?;
+            let Tag::Compound(fields) = &mut saved else {
+                return Err("item stack encoder returned a non-compound chest item".into());
+            };
+            fields.insert(JavaString::from("Slot"), Tag::Byte(slot as i8));
+            items.push(saved);
+        }
+        block_entity.insert(JavaString::from("Items"), Tag::List(items));
+        dimension
+            .update_block_entities(pos.chunk(), [(pos, Some(block_entity))])
+            .map_err(|error| format!("store chest inventory in chunk NBT: {error}"))?;
+    }
+    Ok(())
+}
+
+fn open_chest_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<(), String> {
+    use horizon_world::nbt::{JavaString, Tag};
+    if player.crafting_table.is_some() {
+        close_crafting_table_menu(writer, player, Some(world), true)?;
+    }
+    let (positions, part_count) = chest_menu_positions(world, pos)?;
+    let menu_name = if part_count == 2 {
+        "minecraft:generic_9x6"
+    } else {
+        "minecraft:generic_9x3"
+    };
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id(menu_name))
+        .ok_or_else(|| format!("built-in menu registry has no {menu_name}"))?;
+    let slots = load_chest_menu_slots(world, positions, part_count)?;
+    let title = Tag::compound([(
+        "translate",
+        Tag::String(JavaString::from(if part_count == 2 {
+            "container.chestDouble"
+        } else {
+            "container.chest"
+        })),
+    )]);
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 1,
+                menu: menu_type,
+                title,
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open chest menu: {error}"))?;
+    player.open_chest = Some(OpenChestMenu {
+        container: 1,
+        positions,
+        part_count,
+        state_id: 1,
+    });
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(
+                player.inventory.chest_menu_packet(1, 1, &slots),
+            )
+            .encode(),
+        )
+        .map_err(|error| format!("send initial chest contents: {error}"))
+}
+
+fn process_chest_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.open_chest else {
+        return Ok(());
+    };
+    if !chest_menu_still_valid(player, world, menu) {
+        close_invalid_chest_menu(writer, player, world, menu.container)?;
+        return Ok(());
+    }
+    let mut slots = load_chest_menu_slots(world, menu.positions, menu.part_count)?;
+    if packet.state == menu.state_id {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        let changed = match packet.input {
+            0 => player.inventory.click_chest_menu(
+                &mut slots,
+                packet.slot,
+                packet.button,
+                packet.input,
+                max_stack,
+            ),
+            1 if matches!(packet.button, 0 | 1) => {
+                player
+                    .inventory
+                    .quick_move_chest_menu(&mut slots, packet.slot, max_stack)
+            }
+            _ => false,
+        };
+        if changed {
+            save_chest_menu_slots(world, menu.positions, menu.part_count, &slots)?;
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.open_chest = Some(menu);
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.chest_menu_packet(
+                menu.container,
+                menu.state_id,
+                &slots,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("sync chest menu after click: {error}"))
+}
+
+/// Mirrors `Container.stillValidBlockEntity` from the dedicated reference:
+/// each half must still resolve to the same chest menu, and every half must
+/// remain inside the player's block interaction range plus the 4-block buffer.
+/// Called both when handling a click and after accepted player movement.
+fn chest_menu_still_valid(
     player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    menu: OpenChestMenu,
+) -> bool {
+    if !player.loaded || player.awaiting_teleport.is_some() {
+        return false;
+    }
+    let Ok((positions, part_count)) = chest_menu_positions(world, menu.positions[0]) else {
+        return false;
+    };
+    if positions != menu.positions || part_count != menu.part_count {
+        return false;
+    }
+
+    let eye = [
+        player.position[0],
+        player.position[1] + player.eye_height(),
+        player.position[2],
+    ];
+    let range = (if player.game_mode == 1 { 5.0 } else { 4.5 }) + 4.0;
+    menu.positions[..menu.part_count].iter().all(|pos| {
+        (0..3)
+            .map(|axis| {
+                let min = f64::from([pos.x, pos.y, pos.z][axis]);
+                (min - eye[axis])
+                    .max(eye[axis] - min - 1.0)
+                    .max(0.0)
+                    .powi(2)
+            })
+            .sum::<f64>()
+            < range * range
+    })
+}
+
+fn close_invalid_chest_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    container: i32,
+) -> Result<(), String> {
+    player.open_chest = None;
+    writer
+        .send(&play::Clientbound::ContainerClose(play::ContainerClose { container }).encode())
+        .map_err(|error| format!("close invalid chest menu: {error}"))?;
+    if let Some(stack) = player.inventory.return_carried_to_storage(|item| {
+        world
+            .resources
+            .item_ids
+            .name(item)
+            .map(|name| world.resources.loot.max_stack(name))
+            .unwrap_or(64)
+    }) {
+        world
+            .item_entities
+            .spawn(stack, player.death_drop_position(), [0.0, 0.1, 0.0])?;
+    }
+    writer
+        .send(&play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode())
+        .map_err(|error| format!("sync inventory after invalid chest menu: {error}"))
+}
+
+fn open_crafting_table_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    position: BlockPos,
+) -> Result<(), String> {
+    if let Some(menu) = player.open_chest {
+        close_invalid_chest_menu(writer, player, world, menu.container)?;
+    }
+    if player.crafting_table.is_some() {
+        close_crafting_table_menu(writer, player, Some(world), true)?;
+    }
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id("minecraft:crafting"))
+        .ok_or("built-in menu registry has no minecraft:crafting")?;
+    let title = horizon_world::nbt::Tag::compound([(
+        "translate",
+        horizon_world::nbt::Tag::String("container.crafting".into()),
+    )]);
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 2,
+                menu: menu_type,
+                title,
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open crafting table menu: {error}"))?;
+    let menu = OpenCraftingTable {
+        container: 2,
+        position,
+        grid: std::array::from_fn(|_| None),
+        state_id: 1,
+        quick_craft: crate::inventory::QuickCraftState::default(),
+    };
+    player.crafting_table = Some(menu.clone());
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(
+                player
+                    .inventory
+                    .crafting_table_packet(2, 1, &menu.grid, None),
+            )
+            .encode(),
+        )
+        .map_err(|error| format!("send initial crafting table contents: {error}"))
+}
+
+fn crafting_table_is_valid(
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> bool {
+    if !player.loaded || player.awaiting_teleport.is_some() {
+        return false;
+    }
+    let state = {
+        let runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(dimension) = runtime.dimension("minecraft:overworld") else {
+            return false;
+        };
+        dimension.resident().level().block_state(pos)
+    };
+    if !world
+        .resources
+        .registry
+        .state(state)
+        .is_some_and(|block| block.name == "minecraft:crafting_table")
+    {
+        return false;
+    }
+    let eye = [
+        player.position[0],
+        player.position[1] + player.eye_height(),
+        player.position[2],
+    ];
+    let range = (if player.game_mode == 1 { 5.0 } else { 4.5 }) + 4.0;
+    (0..3)
+        .map(|axis| {
+            let min = f64::from([pos.x, pos.y, pos.z][axis]);
+            (min - eye[axis])
+                .max(eye[axis] - min - 1.0)
+                .max(0.0)
+                .powi(2)
+        })
+        .sum::<f64>()
+        < range * range
+}
+
+fn crafting_table_result(
+    world: Option<&PreparedPlayWorld>,
+    grid: &[Option<Stack>; 9],
+) -> Option<Stack> {
+    let world = world?;
+    crate::crafting::player_recipe(
+        world.resources.loot.crafting_recipes(),
+        grid,
+        3,
+        3,
+        &world.resources.item_ids,
+        &world.resources.loot,
+    )
+    .map(|(result, _, _)| result)
+}
+
+fn process_place_recipe(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: horizon_protocol::packets::recipes::PlaceRecipe,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let is_table = packet.container != 0
+        && player
+            .crafting_table
+            .as_ref()
+            .is_some_and(|menu| menu.container == packet.container);
+    if packet.container != 0 && !is_table {
+        return Ok(());
+    }
+    if is_table
+        && !player
+            .crafting_table
+            .as_ref()
+            .is_some_and(|menu| crafting_table_is_valid(player, world, menu.position))
+    {
+        return close_crafting_table_menu(writer, player, Some(world), true);
+    }
+    if packet.container == 0 && (player.open_chest.is_some() || player.crafting_table.is_some()) {
+        return Ok(());
+    }
+    let (width, height) = if is_table { (3, 3) } else { (2, 2) };
+    let recipe_data = world.resources.loot.crafting_recipes();
+    let Some(requirements) = crate::crafting::placement_for_display(
+        recipe_data,
+        packet.recipe,
+        width,
+        height,
+        &world.resources.item_ids,
+        &world.resources.builtin_registries,
+        &world.resources.loot,
+        &player.known_recipes,
+    ) else {
+        return Ok(());
+    };
+    let placed = if is_table {
+        let Some(menu) = player.crafting_table.as_mut() else {
+            return Ok(());
+        };
+        let placed = player.inventory.place_crafting_recipe(
+            Some(&mut menu.grid),
+            &requirements,
+            packet.use_max,
+            |item| {
+                world
+                    .resources
+                    .item_ids
+                    .name(item)
+                    .map(|name| world.resources.loot.max_stack(name))
+                    .unwrap_or(64)
+            },
+        );
+        if placed {
+            menu.state_id = menu.state_id.wrapping_add(1);
+            menu.quick_craft.reset();
+            let result = crafting_table_result(Some(world), &menu.grid);
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(
+                        player.inventory.crafting_table_packet(
+                            menu.container,
+                            menu.state_id,
+                            &menu.grid,
+                            result,
+                        ),
+                    )
+                    .encode(),
+                )
+                .map_err(|error| {
+                    format!("sync recipe-book placement in crafting table: {error}")
+                })?;
+        }
+        placed
+    } else {
+        let placed =
+            player
+                .inventory
+                .place_crafting_recipe(None, &requirements, packet.use_max, |item| {
+                    world
+                        .resources
+                        .item_ids
+                        .name(item)
+                        .map(|name| world.resources.loot.max_stack(name))
+                        .unwrap_or(64)
+                });
+        if placed {
+            refresh_player_crafting_result(player, Some(world));
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| {
+                    format!("sync recipe-book placement in player inventory: {error}")
+                })?;
+        }
+        placed
+    };
+    if !placed {
+        if let Some(display) = crate::crafting::recipe_book_entries(
+            recipe_data,
+            &world.resources.item_ids,
+            &world.resources.builtin_registries,
+            &player.known_recipes,
+            &player.recipes_to_display,
+        )
+        .into_iter()
+        .find(|entry| entry.id == packet.recipe)
+        .map(|entry| entry.display)
+        {
+            writer
+                .send(
+                    &play::Clientbound::PlaceGhostRecipe(
+                        horizon_protocol::packets::recipes::PlaceGhostRecipe {
+                            container: packet.container,
+                            display,
+                        },
+                    )
+                    .encode(),
+                )
+                .map_err(|error| format!("send unavailable recipe ghost: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn process_crafting_table_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.crafting_table.take() else {
+        return Ok(());
+    };
+    if !crafting_table_is_valid(player, world, menu.position) {
+        player.crafting_table = Some(menu);
+        return close_crafting_table_menu(writer, player, Some(world), true);
+    }
+
+    let mut overflow = Vec::new();
+    if packet.state == menu.state_id {
+        if packet.input == 5 {
+            player.inventory.quick_craft_table(
+                &mut menu.grid,
+                &mut menu.quick_craft,
+                packet.slot,
+                packet.button,
+                player.game_mode == 1,
+                |item| {
+                    world
+                        .resources
+                        .item_ids
+                        .name(item)
+                        .map(|name| world.resources.loot.max_stack(name))
+                        .unwrap_or(64)
+                },
+            );
+        } else if player.inventory.cancel_quick_craft(&mut menu.quick_craft) {
+            // AbstractContainerMenu.click resets an active drag and ignores
+            // the non-drag click that interrupted it.
+        } else if packet.slot == 0 && packet.input == 1 && matches!(packet.button, 0 | 1) {
+            // CraftingMenu.quickMoveStack repeatedly takes the current result
+            // while the whole output fits in player storage and the recipe
+            // remains valid. Bound the loop by the maximum vanilla grid stack.
+            for _ in 0..128 {
+                let Some((result, consumed, remainders)) = crate::crafting::player_recipe(
+                    world.resources.loot.crafting_recipes(),
+                    &menu.grid,
+                    3,
+                    3,
+                    &world.resources.item_ids,
+                    &world.resources.loot,
+                ) else {
+                    break;
+                };
+                let result_limit = world
+                    .resources
+                    .item_ids
+                    .name(result.item)
+                    .map(|name| world.resources.loot.max_stack(name))
+                    .unwrap_or(64);
+                let remainders = remainders
+                    .into_iter()
+                    .map(|(slot, stack)| {
+                        let limit = world
+                            .resources
+                            .item_ids
+                            .name(stack.item)
+                            .map(|name| world.resources.loot.max_stack(name))
+                            .unwrap_or(64);
+                        (slot, stack, limit)
+                    })
+                    .collect::<Vec<_>>();
+                let Some(drops) = player.inventory.take_external_crafting_result_to_inventory(
+                    &mut menu.grid,
+                    result,
+                    &consumed,
+                    &remainders,
+                    result_limit,
+                ) else {
+                    break;
+                };
+                overflow.extend(drops);
+            }
+        } else if packet.slot == 0 && packet.input == 0 && packet.button == 0 {
+            if let Some((result, consumed, remainders)) = crate::crafting::player_recipe(
+                world.resources.loot.crafting_recipes(),
+                &menu.grid,
+                3,
+                3,
+                &world.resources.item_ids,
+                &world.resources.loot,
+            ) {
+                let result_limit = world
+                    .resources
+                    .item_ids
+                    .name(result.item)
+                    .map(|name| world.resources.loot.max_stack(name))
+                    .unwrap_or(64);
+                let remainders = remainders
+                    .into_iter()
+                    .map(|(slot, stack)| {
+                        let limit = world
+                            .resources
+                            .item_ids
+                            .name(stack.item)
+                            .map(|name| world.resources.loot.max_stack(name))
+                            .unwrap_or(64);
+                        (slot, stack, limit)
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(drops) = player.inventory.take_external_crafting_result(
+                    &mut menu.grid,
+                    result,
+                    &consumed,
+                    result_limit,
+                    &remainders,
+                ) {
+                    overflow.extend(drops);
+                }
+            }
+        } else if packet.input == 1 {
+            player
+                .inventory
+                .quick_move_crafting_table(&mut menu.grid, packet.slot, |item| {
+                    world
+                        .resources
+                        .item_ids
+                        .name(item)
+                        .map(|name| world.resources.loot.max_stack(name))
+                        .unwrap_or(64)
+                });
+        } else {
+            player.inventory.click_crafting_table(
+                &mut menu.grid,
+                packet.slot,
+                packet.button,
+                packet.input,
+                |item| {
+                    world
+                        .resources
+                        .item_ids
+                        .name(item)
+                        .map(|name| world.resources.loot.max_stack(name))
+                        .unwrap_or(64)
+                },
+            );
+        }
+    }
+    for stack in overflow {
+        world
+            .item_entities
+            .spawn(stack, player.death_drop_position(), [0.0, 0.1, 0.0])?;
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    let result = crafting_table_result(Some(world), &menu.grid);
+    let packet =
+        player
+            .inventory
+            .crafting_table_packet(menu.container, menu.state_id, &menu.grid, result);
+    player.crafting_table = Some(menu);
+    writer
+        .send(&play::Clientbound::ContainerSetContent(packet).encode())
+        .map_err(|error| format!("sync crafting table after click: {error}"))
+}
+
+fn close_crafting_table_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+    notify_client: bool,
+) -> Result<(), String> {
+    let Some(menu) = player.crafting_table.take() else {
+        return Ok(());
+    };
+    if notify_client {
+        writer
+            .send(
+                &play::Clientbound::ContainerClose(play::ContainerClose {
+                    container: menu.container,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("close invalid crafting table menu: {error}"))?;
+    }
+    if let Some(world) = world {
+        for mut stack in menu.grid.into_iter().flatten() {
+            let max_stack = world
+                .resources
+                .item_ids
+                .name(stack.item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64);
+            let inserted = player.inventory.insert_stack(&stack, max_stack);
+            stack.count -= inserted;
+            if stack.count > 0 {
+                world.item_entities.spawn(
+                    stack,
+                    [
+                        player.position[0],
+                        player.position[1] + 0.25,
+                        player.position[2],
+                    ],
+                    [0.0, 0.1, 0.0],
+                )?;
+            }
+        }
+        if let Some(stack) = player.inventory.return_carried_to_storage(|item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        }) {
+            world.item_entities.spawn(
+                stack,
+                [
+                    player.position[0],
+                    player.position[1] + 0.25,
+                    player.position[2],
+                ],
+                [0.0, 0.1, 0.0],
+            )?;
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after closing crafting table: {error}"))?;
+    }
+    Ok(())
+}
+
+fn validate_open_menus(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    if let Some(menu) = player.open_chest
+        && !chest_menu_still_valid(player, world, menu)
+    {
+        close_invalid_chest_menu(writer, player, world, menu.container)?;
+    }
+    if player
+        .crafting_table
+        .as_ref()
+        .is_some_and(|menu| !crafting_table_is_valid(player, world, menu.position))
+    {
+        close_crafting_table_menu(writer, player, Some(world), true)?;
+    }
+    Ok(())
+}
+
+/// The reference's `Game::destroy_progress` order, including player mining
+/// attributes, status effects, airborne slowdown and submerged mining speed.
+fn player_destroy_progress(
+    player: &mut PlayerSession,
     world: &PreparedPlayWorld,
     state: horizon_world::registry::BlockStateId,
     hardness: f32,
@@ -5474,12 +7082,82 @@ fn player_destroy_progress(
             .loot
             .correct_tool_for_drops(held_item, block);
     let tool_speed = world.resources.loot.mining_speed(held_item, block);
+    let efficiency_level = player
+        .inventory
+        .held_enchantment_level(
+            player.selected_slot,
+            world.resources.efficiency_enchantment_id,
+        )
+        .clamp(0, 255);
+    let mining_efficiency = player
+        .health_state
+        .as_mut()
+        .map(|health| health.attribute_value("minecraft:mining_efficiency", 0.0) as f32)
+        .unwrap_or(0.0)
+        + if efficiency_level > 0 {
+            (efficiency_level
+                .saturating_mul(efficiency_level)
+                .saturating_add(1)) as f32
+        } else {
+            0.0
+        };
+    let attribute_factor = player
+        .health_state
+        .as_mut()
+        .map(|health| health.attribute_value("minecraft:block_break_speed", 1.0) as f32)
+        .unwrap_or(1.0);
+    let effect_level = |name: &str| {
+        player
+            .active_effects
+            .values()
+            .filter(|effect| effect.name == name && effect.duration != 0)
+            .map(|effect| effect.amplifier.max(0) + 1)
+            .max()
+            .unwrap_or(0)
+    };
+    let haste = effect_level("minecraft:haste").max(effect_level("minecraft:conduit_power"));
+    let fatigue = effect_level("minecraft:mining_fatigue");
+    let haste_factor = 1.0 + 0.2 * haste.min(255) as f32;
+    let fatigue_factor = if fatigue == 0 {
+        1.0
+    } else {
+        horizon_core::jmath::pow(0.3, f64::from(fatigue.min(255))) as f32
+    };
+    let submerged_mining_speed = if player.was_eye_in_water {
+        Some(
+            if player
+                .inventory
+                .helmet_enchantment_level(world.resources.aqua_affinity_enchantment_id)
+                > 0
+            {
+                1.0
+            } else {
+                player
+                    .health_state
+                    .as_mut()
+                    .map(|health| {
+                        health.attribute_value("minecraft:submerged_mining_speed", 0.2) as f32
+                    })
+                    .unwrap_or(0.2)
+            },
+        )
+    } else {
+        None
+    };
     player_mining::destroy_progress(
         hardness,
         harvest,
         player_mining::destroy_speed(
             tool_speed,
             &DestroySpeedModifiers {
+                mining_efficiency: if tool_speed > 1.0 {
+                    mining_efficiency
+                } else {
+                    0.0
+                },
+                effects: haste_factor * fatigue_factor,
+                block_break_speed: attribute_factor,
+                submerged_mining_speed,
                 on_ground: player.on_ground,
                 ..DestroySpeedModifiers::default()
             },
@@ -5820,7 +7498,7 @@ fn destroy_player_block(
         .runtime
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let (destroyed, old_state, hardness, correct_tool, block_drops) = {
+    let (destroyed, old_state, old_state_id, hardness, correct_tool, block_drops) = {
         let resident = runtime
             .dimension_mut("minecraft:overworld")
             .expect("the Play Overworld is registered")
@@ -5855,7 +7533,7 @@ fn destroy_player_block(
             correct_tool,
         );
         let block_drops = runtime.game_rules().bool("block_drops");
-        (destroyed, block, hardness, correct_tool, block_drops)
+        (destroyed, block, state, hardness, correct_tool, block_drops)
     };
     let (changes, events) = if destroyed {
         save_runtime_dirty_chunks(&mut runtime, &world.resources)?;
@@ -5874,6 +7552,36 @@ fn destroy_player_block(
             spawn_block_loot(player, world, &old_state, pos)?;
         }
         spawn_block_experience(player, world, &old_state, pos, block_drops)?;
+        let prevents_ice_melting = player_has_enchantment(player, world, "minecraft:silk_touch");
+        let (changes, events) = {
+            let mut runtime = world
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let resident = runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the Play Overworld is registered")
+                .resident_mut();
+            if player.game_mode != 1 && correct_tool {
+                resident.turtle_egg_destroyed_by_player(
+                    &world.resources.behaviours,
+                    pos,
+                    old_state_id,
+                );
+            }
+            if player.game_mode != 1 {
+                resident.ice_destroyed_by_player(
+                    &world.resources.behaviours,
+                    pos,
+                    old_state_id,
+                    prevents_ice_melting,
+                );
+            }
+            save_runtime_dirty_chunks(&mut runtime, &world.resources)?;
+            (runtime.take_block_changes(), runtime.take_level_events())
+        };
+        world.publish_block_changes(changes)?;
+        world.publish_level_events(events)?;
         if player.game_mode != 1 {
             let held_item_id = player
                 .inventory
@@ -6608,6 +8316,7 @@ fn publish_player_state(player: &PlayerSession, world: &PreparedPlayWorld) {
         entry.on_ground = player.on_ground;
         entry.game_mode = player.game_mode;
         entry.shared_flags = player.shared_entity_flags();
+        entry.frozen_ticks = player.frozen_ticks;
         entry.pose = player.pose;
         entry.effects = player.active_effects.values().cloned().collect();
         entry.equipment = player.inventory.equipment_snapshot(player.selected_slot);
@@ -6710,6 +8419,9 @@ fn sync_other_players(
             if previous.shared_flags != other.shared_flags {
                 send_player_shared_flags(writer, other.entity_id, other.shared_flags)?;
             }
+            if previous.frozen_ticks != other.frozen_ticks {
+                send_player_frozen_ticks(writer, other.entity_id, other.frozen_ticks)?;
+            }
             for old in &previous.effects {
                 if !other.effects.iter().any(|effect| effect.id == old.id) {
                     remove_status_effect(writer, other.entity_id, old.id)?;
@@ -6811,6 +8523,9 @@ fn sync_other_players(
             }
             if other.shared_flags != 0 {
                 send_player_shared_flags(writer, other.entity_id, other.shared_flags)?;
+            }
+            if other.frozen_ticks != 0 {
+                send_player_frozen_ticks(writer, other.entity_id, other.frozen_ticks)?;
             }
             for effect in &other.effects {
                 send_status_effect(writer, other.entity_id, effect)?;
@@ -7120,6 +8835,9 @@ fn respawn_player(
     player.swimming = false;
     player.was_eye_in_water = false;
     player.pose = PlayerPose::Standing;
+    player.fire_ticks = 0;
+    player.air = 300;
+    player.frozen_ticks = 0;
     player.loaded = false;
     player.sprinting = false;
     player.digging = None;
@@ -7167,6 +8885,7 @@ fn respawn_player(
         )
         .map_err(|error| format!("sync respawned player abilities: {error}"))?;
     send_player_use_flags(writer, player.entity_id, None)?;
+    send_player_frozen_ticks(writer, player.entity_id, 0)?;
     writer
         .send(
             &play::Clientbound::ChangeDifficulty(play::ChangeDifficulty {
@@ -7300,7 +9019,7 @@ fn update_player_movement(
             let eye_height = player.eye_height();
             let crouching_pose = player.pose == PlayerPose::Crouching;
             let crouching_input = player.input_flags & 0x20 != 0;
-            let (swimming, in_water, eyes_in_water) = crate::survival::update_swimming(
+            let (swimming, body_in_water, eyes_in_water) = crate::survival::update_swimming(
                 &world.resources,
                 resident.level(),
                 resolved,
@@ -7320,14 +9039,18 @@ fn update_player_movement(
                 resolved,
                 grounded || flags & 1 != 0,
                 swimming,
-                in_water,
+                body_in_water,
                 eyes_in_water,
                 player.sprinting,
                 crouching_input,
                 matches!(player.game_mode, 1 | 3),
             );
+            let entered_water = body_in_water && !player.was_in_water;
+            player.was_in_water = body_in_water;
             let fall_damage_enabled = runtime.game_rules().bool("fall_damage");
             drop(runtime);
+            player.moved_horizontally_this_tick |=
+                (resolved[0] - start[0]).abs() >= 0.003 || (resolved[2] - start[2]).abs() >= 0.003;
             player.position = resolved;
             player.on_ground = grounded || flags & 1 != 0;
             if grounded {
@@ -7377,6 +9100,10 @@ fn update_player_movement(
             world.update_client_chunk_view(writer, player, center)?;
             requeue_chunks(player, center);
             world.set_player_chunk(player.entity_id, center)?;
+            validate_open_menus(writer, player, world)?;
+            if entered_water {
+                refresh_recipe_unlocks(writer, player, world, true)?;
+            }
         }
         Err(_) => player.send_correction(writer, start)?,
     }
@@ -8433,7 +10160,7 @@ mod tests {
                 .set_creative_slot(36, Some(horizon_protocol::item::Stack::new(pickaxe, 1)))
         );
         let held_progress =
-            player_destroy_progress(&tool_player, &world, stone, facts.hardness, facts.flags);
+            player_destroy_progress(&mut tool_player, &world, stone, facts.hardness, facts.flags);
         let elapsed = (tool_player.server_tick + 1) as f32;
         assert!(
             per_tick * elapsed < 0.7,

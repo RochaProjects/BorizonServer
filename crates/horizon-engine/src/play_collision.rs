@@ -10,7 +10,7 @@ use horizon_core::{
 };
 use horizon_world::{
     block_collision::{DynamicCollisionWorld, ShulkerCollisionState},
-    block_collision_scan::{BlockCollisionWorld, CollisionBlock},
+    block_collision_scan::{BlockCollisionScan, BlockCollisionWorld, CollisionBlock},
     collision_context::{CollisionContext, CollisionEntity, CollisionItem, EntityContextKind},
     dynamic_support::DynamicSupportWorld,
     entity_obstruction::EntityIdentity,
@@ -74,12 +74,13 @@ pub(crate) fn player_pose_fits(
     let mut world = ResidentMovementWorld {
         level,
         resources,
+        suffocation: &resources.suffocation,
         fall_distance: 0.0,
         half_width: 0.3,
         height,
         feet_are_leather_boots,
         entity_collisions,
-        border,
+        border: Some(border),
         unloaded_chunk_seen: false,
     };
     let bounds = entity_box(position, 0.3, height).deflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
@@ -102,6 +103,57 @@ pub(crate) fn player_pose_fits(
         },
     )
     .is_ok_and(|fits| fits && !world.unloaded_chunk_seen)
+}
+
+pub(crate) fn player_is_in_wall(
+    level: &ResidentLevel<'_>,
+    resources: &ServerResources,
+    entity_id: i32,
+    position: [f64; 3],
+    eye_height: f64,
+) -> Result<bool, String> {
+    let identity = EntityIdentity(entity_id as u32 as u64);
+    let side = f64::from(0.6_f32 * 0.8_f32);
+    let half = [side / 2.0, 1.0e-6 / 2.0, side / 2.0];
+    let eye = [position[0], position[1] + eye_height, position[2]];
+    let bounds = Aabb::new(
+        Vec3::new(eye[0] - half[0], eye[1] - half[1], eye[2] - half[2]),
+        Vec3::new(eye[0] + half[0], eye[1] + half[1], eye[2] + half[2]),
+    );
+    let mut world = ResidentMovementWorld {
+        level,
+        resources,
+        suffocation: &resources.suffocation,
+        fall_distance: 0.0,
+        half_width: 0.3,
+        height: 1.8,
+        feet_are_leather_boots: false,
+        entity_collisions: Vec::new(),
+        border: None,
+        unloaded_chunk_seen: false,
+    };
+    let context = CollisionContext::for_entity(
+        CollisionEntity {
+            identity,
+            kind: EntityContextKind::Player,
+            y: position[1],
+            descending: false,
+            main_hand: Some(CollisionItem::EMPTY),
+        },
+        false,
+    );
+    let hit = BlockCollisionScan::any_collision(
+        &mut world,
+        context,
+        bounds,
+        true,
+        COLLISION_CANDIDATE_BUDGET,
+    )
+    .map_err(|error| format!("scan player eye for suffocating blocks: {error}"))?;
+    if world.unloaded_chunk_seen {
+        return Err("suffocation scan reached an unloaded chunk".into());
+    }
+    Ok(hit)
 }
 
 pub(crate) fn resolve_item_move(
@@ -193,12 +245,13 @@ fn resolve_entity_move(
     let mut world = ResidentMovementWorld {
         level,
         resources,
+        suffocation: &resources.suffocation,
         fall_distance,
         half_width,
         height,
         feet_are_leather_boots,
         entity_collisions,
-        border,
+        border: Some(border),
         unloaded_chunk_seen: false,
     };
     let resolved = resolve_world_movement(
@@ -244,12 +297,13 @@ fn entity_box(position: [f64; 3], half_width: f64, height: f64) -> Aabb {
 struct ResidentMovementWorld<'a, 'r> {
     level: &'a ResidentLevel<'r>,
     resources: &'a ServerResources,
+    suffocation: &'a horizon_world::suffocation::SuffocationRegistry<'static>,
     fall_distance: f64,
     half_width: f64,
     height: f64,
     feet_are_leather_boots: bool,
     entity_collisions: Vec<VoxelShape>,
-    border: &'a BorderGeometry,
+    border: Option<&'a BorderGeometry>,
     unloaded_chunk_seen: bool,
 }
 impl DynamicSupportWorld for ResidentMovementWorld<'_, '_> {
@@ -355,10 +409,13 @@ impl BlockCollisionWorld for ResidentMovementWorld<'_, '_> {
     fn is_suffocating(
         &mut self,
         _chunk: Self::Chunk,
-        _block: CollisionBlock,
-        _position: BlockPos,
+        block: CollisionBlock,
+        position: BlockPos,
     ) -> Result<bool, Self::Error> {
-        Err("PLAY movement unexpectedly requested a suffocation-only collision scan".into())
+        let registry = self.suffocation;
+        registry
+            .is_suffocating(self, block.state, [position.x, position.y, position.z])
+            .map_err(|error| format!("resolve player suffocation rule: {error}"))
     }
 
     fn context_shape(
@@ -398,14 +455,14 @@ impl EntityMovementWorld for ResidentMovementWorld<'_, '_> {
         _entity: EntityIdentity,
         bounds: Aabb,
     ) -> Result<Option<VoxelShape>, Self::Error> {
+        let Some(border) = self.border else {
+            return Ok(None);
+        };
         let center = bounds.bottom_center();
-        if !self
-            .border
-            .is_inside_close_to_border(center.x, center.z, bounds)
-        {
+        if !border.is_inside_close_to_border(center.x, center.z, bounds) {
             return Ok(None);
         }
-        self.border
+        border
             .collision_shape()
             .map(Some)
             .map_err(|error| format!("build world-border collision shape: {error}"))

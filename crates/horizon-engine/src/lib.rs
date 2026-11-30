@@ -1,3 +1,4 @@
+mod crafting;
 mod entity_ids;
 mod experience;
 mod experience_orb;

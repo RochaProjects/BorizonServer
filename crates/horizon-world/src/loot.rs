@@ -146,8 +146,19 @@ struct ItemFacts {
     max_stack: i32,
     max_damage: i32,
     enchantable: Option<i32>,
+    crafting_remainder: Option<String>,
     tool: Option<ToolFacts>,
 }
+
+/// Vanilla `Item.Properties.craftRemainder` values, which are not represented
+/// in the item default-component report.
+const CRAFTING_REMAINDERS: [(&str, &str); 5] = [
+    ("minecraft:water_bucket", "minecraft:bucket"),
+    ("minecraft:lava_bucket", "minecraft:bucket"),
+    ("minecraft:milk_bucket", "minecraft:bucket"),
+    ("minecraft:dragon_breath", "minecraft:glass_bottle"),
+    ("minecraft:honey_bottle", "minecraft:glass_bottle"),
+];
 #[derive(Clone, Debug, Default)]
 struct ToolFacts {
     rules: Vec<ToolRule>,
@@ -206,6 +217,10 @@ pub struct LootData {
     tags: HashMap<(String, String), Vec<Value>>,
     /// Smelting recipes in recipe id order: (ingredient, result, result count).
     smelting: Vec<(Value, String, i32)>,
+    /// Native crafting recipes retained in deterministic identifier order.
+    crafting: Vec<(String, Value)>,
+    /// Advancement data used by server triggers (not UI/rendering data).
+    advancements: Vec<(String, Value)>,
 }
 
 /// An entity a loot context names (`this`, `attacker`, `direct_attacker`,
@@ -701,6 +716,16 @@ impl LootData {
                         enchantable: c["minecraft:enchantable"]["value"]
                             .as_i64()
                             .map(|v| v as i32),
+                        crafting_remainder: CRAFTING_REMAINDERS
+                            .iter()
+                            .find(|(item, _)| *item == name)
+                            .map(|(_, remainder)| (*remainder).to_owned())
+                            .or_else(|| {
+                                c["minecraft:crafting_remainder"]["id"]
+                                    .as_str()
+                                    .or(c["minecraft:crafting_remainder"].as_str())
+                                    .map(str::to_owned)
+                            }),
                         tool: c.get("minecraft:tool").map(|tool| ToolFacts {
                             rules: tool["rules"]
                                 .as_array()
@@ -803,6 +828,29 @@ impl LootData {
         overlay_map(overlay, "recipe", &mut recipes);
         let mut ids: Vec<&String> = recipes.keys().collect();
         ids.sort();
+        let crafting = ids
+            .iter()
+            .filter_map(|id| {
+                let recipe = &recipes[*id];
+                matches!(
+                    recipe["type"].as_str().unwrap_or_default(),
+                    "minecraft:crafting_shaped" | "minecraft:crafting_shapeless"
+                )
+                .then(|| ((*id).clone(), recipe.clone()))
+            })
+            .collect();
+        let mut advancements = HashMap::new();
+        load_kind(&all, "advancement", &mut advancements)?;
+        overlay_map(overlay, "advancement", &mut advancements);
+        let mut advancement_ids: Vec<_> = advancements.keys().cloned().collect();
+        advancement_ids.sort();
+        let advancements = advancement_ids
+            .into_iter()
+            .map(|id| {
+                let advancement = advancements.remove(&id).expect("id came from map keys");
+                (id, advancement)
+            })
+            .collect();
         let smelting = ids
             .into_iter()
             .map(|id| &recipes[id])
@@ -821,7 +869,17 @@ impl LootData {
             enchantments,
             tags,
             smelting,
+            crafting,
+            advancements,
         })
+    }
+    /// Server-side shaped and shapeless crafting recipes, including overlays.
+    pub fn crafting_recipes(&self) -> &[(String, Value)] {
+        &self.crafting
+    }
+    /// Advancement definitions in deterministic resource-id order.
+    pub fn advancements(&self) -> &[(String, Value)] {
+        &self.advancements
     }
     pub fn has_table(&self, table: &str) -> bool {
         self.tables.contains_key(table)
@@ -836,6 +894,18 @@ impl LootData {
     }
     pub fn max_stack(&self, item: &str) -> i32 {
         self.facts(item).max_stack
+    }
+    /// Item left in the crafting grid when this item is consumed by a recipe.
+    pub fn crafting_remainder(&self, item: &str) -> Option<&str> {
+        self.items
+            .get(item)
+            .and_then(|facts| facts.crafting_remainder.as_deref())
+            .or_else(|| {
+                CRAFTING_REMAINDERS
+                    .iter()
+                    .find(|(source, _)| *source == item)
+                    .map(|(_, remainder)| *remainder)
+            })
     }
     pub fn max_damage(&self, item: &str) -> i32 {
         self.facts(item).max_damage

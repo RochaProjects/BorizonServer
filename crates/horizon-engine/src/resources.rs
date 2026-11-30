@@ -9,9 +9,15 @@ use horizon_world::{
     loot::{LootData, PackOverlay},
     nbt::{self, Limits},
     registry::BlockRegistry,
+    suffocation::{SuffocationDefinition, SuffocationRegistry},
     worldgen::generator::GeneratorData,
 };
-use std::{collections::HashMap, fs, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs,
+    path::Path,
+    sync::Arc,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ConsumableItem {
@@ -75,7 +81,8 @@ pub(crate) struct StatusEffectSpec {
 pub(crate) struct ServerResources {
     pub(crate) registry: &'static BlockRegistry,
     pub(crate) behaviours: Behaviours,
-    pub(crate) collisions: BlockCollisionRegistry<'static>,
+    pub(crate) collisions: Arc<BlockCollisionRegistry<'static>>,
+    pub(crate) suffocation: SuffocationRegistry<'static>,
     pub(crate) worldgen: Arc<GeneratorData>,
     pub(crate) synchronized_registries: RegistryBundle,
     pub(crate) builtin_registries: Builtin,
@@ -84,11 +91,15 @@ pub(crate) struct ServerResources {
     pub(crate) consumable_items: HashMap<i32, ConsumableItem>,
     pub(crate) mending_enchantment_id: Option<i32>,
     pub(crate) unbreaking_enchantment_id: Option<i32>,
+    pub(crate) respiration_enchantment_id: Option<i32>,
     pub(crate) protection_enchantment_id: Option<i32>,
     pub(crate) fire_protection_enchantment_id: Option<i32>,
     pub(crate) blast_protection_enchantment_id: Option<i32>,
     pub(crate) projectile_protection_enchantment_id: Option<i32>,
     pub(crate) feather_falling_enchantment_id: Option<i32>,
+    pub(crate) frost_walker_enchantment_id: Option<i32>,
+    pub(crate) efficiency_enchantment_id: Option<i32>,
+    pub(crate) aqua_affinity_enchantment_id: Option<i32>,
     pub(crate) player_max_health: f32,
     pub(crate) player_attributes: Arc<horizon_world::attributes::entity::Catalog>,
     pub(crate) player_float_ids: horizon_world::player_health::PlayerFloatIds,
@@ -134,8 +145,10 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
     }
     let cached_collisions = CachedCollisionRegistry::from_nbt(&collision_tag.tag, registry)
         .map_err(|error| format!("load cached collision registry: {error}"))?;
-    let collisions = BlockCollisionRegistry::new(Arc::new(cached_collisions))
-        .map_err(|error| format!("prepare contextual block collision registry: {error}"))?;
+    let collisions = Arc::new(
+        BlockCollisionRegistry::new(Arc::new(cached_collisions))
+            .map_err(|error| format!("prepare contextual block collision registry: {error}"))?,
+    );
     let worldgen = GeneratorData::load(&root.join("worldgen"), registry)
         .map_err(|error| format!("load vanilla worldgen resources: {error}"))?;
     let synchronized_registries = RegistryBundle::load(root)?;
@@ -256,6 +269,8 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         dynamic_registries.id("minecraft:enchantment", "minecraft:mending");
     let unbreaking_enchantment_id =
         dynamic_registries.id("minecraft:enchantment", "minecraft:unbreaking");
+    let respiration_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:respiration");
     let protection_enchantment_id =
         dynamic_registries.id("minecraft:enchantment", "minecraft:protection");
     let fire_protection_enchantment_id =
@@ -266,6 +281,12 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         dynamic_registries.id("minecraft:enchantment", "minecraft:projectile_protection");
     let feather_falling_enchantment_id =
         dynamic_registries.id("minecraft:enchantment", "minecraft:feather_falling");
+    let frost_walker_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:frost_walker");
+    let efficiency_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:efficiency");
+    let aqua_affinity_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:aqua_affinity");
     let saved_item_nbt =
         horizon_protocol::item::SavedNbtContext::new(&builtin_registries, &dynamic_registries);
     let attribute_data: serde_json::Value =
@@ -311,13 +332,28 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
     }
     let damage_sources = horizon_world::damage_source::Catalog::load(root, &PackOverlay::NONE)
         .map_err(|error| format!("load vanilla damage types and tags: {error}"))?;
-    for name in ["minecraft:fall", "minecraft:starve"] {
+    for name in [
+        "minecraft:fall",
+        "minecraft:starve",
+        "minecraft:in_wall",
+        "minecraft:out_of_world",
+        "minecraft:in_fire",
+        "minecraft:on_fire",
+        "minecraft:lava",
+        "minecraft:drown",
+        "minecraft:cactus",
+        "minecraft:campfire",
+        "minecraft:hot_floor",
+        "minecraft:sweet_berry_bush",
+        "minecraft:freeze",
+    ] {
         if damage_sources.id(name).is_none() {
             return Err(format!("damage resources have no required type {name}"));
         }
     }
     let loot = LootData::load(root, &PackOverlay::NONE)
         .map_err(|error| format!("load vanilla item defaults and loot data: {error}"))?;
+    let suffocation = bind_suffocation(&collisions, registry, &loot)?;
     if !loot.has_table("minecraft:blocks/stone") {
         return Err(
             "server data bundle is missing the vanilla minecraft:blocks/stone loot table".into(),
@@ -328,6 +364,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         registry,
         behaviours,
         collisions,
+        suffocation,
         worldgen,
         synchronized_registries,
         builtin_registries,
@@ -336,11 +373,15 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         consumable_items,
         mending_enchantment_id,
         unbreaking_enchantment_id,
+        respiration_enchantment_id,
         protection_enchantment_id,
         fire_protection_enchantment_id,
         blast_protection_enchantment_id,
         projectile_protection_enchantment_id,
         feather_falling_enchantment_id,
+        frost_walker_enchantment_id,
+        efficiency_enchantment_id,
+        aqua_affinity_enchantment_id,
         player_max_health,
         player_attributes,
         player_float_ids,
@@ -349,6 +390,48 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         loot,
         light_occlusion,
     })
+}
+
+fn bind_suffocation(
+    collisions: &Arc<BlockCollisionRegistry<'static>>,
+    registry: &'static BlockRegistry,
+    loot: &LootData,
+) -> Result<SuffocationRegistry<'static>, String> {
+    use SuffocationDefinition::*;
+
+    let mut definitions = BTreeMap::new();
+    let mut causes_suffocation = BTreeSet::new();
+    for index in 0..registry.len() {
+        let state = registry
+            .state(horizon_world::registry::BlockStateId(index as u32))
+            .ok_or("block registry has a gap while binding suffocation")?;
+        if definitions.contains_key(&state.name) {
+            continue;
+        }
+        if loot.in_tag("block", "minecraft:causes_suffocation", &state.name) {
+            causes_suffocation.insert(state.name.clone());
+        }
+        let definition = match state.name.strip_prefix("minecraft:") {
+            Some("dirt_path" | "farmland" | "mud" | "soul_sand") => Always,
+            Some("piston" | "sticky_piston") => NotExtendedPiston,
+            Some("mangrove_roots" | "moving_piston") => Never,
+            Some(name)
+                if name.ends_with("_leaves")
+                    || name == "glass"
+                    || name == "tinted_glass"
+                    || name.ends_with("_stained_glass")
+                    || name == "copper_grate"
+                    || name.ends_with("_copper_grate") =>
+            {
+                Never
+            }
+            Some(name) if name == "shulker_box" || name.ends_with("_shulker_box") => ClosedShulker,
+            _ => TaggedFullCollision,
+        };
+        definitions.insert(state.name.clone(), definition);
+    }
+    SuffocationRegistry::new(collisions.clone(), &definitions, &causes_suffocation)
+        .map_err(|error| format!("bind vanilla block suffocation rules: {error}"))
 }
 
 impl ServerResources {

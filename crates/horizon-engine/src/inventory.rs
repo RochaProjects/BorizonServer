@@ -13,6 +13,24 @@ use horizon_world::nbt::Tag;
 
 pub(crate) const PLAYER_MENU_SLOTS: usize = 46;
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct QuickCraftState {
+    status: u8,
+    kind: u8,
+    slots: Vec<i16>,
+}
+
+impl QuickCraftState {
+    pub(crate) fn active(&self) -> bool {
+        self.status != 0
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.status = 0;
+        self.slots.clear();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PlayerInventory {
     slots: Vec<Option<Stack>>,
@@ -88,10 +106,772 @@ impl PlayerInventory {
         }
     }
 
+    pub(crate) fn chest_menu_packet(
+        &self,
+        container: i32,
+        state: i32,
+        chest: &[Option<Stack>],
+    ) -> play::ContainerSetContent {
+        let mut items = chest.to_vec();
+        items.extend(self.slots[9..45].iter().cloned());
+        play::ContainerSetContent {
+            container,
+            state,
+            items,
+            carried: self.carried.clone(),
+        }
+    }
+
+    pub(crate) fn crafting_table_packet(
+        &self,
+        container: i32,
+        state: i32,
+        grid: &[Option<Stack>; 9],
+        result: Option<Stack>,
+    ) -> play::ContainerSetContent {
+        let mut items = Vec::with_capacity(46);
+        items.push(result);
+        items.extend(grid.iter().cloned());
+        items.extend(self.slots[9..45].iter().cloned());
+        play::ContainerSetContent {
+            container,
+            state,
+            items,
+            carried: self.carried.clone(),
+        }
+    }
+
+    pub(crate) fn click_crafting_table(
+        &mut self,
+        grid: &mut [Option<Stack>; 9],
+        menu_slot: i16,
+        button: i8,
+        input: i32,
+        mut max_stack: impl FnMut(i32) -> i32,
+    ) -> bool {
+        if input != 0 || !(0..=1).contains(&button) {
+            return false;
+        }
+        match menu_slot {
+            1..=9 => click_menu_slot(
+                &mut grid[usize::try_from(menu_slot - 1).expect("validated crafting slot")],
+                &mut self.carried,
+                button,
+                &mut max_stack,
+            ),
+            10..=45 => {
+                let inventory_slot = usize::try_from(menu_slot - 1).expect("valid menu slot");
+                click_menu_slot(
+                    &mut self.slots[inventory_slot],
+                    &mut self.carried,
+                    button,
+                    &mut max_stack,
+                )
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn quick_move_crafting_table(
+        &mut self,
+        grid: &mut [Option<Stack>; 9],
+        menu_slot: i16,
+        mut max_stack: impl FnMut(i32) -> i32,
+    ) -> bool {
+        let Ok(menu_slot) = usize::try_from(menu_slot) else {
+            return false;
+        };
+        match menu_slot {
+            1..=9 => {
+                let grid_slot = menu_slot - 1;
+                let Some(source) = grid[grid_slot].as_mut() else {
+                    return false;
+                };
+                let inserted = self.insert_stack(source, max_stack(source.item));
+                if inserted == 0 {
+                    return false;
+                }
+                source.count -= inserted;
+                if source.count <= 0 {
+                    grid[grid_slot] = None;
+                }
+                true
+            }
+            10..=45 => {
+                let inventory_slot = menu_slot - 1;
+                let Some(source) = self.slots[inventory_slot].take() else {
+                    return false;
+                };
+                let inserted =
+                    insert_container_stack(&mut grid[..], &source, max_stack(source.item));
+                if inserted == 0 {
+                    self.slots[inventory_slot] = Some(source);
+                    return false;
+                }
+                if inserted < source.count {
+                    self.slots[inventory_slot] = Some(Stack {
+                        count: source.count - inserted,
+                        ..source
+                    });
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Process one vanilla `ContainerInput::QuickCraft` stage for a crafting
+    /// table. Button bits encode the drag stage and distribution kind.
+    pub(crate) fn quick_craft_table(
+        &mut self,
+        grid: &mut [Option<Stack>; 9],
+        state: &mut QuickCraftState,
+        menu_slot: i16,
+        button: i8,
+        creative: bool,
+        mut max_stack: impl FnMut(i32) -> i32,
+    ) {
+        let Ok(button) = u8::try_from(button) else {
+            state.reset();
+            return;
+        };
+        let expected = state.status;
+        let stage = button & 3;
+        state.status = stage;
+        if ((expected != 1 || stage != 2) && expected != stage) || self.carried.is_none() {
+            state.reset();
+            return;
+        }
+        if stage == 0 {
+            let kind = (button >> 2) & 3;
+            if kind == 0 || kind == 1 || (kind == 2 && creative) {
+                state.status = 1;
+                state.kind = kind;
+                state.slots.clear();
+            } else {
+                state.reset();
+            }
+            return;
+        }
+        if stage == 1 {
+            let Some(carried) = self.carried.as_ref() else {
+                state.reset();
+                return;
+            };
+            if !(1..=45).contains(&menu_slot)
+                || (state.kind != 2 && carried.count as usize <= state.slots.len())
+                || state.slots.contains(&menu_slot)
+            {
+                return;
+            }
+            let Some(target) = crafting_table_slot(grid, &mut self.slots, menu_slot) else {
+                return;
+            };
+            let same_stack = target.as_ref().is_none_or(|stack| {
+                stack.item == carried.item
+                    && stack.added == carried.added
+                    && stack.removed == carried.removed
+            });
+            if same_stack {
+                state.slots.push(menu_slot);
+            }
+            return;
+        }
+        if stage != 2 || state.slots.is_empty() {
+            state.reset();
+            return;
+        }
+
+        let Some(carried) = self.carried.clone() else {
+            state.reset();
+            return;
+        };
+        let stack_limit = max_stack(carried.item).clamp(1, 99);
+        if state.slots.len() == 1 && state.kind != 2 {
+            let slot = state.slots[0];
+            let kind = state.kind as i8;
+            state.reset();
+            self.click_crafting_table(grid, slot, kind, 0, |item| max_stack(item));
+            return;
+        }
+        if state.slots.len() == 1 {
+            state.reset();
+            return;
+        }
+
+        let kind = state.kind;
+        let count = state.slots.len() as i32;
+        let mut remaining = if kind == 2 {
+            stack_limit
+        } else {
+            carried.count
+        };
+        for slot_index in state.slots.iter().copied() {
+            let Some(slot) = crafting_table_slot(grid, &mut self.slots, slot_index) else {
+                continue;
+            };
+            let existing = slot.as_ref().map_or(0, |stack| stack.count);
+            let slot_limit = stack_limit;
+            let each = match kind {
+                0 => carried.count / count,
+                1 => 1,
+                2 => stack_limit,
+                _ => 0,
+            };
+            let placed = (each + existing).min(slot_limit);
+            let added = placed - existing;
+            if added <= 0 {
+                continue;
+            }
+            *slot = Some(Stack {
+                count: placed,
+                ..carried.clone()
+            });
+            if kind != 2 {
+                remaining -= added;
+            }
+        }
+        if kind != 2 {
+            if let Some(carried) = self.carried.as_mut() {
+                carried.count = remaining.max(0);
+            }
+            if self
+                .carried
+                .as_ref()
+                .is_some_and(|carried| carried.count == 0)
+            {
+                self.carried = None;
+            }
+        }
+        state.reset();
+    }
+
+    pub(crate) fn cancel_quick_craft(&self, state: &mut QuickCraftState) -> bool {
+        let active = state.active();
+        state.reset();
+        active
+    }
+
+    pub(crate) fn take_external_crafting_result_to_inventory(
+        &mut self,
+        grid: &mut [Option<Stack>; 9],
+        result: Stack,
+        consumed_slots: &[usize],
+        remainders: &[(usize, Stack, i32)],
+        max_stack: i32,
+    ) -> Option<Vec<Stack>> {
+        let mut inventory_next = self.clone();
+        let mut grid_next = grid.clone();
+        if inventory_next.insert_stack(&result, max_stack) != result.count {
+            return None;
+        }
+        if consumed_slots.iter().any(|&slot| {
+            grid_next
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_none_or(|stack| stack.count <= 0)
+        }) {
+            return None;
+        }
+        for &slot in consumed_slots {
+            let stack = grid_next.get_mut(slot)?.as_mut()?;
+            stack.count -= 1;
+            if stack.count <= 0 {
+                grid_next[slot] = None;
+            }
+        }
+        let mut overflow = Vec::new();
+        for (slot, remainder, limit) in remainders {
+            let target = grid_next.get_mut(*slot)?;
+            if target.is_none() {
+                *target = Some(remainder.clone());
+                continue;
+            }
+            let existing = target.as_mut().expect("target checked above");
+            if existing.item == remainder.item
+                && existing.added == remainder.added
+                && existing.removed == remainder.removed
+                && existing.count + remainder.count <= (*limit).clamp(1, 99)
+            {
+                existing.count += remainder.count;
+                continue;
+            }
+            let inserted = inventory_next.insert_stack(remainder, *limit);
+            if inserted < remainder.count {
+                overflow.push(Stack {
+                    count: remainder.count - inserted,
+                    ..remainder.clone()
+                });
+            }
+        }
+        *self = inventory_next;
+        *grid = grid_next;
+        Some(overflow)
+    }
+
+    pub(crate) fn take_external_crafting_result(
+        &mut self,
+        grid: &mut [Option<Stack>],
+        result: Stack,
+        consumed_slots: &[usize],
+        max_stack: i32,
+        remainders: &[(usize, Stack, i32)],
+    ) -> Option<Vec<Stack>> {
+        let mut inventory_next = self.clone();
+        let mut grid_next = grid.to_vec();
+        let overflow = inventory_next.take_external_crafting_result_inner(
+            &mut grid_next,
+            result,
+            consumed_slots,
+            max_stack,
+            remainders,
+        )?;
+        *self = inventory_next;
+        grid.clone_from_slice(&grid_next);
+        Some(overflow)
+    }
+
+    fn take_external_crafting_result_inner(
+        &mut self,
+        grid: &mut [Option<Stack>],
+        result: Stack,
+        consumed_slots: &[usize],
+        max_stack: i32,
+        remainders: &[(usize, Stack, i32)],
+    ) -> Option<Vec<Stack>> {
+        let limit = max_stack.clamp(1, 99);
+        if result.count <= 0
+            || result.count > limit
+            || consumed_slots.iter().any(|&slot| {
+                grid.get(slot)
+                    .and_then(Option::as_ref)
+                    .is_none_or(|stack| stack.count <= 0)
+            })
+            || self.carried.as_ref().is_some_and(|carried| {
+                carried.item != result.item
+                    || carried.added != result.added
+                    || carried.removed != result.removed
+                    || carried.count.saturating_add(result.count) > limit
+            })
+        {
+            return None;
+        }
+        if let Some(carried) = self.carried.as_mut() {
+            carried.count += result.count;
+        } else {
+            self.carried = Some(result);
+        }
+        for &slot in consumed_slots {
+            let stack = grid.get_mut(slot)?.as_mut()?;
+            stack.count -= 1;
+            if stack.count <= 0 {
+                grid[slot] = None;
+            }
+        }
+        let mut overflow = Vec::new();
+        for (slot, remainder, remainder_limit) in remainders {
+            let Some(target) = grid.get_mut(*slot) else {
+                return None;
+            };
+            if target.is_none() {
+                *target = Some(remainder.clone());
+                continue;
+            }
+            let existing = target.as_mut().expect("target checked above");
+            if existing.item == remainder.item
+                && existing.added == remainder.added
+                && existing.removed == remainder.removed
+                && existing.count + remainder.count <= (*remainder_limit).clamp(1, 99)
+            {
+                existing.count += remainder.count;
+                continue;
+            }
+            let inserted = self.insert_stack(remainder, *remainder_limit);
+            if inserted < remainder.count {
+                overflow.push(Stack {
+                    count: remainder.count - inserted,
+                    ..remainder.clone()
+                });
+            }
+        }
+        Some(overflow)
+    }
+
+    pub(crate) fn click_chest_menu(
+        &mut self,
+        chest: &mut [Option<Stack>],
+        menu_slot: i16,
+        button: i8,
+        input: i32,
+        mut max_stack: impl FnMut(i32) -> i32,
+    ) -> bool {
+        if input != 0 || !(0..=1).contains(&button) || menu_slot < 0 {
+            return false;
+        }
+        let menu_slot = usize::try_from(menu_slot).expect("validated nonnegative menu slot");
+        let chest_size = chest.len();
+        if menu_slot < chest_size {
+            return click_menu_slot(
+                &mut chest[menu_slot],
+                &mut self.carried,
+                button,
+                &mut max_stack,
+            );
+        }
+        let player_slot = menu_slot - chest_size;
+        let inventory_slot = if player_slot < 27 {
+            9 + player_slot
+        } else if player_slot < 36 {
+            36 + player_slot - 27
+        } else {
+            return false;
+        };
+        click_menu_slot(
+            &mut self.slots[inventory_slot],
+            &mut self.carried,
+            button,
+            &mut max_stack,
+        )
+    }
+
+    pub(crate) fn quick_move_chest_menu(
+        &mut self,
+        chest: &mut [Option<Stack>],
+        menu_slot: i16,
+        mut max_stack: impl FnMut(i32) -> i32,
+    ) -> bool {
+        let Ok(menu_slot) = usize::try_from(menu_slot) else {
+            return false;
+        };
+        if menu_slot < chest.len() {
+            let Some(source) = chest[menu_slot].as_mut() else {
+                return false;
+            };
+            let inserted = self.insert_stack(source, max_stack(source.item));
+            if inserted == 0 {
+                return false;
+            }
+            source.count -= inserted;
+            if source.count <= 0 {
+                chest[menu_slot] = None;
+            }
+            return true;
+        }
+
+        let player_slot = menu_slot - chest.len();
+        let inventory_slot = if player_slot < 27 {
+            9 + player_slot
+        } else if player_slot < 36 {
+            36 + player_slot - 27
+        } else {
+            return false;
+        };
+        let Some(source) = self.slots[inventory_slot].take() else {
+            return false;
+        };
+        let inserted = insert_container_stack(chest, &source, max_stack(source.item));
+        if inserted == 0 {
+            self.slots[inventory_slot] = Some(source);
+            return false;
+        }
+        if inserted < source.count {
+            self.slots[inventory_slot] = Some(Stack {
+                count: source.count - inserted,
+                ..source
+            });
+        }
+        true
+    }
+
+    pub(crate) fn return_carried_to_storage(
+        &mut self,
+        mut max_stack: impl FnMut(i32) -> i32,
+    ) -> Option<Stack> {
+        let stack = self.carried.take()?;
+        let limit = max_stack(stack.item);
+        let moved = self.insert_stack(&stack, limit);
+        if moved >= stack.count {
+            None
+        } else {
+            Some(Stack {
+                count: stack.count - moved,
+                ..stack
+            })
+        }
+    }
+
     pub(crate) fn hotbar(&self, selected: i16) -> Option<&Stack> {
         let slot = usize::try_from(selected).ok()?;
         (slot < 9).then_some(())?;
         self.slots[36 + slot].as_ref()
+    }
+
+    pub(crate) fn crafting_grid(&self) -> [Option<Stack>; 4] {
+        std::array::from_fn(|index| self.slots[index + 1].clone())
+    }
+
+    pub(crate) fn item_counts(
+        &self,
+        item_ids: &horizon_protocol::registry::Ids,
+    ) -> std::collections::HashMap<String, i32> {
+        let mut counts = std::collections::HashMap::new();
+        for stack in self.slots.iter().flatten().filter(|stack| stack.count > 0) {
+            if let Some(name) = item_ids.name(stack.item) {
+                let count = counts.entry(name.to_owned()).or_insert(0_i32);
+                *count = count.saturating_add(stack.count);
+            }
+        }
+        if let Some(stack) = self.carried.as_ref().filter(|stack| stack.count > 0)
+            && let Some(name) = item_ids.name(stack.item)
+        {
+            let count = counts.entry(name.to_owned()).or_insert(0_i32);
+            *count = count.saturating_add(stack.count);
+        }
+        counts
+    }
+
+    /// Number of occupied player inventory slots, excluding the crafting
+    /// input/result and carried cursor stack, as used by vanilla's
+    /// `inventory_changed.slots.occupied` advancement predicate.
+    pub(crate) fn occupied_inventory_slots(&self) -> usize {
+        self.slots[5..]
+            .iter()
+            .filter(|stack| stack.is_some())
+            .count()
+    }
+
+    /// Atomically place a recipe-book selection into the 2x2 player grid or
+    /// an external crafting-table grid. Ingredient alternatives are supplied
+    /// by the server's data-pack/tag resolver; the client never chooses the
+    /// consumed stacks.
+    pub(crate) fn place_crafting_recipe(
+        &mut self,
+        grid: Option<&mut [Option<Stack>]>,
+        requirements: &[Option<Vec<i32>>],
+        use_max: bool,
+        mut max_stack: impl FnMut(i32) -> i32,
+    ) -> bool {
+        let target_len = grid.as_ref().map_or(4, |grid| grid.len());
+        if target_len == 0 || requirements.len() != target_len {
+            return false;
+        }
+        let mut next = self.clone();
+        let mut external_grid = grid.as_ref().map(|grid| grid.to_vec());
+        if let Some(grid) = external_grid.as_mut() {
+            for stack in grid.iter_mut().filter_map(Option::take) {
+                let inserted = next.insert_stack(&stack, max_stack(stack.item));
+                if inserted < stack.count {
+                    return false;
+                }
+            }
+        } else {
+            for slot in 1..=4 {
+                if let Some(stack) = next.slots[slot].take() {
+                    let inserted = next.insert_stack(&stack, max_stack(stack.item));
+                    if inserted < stack.count {
+                        return false;
+                    }
+                }
+            }
+            next.slots[0] = None;
+        }
+
+        // Pick one concrete item per occupied recipe cell, respecting overlap
+        // between alternatives (e.g. two slots that both accept planks).
+        let mut selected = vec![None; target_len];
+        let mut reserved = std::collections::HashMap::<i32, i32>::new();
+        let mut constrained_slots = requirements
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, candidates)| candidates.as_ref().map(|items| (slot, items)))
+            .collect::<Vec<_>>();
+        constrained_slots.sort_by_key(|(_, candidates)| candidates.len());
+        for (slot, candidates) in constrained_slots {
+            let item = candidates.iter().copied().find(|item| {
+                let available = next.slots[9..45]
+                    .iter()
+                    .flatten()
+                    .filter(|stack| stack.item == *item)
+                    .map(|stack| stack.count)
+                    .sum::<i32>();
+                available > reserved.get(item).copied().unwrap_or(0)
+            });
+            let Some(item) = item else {
+                return false;
+            };
+            *reserved.entry(item).or_default() += 1;
+            let Some(prototype) = next.slots[9..45]
+                .iter()
+                .flatten()
+                .find(|stack| stack.item == item)
+                .cloned()
+            else {
+                return false;
+            };
+            selected[slot] = Some(prototype);
+        }
+
+        let mut repetitions = 1;
+        if use_max {
+            for (item, required) in &reserved {
+                let available = next.slots[9..45]
+                    .iter()
+                    .flatten()
+                    .filter(|stack| stack.item == *item)
+                    .map(|stack| stack.count)
+                    .sum::<i32>();
+                repetitions = repetitions.min(available / required);
+            }
+        }
+        if repetitions < 1 {
+            return false;
+        }
+        for stack in selected.iter().flatten() {
+            if repetitions > max_stack(stack.item).clamp(1, 99) {
+                return false;
+            }
+        }
+
+        // Consume from the player's storage only after the whole placement is
+        // known to fit. Work on the clone so every failure leaves live state
+        // untouched.
+        for (item, required) in reserved {
+            let mut remaining = required * repetitions;
+            for slot in &mut next.slots[9..45] {
+                let Some(stack) = slot.as_mut().filter(|stack| stack.item == item) else {
+                    continue;
+                };
+                let taken = stack.count.min(remaining);
+                stack.count -= taken;
+                remaining -= taken;
+                if stack.count == 0 {
+                    *slot = None;
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+            if remaining != 0 {
+                return false;
+            }
+        }
+
+        for (index, prototype) in selected.into_iter().enumerate() {
+            let Some(prototype) = prototype else { continue };
+            let stack = Some(Stack {
+                count: repetitions,
+                ..prototype
+            });
+            if let Some(grid) = external_grid.as_mut() {
+                grid[index] = stack;
+            } else {
+                next.slots[index + 1] = stack;
+            }
+        }
+        *self = next;
+        if let (Some(target), Some(grid)) = (grid, external_grid) {
+            target.clone_from_slice(&grid);
+        }
+        true
+    }
+
+    pub(crate) fn set_crafting_result(&mut self, result: Option<Stack>) {
+        self.slots[0] = result.filter(|stack| stack.count > 0);
+    }
+
+    pub(crate) fn take_crafting_grid(&mut self) -> Vec<Stack> {
+        self.slots[0] = None;
+        self.slots[1..5]
+            .iter_mut()
+            .filter_map(Option::take)
+            .collect()
+    }
+
+    pub(crate) fn take_crafting_result(
+        &mut self,
+        result: Stack,
+        consumed_slots: &[usize],
+        max_stack: i32,
+        remainders: &[(usize, Stack, i32)],
+    ) -> Option<Vec<Stack>> {
+        // Work on a snapshot so the result and its remainders commit together.
+        let mut next = self.clone();
+        let overflow =
+            next.take_crafting_result_inner(result, consumed_slots, max_stack, remainders)?;
+        *self = next;
+        Some(overflow)
+    }
+
+    fn take_crafting_result_inner(
+        &mut self,
+        result: Stack,
+        consumed_slots: &[usize],
+        max_stack: i32,
+        remainders: &[(usize, Stack, i32)],
+    ) -> Option<Vec<Stack>> {
+        let mut overflow = Vec::new();
+        let limit = max_stack.clamp(1, 99);
+        if result.count <= 0 || result.count > limit {
+            return None;
+        }
+        if consumed_slots.iter().any(|index| {
+            *index >= 4
+                || self.slots[*index + 1]
+                    .as_ref()
+                    .is_none_or(|stack| stack.count <= 0)
+        }) {
+            return None;
+        }
+        let carried_count = self.carried.as_ref().map_or(0, |carried| carried.count);
+        let can_merge = self.carried.as_ref().is_none_or(|carried| {
+            carried.item == result.item
+                && carried.added == result.added
+                && carried.removed == result.removed
+                && carried_count.saturating_add(result.count) <= limit
+        });
+        if !can_merge {
+            return None;
+        }
+        if let Some(carried) = self.carried.as_mut() {
+            carried.count += result.count;
+        } else {
+            self.carried = Some(result);
+        }
+        for grid_index in consumed_slots {
+            let Some(stack) = self.slots.get_mut(grid_index + 1).and_then(Option::as_mut) else {
+                return None;
+            };
+            stack.count -= 1;
+            if stack.count <= 0 {
+                self.slots[grid_index + 1] = None;
+            }
+        }
+        for (grid_index, remainder, max_stack) in remainders {
+            let Some(slot) = self.slots.get_mut(*grid_index + 1) else {
+                return None;
+            };
+            if slot.is_none() {
+                *slot = Some(remainder.clone());
+                continue;
+            }
+            let existing = slot.as_mut().expect("slot checked above");
+            if existing.item == remainder.item
+                && existing.added == remainder.added
+                && existing.removed == remainder.removed
+                && existing.count + remainder.count <= (*max_stack).clamp(1, 99)
+            {
+                existing.count += remainder.count;
+                continue;
+            }
+            let inserted = self.insert_stack(remainder, *max_stack);
+            if inserted < remainder.count {
+                let mut leftover = remainder.clone();
+                leftover.count -= inserted;
+                overflow.push(leftover);
+            }
+        }
+        self.slots[0] = None;
+        Some(overflow)
     }
 
     pub(crate) fn feet_are_leather_boots(
@@ -103,6 +883,55 @@ impl PlayerInventory {
             .and_then(Option::as_ref)
             .and_then(|stack| item_ids.name(stack.item))
             == Some("minecraft:leather_boots")
+    }
+
+    pub(crate) fn helmet_enchantment_level(&self, enchantment_id: Option<i32>) -> i32 {
+        self.enchantment_level_in_slot(5, enchantment_id)
+    }
+
+    pub(crate) fn boots_enchantment_level(&self, enchantment_id: Option<i32>) -> i32 {
+        self.enchantment_level_in_slot(8, enchantment_id)
+    }
+
+    pub(crate) fn held_enchantment_level(&self, selected: i16, enchantment_id: Option<i32>) -> i32 {
+        let Ok(selected) = usize::try_from(selected) else {
+            return 0;
+        };
+        if selected >= 9 {
+            return 0;
+        }
+        self.enchantment_level_in_slot(36 + selected, enchantment_id)
+    }
+
+    pub(crate) fn has_freeze_immune_armor(
+        &self,
+        item_ids: &horizon_protocol::registry::Ids,
+        loot: &horizon_world::loot::LootData,
+    ) -> bool {
+        self.slots
+            .get(5..=8)
+            .into_iter()
+            .flatten()
+            .filter_map(Option::as_ref)
+            .filter_map(|stack| item_ids.name(stack.item))
+            .any(|name| loot.in_tag("item", "minecraft:freeze_immune_wearables", name))
+    }
+
+    fn enchantment_level_in_slot(&self, slot: usize, enchantment_id: Option<i32>) -> i32 {
+        let Some(enchantment_id) = enchantment_id else {
+            return 0;
+        };
+        self.slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .and_then(|stack| match stack.component(component::ENCHANTMENTS) {
+                Some(Component::Enchantments(enchantments)) => enchantments
+                    .iter()
+                    .find(|(id, level)| *id == enchantment_id && *level > 0)
+                    .map(|(_, level)| *level),
+                _ => None,
+            })
+            .unwrap_or(0)
     }
 
     pub(crate) fn hand(&self, hand: i32, selected: i16) -> Option<&Stack> {
@@ -491,7 +1320,7 @@ impl PlayerInventory {
     ) -> bool {
         if input != 0
             || !(0..=1).contains(&button)
-            || !(9..PLAYER_MENU_SLOTS as i16).contains(&slot)
+            || !(matches!(slot, 1..=4) || (9..PLAYER_MENU_SLOTS as i16).contains(&slot))
         {
             return false;
         }
@@ -555,6 +1384,115 @@ impl PlayerInventory {
 
     pub(crate) fn state_id(&self) -> i32 {
         self.state_id
+    }
+}
+
+fn click_menu_slot(
+    slot: &mut Option<Stack>,
+    carried: &mut Option<Stack>,
+    button: i8,
+    max_stack: &mut impl FnMut(i32) -> i32,
+) -> bool {
+    match (button, carried.take(), slot.take()) {
+        (0, None, Some(stack)) => *carried = Some(stack),
+        (0, Some(stack), None) => *slot = Some(stack),
+        (0, Some(mut held), Some(mut target))
+            if held.item == target.item
+                && held.added == target.added
+                && held.removed == target.removed =>
+        {
+            let room = (max_stack(target.item).max(1) - target.count).max(0);
+            let moved = room.min(held.count);
+            target.count += moved;
+            held.count -= moved;
+            *slot = Some(target);
+            *carried = (held.count > 0).then_some(held);
+        }
+        (0, Some(held), Some(target)) => {
+            *carried = Some(target);
+            *slot = Some(held);
+        }
+        (1, None, Some(mut stack)) => {
+            let take = (stack.count + 1) / 2;
+            stack.count -= take;
+            *carried = Some(Stack {
+                count: take,
+                ..stack.clone()
+            });
+            *slot = (stack.count > 0).then_some(stack);
+        }
+        (1, Some(mut held), None) => {
+            let mut placed = held.clone();
+            placed.count = 1;
+            *slot = Some(placed);
+            held.count -= 1;
+            *carried = (held.count > 0).then_some(held);
+        }
+        (1, Some(mut held), Some(mut target))
+            if held.item == target.item
+                && held.added == target.added
+                && held.removed == target.removed =>
+        {
+            if target.count < max_stack(target.item).max(1) {
+                target.count += 1;
+                held.count -= 1;
+            }
+            *slot = Some(target);
+            *carried = (held.count > 0).then_some(held);
+        }
+        (1, Some(held), Some(target)) => {
+            *carried = Some(target);
+            *slot = Some(held);
+        }
+        (0 | 1, None, None) => {}
+        _ => unreachable!("button was validated before menu slot operation"),
+    }
+    true
+}
+
+fn insert_container_stack(slots: &mut [Option<Stack>], stack: &Stack, max_stack: i32) -> i32 {
+    let limit = max_stack.clamp(1, 99);
+    let mut remaining = stack.count.max(0);
+    for slot in slots.iter_mut() {
+        let Some(existing) = slot else { continue };
+        if existing.item != stack.item
+            || existing.added != stack.added
+            || existing.removed != stack.removed
+        {
+            continue;
+        }
+        let moved = (limit - existing.count).max(0).min(remaining);
+        existing.count += moved;
+        remaining -= moved;
+        if remaining == 0 {
+            return stack.count.max(0);
+        }
+    }
+    for slot in slots.iter_mut() {
+        if slot.is_some() {
+            continue;
+        }
+        let moved = limit.min(remaining);
+        let mut inserted = stack.clone();
+        inserted.count = moved;
+        *slot = Some(inserted);
+        remaining -= moved;
+        if remaining == 0 {
+            break;
+        }
+    }
+    stack.count.max(0) - remaining
+}
+
+fn crafting_table_slot<'a>(
+    grid: &'a mut [Option<Stack>; 9],
+    player_slots: &'a mut [Option<Stack>],
+    menu_slot: i16,
+) -> Option<&'a mut Option<Stack>> {
+    match menu_slot {
+        1..=9 => grid.get_mut(usize::try_from(menu_slot - 1).ok()?),
+        10..=45 => player_slots.get_mut(usize::try_from(menu_slot - 1).ok()?),
+        _ => None,
     }
 }
 

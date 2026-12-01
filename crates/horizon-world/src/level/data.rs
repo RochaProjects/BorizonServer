@@ -49,7 +49,7 @@ pub enum PushReaction {
     IgnoreEntity,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct StateFacts {
     pub flags: u32,
     /// isFaceSturdy bits: support type (FULL, CENTER, RIGID) * 6 + direction.
@@ -63,6 +63,10 @@ pub struct StateFacts {
     pub hardness: f32,
     pub push: PushReaction,
     pub instrument: u8,
+    /// State-specific `SoundType` data from vanilla's gameplay-facts export.
+    pub sound_volume: f32,
+    pub sound_pitch: f32,
+    pub fall_sound: Arc<str>,
     /// Index into `Behaviours::shapes`, or -1 for an uncached (dynamic) shape.
     pub shape: i32,
 }
@@ -829,6 +833,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
         bubble_column_can_occupy: fluid_mask("minecraft:bubble_column_can_occupy"),
     };
 
+    let mut strings = HashMap::new();
     // Per-state facts.
     let mut facts = Vec::with_capacity(table.state_count());
     for (id, (exported, game)) in states_json.iter().zip(gameplay_states).enumerate() {
@@ -879,6 +884,9 @@ fn build_with_gameplay<G: GameplayStateSource>(
                 _ => PushReaction::PushPull,
             },
             instrument: instrument_index(row.get(8).and_then(Value::as_str).unwrap_or("HARP")),
+            sound_volume: game.sound_number("volume") as f32,
+            sound_pitch: game.sound_number("pitch") as f32,
+            fall_sound: interned(&mut strings, game.sound_id("fall")),
             shape: shape_ids[id],
         });
     }
@@ -891,7 +899,6 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .and_then(Value::as_i64)
             .unwrap_or(0) as i32
     };
-    let mut strings = HashMap::new();
     let mut blocks = Vec::with_capacity(table.block_count());
     for (index, json) in blocks_json.iter().enumerate() {
         let block = BlockId(index as u16);

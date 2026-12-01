@@ -17,7 +17,10 @@ use horizon_protocol::{
 use std::{
     io::{self, Read, Write},
     net::{TcpListener, TcpStream, ToSocketAddrs},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -26,6 +29,49 @@ const VERSION_NAME: &str = "26.3";
 const PROTOCOL_VERSION: i32 = 777;
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(unix)]
+static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn shutdown_signal_handler(_: libc::c_int) {
+    // Signal context must not allocate, log, or perform I/O. The accept loop
+    // observes this atomic and carries out ordinary coordinated shutdown.
+    SIGNAL_SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_shutdown_signal_handlers() -> io::Result<()> {
+    SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let previous = unsafe {
+            libc::signal(
+                signal,
+                shutdown_signal_handler as *const () as libc::sighandler_t,
+            )
+        };
+        if previous == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_signal_handlers() -> io::Result<()> {
+    Ok(())
+}
+
+fn operating_system_shutdown_requested() -> bool {
+    #[cfg(unix)]
+    {
+        SIGNAL_SHUTDOWN.load(Ordering::SeqCst)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
 
 /// Accept vanilla status pings indefinitely. Without a PLAY server, only
 /// status is enabled and the response reports zero connected players.
@@ -67,13 +113,11 @@ fn listen_inner(
     motd: Option<String>,
     online: Option<Arc<login::OnlineAuthenticator>>,
 ) -> io::Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    install_shutdown_signal_handlers()?;
+    let shutdown = Arc::new(AtomicBool::new(false));
 
-    static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-
-    // This starts a console-input reader for the literal `stop` command. It is
-    // not a Ctrl+C/SIGTERM handler; signal-driven shutdown remains future work.
-    start_console_stop_reader(&SHUTDOWN);
+    // Support the literal `stop` console command alongside Unix signal handlers.
+    start_console_stop_reader(Arc::clone(&shutdown));
 
     let listener = TcpListener::bind(address)?;
 
@@ -86,13 +130,36 @@ fn listen_inner(
         listener.local_addr()?
     );
 
+    listen_accept_loop(listener, shutdown, registries, play_server, motd, online)
+}
+
+fn listen_accept_loop(
+    listener: TcpListener,
+    shutdown: Arc<AtomicBool>,
+    registries: Option<Arc<RegistryBundle>>,
+    play_server: Option<Arc<PlayServer>>,
+    motd: Option<String>,
+    online: Option<Arc<login::OnlineAuthenticator>>,
+) -> io::Result<()> {
     // A nonblocking accept loop lets the console reader's stop flag be polled.
     listener.set_nonblocking(true)?;
 
-    loop {
-        if SHUTDOWN.load(Ordering::SeqCst) {
+    let mut connection_workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    let listener_result = 'accept: loop {
+        if shutdown.load(Ordering::SeqCst) || operating_system_shutdown_requested() {
             println!("Horizon: stop command received; stopping listener.");
-            return Ok(());
+            break 'accept Ok(());
+        }
+        let mut worker_index = 0;
+        while worker_index < connection_workers.len() {
+            if connection_workers[worker_index].is_finished() {
+                let worker = connection_workers.swap_remove(worker_index);
+                if worker.join().is_err() {
+                    eprintln!("Horizon: protocol connection worker panicked.");
+                }
+            } else {
+                worker_index += 1;
+            }
         }
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
@@ -104,26 +171,42 @@ fn listen_inner(
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            Err(error) => return Err(error),
+            Err(error) => break 'accept Err(error),
         };
         // Incoming sockets must be blocking for the protocol codec.
-        stream.set_nonblocking(false)?;
+        if let Err(error) = stream.set_nonblocking(false) {
+            break 'accept Err(error);
+        }
         let registries = registries.clone();
         let play_server = play_server.clone();
         let motd = motd.clone();
         let online = online.clone();
-        thread::Builder::new()
+        let worker = match thread::Builder::new()
             .name("horizon-protocol-client".into())
             .spawn(move || {
                 if let Err(error) = handle(stream, registries, play_server, motd, online) {
                     eprintln!("Horizon protocol connection: {error}");
                 }
-            })?;
+            }) {
+            Ok(worker) => worker,
+            Err(error) => break 'accept Err(error),
+        };
+        connection_workers.push(worker);
+    };
+
+    if let Some(server) = &play_server {
+        server.request_shutdown();
     }
+    for worker in connection_workers {
+        if worker.join().is_err() {
+            eprintln!("Horizon: protocol connection worker panicked during shutdown.");
+        }
+    }
+    listener_result
 }
 
 /// Spawn the manual console shutdown reader for the literal `stop` command.
-fn start_console_stop_reader(flag: &'static std::sync::atomic::AtomicBool) {
+fn start_console_stop_reader(flag: Arc<std::sync::atomic::AtomicBool>) {
     thread::Builder::new()
         .name("borizon-console".into())
         .spawn(move || {
@@ -307,6 +390,54 @@ mod tests {
             pong.id(),
             horizon_protocol::ids::status::clientbound::PONG_RESPONSE
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigint_and_sigterm_only_request_coordinated_shutdown() {
+        install_shutdown_signal_handlers().unwrap();
+        assert!(!operating_system_shutdown_requested());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = std::thread::spawn(move || {
+            listen_accept_loop(
+                listener,
+                Arc::new(AtomicBool::new(false)),
+                None,
+                None,
+                None,
+                None,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        assert!(operating_system_shutdown_requested());
+        server.join().unwrap().unwrap();
+        SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert!(operating_system_shutdown_requested());
+        SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn listener_shutdown_joins_active_connection_workers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_shutdown = Arc::clone(&shutdown);
+        let server = std::thread::spawn(move || {
+            listen_accept_loop(listener, server_shutdown, None, None, None, None)
+        });
+
+        let mut client = TcpStream::connect(address).unwrap();
+        // A one-byte body remains incomplete until the server-side read timeout,
+        // so the worker is still active after the accept loop sees shutdown.
+        client.write_all(&[1]).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let started = std::time::Instant::now();
+        shutdown.store(true, Ordering::SeqCst);
+        server.join().unwrap().unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(4));
+        assert!(started.elapsed() < Duration::from_secs(7));
     }
 
     #[test]

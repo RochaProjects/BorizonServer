@@ -39,6 +39,8 @@ java -cp "$build_dir/classes:$classpath" \
 java -cp "$build_dir/classes:$classpath" \
   dev.horizonlab.parity.VanillaGameplayFactsExporter "$work_dir/gameplay-facts.json"
 java -cp "$build_dir/classes:$classpath" \
+  dev.horizonlab.parity.VanillaMovementLandingExporter "$work_dir"
+java -cp "$build_dir/classes:$classpath" \
   dev.horizonlab.parity.VanillaLightOcclusionExporter "$work_dir/light-occlusion.json"
 java -cp "$build_dir/classes:$classpath" \
   dev.horizonlab.parity.VanillaServerPlayerResourcesExporter "$resources_dir"
@@ -59,6 +61,10 @@ PY
 
 for file in facts.json block-behaviours.json gameplay-facts.json light-occlusion.json; do
   [[ -s "$work_dir/$file" ]] || { echo "server block exporter did not produce $file" >&2; exit 1; }
+  install -m 0644 "$work_dir/$file" "$resources_dir/$file"
+done
+for file in movement-properties.nbt landing-definitions.json; do
+  [[ -s "$work_dir/$file" ]] || { echo "server movement/landing exporter did not produce $file" >&2; exit 1; }
   install -m 0644 "$work_dir/$file" "$resources_dir/$file"
 done
 mkdir -p "$resources_dir/worldgen"

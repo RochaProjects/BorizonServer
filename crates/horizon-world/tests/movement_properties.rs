@@ -66,7 +66,11 @@ fn rejects_foreign_incomplete_and_malformed_definitions() {
         *bad.get_mut(key).unwrap() = value;
         assert!(MovementProperties::from_nbt(&bad, &registry).is_err());
     }
-    for (key, value) in [("friction", Tag::Int(1)), ("fenceGate", Tag::Byte(2))] {
+    for (key, value) in [
+        ("friction", Tag::Int(1)),
+        ("friction", Tag::Float(f32::NAN.to_bits())),
+        ("fenceGate", Tag::Byte(2)),
+    ] {
         let mut bad = valid.clone();
         *bad.get_mut("blocks")
             .unwrap()

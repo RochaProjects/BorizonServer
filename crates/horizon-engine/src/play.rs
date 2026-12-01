@@ -47,7 +47,10 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -1391,6 +1394,7 @@ pub(crate) struct PlayServer {
     world: Arc<PreparedPlayWorld>,
     entity_ids: EntityIdAllocator,
     players: Mutex<PlayerRegistry>,
+    shutdown: Arc<AtomicBool>,
 }
 
 struct PlayerRegistry {
@@ -1445,7 +1449,12 @@ impl PlayServer {
                 max_players,
                 ..PlayerRegistry::default()
             }),
+            shutdown: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
     }
 
     /// Start one server-owned world clock. Connection threads never advance
@@ -1644,7 +1653,8 @@ impl PlayServer {
             players: &self.players,
             uuid,
         };
-        self.world.initialize(configured, player_id)
+        self.world
+            .initialize(configured, player_id, Arc::clone(&self.shutdown))
     }
 }
 
@@ -1877,6 +1887,7 @@ impl PreparedPlayWorld {
         &self,
         mut configured: ConfiguredConnection,
         player_id: i32,
+        shutdown: Arc<AtomicBool>,
     ) -> Result<(), String> {
         let saved_player = crate::player_data::load(
             &self.world_root,
@@ -1886,6 +1897,9 @@ impl PreparedPlayWorld {
         let player_position = saved_player
             .as_ref()
             .map_or(self.spawn, |saved| saved.position);
+        let fall_distance = saved_player
+            .as_ref()
+            .map_or(0.0, |saved| saved.fall_distance);
         let player_yaw = saved_player.as_ref().map_or(0.0, |saved| saved.yaw);
         let player_pitch = saved_player.as_ref().map_or(0.0, |saved| saved.pitch);
         let selected_slot = saved_player.as_ref().map_or(0, |saved| saved.selected_slot);
@@ -2191,6 +2205,7 @@ impl PreparedPlayWorld {
             fire_ticks,
             air,
             frozen_ticks,
+            fall_distance,
             experience_progress,
             experience_level,
             experience_total,
@@ -2199,6 +2214,7 @@ impl PreparedPlayWorld {
             recipe_book_settings,
             known_recipes,
             recipes_to_display,
+            Some(shutdown),
             Some(self),
             view_distance,
             player_chunk,
@@ -2274,6 +2290,7 @@ impl PreparedPlayWorld {
             &self.world_root,
             uuid,
             player.position,
+            player.fall_distance,
             player.yaw,
             player.pitch,
             player.selected_slot,
@@ -3836,9 +3853,14 @@ fn serve_until_disconnect(
         300,
         0,
         0.0,
+        0.0,
         0,
         0,
         Vec::new(),
+        None,
+        [(false, false); 4],
+        BTreeSet::new(),
+        BTreeSet::new(),
         None,
         world,
         view_distance,
@@ -3861,6 +3883,7 @@ fn serve_until_disconnect_with_player_data(
     fire_ticks: i32,
     air: i32,
     frozen_ticks: i32,
+    fall_distance: f64,
     experience_progress: f32,
     experience_level: i32,
     experience_total: i32,
@@ -3869,6 +3892,7 @@ fn serve_until_disconnect_with_player_data(
     recipe_book_settings: [(bool, bool); 4],
     known_recipes: BTreeSet<String>,
     recipes_to_display: BTreeSet<String>,
+    shutdown: Option<Arc<AtomicBool>>,
     world: Option<&PreparedPlayWorld>,
     view_distance: i32,
     spawn_center: ChunkPos,
@@ -3893,6 +3917,11 @@ fn serve_until_disconnect_with_player_data(
     player.fire_ticks = fire_ticks;
     player.air = air;
     player.frozen_ticks = frozen_ticks.clamp(0, 140);
+    player.fall_distance = if fall_distance.is_finite() && fall_distance >= 0.0 {
+        fall_distance
+    } else {
+        0.0
+    };
     if let Some(world) = world {
         player.health_state = Some(crate::survival::PlayerHealth::new(
             world.resources.player_attributes.clone(),
@@ -3932,7 +3961,13 @@ fn serve_until_disconnect_with_player_data(
         .name("borizon-play-reader".into())
         .spawn(move || read_play_packets(reader, incoming))
         .map_err(|error| format!("start PLAY network reader: {error}"))?;
-    let result = run_play_session(&mut writer, received, &mut player, world);
+    let result = run_play_session(
+        &mut writer,
+        received,
+        &mut player,
+        world,
+        shutdown.as_deref(),
+    );
     closer.close();
     let _ = network_reader.join();
     if let Some(world) = world {
@@ -4058,6 +4093,7 @@ fn run_play_session(
     received: Receiver<Result<(i32, Vec<u8>), String>>,
     player: &mut PlayerSession,
     world: Option<&PreparedPlayWorld>,
+    shutdown: Option<&AtomicBool>,
 ) -> Result<(), String> {
     const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
     const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -4089,6 +4125,9 @@ fn run_play_session(
     let mut previous_inventory = player.inventory.clone();
     let mut next_tick = Instant::now() + SERVER_TICK;
     loop {
+        if shutdown.is_some_and(|shutdown| shutdown.load(Ordering::Acquire)) {
+            return Ok(());
+        }
         let now = Instant::now();
         let wait = next_tick.saturating_duration_since(now);
         match received.recv_timeout(wait) {
@@ -9412,6 +9451,52 @@ fn update_player_movement(
                 crouching_input,
                 matches!(player.game_mode, 1 | 3),
             );
+            let on_climbable =
+                crate::survival::player_on_climbable(&world.resources, resident.level(), resolved);
+            let mut landing_feedback = horizon_world::block_landing::LandingFeedback::Generic;
+            let mut landing_fall_sound = None;
+            let mut honey_fall_parameters = None;
+            let mut landing_fall_reduction = 0.0f32;
+            let mut landing_fall_callback =
+                horizon_world::block_landing::FallDamageCallback::default();
+            if grounded {
+                let support = horizon_core::position::BlockPos::new(
+                    resolved[0].floor() as i32,
+                    (resolved[1] - 1.0e-4).floor() as i32,
+                    resolved[2].floor() as i32,
+                );
+                if resident.level().is_loaded(support) {
+                    let state = resident.level().block_state(support);
+                    landing_fall_reduction = world
+                        .resources
+                        .landing
+                        .fall_distance_reduction(state)
+                        .map_err(|error| {
+                            format!("read landing fall-distance reduction: {error}")
+                        })?;
+                    landing_fall_callback = world
+                        .resources
+                        .landing
+                        .fall_damage_callback(state)
+                        .map_err(|error| format!("read landing fall callback: {error}"))?;
+                    landing_feedback = world
+                        .resources
+                        .landing
+                        .feedback(state)
+                        .map_err(|error| format!("read landing feedback: {error}"))?;
+                    honey_fall_parameters = world
+                        .resources
+                        .landing
+                        .honey_fall_sound_parameters(state)
+                        .map_err(|error| format!("read honey landing sound parameters: {error}"))?;
+                    let sound = world.resources.behaviours.facts(state);
+                    landing_fall_sound = Some((
+                        sound.fall_sound.clone(),
+                        sound.sound_volume,
+                        sound.sound_pitch,
+                    ));
+                }
+            }
             let entered_water = body_in_water && !player.was_in_water;
             player.was_in_water = body_in_water;
             let fall_damage_enabled = runtime.game_rules().bool("fall_damage");
@@ -9421,18 +9506,55 @@ fn update_player_movement(
             player.position = resolved;
             player.on_ground = grounded || flags & 1 != 0;
             if grounded {
+                let landed_distance = player.fall_distance;
+                let honey_landing = landed_distance > 0.0
+                    && landing_feedback == horizon_world::block_landing::LandingFeedback::Honey;
+                if honey_landing {
+                    publish_landing_sound(world, resolved, "minecraft:block.honey_block.slide")?;
+                    writer
+                        .send(
+                            &play::Clientbound::EntityEvent(play::EntityEvent {
+                                id: player.entity_id,
+                                event: 54,
+                            })
+                            .encode(),
+                        )
+                        .map_err(|error| format!("send honey landing entity event: {error}"))?;
+                    world.publish_entity_status(player.entity_id, resolved, 54)?;
+                }
+                let mut calculated_fall_damage = 0.0f32;
                 if player.fall_distance > 0.0
                     && !in_water
+                    && !on_climbable
                     && fall_damage_enabled
                     && !matches!(player.game_mode, 1 | 3)
                 {
-                    let protection =
-                        player_damage_protection(player, &world.resources, "minecraft:fall");
+                    let protection = player_damage_protection(
+                        player,
+                        &world.resources,
+                        landing_damage_type(landing_fall_callback.damage),
+                    );
                     let resistance_amplifier =
                         player_effect_amplifier(player, "minecraft:resistance");
                     if let Some(health) = player.health_state.as_mut() {
-                        let damage = health.fall_damage(player.fall_distance);
+                        let damage = health.fall_damage(
+                            player_landing_fall_distance(
+                                player.fall_distance,
+                                landing_fall_reduction,
+                                landing_fall_callback.added_distance,
+                            ),
+                            landing_fall_callback.multiplier,
+                        );
                         if damage > 0.0 {
+                            calculated_fall_damage = damage;
+                            if let Some(sound_name) = living_fall_sound_name(damage) {
+                                publish_landing_sound(world, resolved, sound_name)?;
+                            }
+                            if let Some((sound_name, volume, pitch)) = landing_fall_sound.as_ref() {
+                                publish_block_fall_sound(
+                                    world, resolved, sound_name, *volume, *pitch,
+                                )?;
+                            }
                             let difficulty = match world.difficulty {
                                 0 => horizon_world::food::Difficulty::Peaceful,
                                 1 => horizon_world::food::Difficulty::Easy,
@@ -9442,7 +9564,7 @@ fn update_player_movement(
                             crate::survival::hurt(
                                 health,
                                 &world.resources.damage_sources,
-                                "minecraft:fall",
+                                landing_damage_type(landing_fall_callback.damage),
                                 &mut player.food,
                                 difficulty,
                                 false,
@@ -9455,9 +9577,29 @@ fn update_player_movement(
                         }
                     }
                 }
+                if let Some(sound_name) =
+                    powder_snow_fall_sound_name(landing_feedback, landed_distance)
+                {
+                    publish_landing_sound(world, resolved, sound_name)?;
+                }
+                if let Some(sound_name) =
+                    honey_fall_sound_name(landing_feedback, calculated_fall_damage)
+                {
+                    let (volume, pitch) = honey_fall_parameters.unwrap_or((1.0, 1.0));
+                    let (volume, pitch) = vanilla_block_fall_sound_parameters(volume, pitch);
+                    publish_landing_sound_with_parameters(
+                        world, resolved, sound_name, volume, pitch,
+                    )?;
+                }
                 player.fall_distance = 0.0;
-            } else if resolved[1] < start[1] {
-                player.fall_distance += start[1] - resolved[1];
+            } else {
+                player.fall_distance = next_fall_distance(
+                    player.fall_distance,
+                    start[1],
+                    resolved[1],
+                    in_water,
+                    on_climbable,
+                );
             }
             player.update_pose_after_movement(world);
             if (0..3).any(|axis| (resolved[axis] - requested[axis]).abs() > 1.0e-4) {
@@ -9482,6 +9624,112 @@ fn exceeds_base_movement_limit(from: [f64; 3], to: [f64; 3]) -> bool {
         .map(|axis| (to[axis] - from[axis]).powi(2))
         .sum::<f64>()
         > MAX_CLIENT_MOVEMENT_SQUARED_PER_TICK
+}
+
+fn next_fall_distance(
+    current: f64,
+    start_y: f64,
+    end_y: f64,
+    in_water: bool,
+    on_climbable: bool,
+) -> f64 {
+    if in_water || on_climbable {
+        0.0
+    } else if end_y < start_y {
+        current + f64::from((start_y - end_y) as f32)
+    } else {
+        current
+    }
+}
+
+fn player_landing_fall_distance(distance: f64, reduction: f32, added_distance: f64) -> f64 {
+    distance * f64::from(1.0f32 - reduction) + added_distance
+}
+
+fn landing_damage_type(damage: horizon_world::block_landing::LandingDamage) -> &'static str {
+    match damage {
+        horizon_world::block_landing::LandingDamage::Fall => "minecraft:fall",
+        horizon_world::block_landing::LandingDamage::Stalagmite => "minecraft:stalagmite",
+    }
+}
+
+fn living_fall_sound_name(damage: f32) -> Option<&'static str> {
+    if damage <= 0.0 || !damage.is_finite() {
+        None
+    } else if damage > 4.0 {
+        Some("minecraft:entity.generic.big_fall")
+    } else {
+        Some("minecraft:entity.generic.small_fall")
+    }
+}
+
+fn powder_snow_fall_sound_name(
+    feedback: horizon_world::block_landing::LandingFeedback,
+    distance: f64,
+) -> Option<&'static str> {
+    if feedback != horizon_world::block_landing::LandingFeedback::PowderSnow
+        || !(distance >= 4.0 || distance.is_nan())
+    {
+        return None;
+    }
+    Some(if distance >= 7.0 || distance.is_nan() {
+        "minecraft:entity.generic.big_fall"
+    } else {
+        "minecraft:entity.generic.small_fall"
+    })
+}
+
+fn honey_fall_sound_name(
+    feedback: horizon_world::block_landing::LandingFeedback,
+    damage: f32,
+) -> Option<&'static str> {
+    (feedback == horizon_world::block_landing::LandingFeedback::Honey && damage > 0.0)
+        .then_some("minecraft:block.honey_block.fall")
+}
+
+fn vanilla_block_fall_sound_parameters(volume: f32, pitch: f32) -> (f32, f32) {
+    (volume * 0.5, pitch * 0.75)
+}
+
+fn publish_block_fall_sound(
+    world: &PreparedPlayWorld,
+    position: [f64; 3],
+    sound_name: &str,
+    volume: f32,
+    pitch: f32,
+) -> Result<(), String> {
+    let (volume, pitch) = vanilla_block_fall_sound_parameters(volume, pitch);
+    publish_landing_sound_with_parameters(world, position, sound_name, volume, pitch)
+}
+
+fn publish_landing_sound(
+    world: &PreparedPlayWorld,
+    position: [f64; 3],
+    sound_name: &str,
+) -> Result<(), String> {
+    publish_landing_sound_with_parameters(world, position, sound_name, 1.0, 1.0)
+}
+
+fn publish_landing_sound_with_parameters(
+    world: &PreparedPlayWorld,
+    position: [f64; 3],
+    sound_name: &str,
+    volume: f32,
+    pitch: f32,
+) -> Result<(), String> {
+    let sound_id = world
+        .resources
+        .builtin_registries
+        .get("minecraft:sound_event")
+        .and_then(|ids| ids.id(sound_name))
+        .ok_or_else(|| format!("missing required landing sound event {sound_name}"))?;
+    world.publish_player_sound(
+        position,
+        crate::resources::SoundEventRef::Registry(sound_id),
+        volume,
+        pitch,
+        7,
+    )
 }
 
 fn maintain_keepalive(
@@ -9516,6 +9764,44 @@ mod tests {
     use super::*;
     use crate::login::OfflineProfile;
     use horizon_protocol::connection::{Connection, Pipe};
+
+    #[test]
+    fn landing_feedback_matches_honey_and_powder_snow_rules() {
+        use horizon_world::block_landing::LandingFeedback::{Generic, Honey, PowderSnow};
+
+        assert_eq!(living_fall_sound_name(0.0), None);
+        assert_eq!(
+            living_fall_sound_name(4.0),
+            Some("minecraft:entity.generic.small_fall")
+        );
+        assert_eq!(
+            living_fall_sound_name(5.0),
+            Some("minecraft:entity.generic.big_fall")
+        );
+        assert_eq!(powder_snow_fall_sound_name(PowderSnow, 3.99), None);
+        assert_eq!(
+            powder_snow_fall_sound_name(PowderSnow, 4.0),
+            Some("minecraft:entity.generic.small_fall")
+        );
+        assert_eq!(
+            powder_snow_fall_sound_name(PowderSnow, 7.0),
+            Some("minecraft:entity.generic.big_fall")
+        );
+        assert_eq!(powder_snow_fall_sound_name(Generic, 9.0), None);
+        assert_eq!(honey_fall_sound_name(Honey, 0.0), None);
+        assert_eq!(
+            honey_fall_sound_name(Honey, 1.0),
+            Some("minecraft:block.honey_block.fall")
+        );
+    }
+
+    #[test]
+    fn block_fall_sound_uses_vanilla_volume_and_pitch_multipliers() {
+        assert_eq!(vanilla_block_fall_sound_parameters(1.0, 1.0), (0.5, 0.75));
+        let (volume, pitch) = vanilla_block_fall_sound_parameters(2.0, 1.2);
+        assert_eq!(volume, 1.0);
+        assert!((pitch - 0.9).abs() < 1.0e-6);
+    }
 
     #[test]
     fn entity_simulation_uses_entity_ticking_ticket_range() {
@@ -9590,6 +9876,7 @@ mod tests {
             player.death_drop_position(),
             [2.0, 64.0 + f64::from(1.62_f32) - f64::from(0.3_f32), -3.0]
         );
+        player.pose = PlayerPose::Crouching;
         player.input_flags = 0x20;
         assert_eq!(
             player.experience_orb_attraction_position(),
@@ -9636,6 +9923,25 @@ mod tests {
     fn receive_clientbound(client: &mut Connection) -> play::Clientbound {
         let (id, payload) = client.recv().unwrap();
         play::Clientbound::decode(id, &payload).unwrap()
+    }
+
+    #[test]
+    fn active_play_loop_returns_on_shared_shutdown_signal() {
+        let (server_pipe, client_pipe) = Pipe::pair();
+        let (_, mut writer) = Connection::local(server_pipe).split();
+        let mut client = Connection::local(client_pipe);
+        let (_sender, received) = mpsc::sync_channel(1);
+        let mut player = PlayerSession::new([0.5, 64.0, 0.5], 0, 1);
+        let shutdown = AtomicBool::new(true);
+
+        run_play_session(&mut writer, received, &mut player, None, Some(&shutdown)).unwrap();
+
+        assert!(matches!(
+            receive_clientbound(&mut client),
+            play::Clientbound::ContainerSetContent(_)
+        ));
+        drop(writer);
+        assert!(client.recv().is_err());
     }
 
     fn test_world_root() -> std::path::PathBuf {
@@ -9981,6 +10287,13 @@ mod tests {
                 play::Clientbound::BlockChangedAck(play::BlockChangedAck { sequence })
             );
         }
+        assert_eq!(
+            receive_clientbound(&mut client),
+            play::Clientbound::SetEntityData(play::SetEntityData {
+                id: 9,
+                values: vec![(8, entity_data::serializer::BYTE, EntityDataValue::Byte(0))],
+            })
+        );
 
         process_play_packet(
             &mut writer,
@@ -10178,6 +10491,7 @@ mod tests {
         let entity_ids = EntityIdAllocator::default();
         let mut world = PreparedPlayWorld {
             world_root: world_root.clone(),
+            world_seed: 0,
             resources,
             dimension_type: 0,
             spawn,
@@ -10199,6 +10513,9 @@ mod tests {
             experience_orbs: ExperienceOrbStore::with_allocator(entity_ids),
             experience_orb_targets: Mutex::new(HashMap::new()),
             loot_random: Mutex::new(LegacyRandom::new(0)),
+            random_sequences: Mutex::new(
+                horizon_world::random_sequences::RandomSequences::default(),
+            ),
             player_broadcast: PlayerBroadcast::default(),
         };
         PlayServer::tick_shared_world(&world, false)
@@ -11127,6 +11444,29 @@ mod tests {
         assert!(!exceeds_base_movement_limit([0.0; 3], [10.0, 0.0, 0.0]));
         assert!(exceeds_base_movement_limit([0.0; 3], [10.01, 0.0, 0.0]));
         assert!(exceeds_base_movement_limit([0.0; 3], [8.0, 6.1, 0.0]));
+    }
+
+    #[test]
+    fn fall_distance_resets_in_water_and_restarts_after_leaving_it() {
+        assert_eq!(next_fall_distance(7.0, 20.0, 19.0, true, false), 0.0);
+        assert_eq!(next_fall_distance(7.0, 20.0, 19.0, false, true), 0.0);
+        assert_eq!(next_fall_distance(0.0, 19.0, 18.25, false, false), 0.75);
+        assert_eq!(next_fall_distance(2.0, 18.0, 19.0, false, false), 2.0);
+    }
+
+    #[test]
+    fn fall_distance_narrows_each_step_to_vanilla_float_precision() {
+        let step = 0.1_f64;
+        assert_eq!(
+            next_fall_distance(0.0, step, 0.0, false, false),
+            f64::from(step as f32)
+        );
+    }
+
+    #[test]
+    fn landing_reduces_fall_distance_before_adding_callback_distance() {
+        assert_eq!(player_landing_fall_distance(8.0, 0.25, 2.5), 8.5);
+        assert_eq!(player_landing_fall_distance(8.0, 0.0, 2.5), 10.5);
     }
 
     #[test]

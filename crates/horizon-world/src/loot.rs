@@ -3521,14 +3521,19 @@ mod location_check_biome_tests {
     }
 
     fn drops(data: &LootData, biome: Option<&str>) -> bool {
+        let location = LootBlockLocation {
+            block: "minecraft:stone".into(),
+            biome: biome.map(str::to_owned),
+            ..LootBlockLocation::default()
+        };
+        let block = BlockLootContext {
+            block: "minecraft:stone".into(),
+            biome: biome.map(str::to_owned),
+            locations: HashMap::from([([0, 0, 0], location)]),
+            ..BlockLootContext::default()
+        };
         !data
-            .roll(
-                "minecraft:test",
-                &mut LegacyRandom::new(1),
-                0.0,
-                biome,
-                None,
-            )
+            .roll_block("minecraft:test", &mut LegacyRandom::new(1), &block)
             .is_empty()
     }
 

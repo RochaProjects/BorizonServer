@@ -16,6 +16,7 @@ use std::{
 #[derive(Debug)]
 pub(crate) struct SavedPlayer {
     pub(crate) position: [f64; 3],
+    pub(crate) fall_distance: f64,
     pub(crate) yaw: f32,
     pub(crate) pitch: f32,
     pub(crate) selected_slot: i16,
@@ -155,6 +156,7 @@ pub(crate) fn load(
     };
     Ok(Some(SavedPlayer {
         position,
+        fall_distance: load_fall_distance(&root),
         yaw,
         pitch,
         selected_slot: match root.get("SelectedItemSlot") {
@@ -410,6 +412,16 @@ fn nbt_int_opt(tag: &Tag) -> Option<i32> {
     }
 }
 
+fn load_fall_distance(root: &Tag) -> f64 {
+    root.get("fall_distance")
+        .and_then(|tag| match tag {
+            Tag::Double(value) => Some(f64::from_bits(*value)),
+            _ => None,
+        })
+        .filter(|distance| distance.is_finite() && *distance >= 0.0)
+        .unwrap_or(0.0)
+}
+
 fn nbt_short(tag: &Tag) -> Option<i16> {
     match tag {
         Tag::Short(value) => Some(*value),
@@ -421,6 +433,7 @@ pub(crate) fn save(
     world: &Path,
     uuid: u128,
     position: [f64; 3],
+    fall_distance: f64,
     yaw: f32,
     pitch: f32,
     selected_slot: i16,
@@ -441,6 +454,8 @@ pub(crate) fn save(
     recipes_to_display: &BTreeSet<String>,
 ) -> Result<(), String> {
     if position.iter().any(|value| !value.is_finite())
+        || !fall_distance.is_finite()
+        || fall_distance < 0.0
         || !yaw.is_finite()
         || !pitch.is_finite()
         || !health.is_finite()
@@ -575,6 +590,7 @@ pub(crate) fn save(
                 .collect(),
         ),
     );
+    fields.insert("fall_distance".into(), Tag::Double(fall_distance.to_bits()));
     fields.insert(
         "Rotation".into(),
         Tag::List(vec![Tag::Float(yaw.to_bits()), Tag::Float(pitch.to_bits())]),
@@ -662,6 +678,79 @@ fn write_hidden_status_effect(effect: &SavedStatusEffect) -> Tag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fall_distance_uses_vanilla_double_and_invalid_values_default_to_zero() {
+        let mut root = Tag::Compound(Default::default());
+        let set_distance = |root: &mut Tag, tag| {
+            let Tag::Compound(fields) = root else {
+                unreachable!();
+            };
+            fields.insert("fall_distance".into(), tag);
+        };
+        set_distance(&mut root, Tag::Double(4.75_f64.to_bits()));
+        assert_eq!(load_fall_distance(&root), 4.75);
+
+        set_distance(&mut root, Tag::Double(f64::NAN.to_bits()));
+        assert_eq!(load_fall_distance(&root), 0.0);
+        set_distance(&mut root, Tag::Double((-1.0_f64).to_bits()));
+        assert_eq!(load_fall_distance(&root), 0.0);
+        set_distance(&mut root, Tag::Float(4.0_f32.to_bits()));
+        assert_eq!(load_fall_distance(&root), 0.0);
+    }
+
+    #[test]
+    fn fall_distance_round_trips_through_playerdata_file() {
+        let world = std::env::temp_dir().join(format!(
+            "borizon-playerdata-fall-distance-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(world.join("players/data")).unwrap();
+        let uuid = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+        write_dat(
+            &path(&world, uuid),
+            &Tag::compound([("DataVersion", Tag::Int(horizon_world::datafix::CURRENT))]),
+        )
+        .unwrap();
+        let builtin = horizon_protocol::registry::Builtin::default();
+        let dynamic = horizon_protocol::registry::Dynamic::default();
+        let item_nbt = SavedNbtContext::new(&builtin, &dynamic);
+        save(
+            &world,
+            uuid,
+            [1.5, 68.0, -2.5],
+            4.75,
+            12.0,
+            -3.0,
+            0,
+            &PlayerInventory::default(),
+            &item_nbt,
+            20.0,
+            FoodData::default(),
+            0,
+            300,
+            0,
+            0.0,
+            0,
+            0,
+            &[],
+            None,
+            [(false, false); 4],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+
+        let saved = read_dat(&path(&world, uuid)).unwrap().unwrap();
+        assert_eq!(load_fall_distance(&saved), 4.75);
+        let restored = load(&world, uuid, &item_nbt).unwrap().unwrap();
+        assert_eq!(restored.fall_distance, 4.75);
+        fs::remove_dir_all(world).unwrap();
+    }
 
     #[test]
     fn loads_complete_saved_respawn_point() {

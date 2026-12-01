@@ -72,7 +72,13 @@ impl<'r> MovementProperties<'r> {
             }
             let float = |key: &str| -> io::Result<f32> {
                 match properties.get(key) {
-                    Some(Tag::Float(bits)) => Ok(f32::from_bits(*bits)),
+                    Some(Tag::Float(bits)) => {
+                        let value = f32::from_bits(*bits);
+                        if !value.is_finite() {
+                            return Err(invalid(format!("non-finite movement {key}")));
+                        }
+                        Ok(value)
+                    }
                     _ => Err(invalid(format!("missing or invalid movement {key}"))),
                 }
             };

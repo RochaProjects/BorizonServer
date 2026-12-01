@@ -4,9 +4,11 @@ use crate::registry_sync::RegistryBundle;
 use horizon_protocol::registry::{Builtin, Ids};
 use horizon_world::{
     block_collision::BlockCollisionRegistry,
+    block_landing::BlockLandingRegistry,
     collision::CachedCollisionRegistry,
     level::{Behaviours, data::load_registry},
     loot::{LootData, PackOverlay},
+    movement_properties::MovementProperties,
     nbt::{self, Limits},
     registry::BlockRegistry,
     suffocation::{SuffocationDefinition, SuffocationRegistry},
@@ -81,6 +83,7 @@ pub(crate) struct StatusEffectSpec {
 pub(crate) struct ServerResources {
     pub(crate) registry: &'static BlockRegistry,
     pub(crate) behaviours: Behaviours,
+    pub(crate) landing: BlockLandingRegistry,
     pub(crate) collisions: Arc<BlockCollisionRegistry<'static>>,
     pub(crate) suffocation: SuffocationRegistry<'static>,
     pub(crate) worldgen: Arc<GeneratorData>,
@@ -135,6 +138,25 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
     }
     let behaviours = Behaviours::load(registry, root)
         .map_err(|error| format!("load vanilla block behaviours: {error}"))?;
+    let movement_path = root.join("movement-properties.nbt");
+    let movement_bytes = fs::read(&movement_path)
+        .map_err(|error| format!("read {}: {error}", movement_path.display()))?;
+    let (movement_tag, consumed) = nbt::read_named(&movement_bytes, Limits::default())
+        .map_err(|error| format!("decode movement properties: {error}"))?;
+    if consumed != movement_bytes.len() {
+        return Err(format!(
+            "movement properties have {} trailing bytes",
+            movement_bytes.len() - consumed
+        ));
+    }
+    let movement = MovementProperties::from_nbt(&movement_tag.tag, registry)
+        .map_err(|error| format!("load vanilla movement properties: {error}"))?;
+    let landing_path = root.join("landing-definitions.json");
+    let landing_json = horizon_world::json_file::read(&landing_path)
+        .map_err(|error| format!("read {}: {error}", landing_path.display()))?;
+    let landing_definitions = parse_landing_definitions(&landing_json)?;
+    let landing = BlockLandingRegistry::new(&movement, &landing_definitions)
+        .map_err(|error| format!("load vanilla block landing callbacks: {error}"))?;
     let collision_path = root.join("cached-collision.nbt");
     let collision_bytes = fs::read(&collision_path)
         .map_err(|error| format!("read {}: {error}", collision_path.display()))?;
@@ -172,6 +194,18 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         .filter(|ids| !ids.names.is_empty())
         .cloned()
         .ok_or("registries.json has no built-in minecraft:sound_event IDs")?;
+    for name in [
+        "minecraft:block.honey_block.slide",
+        "minecraft:block.honey_block.fall",
+        "minecraft:entity.generic.small_fall",
+        "minecraft:entity.generic.big_fall",
+    ] {
+        if sound_event_ids.id(name).is_none() {
+            return Err(format!(
+                "registries.json has no required sound event {name}"
+            ));
+        }
+    }
     let item_defaults: serde_json::Value = horizon_world::json_file::read(&root.join("items.json"))
         .map_err(|error| format!("load item default components: {error}"))?;
     let mut consumable_items = HashMap::new();
@@ -337,6 +371,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         .map_err(|error| format!("load vanilla damage types and tags: {error}"))?;
     for name in [
         "minecraft:fall",
+        "minecraft:stalagmite",
         "minecraft:starve",
         "minecraft:in_wall",
         "minecraft:out_of_world",
@@ -366,6 +401,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
     Ok(ServerResources {
         registry,
         behaviours,
+        landing,
         collisions,
         suffocation,
         worldgen,
@@ -436,6 +472,79 @@ fn bind_suffocation(
     }
     SuffocationRegistry::new(collisions.clone(), &definitions, &causes_suffocation)
         .map_err(|error| format!("bind vanilla block suffocation rules: {error}"))
+}
+
+fn parse_landing_definitions(
+    value: &serde_json::Value,
+) -> Result<BTreeMap<String, horizon_world::block_landing::LandingDefinition>, String> {
+    use horizon_world::block_landing::{FallDefinition, LandingDefinition};
+
+    let blocks = value
+        .as_object()
+        .filter(|blocks| !blocks.is_empty())
+        .ok_or("landing-definitions.json must be a non-empty block object")?;
+    let mut definitions = BTreeMap::new();
+    for (name, data) in blocks {
+        let fall_name = data["fall"]
+            .as_str()
+            .ok_or_else(|| format!("landing definition for {name} has no fall owner"))?;
+        let fall = match fall_name {
+            "Block" => FallDefinition::Default,
+            "HayBlock" => FallDefinition::Hay,
+            "HoneyBlock" => FallDefinition::Honey {
+                volume: parse_exported_float(&data["volume"], name, "volume")?,
+                pitch: parse_exported_float(&data["pitch"], name, "pitch")?,
+            },
+            "SlimeBlock" => FallDefinition::Slime,
+            "PowderSnowBlock" => FallDefinition::PowderSnow,
+            "PointedDripstoneBlock" => FallDefinition::PointedDripstone,
+            "FarmlandBlock" => FallDefinition::Farmland {
+                base_block: data["base"]
+                    .as_str()
+                    .ok_or_else(|| format!("farmland landing definition for {name} has no base"))?
+                    .to_owned(),
+            },
+            "TurtleEggBlock" => FallDefinition::TurtleEgg,
+            _ => {
+                return Err(format!(
+                    "unsupported landing fall owner {fall_name} for {name}"
+                ));
+            }
+        };
+        let shelf_mushroom_bounce = data["bounce"]
+            .as_bool()
+            .ok_or_else(|| format!("landing definition for {name} has no bounce flag"))?;
+        definitions.insert(
+            name.clone(),
+            LandingDefinition {
+                fall,
+                shelf_mushroom_bounce,
+            },
+        );
+    }
+    Ok(definitions)
+}
+
+fn parse_exported_float(
+    value: &serde_json::Value,
+    block: &str,
+    field: &str,
+) -> Result<f32, String> {
+    let bits = value
+        .as_str()
+        .ok_or_else(|| format!("landing {field} for {block} must be hexadecimal float bits"))?;
+    if bits.len() != 8 || !bits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!(
+            "landing {field} for {block} must contain exactly 8 hexadecimal digits"
+        ));
+    }
+    let bits = u32::from_str_radix(bits, 16)
+        .map_err(|_| format!("landing {field} for {block} has invalid float bits"))?;
+    let parsed = f32::from_bits(bits);
+    if !parsed.is_finite() {
+        return Err(format!("landing {field} for {block} is not finite"));
+    }
+    Ok(parsed)
 }
 
 impl ServerResources {
@@ -646,4 +755,121 @@ fn parse_status_effect_spec(
         show_icon: spec["show_icon"].as_bool().unwrap_or(true),
         hidden,
     })
+}
+
+#[cfg(test)]
+mod landing_definition_tests {
+    use super::*;
+    use horizon_world::block_landing::FallDefinition;
+
+    #[test]
+    fn landing_definitions_decode_all_vanilla_owner_families() {
+        let honey_volume = format!("{:08x}", 1.25f32.to_bits());
+        let honey_pitch = format!("{:08x}", 0.8f32.to_bits());
+        let json = serde_json::json!({
+            "minecraft:stone": {"fall": "Block", "bounce": false},
+            "minecraft:hay_block": {"fall": "HayBlock", "bounce": false},
+            "minecraft:honey_block": {
+                "fall": "HoneyBlock", "bounce": false,
+                "volume": honey_volume, "pitch": honey_pitch
+            },
+            "minecraft:slime_block": {"fall": "SlimeBlock", "bounce": false},
+            "minecraft:powder_snow": {"fall": "PowderSnowBlock", "bounce": false},
+            "minecraft:pointed_dripstone": {"fall": "PointedDripstoneBlock", "bounce": false},
+            "minecraft:farmland": {
+                "fall": "FarmlandBlock", "bounce": false, "base": "minecraft:dirt"
+            },
+            "minecraft:turtle_egg": {"fall": "TurtleEggBlock", "bounce": false},
+            "minecraft:shelf_mushroom": {"fall": "Block", "bounce": true}
+        });
+        let definitions = parse_landing_definitions(&json).unwrap();
+        assert!(matches!(
+            definitions["minecraft:stone"].fall,
+            FallDefinition::Default
+        ));
+        assert!(matches!(
+            definitions["minecraft:hay_block"].fall,
+            FallDefinition::Hay
+        ));
+        assert!(matches!(
+            definitions["minecraft:slime_block"].fall,
+            FallDefinition::Slime
+        ));
+        assert!(matches!(
+            definitions["minecraft:powder_snow"].fall,
+            FallDefinition::PowderSnow
+        ));
+        assert!(matches!(
+            definitions["minecraft:pointed_dripstone"].fall,
+            FallDefinition::PointedDripstone
+        ));
+        assert!(matches!(
+            definitions["minecraft:turtle_egg"].fall,
+            FallDefinition::TurtleEgg
+        ));
+        assert!(definitions["minecraft:shelf_mushroom"].shelf_mushroom_bounce);
+        assert!(matches!(
+            definitions["minecraft:farmland"].fall,
+            FallDefinition::Farmland { ref base_block } if base_block == "minecraft:dirt"
+        ));
+        assert!(matches!(
+            definitions["minecraft:honey_block"].fall,
+            FallDefinition::Honey { volume, pitch }
+                if volume == 1.25 && (pitch - 0.8).abs() < 1.0e-6
+        ));
+    }
+
+    #[test]
+    fn landing_definitions_reject_unknown_owners_and_nonfinite_sound_values() {
+        let missing_owner = serde_json::json!({
+            "minecraft:stone": {"bounce": false}
+        });
+        assert!(
+            parse_landing_definitions(&missing_owner)
+                .unwrap_err()
+                .contains("no fall owner")
+        );
+
+        let unknown = serde_json::json!({
+            "minecraft:custom": {"fall": "UnexpectedBlock", "bounce": false}
+        });
+        assert!(
+            parse_landing_definitions(&unknown)
+                .unwrap_err()
+                .contains("unsupported landing fall owner")
+        );
+
+        let nonfinite = serde_json::json!({
+            "minecraft:honey_block": {
+                "fall": "HoneyBlock", "bounce": false,
+                "volume": "7f800000", "pitch": "3f800000"
+            }
+        });
+        assert!(
+            parse_landing_definitions(&nonfinite)
+                .unwrap_err()
+                .contains("not finite")
+        );
+
+        let malformed_bits = serde_json::json!({
+            "minecraft:honey_block": {
+                "fall": "HoneyBlock", "bounce": false,
+                "volume": "3f80", "pitch": "3f800000"
+            }
+        });
+        assert!(
+            parse_landing_definitions(&malformed_bits)
+                .unwrap_err()
+                .contains("exactly 8 hexadecimal digits")
+        );
+
+        let missing_bounce = serde_json::json!({
+            "minecraft:stone": {"fall": "Block"}
+        });
+        assert!(
+            parse_landing_definitions(&missing_bounce)
+                .unwrap_err()
+                .contains("no bounce flag")
+        );
+    }
 }

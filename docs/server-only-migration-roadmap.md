@@ -2,6 +2,178 @@
 
 ---
 
+## Plano mestre para 100% de gameplay vanilla server-side — atualizado em 2026-12-01
+
+Esta seção é o plano ativo e prevalece sobre prioridades/checklists históricos abaixo. `BorizonV26.3` é a única branch de implementação. `main` é referência somente de leitura para comportamento e arquitetura; não fazer merge nem alterar arquivos nela. O alvo é um engine dedicado para Minecraft Java 26.3 que seja autoritativo para o gameplay vanilla suportado, sem código/dependências de cliente, renderização, GPU, janela, input de desktop, áudio de saída, UI, launcher ou fallback para cliente. Pacotes enviados a clientes continuam permitidos no protocolo; isso não autoriza dependências client-side no binário.
+
+“100% server-side” significa que todos os sistemas vanilla de gameplay pertencentes ao escopo 26.3 estão implementados e validados no engine dedicado, não que os sistemas gráficos/client-side da `main` serão portados. Cada recurso só sai de “parcial” quando a regra autoritativa, estado/salvamento, pacotes observáveis e casos-limite aplicáveis forem cobertos por testes Rust e por teste de protocolo/cliente vanilla quando houver interação de rede. Ausência de teste é “não comprovado”, nunca “feito”.
+
+### Baseline e medição
+
+- HEAD verificado: `ee38db70da0a5fc6b7076f3876f386a6766ef2fa` (`Expand server loot and combat gameplay`, 2026-12-01); alteração local inicial: 1.218 inserções em engine/world/protocol/roadmap. A `main` não foi alterada.
+- A estimativa antiga de 37% abaixo era datada de 2026-11-29; a estimativa anterior de 20–30% nesta conversa não foi calibrada contra esse checklist e não deve ser tratada como métrica de projeto. Para evitar saltos subjetivos, este plano passa a usar um índice de cobertura por sistema, não por linhas de código ou tempo gasto.
+- Estimativa de engenharia no HEAD: **aproximadamente 40% de cobertura**, com incerteza de ±5 pontos. Há protocolo/worldgen/runtime e várias jornadas de jogador já presentes, mas áreas inteiras (mobs/IA, Nether/End, estações, entidades gerais) ainda estão ausentes; itens implementados sem validação end-to-end permanecem parciais. Atualizar essa estimativa somente junto com a tabela de estado e evidências de teste.
+- Não se deve converter dias de trabalho em percentuais. O avanço será reportado por corte concluído, critérios de aceitação satisfeitos e lacunas que diminuíram; subtrabalho adicional dentro de um sistema parcial não equivale a concluir outro sistema.
+
+### Plano comparativo para grandes fatias — 2026-12-01
+
+- O documento [`server-only-large-migration-plan.md`](server-only-large-migration-plan.md) é o plano técnico detalhado derivado da leitura comparativa de `main` (somente leitura) e `BorizonV26.3`. Abrange persistência/runtime, blocos/ticks/redstone/block entities, movimento/sobrevivência, itens/menus/receitas, entidades/mobs/IA e dimensões/worldgen/travel. Ele não altera a ordem normativa, a tabela de cobertura nem os critérios de conclusão deste roadmap; detalha como transformar essas lacunas em épicos testáveis.
+- Resultado arquitetural: há algoritmos, contratos e dados de domínio potencialmente reutilizáveis, sobretudo em `main/crates/horizon-world`, mas a presença de uma API ou arquivo correspondente não prova integração nem paridade. A main não é um pacote server-ready que possa ser copiado em bloco: AI/mobs, travel e outras jornadas aparecem em crates agregados/client, e há lacunas conhecidas também na própria referência.
+- **Gate obrigatório antes de cada extração/porte:** (1) nomear o comportamento vanilla, seu owner e callsites concretos em `main`; (2) localizar o equivalente e a lacuna demonstrável em `BorizonV26.3`; (3) ler o código e seus imports transitivos, flags/features e tipos, sem concluir apenas pelo caminho/nome; (4) classificar cada trecho como regra autoritativa server-side, dado/codec neutro, saída protocolar, client-only ou misto; (5) para código misto, isolar e provar uma unidade pura antes de reutilizar; sem evidência de isolamento, reimplementar o contrato no crate server-safe em vez de puxar a fachada inteira.
+- **Excluir da árvore executável do servidor:** rendering/meshes/GPU/janela/câmera, input local/prediction, UI/menus visuais/tooltips, áudio de reprodução, animações/partículas puramente visuais, launcher e integrações dependentes de `Game`/cliente. Pacotes clientbound, sons/efeitos como eventos wire e dados necessários ao gameplay podem permanecer se produzidos pelo owner server-side; não transportar renderer/audio/UI para “tocar” esses eventos.
+- **Antes de escrever a porta**, documentar a adaptação para contratos locais: acesso ao mundo/dimensão/chunk e tickets; autoridade serializada e ordem de tick/callback; owner e seed de RNG; armazenamento/persistência/DataFixer; mutações e eventos; codec/protocolo 26.3; tratamento de erro/fallback. Conferir diferenças de versão e comportamento em vez de confiar em nomes coincidentes. Mapear pré-requisitos (por exemplo, mobs dependem de entidade/persistência/combate; estações dependem de block entities, ticks, inventário e receitas; travel depende de owner multi-dimensão, persistência e tickets).
+- **Plano por fatia vertical:** preparar fixture/oráculo e critérios de aceite; portar um comportamento pequeno até seu owner real; provar teste unitário + integração no runtime + save/load/replicação aplicáveis; executar `fmt`, `check`, testes focados e gate do grafo transitivo; só então expandir para famílias. Para cada épico grande, registrar o que será deliberadamente excluído, os riscos de perda/duplicação/desync, critérios pass/partial/unsupported/unverified e evidência de cliente Java quando houver interação de rede.
+- **Sequência estratégica do plano detalhado:** baseline e guard de dependências → persistência/lifecycle recuperável → movimento/sobrevivência e semântica integrada de blocos → itens/menus/receitas → entidades vivas/mobs/IA → dimensões/worldgen/travel → regressão cruzada/paridade e operação. São épicos grandes, não um merge único; contratos comuns podem ser preparados em paralelo, mas implementação só começa após as dependências e análise client-side acima.
+- Não houve merge, alteração ou escrita em `main`; as alterações e o documento comparativo ficam na worktree `BorizonV26.3`. Esta integração documental não muda a estimativa global (~40% ±5) nem marca qualquer corte como concluído.
+
+### Ordem de execução e critérios de saída
+
+| Ordem | Corte ativo | Estado no HEAD | Critério objetivo para marcar concluído |
+|---|---|---|---|
+| 0 | Congelar escopo/linha de base e manter fronteira server-only | Parcial: auditoria atual de dependências normais do `horizon-engine` não encontrou pacotes client/render/input/GPU/UI/audio; falta build release reproduzível e prova de inicialização sem display | Commit/escopo fixados; `cargo tree` do binário release sem client/render/input/GPU/UI/audio de saída/plugins proibidos; build limpa e artefato inicializam sem display. |
+| 1 | Robustez do runtime, inbox, tick único, conexão e shutdown | Parcial, avanço validado nesta sessão: workers de conexão retidos/recolhidos, `stop` sinaliza PLAY e aguarda workers, com teste de worker TCP ativo; loop de mundo é guardado/juntado. Falhas de accept/socket/spawn entram no cleanup e cada listener tem token independente. Unix SIGINT/SIGTERM inicia shutdown cooperativo; testes cobrem accept loop vivo e retorno do loop PLAY pelo sinal compartilhado. Permanecem sessão de rede PLAY completa e flush/reabertura | Sessões registradas/fechadas e aguardadas; encerramento por `stop` e sinais tratados sem perder flush; limite/backpressure da rede testados; conexão/reconexão/desconexão e tick global cobertos. |
+| 2 | Movimento e sobrevivência de jogador | Parcial: colisão/pose/nado/dano ambiental têm fatias; a distância de queda reseta no contato com água/escalável, estreita cada delta vertical à precisão vanilla e persiste como `fall_distance` em playerdata. Hay/honey reduzem dano; slime/powder snow suprimem dano; impactos com dano positivo publicam som genérico e som de queda específico por estado de suporte; honey publica slide/evento 54/som especial, powder snow escolhe som genérico por distância e o tip superior de pointed dripstone seleciona `stalagmite`. Gravidade, bounce/impulso e várias transições vanilla ainda faltam | Física/validação autoritativa contra a referência; água/escada/planagem/queda/aterrissagem/voo/poses e danos testados por modo/regra/efeito; movimento inválido não altera estado; estado persistido/sincronizado. |
+| 3 | Inventário, itens e uso por famílias | Parcial: inventário, drops, consumíveis e certos componentes existem | Cobrir uso/ataque/bloqueio de arco, escudo, tridente, spyglass, horn, crossbow, ferramentas/equipamento, durabilidade e todos os componentes 26.3 usados pelo escopo; nenhuma perda silenciosa em round-trip. |
+| 4 | Blocos, receitas, menus e block entities | Parcial: mining/place, loot, crafting base e baús; pistões são o único ticker declarado | Receitas vanilla e remainders, crafting/smithing/brewing/cooking/anvil/grindstone/stonecutter/loom etc. conforme vanilla 26.3; menus transacionais; tickers/callbacks/redstone/block events, dados e drops validados. |
+| 5 | Entidades gerais, combate e interação | Muito parcial: item/XP-orbs e PvP inicial; sem mobs vivos | Owner server-side determinístico, lifecycle/spawn/despawn/colisão/replicação/persistência de entidades; combate PvP/PvE com atributos, armas, efeitos, armadura, knockback, projéteis e atribuição de dano. |
+| 6 | Mobs, spawning e IA | Ausente como sistema geral; catálogo mínimo antigo é somente uma proposta | Implementar todos os tipos vanilla 26.3 dentro do escopo, atributos, goals/brain/pathfinding, navegação, reprodução, drops, spawn natural/estruturas/spawners e regras/dificuldades; cobertura por famílias e testes de simulação. |
+| 7 | Dimensões, portais e travel | Ausente como gameplay integrado; runtime menciona registro de três dimensões | Geradores e ciclos de mundo para Overworld/Nether/End, viagem/respawn/chunks/players/entities, regras/dificuldade/time e persistência independentes por dimensão, testados em fixture e cliente. |
+| 8 | Persistência, tickets e recuperação | Parcial: salvamento de mundo/playerdata, DataFixer e respawn em fatias; entidades e shutdown ainda incompletos | Round-trip sem perda nos campos do escopo para chunks/light/heightmaps/block entities/ticks/POI/saved data/player/entidades; unload/reload fora de tickets; flush e reabertura após shutdown/falha. |
+| 9 | Paridade cruzada e prova final | Pendente | Suíte de regressão diferencial dos contratos portados, teste vanilla 26.3 multi-jogador, ciclo completo start/join/gameplay/save/stop/reopen, recursos reproduzíveis e grafo/build release limpos; documentação enumera zero lacunas conhecidas dentro do escopo. |
+
+Dependências de ordem: cortes 1 e 8 sustentam a segurança dos cortes 2–7; combate PvE depende do owner de entidades; travel depende do ciclo de dimensão e do lifecycle do jogador. Trabalho em cortes posteriores pode ocorrer quando não comprometer esses contratos, mas a sequência de saída e as provas não serão puladas. Ao terminar cada fatia: comparar callsite vanilla em `main` (leitura apenas), implementar no crate server-safe apropriado, adicionar teste de unidade/regressão, executar `fmt`, `check` e suíte focada, atualizar esta tabela com commit/evidência e só então iniciar a próxima fatia.
+
+### Execução registrada — shutdown coordenado, 2026-12-01
+
+- [x] `PlayServer` compartilha sinal atômico de shutdown com sessões; o laço PLAY consulta o sinal e sai cooperativamente, executando a limpeza normal da sessão.
+- [x] Listener retém handles dos workers, recolhe workers concluídos e, ao receber `stop`, pede shutdown ao PLAY e junta os workers ainda ativos antes de retornar. O guard do tick-loop também encerra e junta sua thread ao sair do escopo.
+- [x] Validação no workspace: `cargo +stable fmt --all`, `cargo +stable check --locked -p horizon-engine`, `cargo +stable test --locked -p horizon-engine --lib` (**89 aprovados**), `cargo +stable fmt --all -- --check` e `git diff --check` passaram.
+- [ ] Este corte não está concluído: o leitor de console continua sendo thread detached; handlers de sinal são Unix-only; não há teste de integração disparando `stop` com sessão PLAY ativa, nem prova de flush/reabertura completa do mundo. Manter o estado 1 e 8 como parcial.
+
+### Próximas ações
+
+1. Fechar prova integrada de stop com sessão PLAY ativa e flush/reabertura; depois implementar tratamento de sinais sem introduzir dependências client-side.
+2. Prosseguir na ordem dos cortes, iniciando movimento/sobrevivência e itens, mantendo as áreas ausentes como parciais/pendentes até teste e evidência.
+3. Não alegar conclusão da migração global: os cortes 1–9 seguem como programa de trabalho amplo. `main` permanece referência somente de leitura.
+
+### Execução contínua — runtime e queda na água, 2026-12-01
+
+- [x] Qualquer falha operacional dentro do laço de accept (`accept`, modo do socket ou criação do worker) é agora guardada como resultado; o listener sempre propaga shutdown ao PLAY e junta os workers antes de retornar o erro. O token de shutdown pertence a cada listener, evitando estado global persistente que impediria reiniciar o servidor no mesmo processo.
+- [x] A distância de queda do jogador é zerada quando movimento aceito confirma contato com água, evitando carregar distância de uma queda submersa para um pouso posterior; a retomada da acumulação fora d'água tem teste de regressão.
+- [x] Um teste de integração em `status` inicia o listener real, abre um worker com frame incompleta, emite shutdown e comprova que o listener só retorna depois do timeout/encerramento do worker. Um teste direto em PLAY confirma que a sessão de gameplay sai quando observa o sinal compartilhado, após bootstrap; não há ainda sessão de rede PLAY ativa com flush/reabertura do mundo.
+- [x] Em Unix, `SIGINT` e `SIGTERM` são capturados sem I/O/alocação no handler: este só escreve um `AtomicBool`; o laço de accept converte o sinal em shutdown cooperativo e usa o mesmo cleanup de `stop`. Teste dispara SIGINT com o accept loop ativo e comprova seu retorno; dispara SIGTERM e verifica a sinalização. Windows continua sem handler nativo nesta fatia.
+- [x] Validação incremental: `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine`, `CARGO_BUILD_JOBS=1 cargo +stable test --locked -p horizon-engine --lib`, `cargo +stable fmt --all -- --check` e `git diff --check` passaram.
+- [x] Regressão `play::tests::active_play_loop_returns_on_shared_shutdown_signal`: o loop envia inventário inicial e retorna ao observar shutdown, sem depender de pacote de cliente; teste focado e check do engine passaram.
+- [x] A primeira execução de `cargo +stable test --locked --workspace` expôs três fixtures de `location_check` que invocavam `roll` genérico sem `BlockLootContext`; os testes foram corrigidos para construir contexto de bloco/bioma e usar `roll_block`. As execuções completas posteriores de workspace terminaram com código zero e sem harness com falhas; incluem testes do listener com worker TCP ativo, handlers SIGINT/SIGTERM, shutdown do loop PLAY e persistência de fall distance. `shutdown_requested` sem uso foi removido; `cargo check --locked` está sem warnings.
+- [x] `cargo +stable tree --locked -p horizon-engine --edges normal` verificado: busca por `winit`, `wgpu`, `glutin`, `glow`, `vulkano`, `ash`, `sdl2`, `bevy`, `egui`, `iced`, `rodio`, `cpal`, `gilrs`, `launcher`, `render` e `client` não encontrou correspondências. Esta é apenas prova do grafo normal atual, não substitui análise de build release/features/transitivas nem teste headless.
+- [ ] Comportamento de gravidade/impulso, fall-flying, escalada completa, suporte de sinais em Windows e teste vanilla continuam pendentes; os resets de queda por água/escalável não declaram movimento/sobrevivência completos.
+
+### Continuação: contato com escaláveis e distância de queda — 2026-12-01
+
+- [x] Movimento aceito consulta o mesmo detector server-side de `minecraft:climbable` (incluindo a exceção de trapdoor aberta alinhada a ladder) já usado em estatísticas. O contato zera a distância de queda durante descida e suprime dano caso a aterrissagem ocorra nesse contato; isso evita carregar queda através da escalada.
+- [x] Teste unitário cobre reset por água, reset por escalável e acumulação/preservação fora desses contatos; `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram antes da validação completa subsequente.
+- [x] Validação subsequente concluída com código zero: `cargo +stable test --locked --workspace`, `CARGO_BUILD_JOBS=1 cargo +stable build --locked --release -p horizon-engine`, `cargo +stable fmt --all -- --check` e `git diff --check`. `Cargo.lock` registra `libc` para a dependência condicionada a Unix; `main` permaneceu limpa.
+- [ ] A posição da célula é o snapshot do movimento aceito, não o tracker vanilla de última posição escalável; não há movimento/gravity sim completo, queda em vines/scaffolding ou teste Java end-to-end. Manter o corte 2 parcial.
+
+### Continuação: persistência de distância de queda — 2026-12-01
+
+- [x] `playerdata` lê e escreve `fall_distance` no tipo vanilla `double`, restaura o valor à sessão PLAY e salva o acumulador atual ao desconectar. Valor ausente, tipo incorreto, negativo ou não finito resulta em zero; o salvamento recusa valores inválidos.
+- [x] Testes cobrem leitura válida, defaults seguros para `NaN`, valor negativo/tipo incorreto e gravação real do `.dat`, leitura NBT e restauração via `playerdata::load`; o round-trip focado passou. O fixture usa `DataVersion` atual porque as tabelas de DataFixer para dados antigos não estão instaladas no ambiente de teste.
+- [x] Após os testes de arquivo, carregamento `playerdata::load` e shutdown PLAY: `cargo +stable test --locked --workspace`, `CARGO_BUILD_JOBS=1 cargo +stable build --locked --release -p horizon-engine`, `cargo +stable fmt --all -- --check`, `git diff --check` e smoke `target/release/horizon-engine --help/--version` concluíram com código zero. As worktrees seguem separadas e `main` limpa.
+- [ ] Crash-save durante shutdown, sessão Java com desconexão/reconexão e persistência end-to-end de gameplay ainda não foram provados. O corte 2 permanece parcial.
+
+### Continuação: precisão Java na acumulação de queda — 2026-12-01
+
+- [x] Cada deslocamento vertical para baixo agora é convertido a `f32` antes de ser promovido e acumulado em `f64`, seguindo a precisão de `Entity.checkFallDamage` indicada em `main/crates/horizon-client/src/game/armor_stands.rs` e `falling_blocks.rs` (referência somente leitura).
+- [x] Regressão com passo `0.1` comprova o arredondamento de cada passo; os quatro testes filtrados de queda/playerdata e `cargo +stable check --locked -p horizon-engine` passaram.
+- [x] Após esta alteração, `cargo +stable test --locked --workspace`, build release de `horizon-engine`, smoke `--help/--version`, fmt e `git diff --check` concluíram com código zero; `main` permaneceu limpa.
+- [ ] Queda ainda é derivada de movimento aceito do cliente, sem gravidade/velocidade autoritativa completa. Não declarar paridade do corte 2.
+
+### Continuação: callback de aterrissagem em feno — 2026-12-01
+
+- [x] A referência server-safe `main/crates/horizon-world/src/block_landing.rs::BlockLandingRegistry::fall_on` confirma que `HayBlock.fallOn` chama `causeFallDamage(distance, 0.2F, source)`. O cálculo de dano do jogador agora incorpora o fator do bloco antes do arredondamento vanilla.
+- [x] Ao confirmar aterrissagem por colisão do servidor, PLAY consulta o bloco de suporte carregado sob o centro do jogador e usa o multiplicador 0,2 somente para `minecraft:hay_block`; estados não identificados/sem chunk conservam o multiplicador base. A alteração permanece estritamente em `BorizonV26.3`.
+- [x] Teste focado verifica o mapeamento de feno e o cálculo com esse multiplicador. Validações concluídas com código zero: `cargo +stable test --locked -p horizon-engine --lib hay_block_uses_vanilla_fall_damage_multiplier`, `cargo +stable check --locked -p horizon-engine`, `cargo +stable test --locked --workspace`, build release, smoke `--help/--version`, fmt e `git diff --check`.
+- [ ] Sons/eventos honey, salto de slime, powder snow, farmland/turtle eggs e os demais callbacks de aterrissagem continuam sem integração no PLAY. Não declarar paridade de queda/movimento.
+
+### Continuação: callback de aterrissagem em stalagmite — 2026-12-01
+
+- [x] `PointedDripstone` só usa o callback especial quando a state property é `vertical_direction=up` e `thickness=tip`; a referência aplica `minecraft:stalagmite` com distância +2,5 e multiplicador 2. Outros estados de pointed dripstone permanecem na regra base.
+- [x] PLAY seleciona o source de dano por regra do bloco carregado. O startup exige `minecraft:stalagmite`; Feather Falling agora reconhece o tag vanilla `minecraft:is_fall`, cobrindo também esse source, conforme o contrato de referência.
+- [x] Testes focados cobrem hay/stalagmite, propriedades tip/direção, fórmulas e Feather Falling pelo tag. Depois da alteração: `cargo +stable test --locked --workspace`, build release de `horizon-engine`, smoke `--help/--version`, fmt, `git diff --check` e check do engine concluíram com código zero.
+- [ ] Dano especial em stalagmite está conectado, mas callbacks de som/partículas de honey/powder snow, farmland/turtle eggs e bounce/impulso ainda não. Sem sessão Java; manter o corte 2 parcial.
+
+### Continuação: supressão de dano no bloco de slime — 2026-12-01
+
+- [x] `SlimeBlock.fallOn` na referência chama o caminho comum de dano com multiplicador `0.0`; PLAY agora suprime o dano ao pousar em `minecraft:slime_block`, coberto no teste que também valida hay e pointed dripstone.
+- [x] A supressão do dano não implementa bounce nem velocidade vertical autoritativa; esses efeitos continuam pendentes e não devem ser inferidos do dano zero.
+- [x] Após a alteração: testes focados, `cargo +stable test --locked --workspace`, build release, smoke `--help/--version`, fmt e `git diff --check` concluíram com código zero. Sem prova cliente Java; manter movimento/sobrevivência parcial.
+
+### Continuação: multiplicador de dano do honey block — 2026-12-01
+
+- [x] `HoneyBlock.fallOn` na referência usa `causeFallDamage(distance, 0.2F, source)`; PLAY aplica esse multiplicador ao dano de queda por meio da mesma regra testada para o feno.
+- [x] O teste focado inclui honey junto com hay, slime, powder snow e dripstone; o feedback de entidade ainda era pendente e foi concluído na fatia abaixo.
+- [x] Após a alteração: `cargo +stable test --locked --workspace`, build release, smoke `--help/--version`, fmt e `git diff --check` concluíram com código zero. Sem prova cliente Java, manter o corte 2 parcial.
+
+### Continuação: supressão de dano ao pousar em powder snow — 2026-12-01
+
+- [x] `PowderSnowBlock.fallOn` na referência retorna sem chamar `causeFallDamage`; PLAY agora aplica multiplicador zero ao pousar em `minecraft:powder_snow`.
+- [x] A regressão focal inclui powder snow com hay, honey, slime e dripstone; a seleção do som de queda leve/grande foi concluída na fatia abaixo.
+- [x] Após a alteração: `cargo +stable test --locked --workspace`, build release, smoke `--help/--version`, fmt e `git diff --check` concluíram com código zero. Sem prova Java, manter o corte 2 parcial.
+
+### Continuação: efeitos sonoros/evento de honey e powder snow — 2026-12-01
+
+- [x] Em aterrissagem autoritativa com distância positiva em honey, PLAY publica `block.honey_block.slide`, envia o evento de entidade 54 ao jogador que aterrissou e o publica no log para observadores próximos. `block.honey_block.fall` ocorre quando `causeFallDamage` retorna sucesso por dano calculado positivo, não quando o subsistema de combate aceita/reduz a vida.
+- [x] Em powder snow, quedas de ao menos 4 blocos publicam `entity.generic.small_fall`; com ao menos 7, `entity.generic.big_fall`, conforme `LivingEntity.getFallSounds()` do oracle vanilla. Os sons seguem o canal existente `PlayerSound`/`SoundEvent` e respeitam a faixa de despacho por observador.
+- [x] O startup agora exige os quatro IDs de som utilizados. Teste focado cobre distâncias 3,99/4/7, nomes e som de queda de honey condicionado a dano; validações passaram: teste focado, `cargo check`, `cargo +stable test --locked --workspace`, build release do `horizon-engine`, smoke `--help/--version`, fmt e `git diff --check`.
+- [ ] Ainda sem prova com cliente Java vanilla. O corte 2 segue parcial: o evento honey depende do estado/fall distance disponível no movimento atual e comparar semântica completa ainda é necessário; bounce/impulso autoritativo, callbacks de farmland/turtle eggs, gravidade e as demais lacunas de movimento continuam abertos.
+
+### Continuação: sons de dano por queda em blocos comuns — 2026-12-01
+
+- [x] A chamada de `LivingEntity.causeFallDamage` publica agora o som genérico pequeno/grande quando o dano vanilla calculado é positivo; `big_fall` usa dano estritamente maior que 4, conforme o oracle `living_fall.rs`. A escolha ocorre antes do envio de dano, e o retorno de `causeFallDamage` para o som extra de honey segue o dano calculado positivo, independente do hit ser aceito pelo combate.
+- [x] A regra especial de powder snow continua independente: não causa dano; seleciona som pequeno a partir de distância 4 e grande a partir de 7. Testes focados cobrem dano 0/4/5, distância 3,99/4/7 e o gate do som extra de honey.
+- [ ] Desde esta anotação histórica, `playBlockFallSound()` foi integrado na seção abaixo. Contexto de impulso, propagação a passageiros e prova com cliente vanilla continuam faltando; manter movimento/sobrevivência parcial.
+
+### Continuação: som de impacto do bloco de suporte — 2026-12-01
+
+- [x] O exporter versionado de `gameplay-facts.json` fornece `SoundType` (`fall`, volume e pitch) por estado. `StateFacts` agora preserva esses campos por estado — sem colapsá-los no default do bloco — e o snapshot/cache também os serializa.
+- [x] Em queda com dano calculado positivo, PLAY publica primeiro o som genérico da entidade e depois o som `fall` do estado de suporte, com volume `SoundType.volume * 0,5` e pitch `SoundType.pitch * 0,75`, antes de aplicar o dano, seguindo a ordem registrada em `living_fall.rs`. A emissão usa somente `PlayerSound`/registry do servidor e a distribuição existente a observadores.
+- [x] Regressões focais dos multiplicadores de volume/pitch e da preservação de evento/volume/pitch no wire cache passaram; `cargo +stable test --locked --workspace` passou (0 falhas), `cargo +stable check --locked -p horizon-engine`, build release do `horizon-engine`, smoke `--help`/`--version`, fmt `--check` e `git diff --check` passaram.
+- [ ] Não houve sessão cliente Java para comprovar o áudio no protocolo/runtime. Esta fatia não implementa bounce/velocidade autoritativa de slime/cama, callbacks de farmland/turtle eggs, gravidade, impulso ou outros sons/partículas; movimento/sobrevivência permanece parcial.
+
+### Continuação: origem server-only dos fatos de movimento/aterrissagem
+
+- [x] Criado `VanillaMovementLandingExporter.java` em `BorizonV26.3/tools/server-data`, para exportar coefficients de movimento em `movement-properties.nbt` e owners `fallOn`/`bounceOn` mais base de farmland e constantes de honey em `landing-definitions.json`, usando apenas classes/registry do servidor 26.3 e reflexão restrita aos campos vanilla já usados pelo oracle de referência.
+- [x] `export-server-block-data.sh` invoca e instala os dois artefatos; `tools/server-data/README.md` documenta que gerar os arquivos ainda não ativa gameplay. `bash -n` dos scripts e `git diff --check` passaram.
+- [x] `ServerResources::load` agora lê `movement-properties.nbt` sem bytes residuais, valida os estados contra o registry/data version, lê `landing-definitions.json`, valida owners e floats hexadecimais estritos e constrói `BlockLandingRegistry`. Testes focados cobrem todos os owners serializados, base de farmland, sons de honey, bounce da shelf mushroom, campos ausentes, owner desconhecido, bits hexadecimais malformados e float não finito; `MovementProperties` também rejeita coeficientes não finitos e o binder restringe `fallDistanceReduction` a `[0,1]`. `cargo +stable check --locked -p horizon-engine` e os testes focados passaram.
+- [ ] O ambiente não tem `javac`, JAR/runtime 26.3 nem bundle de recursos; não foi possível compilar/executar o exporter nem inspecionar os artefatos emitidos. O schema foi comparado estaticamente com `BlockTable::check`/`MovementProperties::from_nbt`, mas isso não substitui teste do produtor oficial.
+- [ ] `BlockLandingRegistry` está construído no startup e já fornece a redução genérica de distância de queda, mas callbacks completos ainda não são consumidos pelo PLAY. Próxima etapa: integrar callbacks em cortes pequenos apenas onde o runtime mantenha o estado necessário, RNG do nível e mutações/eventos autoritativos; gravidade/velocidade de entidade não existe hoje para bounce. Não substituir dados por regras inventadas nem marcar farmland/turtle eggs ou bounce como concluídos antes de testes diferenciais e de integração.
+
+### Continuação: redução genérica de distância de queda via registry — 2026-12-01
+
+- [x] O PLAY consulta a redução por estado de `BlockLandingRegistry` no bloco de suporte e aplica `distance * (1 - reduction)` antes da distância adicional do callback e do multiplicador de dano. O registry só expõe a redução nos caminhos comuns (`Block`, `FarmlandBlock`, `TurtleEggBlock`); owners especializados com retorno antecipado (hay, honey, slime, powder snow e tip de dripstone) retornam zero para não duplicar suas regras já conectadas.
+- [x] Testes cobrem a ordem de redução/adição no cálculo de distância, a seleção das famílias de owner, rejeição de IDs de estado fora do registry e limites finitos `[0,1]`; `cargo +stable fmt --all`, testes focados e `cargo +stable check --locked -p horizon-engine` passaram. O loader de `MovementProperties` também rejeita coeficientes não finitos, com regressão NaN no fixture. A suíte workspace, build release, smoke `--help`/`--version`, `fmt --check` e `git diff --check` passaram antes da checagem do último limite; os testes focalizados/check posteriores passaram.
+- [ ] O loader agora tem consumidor e não gera warning de campo não lido. Ainda não existe integração completa de `fall_on`, `step_on` ou `bounce_on`; em particular, farmland, ovos, som de honey e salto/impulso seguem sem execução dos callbacks pelo runtime. Para destruição de ovos por jogador, primeiro é preciso levar `spawn-protection`/autorizações ao contexto PLAY (a propriedade já é parseada, mas não é passada ao runtime); mob griefing e entidades gerais também não estão implementados. Sem exporter oficial executado ou cliente vanilla; movimento/sobrevivência continua parcial.
+
+### Continuação: dispatch do dano de queda via owner do registry — 2026-12-01
+
+- [x] PLAY obtém `FallDamageCallback` do `BlockLandingRegistry` para o estado de suporte carregado e usa os campos tipados de source (`fall`/`stalagmite`), distância adicional e multiplicador no pipeline comum de proteção/saúde. Suporte ausente ou não carregado conserva o callback-base seguro. Removida a tabela duplicada de nomes/propriedades em `survival.rs`; os sons específicos de honey/powder snow ainda usam o nome do bloco apenas para apresentação.
+- [x] Testes do registry cobrem callbacks base/farmland/turtle egg, multiplicadores de hay/honey/slime/powder snow e source/distância de pointed dripstone; o teste de saúde continua cobrindo o cálculo genérico. `cargo +stable fmt --all`, testes filtrados de `block_landing` e `fall_damage_uses_distance_and_callback_multiplier`, e `cargo +stable check --locked -p horizon-engine` concluíram com código zero. `git diff --check` passou.
+- [ ] Isto apenas conecta os argumentos do callback ao cálculo atual de dano; não executa o `fallOn` completo (eventos, bounce, callbacks por entidade/estado, som/partículas completos ou gravidade/velocidade autoritativa). Sem exporter oficial executado nem cliente vanilla; manter movimento/sobrevivência parcial e a estimativa global (~40% ±5) inalterada.
+
+### Continuação: feedback e parâmetros de som pelo owner carregado — 2026-12-01
+
+- [x] PLAY não escolhe mais feedback de honey/powder snow comparando nomes de bloco: `BlockLandingRegistry::feedback` retorna uma família tipada baseada no owner exportado. Isso direciona o evento/som de honey slide e a regra de som pequeno/grande de powder snow; bloco sem chunk ou fora do registry cai no comportamento genérico seguro.
+- [x] O som de queda do honey agora também usa volume/pitch do `SoundType` exportado pelo owner, aplicando os multiplicadores vanilla `0,5` e `0,75`; o teste de registry confirma a retenção dos parâmetros, e os testes de feedback sonoro e registry passaram. `cargo +stable fmt --all`, testes focados de `horizon-world`/`horizon-engine`, `cargo +stable check --locked -p horizon-engine` e `git diff --check` concluíram com código zero.
+- [ ] Ainda não há prova de som/evento em cliente Java nem execução completa do `fallOn`; os demais efeitos seguem limitados ao que PLAY mantém. Exporter Java/runtime oficial continua indisponível no ambiente. Movimento/sobrevivência permanece parcial; índice global mantido em ~40% ±5.
+
+### Continuação: contrato de `HoneyBlock.fallOn` em mock server-world — 2026-12-01
+
+- [x] O mock-world de `BlockLandingRegistry` agora registra a ordem do callback honey: som de slide, evento 54, dano com source `fall`/multiplicador 0,2 e som de queda somente quando o caminho comum retorna sucesso, com volume/pitch escalados por 0,5/0,75. A regressão `honey_fall_on_orders_effects_and_scales_fall_sound` passou junto dos testes de feedback e `cargo +stable check --locked -p horizon-engine`; fmt e `git diff --check` passaram.
+- [ ] É cobertura unitária do callback server-side, não integração do PLAY. Honey ainda é executado parcialmente pelo handler de movimento atual e não há prova de cliente Java. Step-on de ovos e bounce/impulso não estão ligados ao PLAY; para ovos falta disponibilizar a checagem real de spawn protection no contexto da sessão. Manter corte 2 parcial e índice global ~40% ±5.
+
+---
+
 ### Continuação: contexto espacial das loot tables — 2026-11-30
 
 - [x] Antes de remover o bloco, PLAY captura os estados dos blocos carregados e o bioma disponível num cubo de 3×3×3 ao redor da posição quebrada e entrega o snapshot ao evaluator de loot. `minecraft:location_check` agora avalia offsets, bloco/tags, propriedades de estado e bioma.

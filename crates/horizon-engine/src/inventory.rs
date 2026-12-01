@@ -1038,7 +1038,7 @@ impl PlayerInventory {
         let is_fire = damage_types.in_tag(damage_type, "minecraft:is_fire");
         let is_explosion = damage_types.in_tag(damage_type, "minecraft:is_explosion");
         let is_projectile = damage_types.in_tag(damage_type, "minecraft:is_projectile");
-        let is_fall = damage_name == "minecraft:fall";
+        let is_fall = damage_types.in_tag(damage_type, "minecraft:is_fall");
         let mut protection = 0_i32;
         for slot in 5..=8 {
             let Some(stack) = self.slots[slot].as_ref() else {
@@ -1623,6 +1623,48 @@ fn save_slot(
 mod tests {
     use super::*;
     use horizon_core::random::LegacyRandom;
+    use serde_json::json;
+
+    #[test]
+    fn feather_falling_applies_to_stalagmite_via_is_fall_tag() {
+        let damage_types = horizon_world::damage_source::Catalog::from_json(
+            &json!({
+                "data_version": horizon_world::DATA_VERSION,
+                "types": [{
+                    "id": "minecraft:stalagmite",
+                    "message_id": "stalagmite",
+                    "exhaustion": "00000000",
+                    "scaling": "never",
+                    "effects": "hurt",
+                    "death_message_type": "default"
+                }]
+            }),
+            &json!({
+                "minecraft:is_fall": "{\"replace\":true,\"values\":[\"minecraft:stalagmite\"]}"
+            }),
+        )
+        .unwrap();
+        let mut inventory = PlayerInventory::default();
+        let mut boots = Stack::new(1, 1);
+        boots.added.push((
+            component::ENCHANTMENTS,
+            Component::Enchantments(vec![(42, 2)]),
+        ));
+        inventory.slots[8] = Some(boots);
+
+        assert_eq!(
+            inventory.damage_protection(
+                "minecraft:stalagmite",
+                &damage_types,
+                None,
+                None,
+                None,
+                None,
+                Some(42),
+            ),
+            6.0
+        );
+    }
 
     #[test]
     fn inventory_menu_snapshot_has_vanilla_slot_count_and_revision() {

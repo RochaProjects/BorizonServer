@@ -71,6 +71,28 @@ pub enum LandingDamage {
     Fall,
     Stalagmite,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LandingFeedback {
+    #[default]
+    Generic,
+    Honey,
+    PowderSnow,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FallDamageCallback {
+    pub damage: LandingDamage,
+    pub added_distance: f64,
+    pub multiplier: f32,
+}
+impl Default for FallDamageCallback {
+    fn default() -> Self {
+        Self {
+            damage: LandingDamage::Fall,
+            added_distance: 0.0,
+            multiplier: 1.0,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DamageSourceOwner {
     Entity,
@@ -231,9 +253,12 @@ impl BlockLandingRegistry {
                     Rule::TurtleEgg { remaining }
                 }
             };
+            let reduction = checked_fall_distance_reduction(
+                properties.coefficients(id)?.fall_distance_reduction,
+            )?;
             states.push(State {
                 rule,
-                reduction: properties.coefficients(id)?.fall_distance_reduction,
+                reduction,
                 shelf_mushroom_bounce: definition.shelf_mushroom_bounce,
             });
         }
@@ -244,6 +269,72 @@ impl BlockLandingRegistry {
             .get(id.0 as usize)
             .copied()
             .ok_or_else(|| LandingError::Data(invalid("landing state outside registry")))
+    }
+    /// Reduction applied by the common `fallOn` path. Specialized owners that
+    /// return early (hay, honey, slime, powder snow and pointed dripstone)
+    /// must not also receive this reduction.
+    pub fn fall_distance_reduction(&self, id: BlockStateId) -> io::Result<f32> {
+        let state = self
+            .states
+            .get(id.0 as usize)
+            .copied()
+            .ok_or_else(|| invalid("landing state outside registry"))?;
+        Ok(match state.rule {
+            Rule::Default | Rule::Farmland { .. } | Rule::TurtleEgg { .. } => state.reduction,
+            Rule::Hay
+            | Rule::Honey { .. }
+            | Rule::Slime
+            | Rule::PowderSnow
+            | Rule::DripstoneTip => 0.0,
+        })
+    }
+    /// Damage owner and arguments selected from the exported `fallOn` owner.
+    /// The generic fall-distance reduction is queried separately.
+    pub fn fall_damage_callback(&self, id: BlockStateId) -> io::Result<FallDamageCallback> {
+        let state = self
+            .states
+            .get(id.0 as usize)
+            .copied()
+            .ok_or_else(|| invalid("landing state outside registry"))?;
+        let (damage, added_distance, multiplier) = match state.rule {
+            Rule::Default | Rule::Farmland { .. } | Rule::TurtleEgg { .. } => {
+                (LandingDamage::Fall, 0.0, 1.0)
+            }
+            Rule::Hay | Rule::Honey { .. } => (LandingDamage::Fall, 0.0, 0.2),
+            Rule::Slime | Rule::PowderSnow => (LandingDamage::Fall, 0.0, 0.0),
+            Rule::DripstoneTip => (LandingDamage::Stalagmite, 2.5, 2.0),
+        };
+        Ok(FallDamageCallback {
+            damage,
+            added_distance,
+            multiplier,
+        })
+    }
+    /// Presentation family selected from the exported landing owner.
+    pub fn feedback(&self, id: BlockStateId) -> io::Result<LandingFeedback> {
+        let state = self
+            .states
+            .get(id.0 as usize)
+            .copied()
+            .ok_or_else(|| invalid("landing state outside registry"))?;
+        Ok(match state.rule {
+            Rule::Honey { .. } => LandingFeedback::Honey,
+            Rule::PowderSnow => LandingFeedback::PowderSnow,
+            _ => LandingFeedback::Generic,
+        })
+    }
+    /// Base `SoundType` parameters used by the honey fall sound, if the
+    /// exported landing owner is `HoneyBlock`.
+    pub fn honey_fall_sound_parameters(&self, id: BlockStateId) -> io::Result<Option<(f32, f32)>> {
+        let state = self
+            .states
+            .get(id.0 as usize)
+            .copied()
+            .ok_or_else(|| invalid("landing state outside registry"))?;
+        Ok(match state.rule {
+            Rule::Honey { volume, pitch } => Some((volume, pitch)),
+            _ => None,
+        })
     }
     pub fn bounce_on<W: BlockLandingWorld>(
         &self,
@@ -458,4 +549,416 @@ fn cause<W: BlockLandingWorld>(
     world
         .cause_fall_damage(distance, multiplier, source)
         .map_err(LandingError::World)
+}
+
+fn checked_fall_distance_reduction(reduction: f32) -> io::Result<f32> {
+    if !reduction.is_finite() || !(0.0..=1.0).contains(&reduction) {
+        return Err(invalid("invalid fall-distance reduction"));
+    }
+    Ok(reduction)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity_obstruction::EntityIdentity;
+    use horizon_core::geometry::{Aabb, Vec3, VoxelShape};
+
+    fn state(rule: Rule, reduction: f32) -> State {
+        State {
+            rule,
+            reduction,
+            shelf_mushroom_bounce: false,
+        }
+    }
+
+    #[test]
+    fn common_fall_reduction_matches_callback_early_return_order() {
+        let registry = BlockLandingRegistry {
+            states: vec![
+                state(Rule::Default, 0.25),
+                state(
+                    Rule::Farmland {
+                        base: BlockStateId(0),
+                    },
+                    0.25,
+                ),
+                state(Rule::TurtleEgg { remaining: None }, 0.25),
+                state(Rule::Hay, 0.25),
+                state(
+                    Rule::Honey {
+                        volume: 1.0,
+                        pitch: 1.0,
+                    },
+                    0.25,
+                ),
+                state(Rule::Slime, 0.25),
+                state(Rule::PowderSnow, 0.25),
+                state(Rule::DripstoneTip, 0.25),
+            ],
+        };
+        for id in 0..3 {
+            assert_eq!(
+                registry.fall_distance_reduction(BlockStateId(id)).unwrap(),
+                0.25
+            );
+        }
+        for id in 3..8 {
+            assert_eq!(
+                registry.fall_distance_reduction(BlockStateId(id)).unwrap(),
+                0.0
+            );
+        }
+        for id in [0, 1, 2] {
+            assert_eq!(
+                registry.fall_damage_callback(BlockStateId(id)).unwrap(),
+                FallDamageCallback {
+                    damage: LandingDamage::Fall,
+                    added_distance: 0.0,
+                    multiplier: 1.0,
+                }
+            );
+        }
+        for id in [3, 4] {
+            assert_eq!(
+                registry
+                    .fall_damage_callback(BlockStateId(id))
+                    .unwrap()
+                    .multiplier,
+                0.2
+            );
+        }
+        for id in [5, 6] {
+            assert_eq!(
+                registry
+                    .fall_damage_callback(BlockStateId(id))
+                    .unwrap()
+                    .multiplier,
+                0.0
+            );
+        }
+        assert_eq!(
+            registry.fall_damage_callback(BlockStateId(7)).unwrap(),
+            FallDamageCallback {
+                damage: LandingDamage::Stalagmite,
+                added_distance: 2.5,
+                multiplier: 2.0,
+            }
+        );
+        assert!(registry.fall_distance_reduction(BlockStateId(8)).is_err());
+    }
+
+    #[test]
+    fn feedback_family_is_derived_from_landing_owner() {
+        let registry = BlockLandingRegistry {
+            states: vec![
+                state(Rule::Default, 0.0),
+                state(
+                    Rule::Honey {
+                        volume: 0.8,
+                        pitch: 1.2,
+                    },
+                    0.0,
+                ),
+                state(Rule::PowderSnow, 0.0),
+            ],
+        };
+        assert_eq!(
+            registry.feedback(BlockStateId(0)).unwrap(),
+            LandingFeedback::Generic
+        );
+        assert_eq!(
+            registry.feedback(BlockStateId(1)).unwrap(),
+            LandingFeedback::Honey
+        );
+        assert_eq!(
+            registry.feedback(BlockStateId(2)).unwrap(),
+            LandingFeedback::PowderSnow
+        );
+        assert!(registry.feedback(BlockStateId(3)).is_err());
+        assert_eq!(
+            registry
+                .honey_fall_sound_parameters(BlockStateId(0))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            registry
+                .honey_fall_sound_parameters(BlockStateId(1))
+                .unwrap(),
+            Some((0.8, 1.2))
+        );
+        assert_eq!(
+            registry
+                .honey_fall_sound_parameters(BlockStateId(2))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn fall_distance_reductions_must_be_finite_and_between_zero_and_one() {
+        for value in [0.0, 0.5, 1.0] {
+            assert_eq!(checked_fall_distance_reduction(value).unwrap(), value);
+        }
+        for value in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+            assert!(checked_fall_distance_reduction(value).is_err());
+        }
+    }
+
+    #[derive(Default)]
+    struct EggWorld {
+        protected: bool,
+        random_result: i32,
+        random_calls: usize,
+        fall_damage_result: bool,
+        events: Vec<String>,
+    }
+
+    impl BlockPushWorld for EggWorld {
+        type Error = io::Error;
+        fn collision_shape(
+            &mut self,
+            _: BlockStateId,
+            _: BlockPos,
+        ) -> Result<VoxelShape, Self::Error> {
+            unreachable!()
+        }
+        fn entities(&mut self, _: Aabb) -> Result<Vec<EntityIdentity>, Self::Error> {
+            unreachable!()
+        }
+        fn entity_bounds(&self, _: EntityIdentity) -> Aabb {
+            unreachable!()
+        }
+        fn teleport_relative(&mut self, _: EntityIdentity, _: Vec3) -> Result<(), Self::Error> {
+            unreachable!()
+        }
+    }
+
+    impl BlockLandingWorld for EggWorld {
+        type DamageSource = LandingDamage;
+        type Sound = LandingSound;
+        fn is_server_level(&self) -> bool {
+            true
+        }
+        fn random_float(&mut self) -> Result<f32, Self::Error> {
+            Ok(0.5)
+        }
+        fn random_int(&mut self, _: i32) -> Result<i32, Self::Error> {
+            self.random_calls += 1;
+            Ok(self.random_result)
+        }
+        fn under_spawn_protection(&mut self, _: BlockPos) -> Result<bool, Self::Error> {
+            Ok(self.protected)
+        }
+        fn mob_griefing(&mut self) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+        fn entity_dimensions(&self) -> (f32, f32) {
+            (0.6, 1.8)
+        }
+        fn suppressing_bounce(&mut self) -> Result<bool, Self::Error> {
+            Ok(false)
+        }
+        fn damage_source(
+            &mut self,
+            _: DamageSourceOwner,
+            kind: LandingDamage,
+        ) -> Result<Self::DamageSource, Self::Error> {
+            Ok(kind)
+        }
+        fn cause_fall_damage(
+            &mut self,
+            distance: f64,
+            multiplier: f32,
+            source: Self::DamageSource,
+        ) -> Result<bool, Self::Error> {
+            self.events
+                .push(format!("fall-damage {distance} {multiplier} {source:?}"));
+            Ok(self.fall_damage_result)
+        }
+        fn known_sound(&self, sound: LandingSound) -> Self::Sound {
+            sound
+        }
+        fn living_fall_sound(&mut self, big: bool) -> Result<Self::Sound, Self::Error> {
+            Ok(if big {
+                LandingSound::HoneyFall
+            } else {
+                LandingSound::HoneySlide
+            })
+        }
+        fn entity_sound(
+            &mut self,
+            sound: Self::Sound,
+            volume: f32,
+            pitch: f32,
+        ) -> Result<(), Self::Error> {
+            self.events
+                .push(format!("entity-sound {sound:?} {volume} {pitch}"));
+            Ok(())
+        }
+        fn block_sound(
+            &mut self,
+            _: BlockPos,
+            sound: Self::Sound,
+            volume: f32,
+            pitch: f32,
+        ) -> Result<(), Self::Error> {
+            self.events
+                .push(format!("sound {sound:?} {volume} {pitch}"));
+            Ok(())
+        }
+        fn broadcast_entity_event(&mut self, event: u8) -> Result<(), Self::Error> {
+            self.events.push(format!("entity-event {event}"));
+            Ok(())
+        }
+        fn destroy_block(&mut self, _: BlockPos, drops: bool) -> Result<bool, Self::Error> {
+            self.events.push(format!("destroy {drops}"));
+            Ok(true)
+        }
+        fn set_block(
+            &mut self,
+            _: BlockPos,
+            state: BlockStateId,
+            flags: u32,
+        ) -> Result<bool, Self::Error> {
+            self.events.push(format!("set {} {flags}", state.0));
+            Ok(true)
+        }
+        fn block_event(
+            &mut self,
+            event: LandingEvent,
+            _: BlockPos,
+            state: BlockStateId,
+            with_entity: bool,
+        ) -> Result<(), Self::Error> {
+            self.events
+                .push(format!("block-event {event:?} {} {with_entity}", state.0));
+            Ok(())
+        }
+        fn level_event(&mut self, event: i32, _: BlockPos, data: i32) -> Result<(), Self::Error> {
+            self.events.push(format!("level-event {event} {data}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn player_step_on_turtle_egg_applies_protection_chance_and_effect_order() {
+        let registry = BlockLandingRegistry {
+            states: vec![state(
+                Rule::TurtleEgg {
+                    remaining: Some(BlockStateId(9)),
+                },
+                0.0,
+            )],
+        };
+        let position = BlockPos::new(1, 2, 3);
+        let mut protected = EggWorld {
+            protected: true,
+            random_result: 0,
+            ..EggWorld::default()
+        };
+        registry
+            .step_on(
+                &mut protected,
+                BlockStateId(0),
+                position,
+                LandingEntityKind::Player,
+            )
+            .unwrap();
+        assert_eq!(protected.random_calls, 0);
+        assert!(protected.events.is_empty());
+
+        let mut broken = EggWorld {
+            random_result: 0,
+            ..EggWorld::default()
+        };
+        registry
+            .step_on(
+                &mut broken,
+                BlockStateId(0),
+                position,
+                LandingEntityKind::Player,
+            )
+            .unwrap();
+        assert_eq!(broken.random_calls, 1);
+        assert_eq!(
+            broken.events,
+            [
+                "sound TurtleEggBreak 0.7 1",
+                "set 9 2",
+                "block-event BlockDestroy 0 false",
+                "level-event 2001 0",
+            ]
+        );
+
+        let mut intact = EggWorld {
+            random_result: 1,
+            ..EggWorld::default()
+        };
+        registry
+            .step_on(
+                &mut intact,
+                BlockStateId(0),
+                position,
+                LandingEntityKind::Player,
+            )
+            .unwrap();
+        assert!(intact.events.is_empty());
+
+        let final_egg = BlockLandingRegistry {
+            states: vec![state(Rule::TurtleEgg { remaining: None }, 0.0)],
+        };
+        let mut destroyed = EggWorld {
+            random_result: 0,
+            ..EggWorld::default()
+        };
+        final_egg
+            .step_on(
+                &mut destroyed,
+                BlockStateId(0),
+                position,
+                LandingEntityKind::Player,
+            )
+            .unwrap();
+        assert_eq!(
+            destroyed.events,
+            ["sound TurtleEggBreak 0.7 1", "destroy false"]
+        );
+    }
+
+    #[test]
+    fn honey_fall_on_orders_effects_and_scales_fall_sound() {
+        let registry = BlockLandingRegistry {
+            states: vec![state(
+                Rule::Honey {
+                    volume: 1.0,
+                    pitch: 1.0,
+                },
+                0.0,
+            )],
+        };
+        let mut world = EggWorld {
+            fall_damage_result: true,
+            ..EggWorld::default()
+        };
+        registry
+            .fall_on(
+                &mut world,
+                BlockStateId(0),
+                BlockPos::new(1, 2, 3),
+                LandingEntityKind::Player,
+                6.0,
+            )
+            .unwrap();
+        assert_eq!(
+            world.events,
+            [
+                "entity-sound HoneySlide 1 1",
+                "entity-event 54",
+                "fall-damage 6 0.2 Fall",
+                "entity-sound HoneyFall 0.5 0.75",
+            ]
+        );
+    }
 }

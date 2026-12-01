@@ -66,6 +66,9 @@ struct Fact {
     hardness: f32,
     push: u8,
     instrument: u8,
+    sound_volume: f32,
+    sound_pitch: f32,
+    fall_sound: String,
     shape: i32,
 }
 
@@ -443,6 +446,9 @@ impl Snapshot {
                 hardness: fact.hardness,
                 push: push_index(fact.push),
                 instrument: fact.instrument,
+                sound_volume: fact.sound_volume,
+                sound_pitch: fact.sound_pitch,
+                fall_sound: fact.fall_sound.to_string(),
                 shape: fact.shape,
             })
             .collect();
@@ -635,6 +641,9 @@ impl Snapshot {
                     hardness: wire.hardness,
                     push: push(wire.push)?,
                     instrument: wire.instrument,
+                    sound_volume: wire.sound_volume,
+                    sound_pitch: wire.sound_pitch,
+                    fall_sound: Arc::from(wire.fall_sound),
                     shape: wire.shape,
                 })
             })
@@ -956,6 +965,33 @@ mod tests {
             }
         }
         Some(FixtureDir(dir))
+    }
+
+    #[test]
+    fn cached_state_fall_sound_keeps_event_and_sound_type_scalars() {
+        let fact = Fact {
+            flags: 0,
+            sturdy: 0,
+            weak: 0,
+            strong: 0,
+            fluid_kind: 0,
+            fluid_amount: 0,
+            fluid_falling: false,
+            emission: 0,
+            dampening: 0,
+            hardness: 0.0,
+            push: 0,
+            instrument: 0,
+            sound_volume: 0.65,
+            sound_pitch: 1.15,
+            fall_sound: "minecraft:block.stone.fall".into(),
+            shape: -1,
+        };
+        let bytes = postcard::to_allocvec(&fact).unwrap();
+        let restored: Fact = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(restored.fall_sound, "minecraft:block.stone.fall");
+        assert_eq!(restored.sound_volume, 0.65);
+        assert_eq!(restored.sound_pitch, 1.15);
     }
 
     #[test]

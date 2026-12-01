@@ -197,6 +197,7 @@ dependencies = [
  "horizon-protocol",
  "horizon-server-files",
  "horizon-world",
+ "libc",
  "serde_json",
 ]
 

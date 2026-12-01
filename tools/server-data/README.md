@@ -30,7 +30,7 @@ The input resource directory must already contain `facts.json`, `worldgen/block_
 
 ## Root block registry and gameplay facts
 
-`export-server-block-data.sh` creates `facts.json`, `block-behaviours.json`, `gameplay-facts.json` and `worldgen/block_flags.json` from the vanilla 26.3 server runtime. `facts.json` comes from the same server-side exporter used by the prepare pipeline, so its rows include the `air` and `fluid` columns consumed by Horizon. This script does not need client assets or client libraries.
+`export-server-block-data.sh` creates `facts.json`, `block-behaviours.json`, `gameplay-facts.json`, `movement-properties.nbt`, `landing-definitions.json` and `worldgen/block_flags.json` from the vanilla 26.3 server runtime. `facts.json` comes from the same server-side exporter used by the prepare pipeline, so its rows include the `air` and `fluid` columns consumed by Horizon. Movement coefficients and landing callback bindings are read from vanilla's built-in block registry/classes; no client jar, client assets or client libraries are used.
 
 ```sh
 tools/server-data/export-server-block-data.sh \
@@ -38,6 +38,8 @@ tools/server-data/export-server-block-data.sh \
   /path/to/server-libraries \
   /path/to/resources
 ```
+
+The movement/landing exporter writes `movement-properties.nbt` with vanilla block-state identities and per-block coefficients, and `landing-definitions.json` with the resolved `fallOn`/`bounceOn` owner families, farmland base block and honey sound-type constants. `ServerResources::load` validates and binds both files; PLAY currently consumes the common fall-distance reduction only. Full `fallOn`, `stepOn` and `bounceOn` callback dispatch remains incomplete, and generating these files alone does not imply those behaviors are active.
 
 ## Complete inputs for `horizon-engine`
 

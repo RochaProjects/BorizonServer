@@ -77,7 +77,7 @@ impl PlayerHealth {
             .expect("validated player health data ID")
     }
 
-    pub(crate) fn fall_damage(&mut self, distance: f64) -> f32 {
+    pub(crate) fn fall_damage(&mut self, distance: f64, block_multiplier: f32) -> f32 {
         let attribute_value = |attributes: &mut EntityAttributes, name: &str, fallback| {
             attributes
                 .catalog()
@@ -94,9 +94,11 @@ impl PlayerHealth {
             "minecraft:fall_damage_multiplier",
             1.0,
         );
-        let damage = ((distance + 1.0e-6 - safe_distance).max(0.0) * multiplier)
-            .floor()
-            .clamp(0.0, f64::from(f32::MAX));
+        let damage = ((distance + 1.0e-6 - safe_distance).max(0.0)
+            * multiplier
+            * f64::from(block_multiplier))
+        .floor()
+        .clamp(0.0, f64::from(f32::MAX));
         damage as f32
     }
 
@@ -865,7 +867,7 @@ pub(crate) fn update_swimming(
     (swimming, in_water, eyes_in_water)
 }
 
-fn player_on_climbable(
+pub(crate) fn player_on_climbable(
     resources: &crate::resources::ServerResources,
     level: &impl horizon_world::level::LevelAccess,
     position: [f64; 3],
@@ -1171,5 +1173,21 @@ mod tests {
         player.set_health(38.0).unwrap();
         player.heal(10.0).unwrap();
         assert_eq!(player.health(), 40.0);
+    }
+
+    #[test]
+    fn fall_damage_uses_distance_and_callback_multiplier() {
+        let mut player = PlayerHealth::new(
+            catalog(20.0),
+            PlayerFloatIds {
+                health: 9,
+                absorption: 17,
+            },
+            20.0,
+        )
+        .unwrap();
+        assert_eq!(player.fall_damage(9.0, 0.2), 1.0);
+        assert_eq!(player.fall_damage(2.0 + 2.5, 2.0), 3.0);
+        assert_eq!(player.fall_damage(9.0, 0.0), 0.0);
     }
 }

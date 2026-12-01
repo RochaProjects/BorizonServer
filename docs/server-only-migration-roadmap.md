@@ -2,12 +2,28 @@
 
 ---
 
+### Continuação: contexto espacial das loot tables — 2026-11-30
+
+- [x] Antes de remover o bloco, PLAY captura os estados dos blocos carregados e o bioma disponível num cubo de 3×3×3 ao redor da posição quebrada e entrega o snapshot ao evaluator de loot. `minecraft:location_check` agora avalia offsets, bloco/tags, propriedades de estado e bioma.
+- [x] Isso corrige as condições das loot tables vanilla 26.3 de `tall_grass` e `large_fern` (4 condições em 2 tabelas): a metade superior/inferior só solta drops quando a metade vizinha correspondente existe. Blocos não carregados não são inventados como ar; sem snapshot a condição falha.
+- [x] `minecraft:table_bonus` usa o encantamento da ferramenta e a chance correspondente ao nível, limitado ao último índice da tabela. A condição aparece 20 vezes nas loot tables vanilla de folhas, alterando corretamente a chance de mudas/gravetos com Fortune.
+- [x] O modificador `minecraft:apply_bonus` agora segue as fórmulas 26.3 `ore_drops`, `uniform_bonus_count` e `binomial_with_bonus_count`, usando o encantamento da ferramenta. Essas fórmulas aparecem 32 vezes nas loot tables de blocos, incluindo minérios, ametista, plantações e creaking heart; foram comparadas com `origin/main::LootContext::modifiers`.
+- [x] `minecraft:copy_state` copia propriedades do bloco destruído para o componente de item `minecraft:block_state` e o PLAY serializa esse componente. Isso cobre 10 usos vanilla 26.3, incluindo honey level de bee nest/beehive e pose de copper golem statue.
+- [x] O contexto de loot captura NBT do block entity antes da quebra. `copy_components` agora cobre custom/item name, lock, note block sound, conteúdo/loot table de containers, abelhas, padrões/base de banner, decorações/conteúdo de vaso e profile de cabeça. As conversões de block entity foram alinhadas às migrações 26.3 em `origin/main::datafix::fix_block_entity_tag`, `banner_patterns`, `player_head_profile` e `unpack_pot_decorations`.
+- [x] PLAY materializa os drops no formato Saved ItemStack 26.3 e usa `SavedNbtContext` para obter os componentes wire tipados; isso aplica também `block_state`, componentes de `set_components`, dano e encantamentos sem duplicar codecs no engine.
+- [x] `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram. Nenhum teste foi executado.
+- [ ] `tooltip_display` e `rarity` ainda não têm origem/representação copiada do block entity neste contexto. Components fora dos codecs implementados em `SavedNbtContext` não são materializados. Campos de predicado de localização não suportados continuam falhando fechados. As sequências nomeadas seguem integradas apenas à mineração; faltam outras fontes de loot e validação Java.
+
 ### Continuação: callbacks de mineração e recipe unlocks — 2026-11-30
 
 - [x] O fluxo PLAY chama `TurtleEggBlock.playerDestroy` após drops/XP e chama `IceBlock.playerDestroy` com a verificação de Silk Touch. O primeiro reduz a quantidade de ovos restantes e emite os eventos vanilla; o segundo converte gelo em água quando a dimensão/apoio permitem. Alterações e eventos resultantes são salvos e publicados.
+- [x] As ferramentas passadas às loot tables agora incluem item, quantidade e encantamentos resolvidos pelo registry 26.3; o predicado vanilla `minecraft:tool/can_silk_touch` passa a reconhecer Silk Touch. Esse predicado é usado por 147 loot tables vanilla de blocos no bundle 26.3.
+- [x] O contexto de mineração marca `THIS_ENTITY` para jogador quebrando o bloco, conforme `Items::block_drops_by_player` na referência. `entity_properties` vazio para `this` agora funciona; esse critério aparece nas duas tabelas vanilla que precisam dele: neve e chorus flower.
+- [x] O evaluator de loot agora suporta `minecraft:match_block`, incluindo listas/tags de bloco e filtros de propriedades de estado (`state`). O critério aparece em 190 loot tables de blocos no bundle 26.3, cobrindo casos como slabs duplos, metade de portas, idade de crops, cabeças de camas e quantidade de velas.
+- [x] Mineração usa `LootTable.random_sequence` em vez do RNG global para gerar os itens. As sequências nomeadas estão no novo módulo server-side `horizon-world::random_sequences`, são carregadas de `data/minecraft/random_sequences.dat` e persistidas após o roll.
 - [x] Recipe unlocks cobrem os triggers `tick`, `inventory_changed` (itens, contagem e slots ocupados), `recipe_unlocked` e entrada do jogador na água (`enter_block` para os barcos).
 - [x] `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` e `git diff --check` passaram; nenhum teste ou build release foi executado.
-- [ ] Persistem lacunas: estados individuais de critérios de advancements não são salvos; callbacks especiais de outros blocos e o contexto completo de loot (bioma, block entity, luck/entidade e sequências dedicadas) ainda não acompanham a referência.
+- [ ] Persistem lacunas: estados individuais de critérios de advancements não são salvos; callbacks especiais de outros blocos e o contexto completo de loot (predicados com campos de entidade, bioma e origens de localização) ainda não acompanham a referência. As sequências dedicadas estão ligadas apenas à mineração de blocos, não a todas as outras fontes de loot. O `block_entity` citado pela camada de loot nativa da `main` é específico à extensão de mods; ela não é necessária ao cálculo das tabelas vanilla que estamos portando agora.
 
 ### Continuação: modificadores da mineração survival — 2026-11-30
 
@@ -260,12 +276,12 @@ Esta atualização supersede a nota do snapshot abaixo que ainda listava orbes d
 | Durabilidade de ferramentas | 🔶 desgaste básico e Unbreaking integrados; overrides `minecraft:tool`, efeitos customizados e verificação Java pendentes |
 | Menus (baú/fornalha/etc.) | 🔶 baú simples/duplo com inventário persistido; outros menus e lifecycle vanilla pendentes |
 | Block entities com tick (fornalha/spawner) | 🔶 só pistões |
-| Combate PvP/PvE | ❌ |
+| Combate PvP/PvE | 🔶 dano PvP básico entre jogadores, `pvp`, alcance e cooldown; armas, armadura equipada, knockback, eventos para observadores e PvE pendentes |
 | Mobs | ❌ |
 | Dimensões Nether e End | ❌ |
 | Persistência de item/mob entities no chunk | ❌ |
 
-Progresso estimado para “servidor vanilla 26.3 jogável com paridade ampla com `main`”: **~36%** (estimativa de engenharia, não métrica automática). A base aceita cliente Java e cobre chunks, mineração, inventário, survival básico, crafting 2×2/mesa e baús persistidos; movimento, itens, loot e advancements seguem parciais. Mobs/IA, combate, dimensões/portais, block entities, várias famílias de itens e o ciclo completo de persistência/shutdown ainda pesam bastante. Não é percentual de build nem de crates migrados, e não substitui validação end-to-end.
+Progresso estimado para “servidor vanilla 26.3 jogável com paridade ampla com `main`”: **~37%** (estimativa de engenharia, não métrica automática). A base aceita cliente Java e cobre chunks, mineração, inventário, survival básico, crafting 2×2/mesa, baús persistidos e um primeiro caminho de dano PvP. Movimento, itens, loot, PvP completo e advancements seguem parciais. Mobs/IA, dimensões/portais, block entities, várias famílias de itens e o ciclo completo de persistência/shutdown ainda pesam bastante. Não é percentual de build nem de crates migrados, e não substitui validação end-to-end.
 
 ---
 
@@ -346,11 +362,8 @@ O lifecycle básico de XP-orbs, crafting 2×2/mesa, remainders e placement de re
 
 **Arquivo:** `crates/horizon-engine/src/play.rs`, `process_play_packet`
 
-- Pacote `Interact` (action=attack) já é descartado — implementar:
-  1. Validar alcance (4.5 survival / 5.0 creative).
-  2. Aplicar dano via `ServerPlayerCombat` (já existe em `survival.rs`).
-  3. Broadcast do dano para o alvo via canal de eventos entre sessões (ainda inexistente — estender `PlayerBroadcast` ou criar `EventBroadcast`).
-  4. Alvo recebe `EntityEvent` (animação de dano) e `SetHealth` atualizado.
+- **Implementado parcialmente (2026-11-30):** pacote `Attack` procura alvo entre jogadores conectados; respeita `pvp`, modos de jogo, auto-alvo, alcance baseado na caixa em pé e atributo `entity_interaction_range`, força parcial do cooldown baseada em `attack_speed` e dano definido pelo atributo `attack_damage`. Modificadores vanilla de atributos das armas e armaduras equipadas são lidos de `items.json` e aplicados transitoriamente ao owner de atributos; isso também habilita a redução armor/toughness existente no pipeline para os danos recebidos. O dano é enfileirado em `PlayerBroadcast` e aplicado pela thread dona da sessão vítima via `ServerPlayerCombat`; resistência, proteção por encantamento, animação de dano, atualização de vida e nome do último atacante em morte PvP seguem esse caminho. A atribuição expira após 100 ticks sem dano PvP.
+- **Ainda incompleto:** armas e seus modificadores/encantamentos, curva de força parcial do ataque, crítico, sweep, escudo/bloqueio, desgaste do equipamento, modificadores customizados aplicados diretamente ao stack, encantamentos ofensivos, knockback, feedback/animação para todos os observadores e fonte completa de crédito/estatísticas do atacante. Também não há combate PvE porque ainda não há entidades vivas simuladas. O alcance usa AABB simplificada de jogador em pé e não faz raycast de obstrução; não declarar paridade vanilla.
 
 ---
 

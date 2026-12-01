@@ -36,7 +36,7 @@ use horizon_world::{
         BlockId, LevelAccess, LevelEvent, PlaceContext, PlaceOutcome, PlayerContext,
         ResidentDimension, ResidentLevel, Ticks, data::state_flags,
     },
-    loot::{BlockLootContext, LootStack},
+    loot::{BlockLootContext, LootBlockLocation, LootStack},
     nbt::Limits,
     player_mining::{self, DestroySpeedModifiers},
     ticket_levels::Sources as ChunkTicketSources,
@@ -73,6 +73,7 @@ const MAX_RETAINED_BLOCK_UPDATES: usize = 65_536;
 
 pub(crate) struct PreparedPlayWorld {
     world_root: PathBuf,
+    world_seed: i64,
     resources: Arc<ServerResources>,
     dimension_type: i32,
     spawn: [f64; 3],
@@ -94,6 +95,7 @@ pub(crate) struct PreparedPlayWorld {
     experience_orbs: ExperienceOrbStore,
     experience_orb_targets: Mutex<HashMap<i32, crate::experience_orb::ExperienceOrbTarget>>,
     loot_random: Mutex<LegacyRandom>,
+    random_sequences: Mutex<horizon_world::random_sequences::RandomSequences>,
     player_broadcast: PlayerBroadcast,
 }
 
@@ -1307,6 +1309,16 @@ struct BroadcastedPlayer {
 struct PlayerBroadcast {
     /// entity_id → current snapshot; also used as the tab-list.
     players: Mutex<HashMap<i32, BroadcastedPlayer>>,
+    /// Damage is applied by the target's owning session thread, never by the
+    /// attacker thread. This keeps PlayerSession and its health owner single-writer.
+    pending_attacks: Mutex<HashMap<i32, VecDeque<PendingPlayerAttack>>>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingPlayerAttack {
+    damage: f32,
+    source_yaw: f32,
+    attacker_name: String,
 }
 
 impl PlayerBroadcast {
@@ -1322,6 +1334,10 @@ impl PlayerBroadcast {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&entity_id);
+        self.pending_attacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&entity_id);
     }
 
     fn all(&self) -> Vec<BroadcastedPlayer> {
@@ -1331,6 +1347,39 @@ impl PlayerBroadcast {
             .values()
             .cloned()
             .collect()
+    }
+
+    fn queue_attack(&self, entity_id: i32, attack: PendingPlayerAttack) -> bool {
+        if !self
+            .players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&entity_id)
+        {
+            return false;
+        }
+        let mut pending = self
+            .pending_attacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let attacks = pending.entry(entity_id).or_default();
+        // Bound queued work if a client floods attack packets while the target
+        // session is stalled. A normal tick only needs a few events at most.
+        if attacks.len() < PACKETS_PER_TICK {
+            attacks.push_back(attack);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_attacks(&self, entity_id: i32) -> Vec<PendingPlayerAttack> {
+        self.pending_attacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&entity_id)
+            .map(VecDeque::into)
+            .unwrap_or_default()
     }
 }
 
@@ -1727,6 +1776,9 @@ impl PreparedPlayWorld {
             .load_world_basics()
             .map_err(|error| format!("read saved PLAY world settings: {error}"))?;
         let seed = saved_basics.seed.unwrap_or(seed);
+        let random_sequences = saved_world
+            .load_random_sequences()
+            .map_err(|error| format!("read PLAY random sequences: {error}"))?;
         let generator = OverworldGenerator::new(resources.worldgen.clone(), seed)
             .map_err(|error| format!("create vanilla Overworld generator: {error}"))?;
         let origin = ChunkPos::new(0, 0);
@@ -1792,6 +1844,7 @@ impl PreparedPlayWorld {
         let entity_ids = EntityIdAllocator::default();
         let mut prepared = Self {
             world_root: world_root.to_owned(),
+            world_seed: seed,
             resources,
             dimension_type,
             spawn,
@@ -1813,6 +1866,7 @@ impl PreparedPlayWorld {
             experience_orbs: ExperienceOrbStore::with_allocator(entity_ids),
             experience_orb_targets: Mutex::new(HashMap::new()),
             loot_random: Mutex::new(LegacyRandom::new(seed)),
+            random_sequences: Mutex::new(random_sequences),
             player_broadcast: PlayerBroadcast::default(),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
@@ -3346,6 +3400,7 @@ struct PlayerSession {
     crafting_table: Option<OpenCraftingTable>,
     health: f32,
     health_state: Option<crate::survival::PlayerHealth>,
+    last_player_attacker: Option<(String, u64)>,
     death_announced: bool,
     food: horizon_world::food::FoodData,
     item_use: Option<FoodUseState>,
@@ -3370,6 +3425,7 @@ struct PlayerSession {
     was_eye_in_water: bool,
     was_in_water: bool,
     server_tick: u64,
+    last_attack_tick: Option<u64>,
     digging: Option<DiggingState>,
     delayed_dig: Option<DiggingState>,
     dig_clock: Option<([i32; 3], u64)>,
@@ -3609,6 +3665,7 @@ impl PlayerSession {
             crafting_table: None,
             health: 20.0,
             health_state: None,
+            last_player_attacker: None,
             death_announced: false,
             food: horizon_world::food::FoodData::default(),
             item_use: None,
@@ -3633,6 +3690,7 @@ impl PlayerSession {
             was_eye_in_water: false,
             was_in_water: false,
             server_tick: 0,
+            last_attack_tick: None,
             digging: None,
             delayed_dig: None,
             dig_clock: None,
@@ -4071,6 +4129,7 @@ fn run_play_session(
                 validate_open_menus(writer, player, world)?;
             }
             advance_player_mining(writer, player, world)?;
+            apply_pending_player_attacks(writer, player, world)?;
             advance_player_survival(writer, player, world)?;
             if let Some(world) = world {
                 world.set_experience_orb_target(
@@ -4454,16 +4513,20 @@ fn advance_player_survival(
             .expect("dead state has a health owner")
             .death_message()
             .to_owned();
+        let mut death_message_arguments = vec![Tag::String(JavaString::from(player.name.as_str()))];
+        if death_message_key == "death.attack.player"
+            && let Some((attacker, tick)) = &player.last_player_attacker
+            && player.server_tick.saturating_sub(*tick) <= 100
+        {
+            death_message_arguments.push(Tag::String(JavaString::from(attacker.as_str())));
+        }
         let message = Tag::Compound(
             [
                 (
                     JavaString::from("translate"),
                     Tag::String(JavaString::from(death_message_key.as_str())),
                 ),
-                (
-                    JavaString::from("with"),
-                    Tag::List(vec![Tag::String(JavaString::from(player.name.as_str()))]),
-                ),
+                (JavaString::from("with"), Tag::List(death_message_arguments)),
             ]
             .into_iter()
             .collect(),
@@ -4497,6 +4560,159 @@ fn advance_player_survival(
     Ok(())
 }
 
+/// Accept a melee attack only against a connected player inside the server-side
+/// interaction range. Damage is queued for the target's session thread so no
+/// session state is mutated cross-thread.
+fn process_player_attack(
+    attacker: &mut PlayerSession,
+    target_id: i32,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    if !attacker.loaded || !matches!(attacker.game_mode, 0 | 2) || attacker.health <= 0.0 {
+        return Ok(());
+    }
+    let target = world
+        .player_broadcast
+        .all()
+        .into_iter()
+        .find(|target| target.entity_id == target_id);
+    let Some(target) = target else {
+        return Ok(());
+    };
+    if target.entity_id == attacker.entity_id || target.game_mode == 3 {
+        return Ok(());
+    }
+    let pvp_enabled = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .game_rules()
+        .bool("pvp");
+    if !pvp_enabled {
+        return Ok(());
+    }
+
+    let equipment_modifiers = attacker.inventory.equipped_attribute_modifiers(
+        attacker.selected_slot,
+        &world.resources.item_ids,
+        &world.resources.item_defaults,
+    );
+    let (attack_range, base_damage, attack_speed) = {
+        let health = attacker.health_state.as_mut();
+        let Some(health) = health else {
+            return Ok(());
+        };
+        if health.is_dead() {
+            return Ok(());
+        }
+        health.apply_equipment_modifiers(&equipment_modifiers)?;
+        let values = (
+            health.attribute_value("minecraft:entity_interaction_range", 3.0),
+            health.attribute_value("minecraft:attack_damage", 1.0),
+            health.attribute_value("minecraft:attack_speed", 4.0),
+        );
+        health.clear_equipment_modifiers()?;
+        values
+    };
+    if !attack_range.is_finite() || attack_range <= 0.0 {
+        return Ok(());
+    }
+
+    // Player's standing hit box is 0.6 × 1.8. Measure from the attacker's
+    // eye to the nearest point on the target box, matching entity reach checks
+    // more closely than comparing the two feet positions.
+    let eye = [
+        attacker.position[0],
+        attacker.position[1] + 1.62,
+        attacker.position[2],
+    ];
+    let closest = [
+        eye[0].clamp(target.position[0] - 0.3, target.position[0] + 0.3),
+        eye[1].clamp(target.position[1], target.position[1] + 1.8),
+        eye[2].clamp(target.position[2] - 0.3, target.position[2] + 0.3),
+    ];
+    let distance_squared = (eye[0] - closest[0]).powi(2)
+        + (eye[1] - closest[1]).powi(2)
+        + (eye[2] - closest[2]).powi(2);
+    if distance_squared > attack_range.powi(2) {
+        return Ok(());
+    }
+
+    let cooldown_ticks = (20.0 / attack_speed.max(0.1)).ceil() as u64;
+    let elapsed_ticks = attacker
+        .last_attack_tick
+        .map(|last| attacker.server_tick.saturating_sub(last))
+        .unwrap_or(cooldown_ticks);
+    if elapsed_ticks == 0 {
+        return Ok(());
+    }
+    attacker.last_attack_tick = Some(attacker.server_tick);
+    if !base_damage.is_finite() || base_damage <= 0.0 {
+        return Ok(());
+    }
+    // Player.attack scales damage while the attack-strength ticker refills;
+    // a partly charged hit remains valid, with the vanilla 20% floor.
+    let strength = (elapsed_ticks as f64 / cooldown_ticks.max(1) as f64).clamp(0.0, 1.0);
+    let damage = base_damage * (0.2 + strength * strength * 0.8);
+
+    let dx = target.position[0] - attacker.position[0];
+    let dz = target.position[2] - attacker.position[2];
+    let source_yaw = (-(dx as f32)).atan2(dz as f32).to_degrees();
+    world.player_broadcast.queue_attack(
+        target_id,
+        PendingPlayerAttack {
+            damage: damage as f32,
+            source_yaw,
+            attacker_name: attacker.name.clone(),
+        },
+    );
+    Ok(())
+}
+
+fn apply_pending_player_attacks(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    for attack in world.player_broadcast.take_attacks(player.entity_id) {
+        if player.game_mode == 3 || player.health <= 0.0 {
+            continue;
+        }
+        let health_before = player.health;
+        hurt_player_environmentally(
+            player,
+            world,
+            match world.difficulty {
+                0 => horizon_world::food::Difficulty::Peaceful,
+                1 => horizon_world::food::Difficulty::Easy,
+                2 => horizon_world::food::Difficulty::Normal,
+                _ => horizon_world::food::Difficulty::Hard,
+            },
+            "minecraft:player_attack",
+            attack.damage,
+        )?;
+        if player.health < health_before {
+            player.last_player_attacker = Some((attack.attacker_name, player.server_tick));
+        }
+        writer
+            .send(
+                &play::Clientbound::HurtAnimation(play::HurtAnimation {
+                    id: player.entity_id,
+                    yaw: attack.source_yaw,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("send player melee hurt animation: {error}"))?;
+    }
+    Ok(())
+}
+
 fn process_play_packet(
     writer: &mut horizon_protocol::connection::ConnWriter,
     packet: play::Serverbound,
@@ -4509,6 +4725,9 @@ fn process_play_packet(
         play::Serverbound::AcceptTeleportation(packet) => player.accept_teleport(&packet)?,
         play::Serverbound::PlayerAction(packet) => {
             process_player_action(writer, player, packet, world)?;
+        }
+        play::Serverbound::Attack(packet) => {
+            process_player_attack(player, packet.id, world)?;
         }
         play::Serverbound::KeepAlive(response) => match pending_keepalive.take() {
             Some((expected, _)) if response.id == expected => *last_keepalive = Instant::now(),
@@ -5595,8 +5814,14 @@ fn hurt_player_environmentally(
     }
     let protection = player_damage_protection(player, &world.resources, damage_name);
     let resistance_amplifier = player_effect_amplifier(player, "minecraft:resistance");
+    let equipment_modifiers = player.inventory.equipped_attribute_modifiers(
+        player.selected_slot,
+        &world.resources.item_ids,
+        &world.resources.item_defaults,
+    );
     if let Some(health) = player.health_state.as_mut() {
-        crate::survival::hurt(
+        health.apply_equipment_modifiers(&equipment_modifiers)?;
+        let damage_result = crate::survival::hurt(
             health,
             damage_types,
             damage_name,
@@ -5607,7 +5832,10 @@ fn hurt_player_environmentally(
             protection,
             resistance_amplifier,
             amount,
-        )?;
+        );
+        let cleanup_result = health.clear_equipment_modifiers();
+        damage_result?;
+        cleanup_result?;
         player.health = health.health();
     }
     Ok(())
@@ -7498,7 +7726,20 @@ fn destroy_player_block(
         .runtime
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let (destroyed, old_state, old_state_id, hardness, correct_tool, block_drops) = {
+    let (
+        destroyed,
+        old_state,
+        old_state_id,
+        block_entity,
+        locations,
+        hardness,
+        correct_tool,
+        block_drops,
+    ) = {
+        let block_entity = runtime
+            .dimension("minecraft:overworld")
+            .and_then(|dimension| dimension.active_chunk_data(pos.chunk()))
+            .and_then(|chunk| read_chest_block_entity(&chunk.root().tag, pos));
         let resident = runtime
             .dimension_mut("minecraft:overworld")
             .expect("the Play Overworld is registered")
@@ -7512,6 +7753,34 @@ fn destroy_player_block(
             .registry
             .state(state)
             .ok_or("resident block state is absent from the registry")?;
+        let mut locations = HashMap::new();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let offset = [dx, dy, dz];
+                    let sample_pos = pos.offset(dx, dy, dz);
+                    if !resident.level().is_loaded(sample_pos) {
+                        continue;
+                    }
+                    let sample_id = resident.level().block_state(sample_pos);
+                    let Some(sample) = world.resources.registry.state(sample_id) else {
+                        continue;
+                    };
+                    locations.insert(
+                        offset,
+                        LootBlockLocation {
+                            block: sample.name.clone(),
+                            properties: sample
+                                .properties
+                                .iter()
+                                .map(|(key, value)| (key.clone(), value.clone()))
+                                .collect(),
+                            biome: resident.level().biome_name(sample_pos).map(str::to_owned),
+                        },
+                    );
+                }
+            }
+        }
         let facts = world.resources.behaviours.facts(state);
         let flags = facts.flags;
         let hardness = facts.hardness;
@@ -7533,7 +7802,16 @@ fn destroy_player_block(
             correct_tool,
         );
         let block_drops = runtime.game_rules().bool("block_drops");
-        (destroyed, block, state, hardness, correct_tool, block_drops)
+        (
+            destroyed,
+            block,
+            state,
+            block_entity,
+            locations,
+            hardness,
+            correct_tool,
+            block_drops,
+        )
     };
     let (changes, events) = if destroyed {
         save_runtime_dirty_chunks(&mut runtime, &world.resources)?;
@@ -7549,7 +7827,7 @@ fn destroy_player_block(
             world.publish_crack_progress(player.entity_id, digging.pos, -1)?;
         }
         if player.game_mode != 1 && correct_tool && block_drops {
-            spawn_block_loot(player, world, &old_state, pos)?;
+            spawn_block_loot(player, world, &old_state, pos, block_entity, locations)?;
         }
         spawn_block_experience(player, world, &old_state, pos, block_drops)?;
         let prevents_ice_melting = player_has_enchantment(player, world, "minecraft:silk_touch");
@@ -7636,6 +7914,8 @@ fn spawn_block_loot(
     world: &PreparedPlayWorld,
     block: &horizon_world::chunk::BlockState,
     pos: BlockPos,
+    block_entity: Option<horizon_world::nbt::Compound>,
+    locations: HashMap<[i32; 3], LootBlockLocation>,
 ) -> Result<(), String> {
     let Some((namespace, name)) = block.name.split_once(':') else {
         return Ok(());
@@ -7644,54 +7924,43 @@ fn spawn_block_loot(
     let held_tool = player
         .inventory
         .hotbar(player.selected_slot)
-        .and_then(|stack| world.resources.item_ids.name(stack.item))
-        .map(LootStack::new);
+        .and_then(|stack| loot_tool_stack(stack, world));
     let mut context = BlockLootContext {
         block: block.name.clone(),
         tool: held_tool,
+        this_entity: true,
+        block_entity,
+        locations,
         ..BlockLootContext::default()
     };
     for (key, value) in &block.properties {
         context.properties.insert(key.clone(), value.clone());
     }
 
+    let loot = &world.resources.loot;
+    let drops = if let Some(sequence) = loot.random_sequence(&table) {
+        let mut sequences = world
+            .random_sequences
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let drops = loot.roll_block(&table, sequences.get(sequence, world.world_seed), &context);
+        horizon_world::world_saved_data::WorldSavedData::new(&world.world_root)
+            .save_random_sequences(&sequences)
+            .map_err(|error| format!("save block loot random sequence: {error}"))?;
+        drops
+    } else {
+        let mut random = world
+            .loot_random
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        loot.roll_block(&table, &mut *random, &context)
+    };
     let mut random = world
         .loot_random
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let drops = world
-        .resources
-        .loot
-        .roll_block(&table, &mut *random, &context);
     for drop in drops {
-        let Some(item_id) = world.resources.item_ids.id(&drop.item) else {
-            return Err(format!("loot table produced unknown item {}", drop.item));
-        };
-        let mut stack = Stack::new(item_id, drop.count);
-        if drop.damage > 0 {
-            stack.added.push((
-                horizon_protocol::item::component::DAMAGE,
-                ItemComponent::Int(drop.damage),
-            ));
-        }
-        let enchantments: Vec<(i32, i32)> = drop
-            .enchantments
-            .iter()
-            .filter_map(|(name, level)| {
-                world
-                    .resources
-                    .builtin_registries
-                    .get("minecraft:enchantment")?
-                    .id(name)
-                    .map(|id| (id, *level))
-            })
-            .collect();
-        if !enchantments.is_empty() {
-            stack.added.push((
-                horizon_protocol::item::component::ENCHANTMENTS,
-                ItemComponent::Enchantments(enchantments),
-            ));
-        }
+        let stack = block_loot_stack(&drop, world)?;
 
         // Match Block.popResource's randomized point; the item's own random
         // stream supplies the small constructor velocity until entity ticking
@@ -7705,6 +7974,103 @@ fn spawn_block_loot(
         world.item_entities.spawn(stack, position, velocity)?;
     }
     Ok(())
+}
+
+fn block_loot_stack(drop: &LootStack, world: &PreparedPlayWorld) -> Result<Stack, String> {
+    use horizon_world::nbt::{Compound, JavaString, Tag};
+
+    if world.resources.item_ids.id(&drop.item).is_none() {
+        return Err(format!("loot table produced unknown item {}", drop.item));
+    }
+    let mut components = Compound::new();
+    let mut insert = |name: &str, value: Tag| {
+        components.insert(JavaString::from(name), value);
+    };
+    if drop.damage > 0 {
+        insert("minecraft:damage", Tag::Int(drop.damage));
+    }
+    if !drop.enchantments.is_empty() {
+        let levels = drop
+            .enchantments
+            .iter()
+            .map(|(name, level)| (JavaString::from(name.as_str()), Tag::Int(*level)))
+            .collect();
+        insert(
+            "minecraft:enchantments",
+            Tag::compound([("levels", Tag::Compound(levels))]),
+        );
+    }
+    if let Some(potion) = &drop.potion {
+        insert(
+            "minecraft:potion_contents",
+            Tag::compound([("potion", Tag::String(potion.as_str().into()))]),
+        );
+    }
+    for (name, value) in &drop.names {
+        if let Some(value) = horizon_world::loot::json_tag(value) {
+            insert(name, value);
+        }
+    }
+    for (name, value) in &drop.components {
+        if value.is_null() {
+            insert(&format!("!{name}"), Tag::Byte(1));
+        } else {
+            if let Some(value) = horizon_world::loot::json_tag(value) {
+                insert(name, value);
+            }
+        }
+    }
+    for (name, value) in &drop.nbt_components {
+        insert(name, value.clone());
+    }
+    if let Some(amplifier) = drop.ominous_amplifier {
+        insert("minecraft:ominous_bottle_amplifier", Tag::Int(amplifier));
+    }
+    if !drop.stew_effects.is_empty() {
+        let effects = drop
+            .stew_effects
+            .iter()
+            .map(|(effect, duration)| {
+                Tag::compound([
+                    ("id", Tag::String(effect.as_str().into())),
+                    ("duration", Tag::Int(*duration)),
+                ])
+            })
+            .collect();
+        insert("minecraft:suspicious_stew_effects", Tag::List(effects));
+    }
+    let saved = Tag::compound([
+        ("id", Tag::String(drop.item.as_str().into())),
+        ("count", Tag::Int(drop.count)),
+        ("components", Tag::Compound(components)),
+    ]);
+    world
+        .resources
+        .saved_item_nbt
+        .read(&saved)
+        .map_err(|error| format!("decode item produced by loot table: {error}"))
+}
+
+fn loot_tool_stack(stack: &Stack, world: &PreparedPlayWorld) -> Option<LootStack> {
+    let item = world.resources.item_ids.name(stack.item)?;
+    let mut loot_stack = LootStack::new(item);
+    loot_stack.count = stack.count;
+    loot_stack.damage = stack.damage();
+    if let Some(ItemComponent::Enchantments(enchantments)) =
+        stack.component(horizon_protocol::item::component::ENCHANTMENTS)
+    {
+        if let Some(registry) = world
+            .resources
+            .builtin_registries
+            .get("minecraft:enchantment")
+        {
+            loot_stack.enchantments = enchantments
+                .iter()
+                .filter_map(|(id, level)| Some((registry.name(*id)?.to_owned(), *level)))
+                .collect();
+        }
+    }
+    Some(loot_stack)
 }
 
 fn player_has_enchantment(player: &PlayerSession, world: &PreparedPlayWorld, name: &str) -> bool {
@@ -8825,6 +9191,7 @@ fn respawn_player(
     }
     player.item_use = None;
     player.food = horizon_world::food::FoodData::default();
+    player.last_player_attacker = None;
     player.death_announced = false;
     player.position = spawn;
     player.chunk_center = center;

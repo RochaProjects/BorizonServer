@@ -87,6 +87,9 @@ pub(crate) struct ServerResources {
     pub(crate) synchronized_registries: RegistryBundle,
     pub(crate) builtin_registries: Builtin,
     pub(crate) item_ids: Ids,
+    /// Saved item component defaults exported from the version-matched
+    /// vanilla item registry. PLAY uses these for equipped attribute modifiers.
+    pub(crate) item_defaults: serde_json::Value,
     pub(crate) mob_effect_ids: Ids,
     pub(crate) consumable_items: HashMap<i32, ConsumableItem>,
     pub(crate) mending_enchantment_id: Option<i32>,
@@ -369,6 +372,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         synchronized_registries,
         builtin_registries,
         item_ids,
+        item_defaults,
         mob_effect_ids,
         consumable_items,
         mending_enchantment_id,

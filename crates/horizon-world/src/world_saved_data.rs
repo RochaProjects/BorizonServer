@@ -13,6 +13,7 @@ use crate::{
     gamerules::GameRules,
     identifier::Identifier,
     nbt::{Compound, JavaString, Tag},
+    random_sequences::RandomSequences,
     scoreboard::Scoreboard,
     weather::Weather,
     world_border::WorldBorder,
@@ -269,6 +270,30 @@ impl WorldSavedData {
     /// The world-global `data/minecraft/weather.dat`.
     pub fn weather_path(&self) -> PathBuf {
         self.world_root.join("data/minecraft/weather.dat")
+    }
+
+    /// The world-global `data/minecraft/random_sequences.dat`.
+    pub fn random_sequences_path(&self) -> PathBuf {
+        self.world_root.join("data/minecraft/random_sequences.dat")
+    }
+
+    /// Load vanilla's named random streams, applying any SavedData file fixes.
+    pub fn load_random_sequences(&self) -> io::Result<RandomSequences> {
+        Ok(
+            read_saved_data(&self.random_sequences_path(), Ty::SavedRandomSequences)?
+                .as_ref()
+                .map(RandomSequences::from_nbt)
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Save named random stream states in vanilla SavedData form.
+    pub fn save_random_sequences(&self, sequences: &RandomSequences) -> io::Result<()> {
+        let path = self.random_sequences_path();
+        if sequences.is_empty() && !path.exists() {
+            return Ok(());
+        }
+        write_saved_data(&path, sequences.to_nbt())
     }
 
     /// The world-global `data/minecraft/world_clocks.dat`.

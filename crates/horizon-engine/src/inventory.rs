@@ -49,6 +49,83 @@ impl Default for PlayerInventory {
 }
 
 impl PlayerInventory {
+    /// Resolve the data-driven `minecraft:attribute_modifiers` defaults for
+    /// items currently equipped in player equipment slots. Explicit stack
+    /// component patches are handled separately by item-stack decoding; this
+    /// covers vanilla equipment defaults from the matched `items.json` bundle.
+    pub(crate) fn equipped_attribute_modifiers(
+        &self,
+        selected: i16,
+        item_ids: &horizon_protocol::registry::Ids,
+        defaults: &serde_json::Value,
+    ) -> Vec<(String, String, f64, horizon_world::attributes::Operation)> {
+        let mut equipped = Vec::with_capacity(6);
+        if let Ok(selected) = usize::try_from(selected)
+            && selected < 9
+        {
+            equipped.push((36 + selected, "mainhand"));
+        }
+        equipped.extend([
+            (45, "offhand"),
+            (8, "feet"),
+            (7, "legs"),
+            (6, "chest"),
+            (5, "head"),
+        ]);
+
+        let mut result = Vec::new();
+        for (slot, slot_name) in equipped {
+            let Some(stack) = self.slots.get(slot).and_then(Option::as_ref) else {
+                continue;
+            };
+            let Some(item_name) = item_ids.name(stack.item) else {
+                continue;
+            };
+            let Some(modifiers) = defaults
+                .get(item_name)
+                .and_then(|item| item.get("minecraft:attribute_modifiers"))
+                .and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+            for modifier in modifiers {
+                if modifier.get("slot").and_then(serde_json::Value::as_str) != Some(slot_name) {
+                    continue;
+                }
+                let (Some(attribute), Some(id), Some(amount), Some(operation)) = (
+                    modifier.get("type").and_then(serde_json::Value::as_str),
+                    modifier.get("id").and_then(serde_json::Value::as_str),
+                    modifier.get("amount").and_then(serde_json::Value::as_f64),
+                    modifier
+                        .get("operation")
+                        .and_then(serde_json::Value::as_str),
+                ) else {
+                    continue;
+                };
+                let operation = match operation {
+                    "add_value" => horizon_world::attributes::Operation::AddValue,
+                    "add_multiplied_base" => {
+                        horizon_world::attributes::Operation::AddMultipliedBase
+                    }
+                    "add_multiplied_total" => {
+                        horizon_world::attributes::Operation::AddMultipliedTotal
+                    }
+                    _ => continue,
+                };
+                // Include the equipment slot so identical modifier IDs on
+                // different slots remain independent in the attribute owner.
+                let path = id.replace(':', "/");
+                result.push((
+                    attribute.to_owned(),
+                    format!("borizon:equipment/{slot_name}/{path}"),
+                    amount,
+                    operation,
+                ));
+            }
+        }
+        result
+    }
+
     /// Restore vanilla `Inventory` slots from a DataFixed player compound.
     pub(crate) fn load_saved(&mut self, player: &Tag, nbt: &SavedNbtContext) -> Result<(), String> {
         self.slots.fill(None);

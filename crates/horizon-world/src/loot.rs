@@ -80,6 +80,8 @@ pub struct LootStack {
     pub stew_effects: Vec<(String, i32)>,
     /// Set by set_name: (`custom_name` or `item_name`, the text component).
     pub names: Vec<(String, Value)>,
+    /// Components copied from block-entity NBT without lossy JSON conversion.
+    pub nbt_components: Vec<(String, Tag)>,
     /// Set by set_components: (component id, its JSON value; null removes
     /// it), a later patch of the same id replacing an earlier one.
     pub components: Vec<(String, Value)>,
@@ -129,6 +131,7 @@ impl LootStack {
             ominous_amplifier: None,
             stew_effects: Vec::new(),
             names: Vec::new(),
+            nbt_components: Vec::new(),
             components: Vec::new(),
         }
     }
@@ -285,8 +288,317 @@ pub struct BlockLootContext {
     pub properties: HashMap<String, String>,
     pub tool: Option<LootStack>,
     pub biome: Option<String>,
+    /// `LootContextParams.THIS_ENTITY` is present when a player breaks the
+    /// block. Vanilla block loot uses this for tables such as snow and chorus
+    /// flower, even when no entity predicate fields are requested.
+    pub this_entity: bool,
+    /// The block entity captured before block destruction, if present.
+    pub block_entity: Option<crate::nbt::Compound>,
+    /// Nearby block-state snapshots used by `location_check` in block loot
+    /// tables. Keys are offsets from the broken block.
+    pub locations: HashMap<[i32; 3], LootBlockLocation>,
     /// `None` means the block was not destroyed by an explosion.
     pub explosion_radius: Option<f32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LootBlockLocation {
+    pub block: String,
+    pub properties: HashMap<String, String>,
+    pub biome: Option<String>,
+}
+
+fn copy_block_entity_component(block: &BlockLootContext, component: &str) -> Option<Tag> {
+    use crate::nbt::{Compound, JavaString};
+    let entity = block.block_entity.as_ref()?;
+    let get = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| entity.get(&JavaString::from(*name)))
+    };
+    if let Some(value) = entity
+        .get(&JavaString::from("components"))
+        .and_then(|components| components.get(component))
+    {
+        return Some(value.clone());
+    }
+    let integer = |tag: &Tag| match tag {
+        Tag::Byte(value) => Some(i32::from(*value)),
+        Tag::Short(value) => Some(i32::from(*value)),
+        Tag::Int(value) => Some(*value),
+        Tag::Long(value) => i32::try_from(*value).ok(),
+        _ => None,
+    };
+    match component {
+        "minecraft:custom_name" => get(&["CustomName", "custom_name"]).cloned(),
+        "minecraft:item_name" => get(&["ItemName", "item_name"]).cloned(),
+        "minecraft:lock" => get(&["Lock", "lock"]).cloned(),
+        "minecraft:note_block_sound" => get(&["note_block_sound"]).cloned(),
+        "minecraft:container_loot" => {
+            let loot_table = get(&["LootTable", "loot_table"])?.clone();
+            let mut value = Compound::from([(JavaString::from("loot_table"), loot_table)]);
+            if let Some(seed) = get(&["LootTableSeed", "seed"]) {
+                let seed = match seed {
+                    Tag::Long(seed) => Some(*seed),
+                    other => integer(other).map(i64::from),
+                };
+                if let Some(seed) = seed.filter(|seed| *seed != 0) {
+                    value.insert(JavaString::from("seed"), Tag::Long(seed));
+                }
+            }
+            Some(Tag::Compound(value))
+        }
+        "minecraft:container" => {
+            if let Some(Tag::List(items)) = get(&["Items", "items"]) {
+                let entries = items
+                    .iter()
+                    .filter_map(|item| {
+                        let Tag::Compound(fields) = item else {
+                            return None;
+                        };
+                        let slot = integer(fields.get(&JavaString::from("Slot"))?)? as u8;
+                        let mut saved_item = fields.clone();
+                        saved_item.remove(&JavaString::from("Slot"));
+                        Some(Tag::compound([
+                            ("slot", Tag::Int(i32::from(slot))),
+                            ("item", Tag::Compound(saved_item)),
+                        ]))
+                    })
+                    .collect::<Vec<_>>();
+                return (!entries.is_empty()).then_some(Tag::List(entries));
+            }
+            if block.block == "minecraft:decorated_pot"
+                && let Some(item) = get(&["item"])
+            {
+                return Some(Tag::List(vec![Tag::compound([
+                    ("slot", Tag::Int(0)),
+                    ("item", item.clone()),
+                ])]));
+            }
+            None
+        }
+        "minecraft:bees" => {
+            let Tag::List(bees) = get(&["bees", "Bees"])? else {
+                return None;
+            };
+            Some(Tag::List(
+                bees.iter()
+                    .filter_map(|bee| {
+                        let entity_data = bee
+                            .get("EntityData")
+                            .or_else(|| bee.get("entity_data"))?
+                            .clone();
+                        let read_ticks = |upper: &str, lower: &str| {
+                            integer(bee.get(upper).or_else(|| bee.get(lower))?)
+                        };
+                        Some(Tag::compound([
+                            ("entity_data", entity_data),
+                            (
+                                "ticks_in_hive",
+                                Tag::Int(read_ticks("TicksInHive", "ticks_in_hive")?),
+                            ),
+                            (
+                                "min_ticks_in_hive",
+                                Tag::Int(read_ticks("MinOccupationTicks", "min_ticks_in_hive")?),
+                            ),
+                        ]))
+                    })
+                    .collect(),
+            ))
+        }
+        "minecraft:banner_patterns" => {
+            let Tag::List(patterns) = get(&["patterns", "Patterns"])? else {
+                return None;
+            };
+            let colors = [
+                "white",
+                "orange",
+                "magenta",
+                "light_blue",
+                "yellow",
+                "lime",
+                "pink",
+                "gray",
+                "light_gray",
+                "cyan",
+                "purple",
+                "blue",
+                "brown",
+                "green",
+                "red",
+                "black",
+            ];
+            const PATTERN_IDS: [(&str, &str); 41] = [
+                ("b", "minecraft:base"),
+                ("bl", "minecraft:square_bottom_left"),
+                ("br", "minecraft:square_bottom_right"),
+                ("tl", "minecraft:square_top_left"),
+                ("tr", "minecraft:square_top_right"),
+                ("bs", "minecraft:stripe_bottom"),
+                ("ts", "minecraft:stripe_top"),
+                ("ls", "minecraft:stripe_left"),
+                ("rs", "minecraft:stripe_right"),
+                ("cs", "minecraft:stripe_center"),
+                ("ms", "minecraft:stripe_middle"),
+                ("drs", "minecraft:stripe_downright"),
+                ("dls", "minecraft:stripe_downleft"),
+                ("ss", "minecraft:small_stripes"),
+                ("cr", "minecraft:cross"),
+                ("sc", "minecraft:straight_cross"),
+                ("bt", "minecraft:triangle_bottom"),
+                ("tt", "minecraft:triangle_top"),
+                ("bts", "minecraft:triangles_bottom"),
+                ("tts", "minecraft:triangles_top"),
+                ("ld", "minecraft:diagonal_left"),
+                ("rd", "minecraft:diagonal_up_right"),
+                ("lud", "minecraft:diagonal_up_left"),
+                ("rud", "minecraft:diagonal_right"),
+                ("mc", "minecraft:circle"),
+                ("mr", "minecraft:rhombus"),
+                ("vh", "minecraft:half_vertical"),
+                ("hh", "minecraft:half_horizontal"),
+                ("vhr", "minecraft:half_vertical_right"),
+                ("hhb", "minecraft:half_horizontal_bottom"),
+                ("bo", "minecraft:border"),
+                ("cbo", "minecraft:curly_border"),
+                ("gra", "minecraft:gradient"),
+                ("gru", "minecraft:gradient_up"),
+                ("bri", "minecraft:bricks"),
+                ("glb", "minecraft:globe"),
+                ("cre", "minecraft:creeper"),
+                ("sku", "minecraft:skull"),
+                ("flo", "minecraft:flower"),
+                ("moj", "minecraft:mojang"),
+                ("pig", "minecraft:piglin"),
+            ];
+            Some(Tag::List(
+                patterns
+                    .iter()
+                    .filter_map(|pattern| {
+                        let name = pattern.get("pattern").or_else(|| pattern.get("Pattern"))?;
+                        let name = match name {
+                            Tag::String(name) => name.to_string_lossy(),
+                            _ => return None,
+                        };
+                        let color = pattern.get("color").or_else(|| pattern.get("Color"))?;
+                        let color = match color {
+                            Tag::String(name) => name.to_string_lossy(),
+                            value => colors.get(integer(value)? as usize)?.to_string(),
+                        };
+                        let name = PATTERN_IDS
+                            .iter()
+                            .find(|(short, _)| *short == name)
+                            .map_or_else(
+                                || {
+                                    if name.contains(':') {
+                                        name.clone()
+                                    } else {
+                                        format!("minecraft:{name}")
+                                    }
+                                },
+                                |(_, id)| (*id).to_owned(),
+                            );
+                        Some(Tag::compound([
+                            ("pattern", Tag::String(name.as_str().into())),
+                            ("color", Tag::String(color.as_str().into())),
+                        ]))
+                    })
+                    .collect(),
+            ))
+        }
+        "minecraft:base_color" => {
+            let base = get(&["Base", "base_color"])?;
+            let color = match base {
+                Tag::String(name) => name.to_string_lossy(),
+                value => [
+                    "white",
+                    "orange",
+                    "magenta",
+                    "light_blue",
+                    "yellow",
+                    "lime",
+                    "pink",
+                    "gray",
+                    "light_gray",
+                    "cyan",
+                    "purple",
+                    "blue",
+                    "brown",
+                    "green",
+                    "red",
+                    "black",
+                ]
+                .get(integer(value)? as usize)?
+                .to_string(),
+            };
+            Some(Tag::String(color.as_str().into()))
+        }
+        "minecraft:pot_decorations" => {
+            let sherds = get(&["sherds", "pot_decorations"])?;
+            let Tag::List(items) = sherds else {
+                return Some(sherds.clone());
+            };
+            let mut sides = Compound::new();
+            for (i, side) in ["back", "left", "right", "front"].iter().enumerate() {
+                let item = items
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| Tag::String("minecraft:brick".into()));
+                let item = match item {
+                    Tag::String(id) => Tag::compound([("id", Tag::String(id))]),
+                    other => other,
+                };
+                sides.insert(JavaString::from(*side), item);
+            }
+            Some(Tag::Compound(sides))
+        }
+        "minecraft:profile" => {
+            let profile = get(&["profile", "SkullOwner", "ExtraType"])?;
+            if profile.get("name").is_some() {
+                return Some(profile.clone());
+            }
+            let mut normalized = Compound::new();
+            if let Some(name) = profile.get("Name").cloned() {
+                normalized.insert(JavaString::from("name"), name);
+            } else if let Tag::String(name) = profile {
+                normalized.insert(JavaString::from("name"), Tag::String(name.clone()));
+            }
+            if let Some(id) = profile.get("Id").cloned() {
+                normalized.insert(JavaString::from("id"), id);
+            }
+            if let Some(Tag::Compound(properties)) = profile.get("Properties") {
+                let flattened = properties
+                    .iter()
+                    .flat_map(|(name, values)| match values {
+                        Tag::List(values) => values
+                            .iter()
+                            .filter_map(|property| {
+                                let mut normalized = Tag::compound([
+                                    ("name", Tag::String(name.clone())),
+                                    ("value", property.get("Value")?.clone()),
+                                ]);
+                                if let Some(signature) = property.get("Signature") {
+                                    if let Tag::Compound(fields) = &mut normalized {
+                                        fields.insert(
+                                            JavaString::from("signature"),
+                                            signature.clone(),
+                                        );
+                                    }
+                                }
+                                Some(normalized)
+                            })
+                            .collect::<Vec<_>>(),
+                        _ => Vec::new(),
+                    })
+                    .collect::<Vec<_>>();
+                if !flattened.is_empty() {
+                    normalized.insert(JavaString::from("properties"), Tag::List(flattened));
+                }
+            }
+            Some(Tag::Compound(normalized))
+        }
+        _ => None,
+    }
 }
 /// The parameters of `LivingEntity.dropFromLootTable`.
 #[derive(Clone, Debug, Default)]
@@ -387,7 +699,7 @@ pub fn nbt_predicate_tag(value: &Value) -> Option<Tag> {
         _ => json_tag(value),
     }
 }
-fn json_tag(value: &Value) -> Option<Tag> {
+pub fn json_tag(value: &Value) -> Option<Tag> {
     Some(match value {
         Value::Null => return None,
         Value::Bool(b) => Tag::Byte(i8::from(*b)),
@@ -1428,6 +1740,15 @@ impl<R: RandomSource> Context<'_, R> {
                     let target = self.target(c["entity"].as_str().unwrap_or("this"));
                     c["predicate"].is_null() || self.entity_matches(&c["predicate"], target)
                 }
+                "minecraft:entity_properties"
+                    if self.block.is_some_and(|block| block.this_entity)
+                        && c["entity"].as_str() == Some("this")
+                        && c["predicate"]
+                            .as_object()
+                            .is_none_or(|predicate| predicate.is_empty()) =>
+                {
+                    true
+                }
                 // FishingHookPredicate: the only entity property a hook has.
                 "minecraft:entity_properties" => {
                     let predicate = &c["predicate"];
@@ -1484,21 +1805,29 @@ impl<R: RandomSource> Context<'_, R> {
                     let chance = self.float(&c["chance"]);
                     self.random.next_float() < chance
                 }
-                "minecraft:location_check" => {
-                    let Some(biome) = self.biome else {
+                "minecraft:table_bonus" => {
+                    let Some(tool) = self.block.and_then(|block| block.tool.as_ref()) else {
                         return false;
                     };
-                    // `LocationPredicate.biomes`: a HolderSet, so a `#tag`
-                    // (the loot data's biome tags, packs included), an id or
-                    // a list of ids.
-                    match &c["predicate"]["biomes"] {
-                        Value::Null => true,
-                        set => data
-                            .holder_set("worldgen/biome", set)
-                            .iter()
-                            .any(|b| b == biome),
-                    }
+                    let enchantment = c["enchantment"].as_str().unwrap_or_default();
+                    let level = tool
+                        .enchantments
+                        .iter()
+                        .find_map(|(name, level)| (name == enchantment).then_some(*level))
+                        .unwrap_or(0)
+                        .max(0) as usize;
+                    let Some(chances) = c["chances"].as_array() else {
+                        return false;
+                    };
+                    let Some(chance) = chances
+                        .get(level.min(chances.len().saturating_sub(1)))
+                        .and_then(Value::as_f64)
+                    else {
+                        return false;
+                    };
+                    self.random.next_float() < chance as f32
                 }
+                "minecraft:location_check" => self.block_location_matches(c),
                 "minecraft:match_tool" => self
                     .block
                     .and_then(|block| block.tool.as_ref())
@@ -1509,6 +1838,24 @@ impl<R: RandomSource> Context<'_, R> {
                     };
                     c["block"].as_str().is_none_or(|id| id == block.block)
                         && c["properties"].as_object().is_none_or(|properties| {
+                            properties.iter().all(|(name, value)| {
+                                value.as_str().is_some_and(|value| {
+                                    block
+                                        .properties
+                                        .get(name)
+                                        .is_some_and(|actual| actual == value)
+                                })
+                            })
+                        })
+                }
+                "minecraft:match_block" => {
+                    let Some(block) = self.block else {
+                        return false;
+                    };
+                    data.holder_set("block", &c["blocks"])
+                        .iter()
+                        .any(|name| name == &block.block)
+                        && c["state"].as_object().is_none_or(|properties| {
                             properties.iter().all(|(name, value)| {
                                 value.as_str().is_some_and(|value| {
                                     block
@@ -1530,6 +1877,66 @@ impl<R: RandomSource> Context<'_, R> {
             },
             _ => false,
         }
+    }
+
+    fn block_location_matches(&self, condition: &Value) -> bool {
+        let Some(block_context) = self.block else {
+            return false;
+        };
+        let offset = ["offsetX", "offsetY", "offsetZ"].map(|key| {
+            condition[key]
+                .as_i64()
+                .and_then(|value| i32::try_from(value).ok())
+                .unwrap_or(0)
+        });
+        let Some(location) = block_context.locations.get(&offset) else {
+            return false;
+        };
+        let predicate = &condition["predicate"];
+        let known_fields = ["block", "biomes"];
+        if predicate.as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .any(|key| !known_fields.contains(&key.as_str()))
+        }) {
+            return false;
+        }
+        let block_matches = if predicate["block"].is_null() {
+            true
+        } else {
+            let block_predicate = &predicate["block"];
+            let blocks_match = match &block_predicate["blocks"] {
+                Value::Null => true,
+                blocks => self
+                    .data
+                    .holder_set("block", blocks)
+                    .iter()
+                    .any(|id| id == &location.block),
+            };
+            blocks_match
+                && block_predicate["state"]
+                    .as_object()
+                    .is_none_or(|properties| {
+                        properties.iter().all(|(name, value)| {
+                            value.as_str().is_some_and(|value| {
+                                location
+                                    .properties
+                                    .get(name)
+                                    .is_some_and(|actual| actual == value)
+                            })
+                        })
+                    })
+        };
+        let biome_matches = match &predicate["biomes"] {
+            Value::Null => true,
+            set => location.biome.as_ref().is_some_and(|biome| {
+                self.data
+                    .holder_set("worldgen/biome", set)
+                    .iter()
+                    .any(|candidate| candidate == biome)
+            }),
+        };
+        block_matches && biome_matches
     }
     /// An item modifier (typed object, inline list or registry reference).
     fn modify(&mut self, m: &Value, stack: LootStack) -> LootStack {
@@ -1565,6 +1972,113 @@ impl<R: RandomSource> Context<'_, R> {
                     0
                 };
                 stack.count = base + self.int(&f["count"]);
+            }
+            "minecraft:copy_state" => {
+                let Some(block) = self.block else {
+                    return stack;
+                };
+                let id = "minecraft:block_state";
+                let mut copied = stack
+                    .components
+                    .iter()
+                    .find(|(component, _)| component == id)
+                    .map(|(_, value)| value.clone())
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+                if let Value::Object(properties) = &mut copied {
+                    for name in f["properties"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                    {
+                        if let Some(value) = block.properties.get(name) {
+                            properties.insert(name.to_owned(), Value::String(value.clone()));
+                        }
+                    }
+                }
+                if copied
+                    .as_object()
+                    .is_some_and(|properties| !properties.is_empty())
+                {
+                    stack.components.retain(|(component, _)| component != id);
+                    stack.components.push((id.to_owned(), copied));
+                }
+            }
+            "minecraft:copy_components" => {
+                let Some(block) = self.block else {
+                    return stack;
+                };
+                if f["source"].as_str() != Some("block_entity") {
+                    return stack;
+                }
+                let included: Vec<&str> = f["include"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let excluded: Vec<&str> = f["exclude"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                for component in included {
+                    if excluded.contains(&component) {
+                        continue;
+                    }
+                    let Some(value) = copy_block_entity_component(block, component) else {
+                        continue;
+                    };
+                    stack
+                        .nbt_components
+                        .retain(|(existing, _)| existing != component);
+                    stack.nbt_components.push((component.to_owned(), value));
+                }
+            }
+            "minecraft:apply_bonus" => {
+                let enchantment = f["enchantment"].as_str().unwrap_or_default();
+                let level = self
+                    .block
+                    .and_then(|block| block.tool.as_ref())
+                    .and_then(|tool| {
+                        tool.enchantments
+                            .iter()
+                            .find_map(|(name, level)| (name == enchantment).then_some(*level))
+                    })
+                    .unwrap_or(0)
+                    .max(0);
+                let count = stack.get_count();
+                let bonus = match f["formula"].as_str().unwrap_or_default() {
+                    "minecraft:ore_drops" if level > 0 => {
+                        let multiplier = (next_int(&mut self.random, 0, level + 1) - 1).max(0) + 1;
+                        count.saturating_mul(multiplier)
+                    }
+                    "minecraft:ore_drops" => count,
+                    "minecraft:uniform_bonus_count" => {
+                        let multiplier =
+                            f["parameters"]["bonusMultiplier"].as_i64().unwrap_or(1) as i32;
+                        count.saturating_add(next_int(
+                            &mut self.random,
+                            0,
+                            level.saturating_mul(multiplier),
+                        ))
+                    }
+                    "minecraft:binomial_with_bonus_count" => {
+                        let extra = f["parameters"]["extra"].as_i64().unwrap_or(0) as i32;
+                        let probability =
+                            f["parameters"]["probability"].as_f64().unwrap_or(0.0) as f32;
+                        let attempts = level.saturating_add(extra).max(0);
+                        count.saturating_add(
+                            (0..attempts)
+                                .filter(|_| self.random.next_float() < probability)
+                                .count() as i32,
+                        )
+                    }
+                    _ => count,
+                };
+                stack.count = bonus;
             }
             "minecraft:explosion_decay" => {
                 if let Some(radius) = self.block.and_then(|block| block.explosion_radius)

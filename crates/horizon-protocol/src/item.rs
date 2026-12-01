@@ -157,6 +157,7 @@ pub mod component {
     /// `Tool`: rules, default mining speed, wear per block, creative breaking.
     pub const TOOL: i32 = 28;
     pub const CONTAINER: i32 = 77;
+    pub const BLOCK_STATE: i32 = 78;
     pub const SULFUR_CUBE_CONTENT: i32 = 80;
     pub const PAINTING_VARIANT: i32 = 109;
     /// `SignText.STREAM_CODEC`: a sign item's text, front and back.

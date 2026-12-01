@@ -114,6 +114,7 @@ pub mod player_hurt;
 pub mod player_mining;
 pub mod player_travel;
 pub mod powder_snow_collision;
+pub mod random_sequences;
 pub mod region;
 pub mod registry;
 pub mod registry_collision_scan;

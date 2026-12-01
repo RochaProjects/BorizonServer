@@ -22,6 +22,7 @@ use std::{convert::Infallible, sync::Arc};
 #[derive(Clone, Debug)]
 pub(crate) struct PlayerHealth {
     attributes: EntityAttributes,
+    equipment_modifiers: Vec<(horizon_world::attributes::entity::AttributeId, String)>,
     data: SyncedFloats,
     ids: PlayerFloatIds,
     hurt: HurtState<DamageTypeId>,
@@ -51,6 +52,7 @@ impl PlayerHealth {
         .map_err(|error| format!("initialize player health data: {error}"))?;
         let mut player = Self {
             attributes,
+            equipment_modifiers: Vec::new(),
             data,
             ids,
             hurt: HurtState {
@@ -128,6 +130,41 @@ impl PlayerHealth {
             .and_then(|id| self.attributes.value(id).ok())
             .filter(|value| value.is_finite())
             .unwrap_or(fallback)
+    }
+
+    pub(crate) fn apply_equipment_modifiers(
+        &mut self,
+        modifiers: &[(String, String, f64, horizon_world::attributes::Operation)],
+    ) -> Result<(), String> {
+        self.clear_equipment_modifiers()?;
+        for (attribute, name, amount, operation) in modifiers {
+            let Some(id) = self.attributes.catalog().id(attribute) else {
+                continue;
+            };
+            if !self.attributes.has(id) {
+                continue;
+            }
+            let modifier = horizon_world::attributes::Modifier::new(name, *amount, *operation)
+                .map_err(|error| format!("build equipped modifier {name}: {error}"))?;
+            self.attributes
+                .edit(id, |instance, dirty| {
+                    instance.add_or_update_transient(modifier, dirty)
+                })
+                .ok_or_else(|| format!("player has no attribute instance for {attribute}"))?
+                .map_err(|error| format!("apply equipped modifier {name}: {error:?}"))?;
+            self.equipment_modifiers.push((id, name.clone()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_equipment_modifiers(&mut self) -> Result<(), String> {
+        for (id, name) in self.equipment_modifiers.drain(..).rev() {
+            self.attributes
+                .edit(id, |instance, dirty| instance.remove(&name, dirty))
+                .ok_or_else(|| format!("player has no attribute instance for {name}"))?
+                .map_err(|error| format!("remove equipped modifier {name}: {error:?}"))?;
+        }
+        Ok(())
     }
 
     fn set_health(&mut self, value: f32) -> Result<(), String> {

@@ -1,0 +1,46 @@
+name: server-only engine
+
+on:
+  push:
+    branches:
+      - BorizonV26.3
+  pull_request:
+    branches:
+      - BorizonV26.3
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  server-only:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+
+      - name: Reject client-side dependency graph
+        run: python3 tools/check-server-only-deps.py
+
+      - name: Run workspace tests
+        run: cargo +stable test --locked --workspace
+
+      - name: Build dedicated engine in release mode
+        run: cargo +stable build --locked --release -p horizon-engine
+
+      - name: Run headless CLI preflight smoke
+        shell: bash
+        run: |
+          temp_dir="$(mktemp -d)"
+          trap 'rm -rf "$temp_dir"' EXIT
+          printf 'eula=true\n' > "$temp_dir/eula.txt"
+          (cd "$temp_dir" && env -u DISPLAY -u WAYLAND_DISPLAY \
+            "$GITHUB_WORKSPACE/target/release/horizon-engine" --preflight)

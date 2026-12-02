@@ -121,7 +121,7 @@ fn listen_inner(
 
     let listener = TcpListener::bind(address)?;
 
-    let _world_tick_loop = play_server
+    let mut world_tick_loop = play_server
         .as_ref()
         .map(|server| server.start_world_tick_loop())
         .transpose()?;
@@ -130,7 +130,13 @@ fn listen_inner(
         listener.local_addr()?
     );
 
-    listen_accept_loop(listener, shutdown, registries, play_server, motd, online)
+    let listener_result =
+        listen_accept_loop(listener, shutdown, registries, play_server, motd, online);
+    let world_save_result = match world_tick_loop.as_mut() {
+        Some(tick_loop) => tick_loop.stop_and_join(),
+        None => Ok(()),
+    };
+    finish_listener_shutdown(listener_result, world_save_result)
 }
 
 fn listen_accept_loop(
@@ -203,6 +209,26 @@ fn listen_accept_loop(
         }
     }
     listener_result
+}
+
+fn finish_listener_shutdown(
+    listener_result: io::Result<()>,
+    world_save_result: Result<(), String>,
+) -> io::Result<()> {
+    match (listener_result, world_save_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(listener_error), Ok(())) => Err(listener_error),
+        (Ok(()), Err(save_error)) => Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("final PLAY world save failed: {save_error}"),
+        )),
+        (Err(listener_error), Err(save_error)) => Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!(
+                "listener failed: {listener_error}; final PLAY world save also failed: {save_error}"
+            ),
+        )),
+    }
 }
 
 /// Spawn the manual console shutdown reader for the literal `stop` command.
@@ -390,6 +416,28 @@ mod tests {
             pong.id(),
             horizon_protocol::ids::status::clientbound::PONG_RESPONSE
         );
+    }
+
+    #[test]
+    fn listener_exit_surfaces_final_world_save_failure() {
+        let error = finish_listener_shutdown(Ok(()), Err("injected final-save failure".into()))
+            .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("injected final-save failure"));
+    }
+
+    #[test]
+    fn listener_and_final_save_errors_are_both_reported() {
+        let listener_error = io::Error::new(io::ErrorKind::AddrInUse, "accept failed");
+        let error = finish_listener_shutdown(
+            Err(listener_error),
+            Err("injected final-save failure".into()),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("accept failed"));
+        assert!(error.to_string().contains("injected final-save failure"));
     }
 
     #[cfg(unix)]

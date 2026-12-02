@@ -1420,13 +1420,17 @@ pub(crate) struct WorldTickLoop {
 
 impl WorldTickLoop {
     fn join_worker(&mut self) -> Result<(), String> {
-        let _ = self.stop.send(());
         let Some(worker) = self.worker.take() else {
             return Ok(());
         };
+        let _ = self.stop.send(());
         worker
             .join()
             .map_err(|_| "PLAY world tick owner panicked".to_owned())?
+    }
+
+    pub(crate) fn stop_and_join(&mut self) -> Result<(), String> {
+        self.join_worker()
     }
 }
 
@@ -9766,6 +9770,22 @@ mod tests {
     use horizon_protocol::connection::{Connection, Pipe};
 
     #[test]
+    fn explicit_world_tick_join_returns_final_save_failure() {
+        let (stop, _stop_rx) = mpsc::sync_channel(1);
+        let worker =
+            thread::spawn(|| -> Result<(), String> { Err("injected final-save failure".into()) });
+        let mut tick_loop = WorldTickLoop {
+            stop,
+            worker: Some(worker),
+        };
+
+        assert_eq!(
+            tick_loop.stop_and_join(),
+            Err("injected final-save failure".into())
+        );
+    }
+
+    #[test]
     fn landing_feedback_matches_honey_and_powder_snow_rules() {
         use horizon_world::block_landing::LandingFeedback::{Generic, Honey, PowderSnow};
 
@@ -11332,13 +11352,19 @@ mod tests {
             assert_eq!(dimension.parked_chunk_count(), owned_chunk_count);
         }
         assert!(world_root.join("level.dat").is_file());
+        let level_data = world_root.join("level.dat");
+        std::fs::remove_file(&level_data).unwrap();
+        std::fs::create_dir(&level_data).unwrap();
         let world = Arc::new(world);
         let play_server = Arc::new(PlayServer::new(Arc::clone(&world)));
-        let tick_loop = play_server
+        let mut tick_loop = play_server
             .start_world_tick_loop()
             .expect("start the listener-owned world tick thread");
         thread::sleep(Duration::from_millis(125));
-        drop(tick_loop);
+        let save_error = tick_loop
+            .stop_and_join()
+            .expect_err("a directory at level.dat must fail the final save");
+        assert!(save_error.contains("save final PLAY world data"));
         let stopped_time = world.runtime.lock().unwrap().game_time();
         thread::sleep(Duration::from_millis(125));
         assert_eq!(

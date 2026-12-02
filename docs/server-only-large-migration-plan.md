@@ -41,6 +41,8 @@ A ordenação dá precedência a fundações que destravam várias verticais e a
 
 **Saída:** comandos reproduzíveis de `cargo test`/build/check para crates afetados; teste CI falha se `horizon-engine` alcançar crate client/render/input/audio/UI/GPU; matriz por sistema com evidência e incertezas; fixtures baseline de protocolo, dados e worldgen; política explícita de testes Java. Probes não contam como teste de gameplay.
 
+**Execução parcial registrada (2026-12-02):** `tools/check-server-only-deps.py` examina dependências transitivas `normal,build`, todas as features e todos os alvos de `horizon-engine`, com correspondência por nome/prefixo e fixtures internas contra falso positivo (`xxhash-rust`). `.github/workflows/server-only.yml` agenda formatação, esse gate, testes do workspace, build release e smoke headless de `--preflight` em push/PR de `BorizonV26.3`. Localmente, o gate, `cargo +stable fmt --all -- --check`, `cargo +stable test --locked --workspace` e `cargo +stable build --locked --release -p horizon-engine` passaram. Também passou `target/release/horizon-engine --preflight` num diretório temporário, com `DISPLAY`/`WAYLAND_DISPLAY` ausentes e EULA aceita; isso testa apenas o bootstrap CLI, não a inicialização do runtime PLAY. A workflow hospedada ainda não foi executada/observada; faltam bundle oficial, teste de runtime headless e teste com cliente Java. O Épico 0 permanece parcial.
+
 ### 1. Owner de mundo, persistência e lifecycle recuperável — XL
 
 **Trabalho:** completar save/load/upgrade de chunks, block entities, player/global data e futuras entidades; ciclo resident/parked/unloaded orientado a tickets; integração real DataFixer por tipo; flush ordenado, backup e recovery. Preservar tags desconhecidas e não avançar DataVersion sem transformação válida.
@@ -48,6 +50,8 @@ A ordenação dá precedência a fundações que destravam várias verticais e a
 **Dependências:** Épico 0; contratos de entidade/dimensão definidos conjuntamente com épicos 2 e 6.
 
 **Saída:** round-trip semântico em fixtures atuais e antigas para cada tipo declarado; unload/reload repetido sem perda/clone; injeção de falha de escrita e teste `.dat_old`/região; shutdown stop/SIGINT/SIGTERM com sessões ativas, deadline e erro reportado; restart Java cliente/servidor. Nenhum dado é declarado persistido sem teste do caminho de runtime que o possui.
+
+**Execução parcial registrada (2026-12-02):** auditoria do owner local encontrou que `save_final_world` retornava `Result`, mas o listener descartava o guard do tick loop e dependia do `Drop`, que apenas logava falha; assim, erro de flush podia coexistir com retorno de sucesso. `listen_inner` agora chama `stop_and_join` após o accept loop e transforma falha do world save em erro de saída, preservando também falha simultânea do listener. O join checa se ainda há worker antes de enviar outro sinal, evitando deadlock no `Drop` depois do join explícito. Três regressões focadas passaram; `cargo +stable test --locked -p horizon-engine --lib` terminou com 106 aprovados, e também passaram a suíte workspace, build release, fmt `--check` e `git diff --check`. Foi adicionada uma injeção de falha de `level.dat` ao teste de recursos oficiais, mas `BORIZON_SERVER_RESOURCES` não está definido, então o cenário real não foi executado. Pendente: erro de filesystem end-to-end, flush/reopen e save/load; Épico 1 segue parcial.
 
 ### 2. Pipeline autoritativo de jogador: movimento e sobrevivência — XL
 
@@ -108,7 +112,7 @@ A ordenação dá precedência a fundações que destravam várias verticais e a
 
 ## Gates transversais server-only e qualidade
 
-1. **Grafo Cargo:** CI inspeciona `cargo tree --locked -p horizon-engine` (incluindo transitivas/features) e falha diante de `horizon-client*`, renderer, input, áudio, UI, GPU ou apresentação. Adicionar allowlist explícita revisada, não exceções implícitas.
+1. **Grafo Cargo:** `.github/workflows/server-only.yml` chama `tools/check-server-only-deps.py`, que inspeciona `cargo tree --locked -p horizon-engine --edges normal,build --all-features --target all` e falha diante de famílias de crates client/render/input/audio/UI/GPU/launcher. O matcher usa nomes/prefixos exatos para evitar falsos positivos por substring; estender a lista exige revisão explícita, sem exceções implícitas. Resultado local passou; aguardando primeira execução do CI hospedado.
 2. **Build limpo:** build/check e testes release/headless em ambiente sem assets, display ou GPU; nenhuma janela, mesh job, câmera, input local ou playback de áudio é inicializado. Eventos sonoros/visuais são somente saída protocolar quando necessário.
 3. **Revisão de extração:** cada patch importado de `main` registra contrato/owner, imports removidos/substituídos, fixtures e testes; diretório `main` permanece somente leitura. Nenhuma cópia integral de façades client.
 4. **Autoridade e isolamento:** um owner serializado por estado de gameplay; RNG definido; ticks respeitam tickets/entity-ticking e não provocam chunk load; dados de dimensões/chunks isolados.

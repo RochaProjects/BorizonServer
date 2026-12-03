@@ -1525,6 +1525,66 @@ fn load_runtime_entity_chunk(
     Ok(())
 }
 
+fn reconcile_runtime_player_chunks(
+    runtime: &mut LocalWorldRuntime<'static>,
+    stores: &PlayEntityChunkStores<'_>,
+    mut players: Vec<(i32, i32)>,
+    view_distance: i32,
+    simulation_distance: i32,
+    mut resolve_block: impl FnMut(&str) -> Option<TickTypeId>,
+    mut resolve_fluid: impl FnMut(&str) -> Option<TickTypeId>,
+) -> Result<(Result<(), String>, HashSet<ChunkPos>), String> {
+    players.sort_unstable();
+    let game_time = runtime.game_time();
+    let (plan, retiring_entities) = {
+        let dimension = runtime
+            .dimension_mut("minecraft:overworld")
+            .expect("the Play Overworld is registered");
+        dimension
+            .resident_mut()
+            .update_chunk_tickets(Some(ChunkTicketSources {
+                players,
+                view_distance,
+                simulation_distance,
+                ..ChunkTicketSources::default()
+            }));
+        let plan = dimension
+            .lifecycle_candidates(MAX_LIFECYCLE_CANDIDATES)
+            .map_err(|error| format!("plan PLAY chunk lifecycle: {error}"))?;
+        let levels = dimension.resident().chunk_tickets().levels();
+        let retiring_entities = stores
+            .loaded_entity_chunks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .filter(|chunk| !levels.fully_loaded(chunk.x, chunk.z))
+            .copied()
+            .collect::<HashSet<_>>();
+        (plan, retiring_entities)
+    };
+    save_before_entity_chunk_reconcile(runtime, stores, &retiring_entities, |runtime| {
+        let dimension = runtime
+            .dimension_mut("minecraft:overworld")
+            .expect("the Play Overworld is registered");
+        let reconcile_result = dimension
+            .reconcile_ticketed_chunks(
+                plan.candidates,
+                Limits::saved(),
+                game_time,
+                &mut resolve_block,
+                &mut resolve_fluid,
+            )
+            .map(|_| ())
+            .map_err(|error| format!("reconcile PLAY chunk tickets: {error}"));
+        let parked_entities = retiring_entities
+            .iter()
+            .copied()
+            .filter(|chunk| dimension.is_chunk_parked(*chunk))
+            .collect::<HashSet<_>>();
+        (reconcile_result, parked_entities)
+    })
+}
+
 fn save_before_entity_chunk_reconcile(
     runtime: &mut LocalWorldRuntime<'static>,
     stores: &PlayEntityChunkStores<'_>,
@@ -2756,62 +2816,18 @@ impl PreparedPlayWorld {
             .runtime
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let game_time = runtime.game_time();
-        let (plan, retiring_entities) = {
-            let dimension = runtime
-                .dimension_mut("minecraft:overworld")
-                .expect("the Play Overworld is registered");
-            dimension
-                .resident_mut()
-                .update_chunk_tickets(Some(ChunkTicketSources {
-                    players,
-                    view_distance: self.view_distance,
-                    simulation_distance: self.simulation_distance,
-                    ..ChunkTicketSources::default()
-                }));
-            let plan = dimension
-                .lifecycle_candidates(MAX_LIFECYCLE_CANDIDATES)
-                .map_err(|error| format!("plan PLAY chunk lifecycle: {error}"))?;
-            let levels = dimension.resident().chunk_tickets().levels();
-            let retiring_entities = self
-                .loaded_entity_chunks
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .iter()
-                .filter(|chunk| !levels.fully_loaded(chunk.x, chunk.z))
-                .copied()
-                .collect::<HashSet<_>>();
-            (plan, retiring_entities)
-        };
-        let entity_stores = self.entity_chunk_stores();
-        let (reconcile_result, parked_entities) = save_before_entity_chunk_reconcile(
+        let stores = self.entity_chunk_stores();
+        let (reconcile_result, parked_entities) = reconcile_runtime_player_chunks(
             &mut runtime,
-            &entity_stores,
-            &retiring_entities,
-            |runtime| {
-                let dimension = runtime
-                    .dimension_mut("minecraft:overworld")
-                    .expect("the Play Overworld is registered");
-                let reconcile_result = dimension
-                    .reconcile_ticketed_chunks(
-                        plan.candidates,
-                        Limits::saved(),
-                        game_time,
-                        |name| resolve_block_tick(&self.resources, name),
-                        resolve_fluid_tick,
-                    )
-                    .map(|_| ())
-                    .map_err(|error| format!("reconcile PLAY chunk tickets: {error}"));
-                let parked_entities = retiring_entities
-                    .iter()
-                    .copied()
-                    .filter(|chunk| dimension.is_chunk_parked(*chunk))
-                    .collect::<HashSet<_>>();
-                (reconcile_result, parked_entities)
-            },
+            &stores,
+            players,
+            self.view_distance,
+            self.simulation_distance,
+            |name| resolve_block_tick(&self.resources, name),
+            resolve_fluid_tick,
         )?;
         drop(runtime);
-        unload_parked_entity_chunks(&entity_stores, &parked_entities);
+        unload_parked_entity_chunks(&stores, &parked_entities);
         reconcile_result?;
         Ok(())
     }
@@ -10812,25 +10828,6 @@ mod tests {
         );
     }
 
-    fn reconcile_one_test_chunk(
-        runtime: &mut LocalWorldRuntime<'static>,
-        chunk: ChunkPos,
-    ) -> (Result<(), String>, HashSet<ChunkPos>) {
-        let dimension = runtime
-            .dimension_mut("minecraft:overworld")
-            .expect("test Overworld is registered");
-        let result = dimension
-            .reconcile_ticketed_chunks([chunk], Limits::saved(), 0, |_| None, |_| None)
-            .map(|_| ())
-            .map_err(|error| format!("reconcile test chunk: {error}"));
-        let parked = if dimension.is_chunk_parked(chunk) {
-            HashSet::from([chunk])
-        } else {
-            HashSet::new()
-        };
-        (result, parked)
-    }
-
     #[test]
     fn play_entity_chunk_save_precedes_park_and_retries_after_io_failure() {
         use horizon_protocol::registry::{Builtin, Dynamic};
@@ -10909,21 +10906,32 @@ mod tests {
             preserved_entities: &preserved,
             raw_entity_tags: &raw,
         };
-        let retiring = HashSet::from([chunk]);
+        let (initial_result, initially_parked) = reconcile_runtime_player_chunks(
+            &mut runtime,
+            &stores,
+            vec![(chunk.x, chunk.z)],
+            0,
+            0,
+            |_| None,
+            |_| None,
+        )
+        .expect("install the minimal player's initial chunk ticket");
+        initial_result.expect("keep the ticketed fixture chunk active");
+        assert!(initially_parked.is_empty());
+
         let blocked_region = world_root.join("entities/r.0.0.mca");
         std::fs::create_dir_all(&blocked_region).expect("create deterministic region-path blocker");
 
-        let mut reconcile_called = false;
-        let failed =
-            save_before_entity_chunk_reconcile(&mut runtime, &stores, &retiring, |runtime| {
-                reconcile_called = true;
-                reconcile_one_test_chunk(runtime, chunk)
-            });
-        assert!(failed.is_err(), "filesystem failure should be surfaced");
-        assert!(
-            !reconcile_called,
-            "failed entity save must prevent chunk park"
+        let failed = reconcile_runtime_player_chunks(
+            &mut runtime,
+            &stores,
+            vec![(40, 0)],
+            0,
+            0,
+            |_| None,
+            |_| None,
         );
+        assert!(failed.is_err(), "filesystem failure should be surfaced");
         assert_eq!(
             orbs.all().len(),
             1,
@@ -10937,11 +10945,16 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&blocked_region).expect("remove region-path blocker");
-        let (reconcile_result, parked) =
-            save_before_entity_chunk_reconcile(&mut runtime, &stores, &retiring, |runtime| {
-                reconcile_one_test_chunk(runtime, chunk)
-            })
-            .expect("persist selected entity chunk before retrying park");
+        let (reconcile_result, parked) = reconcile_runtime_player_chunks(
+            &mut runtime,
+            &stores,
+            vec![(40, 0)],
+            0,
+            0,
+            |_| None,
+            |_| None,
+        )
+        .expect("persist retiring entity chunk before retrying ticket reconciliation");
         reconcile_result.expect("reconcile clean chunk after durable entity save");
         assert_eq!(parked, HashSet::from([chunk]));
         assert_eq!(

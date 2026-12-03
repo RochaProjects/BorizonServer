@@ -275,7 +275,46 @@ pub(crate) fn encode_orb(orb: &ExperienceOrb, raw: Option<&Tag>) -> Tag {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use horizon_protocol::registry::{Builtin, Dynamic};
+    use horizon_protocol::{
+        item::Stack,
+        registry::{Builtin, Dynamic, Ids},
+    };
+
+    #[test]
+    fn item_pickup_delay_preserves_normal_value_and_vanilla_sentinel() {
+        let builtin = Builtin {
+            registries: std::collections::HashMap::from([(
+                "minecraft:item".into(),
+                Ids::from_names(vec!["minecraft:air".into(), "minecraft:stone".into()]),
+            )]),
+        };
+        let nbt = SavedNbtContext::new(&builtin, &Dynamic::default());
+        let cases = [
+            (20, Tag::Short(20), 20),
+            (i16::MAX as u32, Tag::Short(i16::MAX), u32::MAX),
+            (u32::MAX, Tag::Short(i16::MAX), u32::MAX),
+        ];
+
+        for (pickup_delay, expected_nbt, expected_restored) in cases {
+            let item = DroppedItem {
+                id: 5,
+                uuid: 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+                stack: Stack::new(1, 3),
+                position: [1.5, 64.0, -2.5],
+                velocity: [0.0, 0.1, 0.0],
+                age: -12,
+                ticks: 0,
+                pickup_delay,
+                on_ground: true,
+            };
+            let saved = encode_item(&item, None, &nbt).expect("encode test item entity");
+            assert_eq!(saved.get("PickupDelay"), Some(&expected_nbt));
+            let Some(RestoredEntity::Item { pickup_delay, .. }) = decode(&saved, &nbt) else {
+                panic!("expected a supported saved item entity");
+            };
+            assert_eq!(pickup_delay, expected_restored);
+        }
+    }
 
     #[test]
     fn experience_orb_round_trip_keeps_unmodeled_vanilla_fields() {

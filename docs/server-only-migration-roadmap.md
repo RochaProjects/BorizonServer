@@ -2,7 +2,7 @@
 
 ---
 
-## Plano mestre para 100% de gameplay vanilla server-side — atualizado em 2026-12-01
+## Plano mestre para 100% de gameplay vanilla server-side — atualizado em 2026-12-03
 
 Esta seção é o plano ativo e prevalece sobre prioridades/checklists históricos abaixo. `BorizonV26.3` é a única branch de implementação. `main` é referência somente de leitura para comportamento e arquitetura; não fazer merge nem alterar arquivos nela. O alvo é um engine dedicado para Minecraft Java 26.3 que seja autoritativo para o gameplay vanilla suportado, sem código/dependências de cliente, renderização, GPU, janela, input de desktop, áudio de saída, UI, launcher ou fallback para cliente. Pacotes enviados a clientes continuam permitidos no protocolo; isso não autoriza dependências client-side no binário.
 
@@ -10,21 +10,29 @@ Esta seção é o plano ativo e prevalece sobre prioridades/checklists históric
 
 ### Baseline e medição
 
-- HEAD verificado: `ee38db70da0a5fc6b7076f3876f386a6766ef2fa` (`Expand server loot and combat gameplay`, 2026-12-01); alteração local inicial: 1.218 inserções em engine/world/protocol/roadmap. A `main` não foi alterada.
+- HEAD verificado: `e85a03598e8c9328ce740b41f694adb54cdcd890` (`Add server-only gate and surface final save errors`, 2026-12-02). A branch recebeu também `6231a832c` (`Integrate server landing data and migration plan`) e `e85a03598` desde o baseline anterior; `main` permanece somente leitura.
 - A estimativa antiga de 37% abaixo era datada de 2026-11-29; a estimativa anterior de 20–30% nesta conversa não foi calibrada contra esse checklist e não deve ser tratada como métrica de projeto. Para evitar saltos subjetivos, este plano passa a usar um índice de cobertura por sistema, não por linhas de código ou tempo gasto.
 - Estimativa de engenharia no HEAD: **aproximadamente 40% de cobertura**, com incerteza de ±5 pontos. Há protocolo/worldgen/runtime e várias jornadas de jogador já presentes, mas áreas inteiras (mobs/IA, Nether/End, estações, entidades gerais) ainda estão ausentes; itens implementados sem validação end-to-end permanecem parciais. Atualizar essa estimativa somente junto com a tabela de estado e evidências de teste.
 - Não se deve converter dias de trabalho em percentuais. O avanço será reportado por corte concluído, critérios de aceitação satisfeitos e lacunas que diminuíram; subtrabalho adicional dentro de um sistema parcial não equivale a concluir outro sistema.
 
-### Plano comparativo para grandes fatias — 2026-12-01
+### Plano comparativo para grandes fatias — 2026-12-02
 
-- O documento [`server-only-large-migration-plan.md`](server-only-large-migration-plan.md) é o plano técnico detalhado derivado da leitura comparativa de `main` (somente leitura) e `BorizonV26.3`. Abrange persistência/runtime, blocos/ticks/redstone/block entities, movimento/sobrevivência, itens/menus/receitas, entidades/mobs/IA e dimensões/worldgen/travel. Ele não altera a ordem normativa, a tabela de cobertura nem os critérios de conclusão deste roadmap; detalha como transformar essas lacunas em épicos testáveis.
+- O documento [`server-only-large-migration-plan.md`](server-only-large-migration-plan.md) é o plano técnico detalhado derivado da leitura comparativa de `main` (somente leitura) e `BorizonV26.3`. Ele lista owners de origem/destino, contratos, dependências, critérios de aceite, inventário de cobertura vanilla e fila T0–T4 para o próximo agente. Os novos cortes D6/D7 (progresso/dados globais e comandos), E5/E6 (projéteis/veículos e spawning/ecologia) e F4/F5 (ciclo do nível e POI/maps/raids) fecham lacunas que não estavam explícitas. O plano não altera a tabela de cobertura nem declara recursos implementados.
 - Resultado arquitetural: há algoritmos, contratos e dados de domínio potencialmente reutilizáveis, sobretudo em `main/crates/horizon-world`, mas a presença de uma API ou arquivo correspondente não prova integração nem paridade. A main não é um pacote server-ready que possa ser copiado em bloco: AI/mobs, travel e outras jornadas aparecem em crates agregados/client, e há lacunas conhecidas também na própria referência.
 - **Gate obrigatório antes de cada extração/porte:** (1) nomear o comportamento vanilla, seu owner e callsites concretos em `main`; (2) localizar o equivalente e a lacuna demonstrável em `BorizonV26.3`; (3) ler o código e seus imports transitivos, flags/features e tipos, sem concluir apenas pelo caminho/nome; (4) classificar cada trecho como regra autoritativa server-side, dado/codec neutro, saída protocolar, client-only ou misto; (5) para código misto, isolar e provar uma unidade pura antes de reutilizar; sem evidência de isolamento, reimplementar o contrato no crate server-safe em vez de puxar a fachada inteira.
 - **Excluir da árvore executável do servidor:** rendering/meshes/GPU/janela/câmera, input local/prediction, UI/menus visuais/tooltips, áudio de reprodução, animações/partículas puramente visuais, launcher e integrações dependentes de `Game`/cliente. Pacotes clientbound, sons/efeitos como eventos wire e dados necessários ao gameplay podem permanecer se produzidos pelo owner server-side; não transportar renderer/audio/UI para “tocar” esses eventos.
 - **Antes de escrever a porta**, documentar a adaptação para contratos locais: acesso ao mundo/dimensão/chunk e tickets; autoridade serializada e ordem de tick/callback; owner e seed de RNG; armazenamento/persistência/DataFixer; mutações e eventos; codec/protocolo 26.3; tratamento de erro/fallback. Conferir diferenças de versão e comportamento em vez de confiar em nomes coincidentes. Mapear pré-requisitos (por exemplo, mobs dependem de entidade/persistência/combate; estações dependem de block entities, ticks, inventário e receitas; travel depende de owner multi-dimensão, persistência e tickets).
 - **Plano por fatia vertical:** preparar fixture/oráculo e critérios de aceite; portar um comportamento pequeno até seu owner real; provar teste unitário + integração no runtime + save/load/replicação aplicáveis; executar `fmt`, `check`, testes focados e gate do grafo transitivo; só então expandir para famílias. Para cada épico grande, registrar o que será deliberadamente excluído, os riscos de perda/duplicação/desync, critérios pass/partial/unsupported/unverified e evidência de cliente Java quando houver interação de rede.
 - **Sequência estratégica do plano detalhado:** baseline e guard de dependências → persistência/lifecycle recuperável → movimento/sobrevivência e semântica integrada de blocos → itens/menus/receitas → entidades vivas/mobs/IA → dimensões/worldgen/travel → regressão cruzada/paridade e operação. São épicos grandes, não um merge único; contratos comuns podem ser preparados em paralelo, mas implementação só começa após as dependências e análise client-side acima.
-- Não houve merge, alteração ou escrita em `main`; as alterações e o documento comparativo ficam na worktree `BorizonV26.3`. Esta integração documental não muda a estimativa global (~40% ±5) nem marca qualquer corte como concluído.
+- Não houve merge, alteração ou escrita em `main`; as alterações e o documento comparativo ficam na worktree `BorizonV26.3`. A estimativa global permanece registrada como ~40% ±5, sem recalibração nesta atualização documental; nenhum corte é marcado como concluído por causa do plano.
+
+### Fechamento do plano de porte amplo da `main` — 2026-12-03
+
+- [x] O plano técnico agora define como portar **blocos funcionais grandes**: escolher owner/callsites, comparar origem e destino, fechar imports/features/dados transitivos, preservar algoritmo e adaptar apenas as bordas para os owners server, ligar ao runtime, validar e só então remover dependências client.
+- [x] A matriz A1 exige diferenciar código equivalente já presente do que deve ser portado, extraído ou adaptado, com ação e dependências rastreáveis por jornada. Evita reescrever sistemas equivalentes e evita cópia cega de `Game`, `Hub` ou streaming misto.
+- [x] Adicionada tarefa recorrente T5 para as ondas de porte: `horizon-world` server-safe; sessão/persistência da referência dedicada; gameplay que vive sob `horizon-client` (AI, mobs, comandos e travel) com adapters server-owned; remoção do client somente após prova de inalcançabilidade no grafo.
+- [x] Ordem de dependências explicitada: fechar EntityStorage/tickets; matriz e harness; owner/persistência/unload; colisão/movimento/survival e mutações; itens/menus/progresso/comandos; entidades/AI; dimensões/worldgen/travel; regressão e release.
+- [ ] Isto conclui o **planejamento**, não a migração. A ação continua T0/B5: a integração B4 de unload/tickets passou `cargo +stable fmt --all -- --check` e `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` em 2026-12-03, mas ainda falta regressão específica de unload/reload e prova Java. Depois vêm T1/A1 e T2/A3 para produzir a lista concreta origem→destino por sistema. `main` continua somente leitura; ~40% ±5 não foi recalculado.
 
 ### Ordem de execução e critérios de saída
 
@@ -32,7 +40,7 @@ Esta seção é o plano ativo e prevalece sobre prioridades/checklists históric
 |---|---|---|---|
 | 0 | Congelar escopo/linha de base e manter fronteira server-only | Parcial: `tools/check-server-only-deps.py` testa grafo transitivo normal/build de `horizon-engine` com todas as features/alvos; a workflow roda gate, testes, build release e smoke headless `--preflight`. Tudo isso passou localmente. Falta execução hospedada e inicialização headless do runtime PLAY com bundle oficial | Commit/escopo fixados; `cargo tree` do binário release sem client/render/input/GPU/UI/audio de saída/plugins proibidos; build limpa e artefato inicializam sem display. |
 | 1 | Robustez do runtime, inbox, tick único, conexão e shutdown | Parcial: workers de conexão são retidos/juntados e `stop`/sinais coordenam shutdown. Nesta fatia, `listen_inner` passou a fazer join explícito e propagar falha do save final, preservando também falha do listener; regressões focadas e suíte workspace/build release passaram. Permanecem sessão PLAY ativa com flush/reabertura, limites/backpressure, leitor de console detached e encerramento multiplataforma | Sessões registradas/fechadas e aguardadas; encerramento por `stop` e sinais tratados sem perder flush; limite/backpressure da rede testados; conexão/reconexão/desconexão e tick global cobertos. |
-| 2 | Movimento e sobrevivência de jogador | Parcial: colisão/pose/nado/dano ambiental têm fatias; a distância de queda reseta no contato com água/escalável, estreita cada delta vertical à precisão vanilla e persiste como `fall_distance` em playerdata. Hay/honey reduzem dano; slime/powder snow suprimem dano; impactos com dano positivo publicam som genérico e som de queda específico por estado de suporte; honey publica slide/evento 54/som especial, powder snow escolhe som genérico por distância e o tip superior de pointed dripstone seleciona `stalagmite`. Gravidade, bounce/impulso e várias transições vanilla ainda faltam | Física/validação autoritativa contra a referência; água/escada/planagem/queda/aterrissagem/voo/poses e danos testados por modo/regra/efeito; movimento inválido não altera estado; estado persistido/sincronizado. |
+| 2 | Movimento e sobrevivência de jogador | Parcial: colisão/pose/nado/dano ambiental têm fatias; distância de queda reseta na água/escalável e persiste; aterrissagem aplica regras e eventos de hay/honey/slime/powder snow/stalagmite. O PLAY agora detecta suspensão sem suporte em chunks carregados e desconecta após 80 ticks, com exceções de Criativo/Espectador/Levitation. Gravidade, bounce/impulso e várias transições vanilla ainda faltam | Física/validação autoritativa contra a referência; água/escada/planagem/queda/aterrissagem/voo/poses e danos testados por modo/regra/efeito; movimento inválido não altera estado; estado persistido/sincronizado. |
 | 3 | Inventário, itens e uso por famílias | Parcial: inventário, drops, consumíveis e certos componentes existem | Cobrir uso/ataque/bloqueio de arco, escudo, tridente, spyglass, horn, crossbow, ferramentas/equipamento, durabilidade e todos os componentes 26.3 usados pelo escopo; nenhuma perda silenciosa em round-trip. |
 | 4 | Blocos, receitas, menus e block entities | Parcial: mining/place, loot, crafting base e baús; pistões são o único ticker declarado | Receitas vanilla e remainders, crafting/smithing/brewing/cooking/anvil/grindstone/stonecutter/loom etc. conforme vanilla 26.3; menus transacionais; tickers/callbacks/redstone/block events, dados e drops validados. |
 | 5 | Entidades gerais, combate e interação | Muito parcial: item/XP-orbs e PvP inicial; sem mobs vivos | Owner server-side determinístico, lifecycle/spawn/despawn/colisão/replicação/persistência de entidades; combate PvP/PvE com atributos, armas, efeitos, armadura, knockback, projéteis e atribuição de dano. |
@@ -52,9 +60,32 @@ Dependências de ordem: cortes 1 e 8 sustentam a segurança dos cortes 2–7; co
 
 ### Próximas ações
 
-1. Completar o Épico 1 com stop de sessão PLAY ativa, flush/reabertura e injeção de falha end-to-end; a correção atual só prova que o erro final chega ao listener.
-2. Continuar as fatias de persistência/lifecycle. O runtime headless completo ainda depende do bundle oficial; observar a workflow hospedada após a próxima atualização da branch, sem declarar o gate 0 fechado.
-3. Não alegar conclusão da migração global: os cortes 1–9 seguem como programa de trabalho amplo. `main` permanece referência somente de leitura.
+1. **Próximo — fechar regressão B4/B5:** a integração salva EntityStorage antes de estacionar chunks sem ticket e remove item/orb dos stores somente depois de confirmar park; no reload, a restauração ocorre antes de enviar o chunk. `cargo +stable fmt --all -- --check` e `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine` passaram em 2026-12-03. Ainda adicionar regressão de unload/reload e comprovar flush; não declarar B4 fechado até essa prova.
+2. **Fechar B5:** cobrir propagação de erro/retry do filesystem e fazer sessão Java real provar load, replicação, coleta, save e reopen de item/orb.
+3. **T1/A1 + T2/A3:** preencher a matriz por família do inventário vanilla e criar fixtures/oráculo antes das portas grandes. A matriz deve separar módulos equivalentes já disponíveis dos blocos que precisam ser portados/adaptados, conforme o procedimento no plano detalhado.
+4. **T3/B1–B4:** consolidar owner/tick, round-trip de chunk/player e tickets/unload; só então avançar a sequência C1–F5 por owners completos, reaproveitando áreas server-safe da `main` e adaptando as bordas documentadas.
+5. Não alegar conclusão global: cortes de gameplay continuam parciais, e runtime headless completo/cliente Java exigem provas próprias. `main` permanece referência somente de leitura.
+
+### Execução local — base de EntityStorage vanilla, 2026-12-02
+
+- [x] Comparação direta com `main/crates/horizon-client/src/save.rs`: entidades modernas são records de `EntityStorage` em `entities/r.X.Z.mca`, com `DataVersion`, `Position` e `Entities`; não pertencem ao NBT do chunk de blocos (exceto chunks legados pré-1.17).
+- [x] `horizon-world::WorldDimension` agora mantém cache/flush separado para entity regions, lê o record e aplica `DataFixer` `Ty::EntityChunk`, valida a coordenada e lista `Entities`, escreve no formato vanilla e remove o record quando a lista fica vazia. `sync_regions` também sincroniza os entity regions; o caminho é derivado da pasta da dimensão, cobrindo Overworld e dimensões namespaced.
+- [x] `cargo +stable fmt --all`, `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-world` e `git diff --check` passaram.
+- [ ] Atualização desta entrada em 2026-12-03: integração PLAY avançou e os checks/testes focados descritos abaixo passaram. Ela cobre item/orbe atuais, não todos os tipos de entidade; ausência de teste com cliente Java impede fechar B5.
+
+### Atualização do plano por grandes áreas — 2026-12-03
+
+- [x] Tornado explícito o inventário vanilla a cobrir no aceite: ciclo global de mundo, blocos/redstone, jogador, itens/menus, entidades/veículos, dimensões, progresso/dados globais, protocolo e comandos.
+- [x] Acrescentadas tarefas D6/D7, E5/E6 e F4/F5 com referências `main`, destino, adaptação de contrato e aceite verificável; fila executável prioriza terminar B5 já em andamento, depois A1/A3 e fundamentos B1–B4.
+- [x] A alteração de inventário/tarefas foi documental e não marca novos sistemas de gameplay como implementados; a execução posterior de B5 fica registrada separadamente abaixo. O índice de cobertura não foi recalculado.
+
+### Execução local — ligação de EntityStorage ao PLAY, 2026-12-03
+
+- [x] Entity chunks carregam antes de transmitir os chunks iniciais, respawn e batches streamed; item e XP-orb são restaurados com UUID persistente e runtime ID novo. Tipos não suportados ficam como NBT opaco.
+- [x] Autosave e save final chamam EntityStorage junto ao save de chunks/world data. O estado dirty só é trocado após sucesso; chunks que ficaram vazios removem o record.
+- [x] Entity root NBT é preservado ao atualizar `DataVersion`, `Position` e `Entities`; compounds de item/orbe também preservam campos não modelados. `Age` com sinal negativo é mantido como signed short.
+- [x] Verificações: `cargo +stable fmt --all`; `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-world`; `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine`; `CARGO_BUILD_JOBS=1 cargo +stable test --locked -p horizon-world --lib entity_region_round_trips_unknown_entity_and_clears_empty_record` (1 passou); `CARGO_BUILD_JOBS=1 cargo +stable test --locked -p horizon-engine --lib experience_orb_round_trip_keeps_unmodeled_vanilla_fields` (1 passou).
+- [ ] Ainda falta uma sessão Java para provar pickup/replicação e restart do servidor; erro de filesystem no caminho engine e unload/reload coordenado continuam pendentes. B5/global migration permanece parcial; índice ~40% ±5 não recalculado.
 
 ### Execução registrada — primeiro gate automatizado server-only, 2026-12-02
 
@@ -63,6 +94,14 @@ Dependências de ordem: cortes 1 e 8 sustentam a segurança dos cortes 2–7; co
 - [x] Validação local: gate server-only, `cargo +stable fmt --all -- --check`, `cargo +stable test --locked --workspace` e `cargo +stable build --locked --release -p horizon-engine` concluíram com código zero.
 - [x] `target/release/horizon-engine --preflight` passou em diretório temporário com `DISPLAY`/`WAYLAND_DISPLAY` removidos e EULA aceita; o CLI inicializa sem recursos vanilla e não abre mundo/socket nem inicia gameplay.
 - [ ] A workflow existe, mas ainda não há resultado de execução no GitHub. O smoke cobre apenas preflight CLI: faltam bundle oficial e prova de runtime PLAY headless; o corte 0 segue parcial e o índice global (~40% ±5) não muda.
+
+### Execução local — detecção vanilla de jogador suspenso, 2026-12-02
+
+- [x] Comparação direta com `main/crates/horizon-client/src/lan/hub.rs::{position_change,tick_floating,no_blocks_around}`: a referência conta ticks acima do solo e desconecta após `maximum_flying_ticks(0.08) == 80`; o teste de colisão olha a caixa do jogador expandida em 0.0625 e esticada 0.55 para baixo. `BorizonV26.3` só recusava deslocamentos grandes e não tinha esse estado/timeout.
+- [x] `horizon-engine/src/play_collision.rs::no_blocks_around_player` agora consulta as flags vanilla `AIR` de cada bloco dentro dessa caixa. Chunk ainda não carregado é tratado como desconhecido, não como espaço vazio, evitando expulsão durante streaming.
+- [x] `PlayerSession` mantém o estado de floating e o contador por tick; o PLAY envia o disconnect vanilla `multiplayer.disconnect.flying` após 80 ticks. Criativo, Espectador e Levitation são excluídos. Lógica de colisão e estado ficam no engine server-side; nenhum módulo da `main` client foi copiado.
+- [x] Validação: `cargo +stable fmt --all`; `CARGO_BUILD_JOBS=1 cargo +stable check --locked -p horizon-engine`; dois testes focados passaram (timeout de 80 ticks e exceção Criativo/Espectador); `git diff --check` passou.
+- [ ] Sem sessão cliente Java para validar a tela de disconnect ou falsos positivos em movimento real; gravidade, voo/elytra e permissões de voo ainda são lacunas. O Épico 2 continua parcial e o índice global (~40% ±5) não foi recalibrado.
 
 ### Execução registrada — erro de persistência final visível no shutdown, 2026-12-02
 

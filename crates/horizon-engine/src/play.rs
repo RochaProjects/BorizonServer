@@ -3,11 +3,12 @@
 //! This is not yet the authoritative gameplay loop. Player movement uses resident
 //! contextual collisions, basic survival mining, and queued chunk streaming. Dropped
 //! items have a limited shared gravity/collision/pickup lifecycle;
-//! player gravity, mobs, block entities, other interactions, complete entity/chunk
-//! persistence, graceful final shutdown, and full vanilla parity remain pending.
+//! player gravity, mobs, most block entities and interactions, complete
+//! entity/chunk persistence, recovery, and full vanilla parity remain pending.
 
 use crate::{
     entity_ids::EntityIdAllocator,
+    entity_persistence::{self, RestoredEntity},
     experience_orb::{ExperienceOrb, ExperienceOrbStore},
     inventory::PlayerInventory,
     item_entity::{DroppedItem, ItemEntityStore},
@@ -27,7 +28,10 @@ use horizon_protocol::{
     buf::Codec,
     entity_data::{self, Value as EntityDataValue},
     item::{Component as ItemComponent, Stack},
-    packets::{configuration::KeepAlive, play},
+    packets::{
+        configuration::{Disconnect, KeepAlive},
+        play,
+    },
 };
 use horizon_world::{
     compression::Compression,
@@ -37,7 +41,7 @@ use horizon_world::{
         ResidentDimension, ResidentLevel, Ticks, data::state_flags,
     },
     loot::{BlockLootContext, LootBlockLocation, LootStack},
-    nbt::Limits,
+    nbt::{Limits, Tag},
     player_mining::{self, DestroySpeedModifiers},
     ticket_levels::Sources as ChunkTicketSources,
     world_runtime::LocalWorldRuntime,
@@ -72,6 +76,7 @@ const INBOX_LIMIT: usize = 20 * PACKETS_PER_TICK;
 const INBOX_BYTES: usize = 16 << 20;
 const NETWORK_CHANNEL_CAPACITY: usize = 8;
 const MAX_CLIENT_MOVEMENT_SQUARED_PER_TICK: f64 = 100.0;
+const MAX_PLAYER_FLOATING_TICKS: u32 = 80;
 const MAX_RETAINED_BLOCK_UPDATES: usize = 65_536;
 
 pub(crate) struct PreparedPlayWorld {
@@ -96,6 +101,10 @@ pub(crate) struct PreparedPlayWorld {
     entity_ids: EntityIdAllocator,
     item_entities: ItemEntityStore,
     experience_orbs: ExperienceOrbStore,
+    loaded_entity_chunks: Mutex<HashSet<ChunkPos>>,
+    entity_chunks_to_save: Mutex<HashSet<ChunkPos>>,
+    preserved_entities: Mutex<HashMap<ChunkPos, Vec<Tag>>>,
+    raw_entity_tags: Mutex<HashMap<u128, Tag>>,
     experience_orb_targets: Mutex<HashMap<i32, crate::experience_orb::ExperienceOrbTarget>>,
     loot_random: Mutex<LegacyRandom>,
     random_sequences: Mutex<horizon_world::random_sequences::RandomSequences>,
@@ -1267,6 +1276,203 @@ fn save_runtime_dirty_chunks(
     Ok(report.saved)
 }
 
+fn save_runtime_entity_chunks(
+    runtime: &mut LocalWorldRuntime<'static>,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    save_runtime_entity_chunks_for(runtime, world, None)
+}
+
+fn save_runtime_entity_chunks_for(
+    runtime: &mut LocalWorldRuntime<'static>,
+    world: &PreparedPlayWorld,
+    selected_chunks: Option<&HashSet<ChunkPos>>,
+) -> Result<(), String> {
+    let mut all_items = world.item_entities.all();
+    all_items.sort_unstable_by_key(|item| item.id);
+    let all_orbs = world.experience_orbs.all();
+    let live_uuids = all_items
+        .iter()
+        .map(|item| item.uuid)
+        .chain(all_orbs.iter().map(|orb| orb.uuid))
+        .collect::<HashSet<_>>();
+    let items = all_items
+        .iter()
+        .filter(|item| {
+            selected_chunks.is_none_or(|chunks| chunks.contains(&entity_chunk(item.position)))
+        })
+        .collect::<Vec<_>>();
+    let orbs = all_orbs
+        .iter()
+        .filter(|orb| {
+            selected_chunks.is_none_or(|chunks| chunks.contains(&entity_chunk(orb.position)))
+        })
+        .collect::<Vec<_>>();
+    let mut by_chunk = HashMap::<ChunkPos, Vec<Tag>>::new();
+    let raw = world
+        .raw_entity_tags
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for item in &items {
+        let chunk = entity_chunk(item.position);
+        by_chunk
+            .entry(chunk)
+            .or_default()
+            .push(entity_persistence::encode_item(
+                item,
+                raw.get(&item.uuid),
+                &world.resources.saved_item_nbt,
+            )?);
+    }
+    for orb in &orbs {
+        let chunk = entity_chunk(orb.position);
+        by_chunk
+            .entry(chunk)
+            .or_default()
+            .push(entity_persistence::encode_orb(orb, raw.get(&orb.uuid)));
+    }
+    drop(raw);
+
+    let preserved = world
+        .preserved_entities
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for (chunk, entities) in preserved
+        .iter()
+        .filter(|(chunk, _)| selected_chunks.is_none_or(|selected| selected.contains(chunk)))
+    {
+        by_chunk
+            .entry(*chunk)
+            .or_default()
+            .extend(entities.iter().cloned());
+    }
+    let mut dirty_chunks = world
+        .entity_chunks_to_save
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if let Some(selected) = selected_chunks {
+        dirty_chunks.retain(|chunk| selected.contains(chunk));
+    }
+    dirty_chunks.extend(by_chunk.keys().copied());
+    let mut dirty_chunks = dirty_chunks.into_iter().collect::<Vec<_>>();
+    dirty_chunks.sort_unstable_by_key(|chunk| (chunk.z, chunk.x));
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as u32;
+    let dimension = runtime
+        .dimension_mut("minecraft:overworld")
+        .expect("the PLAY Overworld is registered");
+    for chunk in dirty_chunks {
+        dimension
+            .save_entity_chunk(
+                chunk,
+                by_chunk.remove(&chunk).unwrap_or_default(),
+                Compression::Zlib,
+                timestamp,
+                Limits::saved(),
+            )
+            .map_err(|error| {
+                format!("save PLAY entity chunk ({},{}): {error}", chunk.x, chunk.z)
+            })?;
+    }
+    drop(preserved);
+
+    let current_chunks = all_items
+        .iter()
+        .map(|item| entity_chunk(item.position))
+        .chain(all_orbs.iter().map(|orb| entity_chunk(orb.position)))
+        .chain(
+            world
+                .preserved_entities
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .filter(|(_, entities)| !entities.is_empty())
+                .map(|(chunk, _)| *chunk),
+        )
+        .collect::<HashSet<_>>();
+    let mut tracked = world
+        .entity_chunks_to_save
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(selected) = selected_chunks {
+        tracked.retain(|chunk| !selected.contains(chunk));
+        tracked.extend(
+            current_chunks
+                .into_iter()
+                .filter(|chunk| selected.contains(chunk)),
+        );
+    } else {
+        *tracked = current_chunks;
+    }
+    drop(tracked);
+    world
+        .raw_entity_tags
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|uuid, _| live_uuids.contains(uuid));
+    Ok(())
+}
+
+fn unload_parked_entity_chunks(world: &PreparedPlayWorld, chunks: &HashSet<ChunkPos>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let coordinates = chunks
+        .iter()
+        .map(|chunk| (chunk.x, chunk.z))
+        .collect::<HashSet<_>>();
+    world.item_entities.remove_chunks(&coordinates);
+    world.experience_orbs.remove_chunks(&coordinates);
+    world
+        .loaded_entity_chunks
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|chunk| !chunks.contains(chunk));
+    world
+        .entity_chunks_to_save
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|chunk| !chunks.contains(chunk));
+    world
+        .preserved_entities
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|chunk, _| !chunks.contains(chunk));
+    let mut live_uuids = world
+        .item_entities
+        .all()
+        .into_iter()
+        .map(|item| item.uuid)
+        .chain(world.experience_orbs.all().into_iter().map(|orb| orb.uuid))
+        .collect::<HashSet<_>>();
+    let preserved = world
+        .preserved_entities
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for entities in preserved.values() {
+        for entity in entities {
+            if let Some(uuid) = entity_persistence::uuid_from_tag(entity.get("UUID")) {
+                live_uuids.insert(uuid);
+            }
+        }
+    }
+    world
+        .raw_entity_tags
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|uuid, _| live_uuids.contains(uuid));
+}
+
+fn entity_chunk(position: [f64; 3]) -> ChunkPos {
+    ChunkPos::new(
+        (position[0].floor() as i32).div_euclid(16),
+        (position[2].floor() as i32).div_euclid(16),
+    )
+}
+
 fn encode_center_chunk(
     proto: &ProtoChunk,
     light: horizon_protocol::chunk::LightData,
@@ -1514,6 +1720,7 @@ impl PlayServer {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         save_runtime_dirty_chunks(&mut runtime, &world.resources)?;
+        save_runtime_entity_chunks(&mut runtime, world)?;
         runtime
             .save_world_data()
             .map_err(|error| format!("save final PLAY world data: {error}"))?;
@@ -1612,6 +1819,7 @@ impl PlayServer {
         let events = runtime.take_level_events();
         let save_result = if autosave {
             save_runtime_dirty_chunks(&mut runtime, &world.resources)
+                .and_then(|_| save_runtime_entity_chunks(&mut runtime, world))
                 .and_then(|_| {
                     runtime
                         .save_world_data()
@@ -1715,6 +1923,102 @@ impl Drop for PlayerPermit<'_> {
 }
 
 impl PreparedPlayWorld {
+    fn ensure_entity_chunk_loaded(&self, position: ChunkPos) -> Result<(), String> {
+        // Keep lock order consistent with save: world runtime, loaded marker,
+        // then entity stores. A chunk's entity record is consumed once only.
+        let mut runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut loaded = self
+            .loaded_entity_chunks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if loaded.contains(&position) {
+            return Ok(());
+        }
+        let entities = runtime
+            .dimension_mut("minecraft:overworld")
+            .expect("the PLAY Overworld is registered")
+            .load_entity_chunk(position, Limits::saved())
+            .map_err(|error| {
+                format!(
+                    "load PLAY entity chunk ({},{}): {error}",
+                    position.x, position.z
+                )
+            })?
+            .unwrap_or_default();
+        let mut preserved = Vec::new();
+        let mut has_saved_entities = false;
+        for tag in entities {
+            match entity_persistence::decode(&tag, &self.resources.saved_item_nbt) {
+                Some(RestoredEntity::Item {
+                    uuid,
+                    stack,
+                    position,
+                    velocity,
+                    age,
+                    pickup_delay,
+                    on_ground,
+                }) => match self.item_entities.restore(
+                    stack,
+                    position,
+                    velocity,
+                    uuid,
+                    age,
+                    pickup_delay,
+                    on_ground,
+                ) {
+                    Ok(_) => {
+                        self.raw_entity_tags
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(uuid, tag);
+                        has_saved_entities = true;
+                    }
+                    Err(_) => preserved.push(tag),
+                },
+                Some(RestoredEntity::ExperienceOrb {
+                    uuid,
+                    position,
+                    velocity,
+                    value,
+                    count,
+                    age,
+                    on_ground,
+                }) => match self
+                    .experience_orbs
+                    .restore(uuid, position, velocity, value, count, age, on_ground)
+                {
+                    Ok(_) => {
+                        self.raw_entity_tags
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(uuid, tag);
+                        has_saved_entities = true;
+                    }
+                    Err(_) => preserved.push(tag),
+                },
+                None => preserved.push(tag),
+            }
+        }
+        if !preserved.is_empty() {
+            self.preserved_entities
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(position, preserved);
+            has_saved_entities = true;
+        }
+        if has_saved_entities {
+            self.entity_chunks_to_save
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(position);
+        }
+        loaded.insert(position);
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn build(
         resources: Arc<ServerResources>,
@@ -1878,6 +2182,10 @@ impl PreparedPlayWorld {
             entity_ids: entity_ids.clone(),
             item_entities: ItemEntityStore::with_allocator(entity_ids.clone()),
             experience_orbs: ExperienceOrbStore::with_allocator(entity_ids),
+            loaded_entity_chunks: Mutex::new(HashSet::new()),
+            entity_chunks_to_save: Mutex::new(HashSet::new()),
+            preserved_entities: Mutex::new(HashMap::new()),
+            raw_entity_tags: Mutex::new(HashMap::new()),
             experience_orb_targets: Mutex::new(HashMap::new()),
             loot_random: Mutex::new(LegacyRandom::new(seed)),
             random_sequences: Mutex::new(random_sequences),
@@ -1969,6 +2277,9 @@ impl PreparedPlayWorld {
         };
         self.set_player_chunk(player_id, player_chunk)?;
         let initial_chunks = self.prepare_player_chunks(player_chunk)?;
+        for position in region_positions(player_chunk) {
+            self.ensure_entity_chunk_loaded(position)?;
+        }
         let player_chunk_loaded = || {
             self.runtime
                 .lock()
@@ -2263,7 +2574,7 @@ impl PreparedPlayWorld {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             if expected.iter().all(|position| cache.contains_key(position)) {
-                return Ok(expected
+                let packets = expected
                     .iter()
                     .map(|position| {
                         cache
@@ -2271,7 +2582,9 @@ impl PreparedPlayWorld {
                             .expect("all initial player chunks were prepared")
                             .clone()
                     })
-                    .collect());
+                    .collect();
+                drop(cache);
+                return Ok(packets);
             }
             drop(cache);
             if Instant::now() >= deadline {
@@ -2396,29 +2709,55 @@ impl PreparedPlayWorld {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let game_time = runtime.game_time();
-        let dimension = runtime
-            .dimension_mut("minecraft:overworld")
-            .expect("the Play Overworld is registered");
-        dimension
-            .resident_mut()
-            .update_chunk_tickets(Some(ChunkTicketSources {
-                players,
-                view_distance: self.view_distance,
-                simulation_distance: self.simulation_distance,
-                ..ChunkTicketSources::default()
-            }));
-        let plan = dimension
-            .lifecycle_candidates(MAX_LIFECYCLE_CANDIDATES)
-            .map_err(|error| format!("plan PLAY chunk lifecycle: {error}"))?;
-        dimension
-            .reconcile_ticketed_chunks(
+        let (plan, retiring_entities) = {
+            let dimension = runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the Play Overworld is registered");
+            dimension
+                .resident_mut()
+                .update_chunk_tickets(Some(ChunkTicketSources {
+                    players,
+                    view_distance: self.view_distance,
+                    simulation_distance: self.simulation_distance,
+                    ..ChunkTicketSources::default()
+                }));
+            let plan = dimension
+                .lifecycle_candidates(MAX_LIFECYCLE_CANDIDATES)
+                .map_err(|error| format!("plan PLAY chunk lifecycle: {error}"))?;
+            let levels = dimension.resident().chunk_tickets().levels();
+            let retiring_entities = self
+                .loaded_entity_chunks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .filter(|chunk| !levels.fully_loaded(chunk.x, chunk.z))
+                .copied()
+                .collect::<HashSet<_>>();
+            (plan, retiring_entities)
+        };
+        if !retiring_entities.is_empty() {
+            save_runtime_entity_chunks_for(&mut runtime, self, Some(&retiring_entities))?;
+        }
+        let (reconcile_result, parked_entities) = {
+            let dimension = runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the Play Overworld is registered");
+            let reconcile_result = dimension.reconcile_ticketed_chunks(
                 plan.candidates,
                 Limits::saved(),
                 game_time,
                 |name| resolve_block_tick(&self.resources, name),
                 resolve_fluid_tick,
-            )
-            .map_err(|error| format!("reconcile PLAY chunk tickets: {error}"))?;
+            );
+            let parked_entities = retiring_entities
+                .into_iter()
+                .filter(|chunk| dimension.is_chunk_parked(*chunk))
+                .collect::<HashSet<_>>();
+            (reconcile_result, parked_entities)
+        };
+        drop(runtime);
+        unload_parked_entity_chunks(self, &parked_entities);
+        reconcile_result.map_err(|error| format!("reconcile PLAY chunk tickets: {error}"))?;
         Ok(())
     }
 
@@ -3185,17 +3524,27 @@ impl PreparedPlayWorld {
         if ready.is_empty() {
             return Ok(());
         }
+        let packets = ready
+            .iter()
+            .map(|chunk| {
+                cache
+                    .get(chunk)
+                    .expect("ready chunk packet is cached")
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        drop(cache);
+        for chunk in &ready {
+            self.ensure_entity_chunk_loaded(*chunk)?;
+        }
         writer
             .send(&play::Clientbound::ChunkBatchStart(horizon_protocol::packets::Empty).encode())
             .map_err(|error| format!("start streamed chunk batch: {error}"))?;
-        for chunk in &ready {
-            writer
-                .send(cache.get(chunk).expect("ready chunk packet is cached"))
-                .map_err(|error| {
-                    format!("send streamed chunk ({},{}): {error}", chunk.x, chunk.z)
-                })?;
+        for (chunk, packet) in ready.iter().zip(&packets) {
+            writer.send(packet).map_err(|error| {
+                format!("send streamed chunk ({},{}): {error}", chunk.x, chunk.z)
+            })?;
         }
-        drop(cache);
         writer
             .send(
                 &play::Clientbound::ChunkBatchFinished(play::ChunkBatchFinished {
@@ -3408,6 +3757,8 @@ struct PlayerSession {
     yaw: f32,
     pitch: f32,
     on_ground: bool,
+    client_is_floating: bool,
+    above_ground_ticks: u32,
     fall_distance: f64,
     last_teleport_id: i32,
     awaiting_teleport: Option<(i32, [f64; 3])>,
@@ -3673,6 +4024,8 @@ impl PlayerSession {
             yaw: 0.0,
             pitch: 0.0,
             on_ground: false,
+            client_is_floating: false,
+            above_ground_ticks: 0,
             fall_distance: 0.0,
             last_teleport_id: teleport_id,
             awaiting_teleport: Some((teleport_id, spawn)),
@@ -3807,6 +4160,25 @@ impl PlayerSession {
 
     fn end_tick(&mut self) {
         self.position_packet_this_tick = false;
+    }
+
+    /// Mirrors the server's `tickFloating`: a player may not remain in open
+    /// air without flight permission, levitation, or fall-flying support.
+    fn tick_floating(&mut self) -> bool {
+        if self.client_is_floating
+            && !matches!(self.game_mode, 1 | 3)
+            && self
+                .health_state
+                .as_ref()
+                .is_none_or(|health| !health.is_dead())
+        {
+            self.above_ground_ticks = self.above_ground_ticks.saturating_add(1);
+            self.above_ground_ticks > MAX_PLAYER_FLOATING_TICKS
+        } else {
+            self.client_is_floating = false;
+            self.above_ground_ticks = 0;
+            false
+        }
     }
 }
 
@@ -4174,6 +4546,16 @@ fn run_play_session(
             advance_player_mining(writer, player, world)?;
             apply_pending_player_attacks(writer, player, world)?;
             advance_player_survival(writer, player, world)?;
+            if player.tick_floating() {
+                let reason = Tag::compound([(
+                    "translate",
+                    Tag::String("multiplayer.disconnect.flying".into()),
+                )]);
+                writer
+                    .send(&play::Clientbound::Disconnect(Disconnect { reason }).encode())
+                    .map_err(|error| format!("disconnect player for floating: {error}"))?;
+                return Ok(());
+            }
             if let Some(world) = world {
                 world.set_experience_orb_target(
                     player.entity_id,
@@ -9219,6 +9601,9 @@ fn respawn_player(
         world.set_player_chunk(player.entity_id, default_center)?;
         initial_chunks = world.prepare_player_chunks(default_center)?;
     }
+    for position in region_positions(center) {
+        world.ensure_entity_chunk_loaded(position)?;
+    }
     if world.hardcore {
         player.game_mode = 3;
     }
@@ -9457,6 +9842,23 @@ fn update_player_movement(
             );
             let on_climbable =
                 crate::survival::player_on_climbable(&world.resources, resident.level(), resolved);
+            let levitating = player.active_effects.keys().any(|effect| {
+                world.resources.mob_effect_name(*effect) == Some("minecraft:levitation")
+            });
+            player.client_is_floating = !matches!(player.game_mode, 1 | 3)
+                && !levitating
+                && player
+                    .health_state
+                    .as_ref()
+                    .is_none_or(|health| !health.is_dead())
+                && resolved[1] - start[1] >= -0.03125
+                && !grounded
+                && crate::play_collision::no_blocks_around_player(
+                    resident.level(),
+                    &world.resources,
+                    resolved,
+                    player.collision_height(),
+                );
             let mut landing_feedback = horizon_world::block_landing::LandingFeedback::Generic;
             let mut landing_fall_sound = None;
             let mut honey_fall_parameters = None;
@@ -9768,6 +10170,31 @@ mod tests {
     use super::*;
     use crate::login::OfflineProfile;
     use horizon_protocol::connection::{Connection, Pipe};
+
+    #[test]
+    fn floating_player_is_disconnected_after_the_vanilla_grace_period() {
+        let mut player = PlayerSession::new([0.5, 64.0, 0.5], 1, 9);
+        player.client_is_floating = true;
+        for _ in 0..MAX_PLAYER_FLOATING_TICKS {
+            assert!(!player.tick_floating());
+        }
+        assert_eq!(player.above_ground_ticks, MAX_PLAYER_FLOATING_TICKS);
+        assert!(player.tick_floating());
+        assert_eq!(player.above_ground_ticks, MAX_PLAYER_FLOATING_TICKS + 1);
+    }
+
+    #[test]
+    fn creative_and_spectator_players_are_exempt_from_floating_kick() {
+        for game_mode in [1, 3] {
+            let mut player = PlayerSession::new([0.5, 64.0, 0.5], 1, 9);
+            player.game_mode = game_mode;
+            player.client_is_floating = true;
+            player.above_ground_ticks = MAX_PLAYER_FLOATING_TICKS;
+            assert!(!player.tick_floating());
+            assert_eq!(player.above_ground_ticks, 0);
+            assert!(!player.client_is_floating);
+        }
+    }
 
     #[test]
     fn explicit_world_tick_join_returns_final_save_failure() {
@@ -10531,6 +10958,10 @@ mod tests {
             entity_ids: entity_ids.clone(),
             item_entities: ItemEntityStore::with_allocator(entity_ids.clone()),
             experience_orbs: ExperienceOrbStore::with_allocator(entity_ids),
+            loaded_entity_chunks: Mutex::new(HashSet::new()),
+            entity_chunks_to_save: Mutex::new(HashSet::new()),
+            preserved_entities: Mutex::new(HashMap::new()),
+            raw_entity_tags: Mutex::new(HashMap::new()),
             experience_orb_targets: Mutex::new(HashMap::new()),
             loot_random: Mutex::new(LegacyRandom::new(0)),
             random_sequences: Mutex::new(

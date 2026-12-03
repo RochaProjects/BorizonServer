@@ -2,7 +2,11 @@
 
 use crate::{entity_ids::EntityIdAllocator, inventory::PlayerInventory};
 use horizon_protocol::item::{Component, Stack, component};
-use std::{collections::HashMap, sync::Mutex, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+    time::SystemTime,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DroppedItem {
@@ -11,7 +15,7 @@ pub(crate) struct DroppedItem {
     pub(crate) stack: Stack,
     pub(crate) position: [f64; 3],
     pub(crate) velocity: [f64; 3],
-    pub(crate) age: u32,
+    pub(crate) age: i32,
     pub(crate) ticks: u32,
     pub(crate) pickup_delay: u32,
     pub(crate) on_ground: bool,
@@ -92,7 +96,7 @@ fn same_item_and_components(first: &Stack, second: &Stack) -> bool {
     first_added == second_added && first_removed == second_removed
 }
 
-fn is_mergeable(item: &DroppedItem, age: u32, max_stack: i32) -> bool {
+fn is_mergeable(item: &DroppedItem, age: i32, max_stack: i32) -> bool {
     item.pickup_delay != i16::MAX as u32
         && item.pickup_delay != u32::MAX
         && age < 6000
@@ -161,6 +165,37 @@ impl ItemEntityStore {
         Ok(id)
     }
 
+    /// Restore a saved vanilla item entity with a fresh runtime entity ID and
+    /// its persistent UUID. Network IDs are process-local; UUID is world data.
+    pub(crate) fn restore(
+        &self,
+        stack: Stack,
+        position: [f64; 3],
+        velocity: [f64; 3],
+        uuid: u128,
+        age: i32,
+        pickup_delay: u32,
+        on_ground: bool,
+    ) -> Result<i32, String> {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let id = self.entity_ids.allocate()?;
+        store.items.insert(
+            id,
+            DroppedItem {
+                id,
+                uuid,
+                stack,
+                position,
+                velocity,
+                age,
+                ticks: 0,
+                pickup_delay,
+                on_ground,
+            },
+        );
+        Ok(id)
+    }
+
     pub(crate) fn all(&self) -> Vec<DroppedItem> {
         self.store
             .lock()
@@ -169,6 +204,24 @@ impl ItemEntityStore {
             .values()
             .cloned()
             .collect()
+    }
+
+    /// Remove entities after their chunks were durably written and parked.
+    pub(crate) fn remove_chunks(&self, chunks: &HashSet<(i32, i32)>) {
+        if chunks.is_empty() {
+            return;
+        }
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .items
+            .retain(|_, item| {
+                let chunk = (
+                    (item.position[0].floor() as i32).div_euclid(16),
+                    (item.position[2].floor() as i32).div_euclid(16),
+                );
+                !chunks.contains(&chunk)
+            });
     }
 
     /// Advance loaded item entities once on the shared server tick. Returning
@@ -342,7 +395,7 @@ impl ItemEntityStore {
                     } else {
                         store.items[&to_id].age
                     };
-                    let merged_age = from_age.min(to_age) + u32::from(to_id == id);
+                    let merged_age = from_age.min(to_age) + i32::from(to_id == id);
                     let from_delay = store.items[&from_id].pickup_delay;
                     let to = store.items.get_mut(&to_id).expect("merge target exists");
                     to.stack.count = (i64::from(to_count) + moved) as i32;

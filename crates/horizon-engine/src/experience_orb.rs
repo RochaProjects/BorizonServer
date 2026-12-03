@@ -1,6 +1,9 @@
 //! Minimal server-owned experience-orb lifecycle.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+};
 
 use crate::entity_ids::EntityIdAllocator;
 
@@ -12,7 +15,7 @@ pub(crate) struct ExperienceOrb {
     pub(crate) velocity: [f64; 3],
     pub(crate) value: i32,
     pub(crate) count: u32,
-    pub(crate) age: u32,
+    pub(crate) age: i32,
     pub(crate) on_ground: bool,
     pub(crate) following: Option<i32>,
 }
@@ -157,11 +160,59 @@ impl ExperienceOrbStore {
         Ok(spawned)
     }
 
+    /// Restore a saved vanilla experience orb under a new process-local ID.
+    pub(crate) fn restore(
+        &self,
+        uuid: u128,
+        position: [f64; 3],
+        velocity: [f64; 3],
+        value: i32,
+        count: u32,
+        age: i32,
+        on_ground: bool,
+    ) -> Result<i32, String> {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let id = self.entity_ids.allocate()?;
+        store.orbs.insert(
+            id,
+            ExperienceOrb {
+                id,
+                uuid,
+                position,
+                velocity,
+                value,
+                count,
+                age,
+                on_ground,
+                following: None,
+            },
+        );
+        Ok(id)
+    }
+
     pub(crate) fn all(&self) -> Vec<ExperienceOrb> {
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let mut result: Vec<_> = store.orbs.values().cloned().collect();
         result.sort_unstable_by_key(|orb| orb.id);
         result
+    }
+
+    /// Remove entities after their chunks were durably written and parked.
+    pub(crate) fn remove_chunks(&self, chunks: &HashSet<(i32, i32)>) {
+        if chunks.is_empty() {
+            return;
+        }
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .orbs
+            .retain(|_, orb| {
+                let chunk = (
+                    (orb.position[0].floor() as i32).div_euclid(16),
+                    (orb.position[2].floor() as i32).div_euclid(16),
+                );
+                !chunks.contains(&chunk)
+            });
     }
 
     pub(crate) fn tick(
@@ -191,7 +242,7 @@ impl ExperienceOrbStore {
             };
             let (orb_position, value, scan_for_merges) = {
                 let orb = &store.orbs[&id];
-                (orb.position, orb.value, orb.age.is_multiple_of(20))
+                (orb.position, orb.value, orb.age % 20 == 0)
             };
             if scan_for_merges {
                 let spatial_index = spatial_index.get_or_insert_with(|| {

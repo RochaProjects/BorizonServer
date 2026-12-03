@@ -4380,3 +4380,134 @@ fn world_dimension_inserts_generated_chunk_data_as_dirty_and_rejects_duplicates(
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn entity_region_round_trips_unknown_entity_and_clears_empty_record() {
+    let registry = tiny_block_registry();
+    let root = std::env::temp_dir().join(format!(
+        "horizon-entity-region-roundtrip-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let position = ChunkPos::new(-3, 5);
+    let entity = crate::nbt::Tag::compound([
+        ("id", crate::nbt::Tag::String("example:unmodeled".into())),
+        ("UUID", crate::nbt::Tag::IntArray(vec![1, 2, 3, 4])),
+        ("custom_data", crate::nbt::Tag::String("keep me".into())),
+    ]);
+    let entity_directory = root.join("entities");
+    std::fs::create_dir_all(&entity_directory).unwrap();
+    let entity_region_path = entity_directory.join("r.-1.0.mca");
+    let root_tag = crate::nbt::Tag::compound([
+        ("DataVersion", crate::nbt::Tag::Int(crate::datafix::CURRENT)),
+        (
+            "Position",
+            crate::nbt::Tag::IntArray(vec![position.x, position.z]),
+        ),
+        ("Entities", crate::nbt::Tag::List(vec![entity.clone()])),
+        (
+            "custom_root_data",
+            crate::nbt::Tag::String("keep root".into()),
+        ),
+    ]);
+    let mut region = crate::region::RegionFile::open_writable(&entity_region_path, true).unwrap();
+    let record = crate::region::ChunkRecord::from_nbt(
+        &crate::nbt::NamedTag {
+            name: "".into(),
+            tag: root_tag,
+        },
+        crate::compression::Compression::Zlib,
+        123,
+        crate::nbt::Limits::saved(),
+    )
+    .unwrap();
+    region.write(position, &record).unwrap();
+    region.sync().unwrap();
+    drop(region);
+    let mut world = crate::world_runtime::LocalWorldRuntime::open(&root, &[]).unwrap();
+    world
+        .add_dimension(ResidentDimension::new(
+            "minecraft:overworld",
+            ResidentLevel::new(&registry, -64, 384, 42).unwrap(),
+            Ticks::new(0),
+        ))
+        .unwrap();
+    let loaded = world
+        .dimension_mut("minecraft:overworld")
+        .unwrap()
+        .load_entity_chunk(position, crate::nbt::Limits::saved())
+        .unwrap();
+    assert_eq!(loaded, Some(vec![entity.clone()]));
+    world
+        .dimension_mut("minecraft:overworld")
+        .unwrap()
+        .save_entity_chunk(
+            position,
+            vec![entity.clone()],
+            crate::compression::Compression::Zlib,
+            123,
+            crate::nbt::Limits::saved(),
+        )
+        .unwrap();
+    world.sync_regions().unwrap();
+    drop(world);
+
+    let mut reopened = crate::world_runtime::LocalWorldRuntime::open(&root, &[]).unwrap();
+    reopened
+        .add_dimension(ResidentDimension::new(
+            "minecraft:overworld",
+            ResidentLevel::new(&registry, -64, 384, 42).unwrap(),
+            Ticks::new(0),
+        ))
+        .unwrap();
+    let dimension = reopened.dimension_mut("minecraft:overworld").unwrap();
+    assert_eq!(
+        dimension
+            .load_entity_chunk(position, crate::nbt::Limits::saved())
+            .unwrap(),
+        Some(vec![entity])
+    );
+    reopened.sync_regions().unwrap();
+    drop(reopened);
+
+    let mut region = crate::region::RegionFile::open_writable(&entity_region_path, false).unwrap();
+    let saved = region
+        .read(position)
+        .unwrap()
+        .unwrap()
+        .nbt(crate::nbt::Limits::saved())
+        .unwrap();
+    assert_eq!(
+        saved.tag.get("custom_root_data"),
+        Some(&crate::nbt::Tag::String("keep root".into()))
+    );
+    drop(region);
+
+    let mut reopened = crate::world_runtime::LocalWorldRuntime::open(&root, &[]).unwrap();
+    reopened
+        .add_dimension(ResidentDimension::new(
+            "minecraft:overworld",
+            ResidentLevel::new(&registry, -64, 384, 42).unwrap(),
+            Ticks::new(0),
+        ))
+        .unwrap();
+    let dimension = reopened.dimension_mut("minecraft:overworld").unwrap();
+    dimension
+        .save_entity_chunk(
+            position,
+            Vec::new(),
+            crate::compression::Compression::Zlib,
+            124,
+            crate::nbt::Limits::saved(),
+        )
+        .unwrap();
+    assert_eq!(
+        dimension
+            .load_entity_chunk(position, crate::nbt::Limits::saved())
+            .unwrap(),
+        None
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(root).unwrap();
+}

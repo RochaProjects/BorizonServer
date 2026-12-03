@@ -30,6 +30,108 @@ struct DimensionRegionStore {
     opened: HashMap<ChunkPos, RegionFile>,
 }
 
+/// Anvil storage for vanilla's per-chunk `entities/r.X.Z.mca` records.
+/// Kept separate from block chunks, as in `EntityStorage` on the dedicated server.
+struct EntityRegionStore {
+    regions: DimensionRegionStore,
+}
+
+impl EntityRegionStore {
+    fn new(directory: PathBuf) -> Self {
+        Self {
+            regions: DimensionRegionStore::new(directory),
+        }
+    }
+
+    fn load(&mut self, position: ChunkPos, limits: Limits) -> io::Result<Option<crate::nbt::Tag>> {
+        let Some(region) = self.regions.region_mut(position.region(), false)? else {
+            return Ok(None);
+        };
+        let Some(record) = region.read(position)? else {
+            return Ok(None);
+        };
+        let mut root = record.nbt(limits)?;
+        if !matches!(root.tag, crate::nbt::Tag::Compound(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "entity region root is not a compound",
+            ));
+        }
+        crate::datafix::update_region_tag(crate::datafix::schema::Ty::EntityChunk, &mut root.tag);
+        let Some(crate::nbt::Tag::IntArray(saved_position)) = root.tag.get("Position") else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "entity chunk has no Position",
+            ));
+        };
+        if saved_position.as_slice() != [position.x, position.z] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "entity chunk position does not match its region slot",
+            ));
+        }
+        let Some(crate::nbt::Tag::List(_)) = root.tag.get("Entities") else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "entity chunk has no Entities list",
+            ));
+        };
+        Ok(Some(root.tag))
+    }
+
+    fn save(
+        &mut self,
+        position: ChunkPos,
+        mut root: Option<crate::nbt::Tag>,
+        entities: Vec<crate::nbt::Tag>,
+        compression: Compression,
+        timestamp: u32,
+        limits: Limits,
+    ) -> io::Result<Option<crate::nbt::Tag>> {
+        let region = self
+            .regions
+            .region_mut(position.region(), !entities.is_empty())?;
+        let Some(region) = region else {
+            return Ok(None);
+        };
+        if entities.is_empty() {
+            region.clear(position, timestamp)?;
+            region.sync()?;
+            return Ok(None);
+        } else {
+            let tag = root
+                .take()
+                .filter(|tag| matches!(tag, crate::nbt::Tag::Compound(_)))
+                .unwrap_or_else(|| crate::nbt::Tag::Compound(Default::default()));
+            let mut tag = tag;
+            let crate::nbt::Tag::Compound(fields) = &mut tag else {
+                unreachable!("entity chunk root was normalized to a compound");
+            };
+            fields.insert(
+                "DataVersion".into(),
+                crate::nbt::Tag::Int(crate::datafix::CURRENT),
+            );
+            fields.insert(
+                "Position".into(),
+                crate::nbt::Tag::IntArray(vec![position.x, position.z]),
+            );
+            fields.insert("Entities".into(), crate::nbt::Tag::List(entities));
+            let record = crate::region::ChunkRecord::from_nbt(
+                &crate::nbt::NamedTag {
+                    name: "".into(),
+                    tag: tag.clone(),
+                },
+                compression,
+                timestamp,
+                limits,
+            )?;
+            region.write(position, &record)?;
+            region.sync()?;
+            return Ok(Some(tag));
+        }
+    }
+}
+
 impl DimensionRegionStore {
     fn new(directory: PathBuf) -> Self {
         Self {
@@ -70,6 +172,9 @@ pub struct WorldDimension<'registry> {
     resident: ResidentDimension<'registry>,
     border: WorldBorder,
     regions: DimensionRegionStore,
+    entity_regions: EntityRegionStore,
+    /// Root-level opaque fields retained when an entity chunk is loaded and rewritten.
+    entity_roots: HashMap<ChunkPos, crate::nbt::Tag>,
     /// Opaque NBT payloads for chunks whose block/tick state is resident.
     active: HashMap<ChunkPos, ChunkData>,
     /// Complete opaque NBT payloads retained while their block/tick state is parked.
@@ -356,6 +461,49 @@ impl<'registry> WorldDimension<'registry> {
         Ok(true)
     }
 
+    /// Load one vanilla entity chunk from this dimension's `entities/` Anvil
+    /// storage. `None` means no record exists; an empty vector is a saved empty chunk.
+    pub fn load_entity_chunk(
+        &mut self,
+        position: ChunkPos,
+        limits: Limits,
+    ) -> io::Result<Option<Vec<crate::nbt::Tag>>> {
+        let Some(root) = self.entity_regions.load(position, limits)? else {
+            return Ok(None);
+        };
+        let Some(crate::nbt::Tag::List(entities)) = root.get("Entities") else {
+            unreachable!("EntityRegionStore validated the Entities list");
+        };
+        let entities = entities.clone();
+        self.entity_roots.insert(position, root);
+        Ok(Some(entities))
+    }
+
+    /// Save one vanilla entity chunk. Saving an empty list removes its region
+    /// record, matching `EntityStorage`; block chunk records are untouched.
+    pub fn save_entity_chunk(
+        &mut self,
+        position: ChunkPos,
+        entities: Vec<crate::nbt::Tag>,
+        compression: Compression,
+        timestamp: u32,
+        limits: Limits,
+    ) -> io::Result<()> {
+        let root = self.entity_roots.get(&position).cloned();
+        match self
+            .entity_regions
+            .save(position, root, entities, compression, timestamp, limits)?
+        {
+            Some(root) => {
+                self.entity_roots.insert(position, root);
+            }
+            None => {
+                self.entity_roots.remove(&position);
+            }
+        }
+        Ok(())
+    }
+
     /// Reconcile only caller-supplied candidates against the current `FULL`
     /// ticket status. Persisted records are loaded, parked records reactivated,
     /// and clean active chunks outside the ticketed set parked. Missing records
@@ -617,7 +765,8 @@ impl<'registry> WorldDimension<'registry> {
 
     /// Flush every region file opened for this dimension.
     pub fn sync_regions(&self) -> io::Result<()> {
-        self.regions.sync_all()
+        self.regions.sync_all()?;
+        self.entity_regions.regions.sync_all()
     }
 }
 
@@ -820,6 +969,10 @@ impl<'registry> LocalWorldRuntime<'registry> {
         }
         let border = self.saved.load_world_border(&key)?;
         let region_directory = self.saved.region_directory(&key)?;
+        let entity_directory = region_directory
+            .parent()
+            .expect("Anvil region directory has a world or dimension parent")
+            .join("entities");
         let total_ticks = self.clocks.total_ticks(&key).unwrap_or(self.game_time);
         let mut resident = resident;
         resident.set_times(self.game_time, total_ticks);
@@ -829,6 +982,8 @@ impl<'registry> LocalWorldRuntime<'registry> {
                 resident,
                 border,
                 regions: DimensionRegionStore::new(region_directory),
+                entity_regions: EntityRegionStore::new(entity_directory),
+                entity_roots: HashMap::new(),
                 active: HashMap::new(),
                 parked: HashMap::new(),
                 total_ticks,

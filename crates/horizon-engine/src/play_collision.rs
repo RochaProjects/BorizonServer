@@ -15,7 +15,7 @@ use horizon_world::{
     dynamic_support::DynamicSupportWorld,
     entity_obstruction::EntityIdentity,
     fluid::FluidState,
-    level::{LevelAccess, ResidentLevel},
+    level::{LevelAccess, ResidentLevel, data::state_flags},
     liquid_collision::LiquidCollisionWorld,
     powder_snow_collision::{PowderSnowEntity, PowderSnowWorld},
     world_movement::{
@@ -25,6 +25,48 @@ use horizon_world::{
 };
 
 const COLLISION_CANDIDATE_BUDGET: usize = 16_384;
+
+/// `ServerGamePacketListenerImpl.noBlocksAround`: check the player's bounding
+/// box expanded by 0.0625 and stretched 0.55 blocks down. Vanilla treats an
+/// unloaded chunk as unknown, not as air, so it must not trigger the flying
+/// check while streaming catches up.
+pub(crate) fn no_blocks_around_player(
+    level: &ResidentLevel<'_>,
+    resources: &ServerResources,
+    position: [f64; 3],
+    height: f64,
+) -> bool {
+    let cell = |value: f64| value.floor() as i32;
+    let half_width = 0.3 + 0.0625;
+    let low = [
+        position[0] - half_width,
+        position[1] - 0.0625 - 0.55,
+        position[2] - half_width,
+    ];
+    let high = [
+        position[0] + half_width,
+        position[1] + height + 0.0625,
+        position[2] + half_width,
+    ];
+    let (min_x, max_x) = (cell(low[0]), cell(high[0]));
+    let (min_y, max_y) = (cell(low[1]), cell(high[1]));
+    let (min_z, max_z) = (cell(low[2]), cell(high[2]));
+
+    for x in min_x..=max_x {
+        for z in min_z..=max_z {
+            if !level.is_loaded(BlockPos::new(x, level.min_y(), z)) {
+                return false;
+            }
+            for y in min_y..=max_y {
+                let state = level.block_state(BlockPos::new(x, y, z));
+                if resources.behaviours.facts(state).flags & state_flags::AIR == 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
 
 pub(crate) fn resolve_player_move(
     level: &ResidentLevel<'_>,

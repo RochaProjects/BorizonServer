@@ -1,0 +1,345 @@
+//! Vanilla 26.3 NBT for the entity kinds currently simulated by PLAY.
+//!
+//! Entity-region ownership is in `horizon-world`; this module only translates
+//! the modeled item/orb state to and from vanilla entity compounds. Other entity
+//! kinds remain opaque compounds owned by the PLAY world.
+
+use crate::{experience_orb::ExperienceOrb, item_entity::DroppedItem};
+use horizon_protocol::item::SavedNbtContext;
+use horizon_world::nbt::Tag;
+
+pub(crate) enum RestoredEntity {
+    Item {
+        uuid: u128,
+        stack: horizon_protocol::item::Stack,
+        position: [f64; 3],
+        velocity: [f64; 3],
+        age: i32,
+        pickup_delay: u32,
+        on_ground: bool,
+    },
+    ExperienceOrb {
+        uuid: u128,
+        position: [f64; 3],
+        velocity: [f64; 3],
+        value: i32,
+        count: u32,
+        age: i32,
+        on_ground: bool,
+    },
+}
+
+fn number(tag: Option<&Tag>) -> Option<i64> {
+    match tag? {
+        Tag::Byte(value) => Some(i64::from(*value)),
+        Tag::Short(value) => Some(i64::from(*value)),
+        Tag::Int(value) => Some(i64::from(*value)),
+        Tag::Long(value) => Some(*value),
+        Tag::Float(value) => Some(f32::from_bits(*value).floor() as i64),
+        Tag::Double(value) => Some(f64::from_bits(*value).floor() as i64),
+        _ => None,
+    }
+}
+
+fn doubles(tag: Option<&Tag>) -> Option<[f64; 3]> {
+    let Tag::List(values) = tag? else {
+        return None;
+    };
+    let [Tag::Double(x), Tag::Double(y), Tag::Double(z)] = values.as_slice() else {
+        return None;
+    };
+    let values = [f64::from_bits(*x), f64::from_bits(*y), f64::from_bits(*z)];
+    values
+        .iter()
+        .all(|value| value.is_finite())
+        .then_some(values)
+}
+
+pub(crate) fn uuid_from_tag(tag: Option<&Tag>) -> Option<u128> {
+    let Tag::IntArray(values) = tag? else {
+        return None;
+    };
+    let [a, b, c, d] = values.as_slice() else {
+        return None;
+    };
+    Some(u128::from_be_bytes([
+        (*a as u32 >> 24) as u8,
+        (*a as u32 >> 16) as u8,
+        (*a as u32 >> 8) as u8,
+        *a as u8,
+        (*b as u32 >> 24) as u8,
+        (*b as u32 >> 16) as u8,
+        (*b as u32 >> 8) as u8,
+        *b as u8,
+        (*c as u32 >> 24) as u8,
+        (*c as u32 >> 16) as u8,
+        (*c as u32 >> 8) as u8,
+        *c as u8,
+        (*d as u32 >> 24) as u8,
+        (*d as u32 >> 16) as u8,
+        (*d as u32 >> 8) as u8,
+        *d as u8,
+    ]))
+}
+
+fn uuid_tag(uuid: u128) -> Tag {
+    let bytes = uuid.to_be_bytes();
+    Tag::IntArray(
+        bytes
+            .chunks_exact(4)
+            .map(|part| i32::from_be_bytes(part.try_into().expect("UUID word is four bytes")))
+            .collect(),
+    )
+}
+
+fn tag_string(tag: Option<&Tag>) -> Option<String> {
+    match tag? {
+        Tag::String(value) => value.to_string().ok(),
+        _ => None,
+    }
+}
+
+fn put(tag: &mut Tag, key: &str, value: Tag) {
+    if let Tag::Compound(fields) = tag {
+        fields.insert(key.into(), value);
+    }
+}
+
+fn base_tag(
+    kind: &str,
+    uuid: u128,
+    position: [f64; 3],
+    velocity: [f64; 3],
+    on_ground: bool,
+    raw: Option<&Tag>,
+) -> Tag {
+    let mut tag = raw
+        .filter(|tag| matches!(tag, Tag::Compound(_)))
+        .cloned()
+        .unwrap_or_else(|| Tag::Compound(Default::default()));
+    for (key, value) in [
+        ("id", Tag::String(kind.into())),
+        ("UUID", uuid_tag(uuid)),
+        (
+            "Pos",
+            Tag::List(
+                position
+                    .into_iter()
+                    .map(|v| Tag::Double(v.to_bits()))
+                    .collect(),
+            ),
+        ),
+        (
+            "Motion",
+            Tag::List(
+                velocity
+                    .into_iter()
+                    .map(|v| Tag::Double(v.to_bits()))
+                    .collect(),
+            ),
+        ),
+        ("OnGround", Tag::Byte(i8::from(on_ground))),
+    ] {
+        put(&mut tag, key, value);
+    }
+    if let Tag::Compound(fields) = &mut tag {
+        for (key, value) in [
+            (
+                "Rotation",
+                Tag::List(vec![
+                    Tag::Float(0.0f32.to_bits()),
+                    Tag::Float(0.0f32.to_bits()),
+                ]),
+            ),
+            ("fall_distance", Tag::Double(0.0f64.to_bits())),
+            ("Fire", Tag::Short(0)),
+            ("Air", Tag::Short(300)),
+            ("Invulnerable", Tag::Byte(0)),
+            ("PortalCooldown", Tag::Int(0)),
+            ("Health", Tag::Short(5)),
+        ] {
+            fields.entry(key.into()).or_insert(value);
+        }
+    }
+    tag
+}
+
+pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity> {
+    let kind = tag_string(tag.get("id"))?;
+    let uuid = uuid_from_tag(tag.get("UUID"))?;
+    let position = doubles(tag.get("Pos"))?;
+    let velocity = doubles(tag.get("Motion")).unwrap_or([0.0; 3]);
+    let on_ground = number(tag.get("OnGround")).is_some_and(|value| value != 0);
+    match kind.as_str() {
+        "minecraft:item" => {
+            let stack = nbt.read(tag.get("Item")?).ok()?;
+            if stack.count <= 0 {
+                return None;
+            }
+            let age = number(tag.get("Age"))
+                .unwrap_or(0)
+                .clamp(i16::MIN as i64, i16::MAX as i64) as i32;
+            let pickup = number(tag.get("PickupDelay")).unwrap_or(0) as i16;
+            let pickup_delay = if pickup == i16::MAX {
+                u32::MAX
+            } else {
+                pickup.max(0) as u32
+            };
+            Some(RestoredEntity::Item {
+                uuid,
+                stack,
+                position,
+                velocity,
+                age,
+                pickup_delay,
+                on_ground,
+            })
+        }
+        "minecraft:experience_orb" => Some(RestoredEntity::ExperienceOrb {
+            uuid,
+            position,
+            velocity,
+            value: number(tag.get("Value")).unwrap_or(0) as i16 as i32,
+            count: number(tag.get("Count"))
+                .unwrap_or(1)
+                .clamp(1, i32::MAX as i64) as u32,
+            age: number(tag.get("Age"))
+                .unwrap_or(0)
+                .clamp(i16::MIN as i64, i16::MAX as i64) as i32,
+            on_ground,
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) fn encode_item(
+    item: &DroppedItem,
+    raw: Option<&Tag>,
+    nbt: &SavedNbtContext,
+) -> Result<Tag, String> {
+    let mut tag = base_tag(
+        "minecraft:item",
+        item.uuid,
+        item.position,
+        item.velocity,
+        item.on_ground,
+        raw,
+    );
+    let stack = nbt
+        .write(&item.stack)
+        .map_err(|error| format!("encode saved item entity {} stack: {error}", item.id))?;
+    for (key, value) in [
+        ("Item", stack),
+        (
+            "Age",
+            Tag::Short(item.age.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+        ),
+        (
+            "PickupDelay",
+            Tag::Short(
+                if item.pickup_delay == u32::MAX || item.pickup_delay == i16::MAX as u32 {
+                    i16::MAX
+                } else {
+                    item.pickup_delay.min(i16::MAX as u32) as i16
+                },
+            ),
+        ),
+    ] {
+        put(&mut tag, key, value);
+    }
+    Ok(tag)
+}
+
+pub(crate) fn encode_orb(orb: &ExperienceOrb, raw: Option<&Tag>) -> Tag {
+    let mut tag = base_tag(
+        "minecraft:experience_orb",
+        orb.uuid,
+        orb.position,
+        orb.velocity,
+        orb.on_ground,
+        raw,
+    );
+    for (key, value) in [
+        (
+            "Age",
+            Tag::Short(orb.age.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+        ),
+        ("Value", Tag::Short(orb.value as i16)),
+        ("Count", Tag::Int(orb.count.min(i32::MAX as u32) as i32)),
+    ] {
+        put(&mut tag, key, value);
+    }
+    tag
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_protocol::registry::{Builtin, Dynamic};
+
+    #[test]
+    fn experience_orb_round_trip_keeps_unmodeled_vanilla_fields() {
+        let uuid = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+        let rotation = Tag::List(vec![
+            Tag::Float(90.0f32.to_bits()),
+            Tag::Float((-15.0f32).to_bits()),
+        ]);
+        let fall_distance = Tag::Double(3.25f64.to_bits());
+        let health = Tag::Short(2);
+        let custom = Tag::String("preserve".into());
+        let raw = Tag::compound([
+            ("id", Tag::String("minecraft:experience_orb".into())),
+            ("UUID", uuid_tag(uuid)),
+            (
+                "Pos",
+                Tag::List(
+                    [1.5f64, 70.0, -2.5]
+                        .map(|v| Tag::Double(v.to_bits()))
+                        .into(),
+                ),
+            ),
+            (
+                "Motion",
+                Tag::List([0.0f64, 0.1, 0.0].map(|v| Tag::Double(v.to_bits())).into()),
+            ),
+            ("Rotation", rotation.clone()),
+            ("fall_distance", fall_distance.clone()),
+            ("Health", health.clone()),
+            ("Age", Tag::Short(-200)),
+            ("Value", Tag::Short(7)),
+            ("Count", Tag::Int(1)),
+            ("custom_data", custom.clone()),
+        ]);
+        let nbt = SavedNbtContext::new(&Builtin::default(), &Dynamic::default());
+        let Some(RestoredEntity::ExperienceOrb {
+            uuid: decoded_uuid,
+            age,
+            value,
+            ..
+        }) = decode(&raw, &nbt)
+        else {
+            panic!("expected a supported saved orb");
+        };
+        assert_eq!(decoded_uuid, uuid);
+        assert_eq!(age, -200);
+        assert_eq!(value, 7);
+
+        let orb = ExperienceOrb {
+            id: 42,
+            uuid,
+            position: [1.5, 70.0, -2.5],
+            velocity: [0.0, 0.1, 0.0],
+            value,
+            count: 1,
+            age,
+            on_ground: false,
+            following: None,
+        };
+        let saved = encode_orb(&orb, Some(&raw));
+        assert_eq!(saved.get("Rotation"), Some(&rotation));
+        assert_eq!(saved.get("fall_distance"), Some(&fall_distance));
+        assert_eq!(saved.get("Health"), Some(&health));
+        assert_eq!(saved.get("Age"), Some(&Tag::Short(-200)));
+        assert_eq!(saved.get("custom_data"), Some(&custom));
+    }
+}

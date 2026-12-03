@@ -1,5 +1,6 @@
 mod crafting;
 mod entity_ids;
+mod entity_persistence;
 mod experience;
 mod experience_orb;
 mod inventory;

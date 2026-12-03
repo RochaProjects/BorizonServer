@@ -111,6 +111,16 @@ pub(crate) struct PreparedPlayWorld {
     player_broadcast: PlayerBroadcast,
 }
 
+struct PlayEntityChunkStores<'a> {
+    saved_item_nbt: &'a horizon_protocol::item::SavedNbtContext,
+    item_entities: &'a ItemEntityStore,
+    experience_orbs: &'a ExperienceOrbStore,
+    loaded_entity_chunks: &'a Mutex<HashSet<ChunkPos>>,
+    entity_chunks_to_save: &'a Mutex<HashSet<ChunkPos>>,
+    preserved_entities: &'a Mutex<HashMap<ChunkPos, Vec<Tag>>>,
+    raw_entity_tags: &'a Mutex<HashMap<u128, Tag>>,
+}
+
 struct ChunkGeneration {
     requests: Arc<ChunkRequestQueue>,
     completed: Mutex<Receiver<ChunkWorkResult>>,
@@ -1280,17 +1290,18 @@ fn save_runtime_entity_chunks(
     runtime: &mut LocalWorldRuntime<'static>,
     world: &PreparedPlayWorld,
 ) -> Result<(), String> {
-    save_runtime_entity_chunks_for(runtime, world, None)
+    let stores = world.entity_chunk_stores();
+    save_runtime_entity_chunks_for(runtime, &stores, None)
 }
 
 fn save_runtime_entity_chunks_for(
     runtime: &mut LocalWorldRuntime<'static>,
-    world: &PreparedPlayWorld,
+    stores: &PlayEntityChunkStores<'_>,
     selected_chunks: Option<&HashSet<ChunkPos>>,
 ) -> Result<(), String> {
-    let mut all_items = world.item_entities.all();
+    let mut all_items = stores.item_entities.all();
     all_items.sort_unstable_by_key(|item| item.id);
-    let all_orbs = world.experience_orbs.all();
+    let all_orbs = stores.experience_orbs.all();
     let live_uuids = all_items
         .iter()
         .map(|item| item.uuid)
@@ -1309,7 +1320,7 @@ fn save_runtime_entity_chunks_for(
         })
         .collect::<Vec<_>>();
     let mut by_chunk = HashMap::<ChunkPos, Vec<Tag>>::new();
-    let raw = world
+    let raw = stores
         .raw_entity_tags
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -1321,7 +1332,7 @@ fn save_runtime_entity_chunks_for(
             .push(entity_persistence::encode_item(
                 item,
                 raw.get(&item.uuid),
-                &world.resources.saved_item_nbt,
+                &stores.saved_item_nbt,
             )?);
     }
     for orb in &orbs {
@@ -1333,7 +1344,7 @@ fn save_runtime_entity_chunks_for(
     }
     drop(raw);
 
-    let preserved = world
+    let preserved = stores
         .preserved_entities
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -1346,7 +1357,7 @@ fn save_runtime_entity_chunks_for(
             .or_default()
             .extend(entities.iter().cloned());
     }
-    let mut dirty_chunks = world
+    let mut dirty_chunks = stores
         .entity_chunks_to_save
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -1384,7 +1395,7 @@ fn save_runtime_entity_chunks_for(
         .map(|item| entity_chunk(item.position))
         .chain(all_orbs.iter().map(|orb| entity_chunk(orb.position)))
         .chain(
-            world
+            stores
                 .preserved_entities
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -1393,7 +1404,7 @@ fn save_runtime_entity_chunks_for(
                 .map(|(chunk, _)| *chunk),
         )
         .collect::<HashSet<_>>();
-    let mut tracked = world
+    let mut tracked = stores
         .entity_chunks_to_save
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -1408,7 +1419,7 @@ fn save_runtime_entity_chunks_for(
         *tracked = current_chunks;
     }
     drop(tracked);
-    world
+    stores
         .raw_entity_tags
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -1416,7 +1427,117 @@ fn save_runtime_entity_chunks_for(
     Ok(())
 }
 
-fn unload_parked_entity_chunks(world: &PreparedPlayWorld, chunks: &HashSet<ChunkPos>) {
+fn load_runtime_entity_chunk(
+    runtime: &mut LocalWorldRuntime<'static>,
+    stores: &PlayEntityChunkStores<'_>,
+    position: ChunkPos,
+) -> Result<(), String> {
+    let mut loaded = stores
+        .loaded_entity_chunks
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if loaded.contains(&position) {
+        return Ok(());
+    }
+    let entities = runtime
+        .dimension_mut("minecraft:overworld")
+        .expect("the PLAY Overworld is registered")
+        .load_entity_chunk(position, Limits::saved())
+        .map_err(|error| {
+            format!(
+                "load PLAY entity chunk ({},{}): {error}",
+                position.x, position.z
+            )
+        })?
+        .unwrap_or_default();
+    let mut preserved = Vec::new();
+    let mut has_saved_entities = false;
+    for tag in entities {
+        match entity_persistence::decode(&tag, stores.saved_item_nbt) {
+            Some(RestoredEntity::Item {
+                uuid,
+                stack,
+                position,
+                velocity,
+                age,
+                pickup_delay,
+                on_ground,
+            }) => match stores.item_entities.restore(
+                stack,
+                position,
+                velocity,
+                uuid,
+                age,
+                pickup_delay,
+                on_ground,
+            ) {
+                Ok(_) => {
+                    stores
+                        .raw_entity_tags
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(uuid, tag);
+                    has_saved_entities = true;
+                }
+                Err(_) => preserved.push(tag),
+            },
+            Some(RestoredEntity::ExperienceOrb {
+                uuid,
+                position,
+                velocity,
+                value,
+                count,
+                age,
+                on_ground,
+            }) => match stores
+                .experience_orbs
+                .restore(uuid, position, velocity, value, count, age, on_ground)
+            {
+                Ok(_) => {
+                    stores
+                        .raw_entity_tags
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(uuid, tag);
+                    has_saved_entities = true;
+                }
+                Err(_) => preserved.push(tag),
+            },
+            None => preserved.push(tag),
+        }
+    }
+    if !preserved.is_empty() {
+        stores
+            .preserved_entities
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(position, preserved);
+        has_saved_entities = true;
+    }
+    if has_saved_entities {
+        stores
+            .entity_chunks_to_save
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(position);
+    }
+    loaded.insert(position);
+    Ok(())
+}
+
+fn save_before_entity_chunk_reconcile(
+    runtime: &mut LocalWorldRuntime<'static>,
+    stores: &PlayEntityChunkStores<'_>,
+    retiring_chunks: &HashSet<ChunkPos>,
+    reconcile: impl FnOnce(&mut LocalWorldRuntime<'static>) -> (Result<(), String>, HashSet<ChunkPos>),
+) -> Result<(Result<(), String>, HashSet<ChunkPos>), String> {
+    if !retiring_chunks.is_empty() {
+        save_runtime_entity_chunks_for(runtime, stores, Some(retiring_chunks))?;
+    }
+    Ok(reconcile(runtime))
+}
+
+fn unload_parked_entity_chunks(stores: &PlayEntityChunkStores<'_>, chunks: &HashSet<ChunkPos>) {
     if chunks.is_empty() {
         return;
     }
@@ -1424,31 +1545,31 @@ fn unload_parked_entity_chunks(world: &PreparedPlayWorld, chunks: &HashSet<Chunk
         .iter()
         .map(|chunk| (chunk.x, chunk.z))
         .collect::<HashSet<_>>();
-    world.item_entities.remove_chunks(&coordinates);
-    world.experience_orbs.remove_chunks(&coordinates);
-    world
+    stores.item_entities.remove_chunks(&coordinates);
+    stores.experience_orbs.remove_chunks(&coordinates);
+    stores
         .loaded_entity_chunks
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .retain(|chunk| !chunks.contains(chunk));
-    world
+    stores
         .entity_chunks_to_save
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .retain(|chunk| !chunks.contains(chunk));
-    world
+    stores
         .preserved_entities
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .retain(|chunk, _| !chunks.contains(chunk));
-    let mut live_uuids = world
+    let mut live_uuids = stores
         .item_entities
         .all()
         .into_iter()
         .map(|item| item.uuid)
-        .chain(world.experience_orbs.all().into_iter().map(|orb| orb.uuid))
+        .chain(stores.experience_orbs.all().into_iter().map(|orb| orb.uuid))
         .collect::<HashSet<_>>();
-    let preserved = world
+    let preserved = stores
         .preserved_entities
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -1459,7 +1580,7 @@ fn unload_parked_entity_chunks(world: &PreparedPlayWorld, chunks: &HashSet<Chunk
             }
         }
     }
-    world
+    stores
         .raw_entity_tags
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -1923,6 +2044,18 @@ impl Drop for PlayerPermit<'_> {
 }
 
 impl PreparedPlayWorld {
+    fn entity_chunk_stores(&self) -> PlayEntityChunkStores<'_> {
+        PlayEntityChunkStores {
+            saved_item_nbt: &self.resources.saved_item_nbt,
+            item_entities: &self.item_entities,
+            experience_orbs: &self.experience_orbs,
+            loaded_entity_chunks: &self.loaded_entity_chunks,
+            entity_chunks_to_save: &self.entity_chunks_to_save,
+            preserved_entities: &self.preserved_entities,
+            raw_entity_tags: &self.raw_entity_tags,
+        }
+    }
+
     fn ensure_entity_chunk_loaded(&self, position: ChunkPos) -> Result<(), String> {
         // Keep lock order consistent with save: world runtime, loaded marker,
         // then entity stores. A chunk's entity record is consumed once only.
@@ -1930,93 +2063,8 @@ impl PreparedPlayWorld {
             .runtime
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let mut loaded = self
-            .loaded_entity_chunks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if loaded.contains(&position) {
-            return Ok(());
-        }
-        let entities = runtime
-            .dimension_mut("minecraft:overworld")
-            .expect("the PLAY Overworld is registered")
-            .load_entity_chunk(position, Limits::saved())
-            .map_err(|error| {
-                format!(
-                    "load PLAY entity chunk ({},{}): {error}",
-                    position.x, position.z
-                )
-            })?
-            .unwrap_or_default();
-        let mut preserved = Vec::new();
-        let mut has_saved_entities = false;
-        for tag in entities {
-            match entity_persistence::decode(&tag, &self.resources.saved_item_nbt) {
-                Some(RestoredEntity::Item {
-                    uuid,
-                    stack,
-                    position,
-                    velocity,
-                    age,
-                    pickup_delay,
-                    on_ground,
-                }) => match self.item_entities.restore(
-                    stack,
-                    position,
-                    velocity,
-                    uuid,
-                    age,
-                    pickup_delay,
-                    on_ground,
-                ) {
-                    Ok(_) => {
-                        self.raw_entity_tags
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .insert(uuid, tag);
-                        has_saved_entities = true;
-                    }
-                    Err(_) => preserved.push(tag),
-                },
-                Some(RestoredEntity::ExperienceOrb {
-                    uuid,
-                    position,
-                    velocity,
-                    value,
-                    count,
-                    age,
-                    on_ground,
-                }) => match self
-                    .experience_orbs
-                    .restore(uuid, position, velocity, value, count, age, on_ground)
-                {
-                    Ok(_) => {
-                        self.raw_entity_tags
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .insert(uuid, tag);
-                        has_saved_entities = true;
-                    }
-                    Err(_) => preserved.push(tag),
-                },
-                None => preserved.push(tag),
-            }
-        }
-        if !preserved.is_empty() {
-            self.preserved_entities
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert(position, preserved);
-            has_saved_entities = true;
-        }
-        if has_saved_entities {
-            self.entity_chunks_to_save
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert(position);
-        }
-        loaded.insert(position);
-        Ok(())
+        let stores = self.entity_chunk_stores();
+        load_runtime_entity_chunk(&mut runtime, &stores, position)
     }
 
     #[cfg(test)]
@@ -2735,29 +2783,36 @@ impl PreparedPlayWorld {
                 .collect::<HashSet<_>>();
             (plan, retiring_entities)
         };
-        if !retiring_entities.is_empty() {
-            save_runtime_entity_chunks_for(&mut runtime, self, Some(&retiring_entities))?;
-        }
-        let (reconcile_result, parked_entities) = {
-            let dimension = runtime
-                .dimension_mut("minecraft:overworld")
-                .expect("the Play Overworld is registered");
-            let reconcile_result = dimension.reconcile_ticketed_chunks(
-                plan.candidates,
-                Limits::saved(),
-                game_time,
-                |name| resolve_block_tick(&self.resources, name),
-                resolve_fluid_tick,
-            );
-            let parked_entities = retiring_entities
-                .into_iter()
-                .filter(|chunk| dimension.is_chunk_parked(*chunk))
-                .collect::<HashSet<_>>();
-            (reconcile_result, parked_entities)
-        };
+        let entity_stores = self.entity_chunk_stores();
+        let (reconcile_result, parked_entities) = save_before_entity_chunk_reconcile(
+            &mut runtime,
+            &entity_stores,
+            &retiring_entities,
+            |runtime| {
+                let dimension = runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the Play Overworld is registered");
+                let reconcile_result = dimension
+                    .reconcile_ticketed_chunks(
+                        plan.candidates,
+                        Limits::saved(),
+                        game_time,
+                        |name| resolve_block_tick(&self.resources, name),
+                        resolve_fluid_tick,
+                    )
+                    .map(|_| ())
+                    .map_err(|error| format!("reconcile PLAY chunk tickets: {error}"));
+                let parked_entities = retiring_entities
+                    .iter()
+                    .copied()
+                    .filter(|chunk| dimension.is_chunk_parked(*chunk))
+                    .collect::<HashSet<_>>();
+                (reconcile_result, parked_entities)
+            },
+        )?;
         drop(runtime);
-        unload_parked_entity_chunks(self, &parked_entities);
-        reconcile_result.map_err(|error| format!("reconcile PLAY chunk tickets: {error}"))?;
+        unload_parked_entity_chunks(&entity_stores, &parked_entities);
+        reconcile_result?;
         Ok(())
     }
 
@@ -10755,6 +10810,180 @@ mod tests {
             receive_clientbound(&mut client),
             play::Clientbound::SetHeldSlot(play::SetHeldSlot { slot: 4 })
         );
+    }
+
+    fn reconcile_one_test_chunk(
+        runtime: &mut LocalWorldRuntime<'static>,
+        chunk: ChunkPos,
+    ) -> (Result<(), String>, HashSet<ChunkPos>) {
+        let dimension = runtime
+            .dimension_mut("minecraft:overworld")
+            .expect("test Overworld is registered");
+        let result = dimension
+            .reconcile_ticketed_chunks([chunk], Limits::saved(), 0, |_| None, |_| None)
+            .map(|_| ())
+            .map_err(|error| format!("reconcile test chunk: {error}"));
+        let parked = if dimension.is_chunk_parked(chunk) {
+            HashSet::from([chunk])
+        } else {
+            HashSet::new()
+        };
+        (result, parked)
+    }
+
+    #[test]
+    fn play_entity_chunk_save_precedes_park_and_retries_after_io_failure() {
+        use horizon_protocol::registry::{Builtin, Dynamic};
+
+        let registry_tag = Tag::compound([
+            ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+            (
+                "states",
+                Tag::List(vec![Tag::String("minecraft:air".into())]),
+            ),
+            ("defaults", Tag::compound([("minecraft:air", Tag::Int(0))])),
+        ]);
+        let registry = Box::leak(Box::new(
+            horizon_world::registry::BlockRegistry::from_nbt(&registry_tag)
+                .expect("build minimal server-safe air registry"),
+        ));
+        let resident = ResidentDimension::new(
+            "minecraft:overworld",
+            ResidentLevel::new(registry, -64, 384, 0).expect("create test resident level"),
+            Ticks::new(0),
+        );
+        let (mut runtime, world_root) = runtime_with_resident(resident);
+        let chunk = ChunkPos::new(0, 0);
+        let block_chunk = horizon_world::chunk::ChunkData::new(horizon_world::nbt::NamedTag {
+            name: "".into(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                ("xPos", Tag::Int(chunk.x)),
+                ("zPos", Tag::Int(chunk.z)),
+                ("sections", Tag::List(Vec::new())),
+            ]),
+        })
+        .expect("create empty block-chunk fixture");
+        {
+            let dimension = runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("test Overworld is registered");
+            assert!(
+                dimension
+                    .insert_generated_chunk(block_chunk, 0, |_| None, |_| None)
+                    .expect("insert clean test chunk")
+            );
+            let revision = dimension
+                .resident_mut()
+                .chunk_save_revision(chunk)
+                .expect("capture test chunk revision");
+            assert!(
+                dimension
+                    .resident_mut()
+                    .mark_chunk_snapshot_saved(chunk, &revision)
+            );
+            dimension
+                .resident_mut()
+                .update_chunk_tickets(Some(ChunkTicketSources::default()));
+        }
+
+        let ids = EntityIdAllocator::default();
+        let items = ItemEntityStore::with_allocator(ids.clone());
+        let orbs = ExperienceOrbStore::with_allocator(ids);
+        let uuid = 0xfeed_cafe_u128;
+        orbs.restore(uuid, [1.5, 64.0, 1.5], [0.0, 0.0, 0.0], 7, 1, 0, false)
+            .expect("insert test XP orb");
+        let builtin = Builtin::default();
+        let dynamic = Dynamic::default();
+        let saved_item_nbt = horizon_protocol::item::SavedNbtContext::new(&builtin, &dynamic);
+        let loaded = Mutex::new(HashSet::from([chunk]));
+        let dirty = Mutex::new(HashSet::new());
+        let preserved = Mutex::new(HashMap::new());
+        let raw = Mutex::new(HashMap::new());
+        let stores = PlayEntityChunkStores {
+            saved_item_nbt: &saved_item_nbt,
+            item_entities: &items,
+            experience_orbs: &orbs,
+            loaded_entity_chunks: &loaded,
+            entity_chunks_to_save: &dirty,
+            preserved_entities: &preserved,
+            raw_entity_tags: &raw,
+        };
+        let retiring = HashSet::from([chunk]);
+        let blocked_region = world_root.join("entities/r.0.0.mca");
+        std::fs::create_dir_all(&blocked_region).expect("create deterministic region-path blocker");
+
+        let mut reconcile_called = false;
+        let failed =
+            save_before_entity_chunk_reconcile(&mut runtime, &stores, &retiring, |runtime| {
+                reconcile_called = true;
+                reconcile_one_test_chunk(runtime, chunk)
+            });
+        assert!(failed.is_err(), "filesystem failure should be surfaced");
+        assert!(
+            !reconcile_called,
+            "failed entity save must prevent chunk park"
+        );
+        assert_eq!(
+            orbs.all().len(),
+            1,
+            "failed save must retain the runtime entity"
+        );
+        assert!(
+            !runtime
+                .dimension("minecraft:overworld")
+                .expect("test Overworld is registered")
+                .is_chunk_parked(chunk)
+        );
+
+        std::fs::remove_dir_all(&blocked_region).expect("remove region-path blocker");
+        let (reconcile_result, parked) =
+            save_before_entity_chunk_reconcile(&mut runtime, &stores, &retiring, |runtime| {
+                reconcile_one_test_chunk(runtime, chunk)
+            })
+            .expect("persist selected entity chunk before retrying park");
+        reconcile_result.expect("reconcile clean chunk after durable entity save");
+        assert_eq!(parked, HashSet::from([chunk]));
+        assert_eq!(
+            orbs.all().len(),
+            1,
+            "store remains until park confirmation is handled"
+        );
+        assert!(
+            runtime
+                .dimension("minecraft:overworld")
+                .expect("test Overworld is registered")
+                .is_chunk_parked(chunk)
+        );
+
+        unload_parked_entity_chunks(&stores, &parked);
+        assert!(
+            orbs.all().is_empty(),
+            "entity store unload follows confirmed park"
+        );
+        assert!(!loaded.lock().unwrap().contains(&chunk));
+        let saved = runtime
+            .dimension_mut("minecraft:overworld")
+            .expect("test Overworld is registered")
+            .load_entity_chunk(chunk, Limits::saved())
+            .expect("read saved EntityStorage record")
+            .expect("saved entity record exists");
+        assert_eq!(saved.len(), 1);
+        assert!(entity_persistence::decode(&saved[0], &saved_item_nbt).is_some());
+        load_runtime_entity_chunk(&mut runtime, &stores, chunk)
+            .expect("restore persisted XP orb into the PLAY entity store");
+        assert_eq!(orbs.all().len(), 1);
+        assert_eq!(orbs.all()[0].uuid, uuid);
+        load_runtime_entity_chunk(&mut runtime, &stores, chunk)
+            .expect("a second load of the same entity chunk is idempotent");
+        assert_eq!(
+            orbs.all().len(),
+            1,
+            "entity record must not duplicate on reload"
+        );
+
+        drop(runtime);
+        std::fs::remove_dir_all(world_root).expect("remove temporary test world");
     }
 
     #[test]

@@ -4511,3 +4511,160 @@ fn entity_region_round_trips_unknown_entity_and_clears_empty_record() {
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn entity_region_survives_ticketed_chunk_park_reload_and_reopen() {
+    let registry = tiny_block_registry();
+    let root = std::env::temp_dir().join(format!(
+        "horizon-entity-ticket-reload-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let position = ChunkPos::new(-3, 5);
+    let stone = BlockState {
+        name: "minecraft:stone".to_owned(),
+        properties: BlockProperties::new(),
+    };
+    let entity = Tag::compound([
+        ("id", Tag::String("example:unmodeled".into())),
+        ("UUID", Tag::IntArray(vec![11, 22, 33, 44])),
+        (
+            "opaque_field",
+            Tag::String("must survive chunk lifecycle".into()),
+        ),
+    ]);
+
+    let mut world = crate::world_runtime::LocalWorldRuntime::open(&root, &[]).unwrap();
+    assert!(
+        world
+            .add_dimension(ResidentDimension::new(
+                "minecraft:overworld",
+                ResidentLevel::new(&registry, -64, 384, 42).unwrap(),
+                Ticks::new(0),
+            ))
+            .unwrap()
+    );
+
+    {
+        let dimension = world.dimension_mut("minecraft:overworld").unwrap();
+        dimension
+            .resident_mut()
+            .update_chunk_tickets(Some(crate::ticket_levels::Sources {
+                forced: vec![(position.x, position.z)],
+                ..Default::default()
+            }));
+
+        let mut chunk_root = saved_test_chunk(position, -4, &stone).into_nbt();
+        let Tag::Compound(fields) = &mut chunk_root.tag else {
+            unreachable!();
+        };
+        fields.insert("Status".into(), Tag::String("minecraft:terrain".into()));
+        fields.insert("isLightOn".into(), Tag::Byte(0));
+        let chunk = crate::chunk::ChunkData::new(chunk_root).unwrap();
+        assert!(
+            dimension
+                .insert_generated_chunk(chunk, 0, |_| None, |_| None)
+                .unwrap()
+        );
+        assert!(
+            dimension
+                .save_chunk_to_region(
+                    position,
+                    crate::compression::Compression::Zlib,
+                    123,
+                    crate::nbt::Limits::saved(),
+                    0,
+                    |_| None,
+                    |_| None,
+                )
+                .unwrap()
+        );
+        dimension
+            .save_entity_chunk(
+                position,
+                vec![entity.clone()],
+                crate::compression::Compression::Zlib,
+                123,
+                crate::nbt::Limits::saved(),
+            )
+            .unwrap();
+    }
+    world.sync_regions().unwrap();
+
+    {
+        let dimension = world.dimension_mut("minecraft:overworld").unwrap();
+        dimension
+            .resident_mut()
+            .update_chunk_tickets(Some(crate::ticket_levels::Sources::default()));
+        let report = dimension
+            .reconcile_ticketed_chunks(
+                [position],
+                crate::nbt::Limits::saved(),
+                0,
+                |_| None,
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!(report.parked, 1);
+        assert!(dimension.is_chunk_parked(position));
+        assert!(dimension.active_chunk_data(position).is_none());
+    }
+
+    {
+        let dimension = world.dimension_mut("minecraft:overworld").unwrap();
+        dimension
+            .resident_mut()
+            .update_chunk_tickets(Some(crate::ticket_levels::Sources {
+                forced: vec![(position.x, position.z)],
+                ..Default::default()
+            }));
+        let report = dimension
+            .reconcile_ticketed_chunks(
+                [position],
+                crate::nbt::Limits::saved(),
+                0,
+                |_| None,
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!(report.activated, 1);
+        assert!(!dimension.is_chunk_parked(position));
+        assert!(dimension.active_chunk_data(position).is_some());
+        assert_eq!(
+            dimension
+                .load_entity_chunk(position, crate::nbt::Limits::saved())
+                .unwrap(),
+            Some(vec![entity.clone()])
+        );
+    }
+
+    world.sync_regions().unwrap();
+    drop(world);
+
+    let mut reopened = crate::world_runtime::LocalWorldRuntime::open(&root, &[]).unwrap();
+    assert!(
+        reopened
+            .add_dimension(ResidentDimension::new(
+                "minecraft:overworld",
+                ResidentLevel::new(&registry, -64, 384, 42).unwrap(),
+                Ticks::new(0),
+            ))
+            .unwrap()
+    );
+    let dimension = reopened.dimension_mut("minecraft:overworld").unwrap();
+    assert!(
+        dimension
+            .load_chunk_from_region(position, crate::nbt::Limits::saved(), 0, |_| None, |_| None,)
+            .unwrap()
+    );
+    assert_eq!(
+        dimension
+            .load_entity_chunk(position, crate::nbt::Limits::saved())
+            .unwrap(),
+        Some(vec![entity])
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(root).unwrap();
+}

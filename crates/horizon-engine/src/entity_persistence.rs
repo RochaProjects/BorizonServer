@@ -284,7 +284,7 @@ mod tests {
     };
 
     #[test]
-    fn item_pickup_delay_preserves_normal_value_and_vanilla_sentinel() {
+    fn item_pickup_delay_preserves_signed_values_and_vanilla_sentinel() {
         let builtin = Builtin {
             registries: std::collections::HashMap::from([(
                 "minecraft:item".into(),
@@ -293,8 +293,14 @@ mod tests {
         };
         let nbt = SavedNbtContext::new(&builtin, &Dynamic::default());
         let cases = [
+            (0, Tag::Short(0), 0),
             (20, Tag::Short(20), 20),
             (-1, Tag::Short(-1), -1),
+            (
+                i64::from(i16::MIN),
+                Tag::Short(i16::MIN),
+                i64::from(i16::MIN),
+            ),
             (
                 i64::from(i16::MAX),
                 Tag::Short(i16::MAX),

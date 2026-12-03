@@ -553,6 +553,10 @@ mod tests {
                 false,
             )
             .unwrap();
+        store
+            .tick(|item, _| Ok(Some((item.position, true))))
+            .unwrap();
+        assert_eq!(store.all()[0].pickup_delay, -1);
         let mut inventory = PlayerInventory::default();
         assert!(
             store

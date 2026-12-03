@@ -78,13 +78,21 @@ Dependências de ordem: cortes 1 e 8 sustentam a segurança dos cortes 2–7; co
 - [x] A mesma fixture agora remove o item e consome o orb pelos stores, salva e sincroniza os entity regions, fecha/reabre o runtime pela segunda vez e confirma que restam somente os dois registros opacos; item e orb suportados não ressurgem nem são reinstalados nos stores. O teste focal passou (**1 teste**) e a suíte completa do `horizon-engine` passou (**113 testes**), seguida de `fmt --check`, gate server-only (**105 nomes**) e `git diff --check`.
 - [ ] A remoção é exercitada pelos stores/helpers locais, não por coleta de pacotes de cliente; a fixture também não corrige NBT inválido e não substitui sessão Java, resources oficiais ou shutdown/restart integral. B4/B5 e ~40% ±5 seguem parciais, sem recalibração.
 
+### Continuação — limites signed-short e tick de `PickupDelay`, 2026-12-03
+
+- [x] O teste do codec agora cobre `0`, delay positivo, `-1`, o limite `i16::MIN` e o sentinela vanilla `32767`, confirmando leitura/escrita compatível com o campo NBT short assinado.
+- [x] A regressão de item restaurado com `PickupDelay=-1` avança um tick e confirma que o valor permanece `-1`; continua não coletável. A referência `main/.../item_entities/ahead.rs` serve de oráculo para delays negativos que não decrementam.
+- [x] Quatro testes filtrados passaram, inclusive `item_pickup_delay_preserves_signed_values_and_vanilla_sentinel` e `restored_negative_pickup_delay_is_not_normalized_to_collectible_zero`; suíte completa `horizon-engine --lib`: 113 aprovados. `fmt --check`, gate server-only (105 nomes) e `git diff --check` passaram.
+- [ ] Isto amplia somente a evidência local da regra `PickupDelay`; não valida pacotes de pickup, sessão Java, resources oficiais nem shutdown/restart integral. B4/B5 e ~40% ±5 seguem parciais, sem recalibração.
+
 ### Próximas ações
 
-1. **Próximo — reforçar o ciclo B4/B5 no PLAY com resources oficiais:** o teste de engine percorre os helpers chamados pelos wrappers reais, mas ainda não constrói `PreparedPlayWorld` com bundle oficial; quando disponível, testar a ligação real sem inflar fixture com `ServerResources` artificial.
-2. **Fechar B5:** validar coleta/replicação e save/reopen em sessão real Java, além do shutdown/flush/restart integral do servidor. Mob entities e tipos não simulados continuam fora da prova.
-3. **T1/A1 + T2/A3:** preencher a matriz por família do inventário vanilla e criar fixtures/oráculo antes das portas grandes. A matriz deve separar módulos equivalentes já disponíveis dos blocos que precisam ser portados/adaptados, conforme o procedimento no plano detalhado.
-4. **T3/B1–B4:** consolidar owner/tick, round-trip de chunk/player e tickets/unload; só então avançar a sequência C1–F5 por owners completos, reaproveitando áreas server-safe da `main` e adaptando as bordas documentadas.
-5. Não alegar conclusão global: cortes de gameplay continuam parciais, e runtime headless completo/cliente Java exigem provas próprias. `main` permanece referência somente de leitura.
+1. **Próximo corte local — completar matriz de lifecycle dos valores de `PickupDelay`:** comparar contra a referência os limites positivos/sentinela e garantir comportamento de tick/coleta em fronteiras, mantendo as provas persistentes existentes; isso não substitui a jornada Java.
+2. **Gate externo pendente — reforçar o ciclo B4/B5 no PLAY com resources oficiais:** o teste de engine percorre os helpers chamados pelos wrappers reais, mas ainda não constrói `PreparedPlayWorld` com bundle oficial; quando disponível, testar a ligação real sem inflar fixture com `ServerResources` artificial. Não baixar JAR nem aceitar EULA sem autorização explícita.
+3. **Fechar B5:** validar coleta/replicação e save/reopen em sessão real Java, além do shutdown/flush/restart integral do servidor. Mob entities e tipos não simulados continuam fora da prova.
+4. **T1/A1 + T2/A3:** preencher a matriz por família do inventário vanilla e criar fixtures/oráculo antes das portas grandes. A matriz deve separar módulos equivalentes já disponíveis do que deve ser portado/adaptado, conforme o procedimento no plano detalhado.
+5. **T3/B1–B4:** consolidar owner/tick, round-trip de chunk/player e tickets/unload; só então avançar a sequência C1–F5 por owners completos, reaproveitando áreas server-safe da `main` e adaptando as bordas documentadas.
+6. Não alegar conclusão global: cortes de gameplay continuam parciais, e runtime headless completo/cliente Java exigem provas próprias. `main` permanece referência somente de leitura.
 
 ### Execução local — base de EntityStorage vanilla, 2026-12-02
 

@@ -11016,6 +11016,22 @@ mod tests {
             Some(&vec![opaque_entity.clone()]),
             "failed save must retain opaque entity NBT for retry"
         );
+        let retained_raw = raw.lock().unwrap();
+        assert_eq!(
+            retained_raw
+                .get(&item_uuid)
+                .and_then(|tag| tag.get("FixtureItem")),
+            Some(&Tag::Int(7)),
+            "failed save must retain the item raw-tag cache for retry"
+        );
+        assert_eq!(
+            retained_raw
+                .get(&uuid)
+                .and_then(|tag| tag.get("FixtureOrb")),
+            Some(&Tag::String("preserve".into())),
+            "failed save must retain the orb raw-tag cache for retry"
+        );
+        drop(retained_raw);
         assert!(
             !runtime
                 .lock()

@@ -11208,7 +11208,35 @@ mod tests {
         );
 
         assert!(items.remove(restored_item[0].id));
-        assert!(orbs.take_one_for_player([1.5, 64.0, 1.5]).is_some());
+        assert_eq!(
+            orbs.take_one_for_player([1.5, 64.0, 1.5]).unwrap().value,
+            13,
+            "a merged orb awards one orb's value per pickup"
+        );
+        assert_eq!(orbs.all().len(), 1);
+        assert_eq!(orbs.all()[0].uuid, uuid);
+        assert_eq!(orbs.all()[0].count, 1);
+        save_runtime_entity_chunks_for(&mut runtime, &stores, None)
+            .expect("save the remaining count after the first orb pickup");
+        let partially_consumed = runtime
+            .dimension_mut("minecraft:overworld")
+            .expect("test Overworld remains registered")
+            .load_entity_chunk(chunk, Limits::saved())
+            .expect("read partially consumed orb record")
+            .expect("remaining XP orb is still persisted");
+        let saved_orb = partially_consumed
+            .iter()
+            .find(|tag| entity_persistence::decode(tag, &saved_item_nbt).is_some_and(|entity| {
+                matches!(entity, RestoredEntity::ExperienceOrb { uuid: saved_uuid, count: 1, .. } if saved_uuid == uuid)
+            }))
+            .expect("remaining orb keeps UUID and Count=1 in NBT");
+        assert_eq!(saved_orb.get("Count"), Some(&Tag::Int(1)));
+        assert_eq!(
+            orbs.take_one_for_player([1.5, 64.0, 1.5]).unwrap().value,
+            13,
+            "the final unit awards its own value"
+        );
+        assert!(orbs.all().is_empty());
         save_runtime_entity_chunks_for(&mut runtime, &stores, None)
             .expect("save entity removals after item/orb pickup");
         runtime

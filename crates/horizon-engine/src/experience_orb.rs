@@ -388,11 +388,15 @@ impl ExperienceOrbStore {
             ];
             (0..3).all(|axis| pmin[axis] < omax[axis] && pmax[axis] > omin[axis])
         })?;
-        let orb = store.orbs.remove(&id)?;
-        Some(ExperiencePickup {
-            id,
-            value: (orb.value.max(0) as u32).saturating_mul(orb.count),
-        })
+        let orb = store.orbs.get_mut(&id)?;
+        let value = orb.value.max(0) as u32;
+        let removed = orb.count <= 1;
+        if removed {
+            store.orbs.remove(&id);
+        } else {
+            orb.count -= 1;
+        }
+        Some(ExperiencePickup { id, value })
     }
 }
 
@@ -607,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn tick_merges_matching_nearby_orbs_on_vanilla_id_cadence_and_keeps_reward() {
+    fn tick_merges_matching_orbs_and_each_pickup_consumes_one_count() {
         let ids = EntityIdAllocator::default();
         let store = ExperienceOrbStore::with_allocator(ids.clone());
         let first = store
@@ -630,7 +634,24 @@ mod tests {
         assert_eq!(merged[0].id, first);
         assert_eq!(merged[0].value, 3);
         assert_eq!(merged[0].count, 2);
-        assert_eq!(store.take_one_for_player([0.0; 3]).unwrap().value, 6);
+        assert_eq!(
+            store.take_one_for_player([0.0; 3]),
+            Some(ExperiencePickup {
+                id: first,
+                value: 3
+            })
+        );
+        assert_eq!(store.all().len(), 1);
+        assert_eq!(store.all()[0].id, first, "runtime entity id remains stable");
+        assert_eq!(store.all()[0].count, 1);
+        assert_eq!(
+            store.take_one_for_player([0.0; 3]),
+            Some(ExperiencePickup {
+                id: first,
+                value: 3
+            })
+        );
+        assert!(store.all().is_empty());
     }
 
     #[test]

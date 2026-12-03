@@ -98,9 +98,16 @@ Dependências de ordem: cortes 1 e 8 sustentam a segurança dos cortes 2–7; co
 - [x] Teste focal passou; suíte `horizon-engine --lib`: **115 aprovados**; `fmt --check`, gate server-only (105 nomes) e `git diff --check` passaram.
 - [ ] A correção é local aos campos NBT do orb e não prova simulação Java, pickup/replicação de rede ou shutdown/restart integral. B4/B5 e ~40% ±5 seguem parciais.
 
+### Continuação — pickup unitário de XP-orb merged, 2026-12-03
+
+- [x] Comparação com `main` (`tick_experience`/`ExperienceOrb.points`) confirmou que cada `playerTouch` consome um `Count` e dá o valor de um orb; o destino multiplicava `value × count` e apagava a entidade num só pickup. `take_one_for_player` agora decrementa `Count`, mantém ID/UUID até a última unidade e devolve XP por unidade.
+- [x] Regressão de store: orb merged `Count=2` gera dois pickups do mesmo ID com valor 3 cada, primeiro conserva count 1 e segundo remove. A fixture vertical começa com orb valor 13/count 2, retém UUID/count 1 após o primeiro pickup, grava NBT com `Count=1`, depois consome a unidade final; após save/reopen não ressurgem item nem orb suportados.
+- [x] Testes focados de merge e fixture vertical passaram; suíte `horizon-engine --lib`: **115 aprovados**; `fmt --check`, gate server-only (105 nomes) e `git diff --check` passaram.
+- [ ] Ainda não há cliente Java nem prova de que dois eventos `TakeItemEntity` sejam observados numa sessão real; protocolo e sincronização PLAY continuam sem validação end-to-end. B4/B5 e ~40% ±5 permanecem parciais.
+
 ### Próximas ações
 
-1. **Próximo corte local — pickup de XP-orb com `Count>1`:** comparar `ExperienceOrb.playerTouch`/`tick_experience` e fazer cada coleta retirar um ponto de count e entregar o valor de um orb, conservando UUID/runtime ID até esgotar; testar cooldown e persistência do restante sem alegar prova Java.
+1. **Próximo corte local — verificar sync PLAY após pickup parcial de orb:** conferir que a sessão retém a entidade conhecida, envia a animação `TakeItemEntity` por unidade e só emite remoção ao esgotar `Count`, usando harness protocolar; cliente Java continua sendo gate separado.
 2. **Gate externo pendente — reforçar o ciclo B4/B5 no PLAY com resources oficiais:** o teste de engine percorre os helpers chamados pelos wrappers reais, mas ainda não constrói `PreparedPlayWorld` com bundle oficial; quando disponível, testar a ligação real sem inflar fixture com `ServerResources` artificial. Não baixar JAR nem aceitar EULA sem autorização explícita.
 3. **Fechar B5:** validar coleta/replicação e save/reopen em sessão real Java, além do shutdown/flush/restart integral do servidor. Mob entities e tipos não simulados continuam fora da prova.
 4. **T1/A1 + T2/A3:** preencher a matriz por família do inventário vanilla e criar fixtures/oráculo antes das portas grandes. A matriz deve separar módulos equivalentes já disponíveis do que deve ser portado/adaptado, conforme o procedimento no plano detalhado.

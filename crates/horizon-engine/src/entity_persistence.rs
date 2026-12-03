@@ -15,7 +15,7 @@ pub(crate) enum RestoredEntity {
         position: [f64; 3],
         velocity: [f64; 3],
         age: i32,
-        pickup_delay: u32,
+        pickup_delay: i64,
         on_ground: bool,
     },
     ExperienceOrb {
@@ -181,9 +181,9 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 .clamp(i16::MIN as i64, i16::MAX as i64) as i32;
             let pickup = number(tag.get("PickupDelay")).unwrap_or(0) as i16;
             let pickup_delay = if pickup == i16::MAX {
-                u32::MAX
+                i64::from(u32::MAX)
             } else {
-                pickup.max(0) as u32
+                i64::from(pickup)
             };
             Some(RestoredEntity::Item {
                 uuid,
@@ -237,10 +237,13 @@ pub(crate) fn encode_item(
         (
             "PickupDelay",
             Tag::Short(
-                if item.pickup_delay == u32::MAX || item.pickup_delay == i16::MAX as u32 {
+                if item.pickup_delay == i64::from(u32::MAX)
+                    || item.pickup_delay == i64::from(i16::MAX)
+                {
                     i16::MAX
                 } else {
-                    item.pickup_delay.min(i16::MAX as u32) as i16
+                    item.pickup_delay
+                        .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
                 },
             ),
         ),
@@ -291,8 +294,17 @@ mod tests {
         let nbt = SavedNbtContext::new(&builtin, &Dynamic::default());
         let cases = [
             (20, Tag::Short(20), 20),
-            (i16::MAX as u32, Tag::Short(i16::MAX), u32::MAX),
-            (u32::MAX, Tag::Short(i16::MAX), u32::MAX),
+            (-1, Tag::Short(-1), -1),
+            (
+                i64::from(i16::MAX),
+                Tag::Short(i16::MAX),
+                i64::from(u32::MAX),
+            ),
+            (
+                i64::from(u32::MAX),
+                Tag::Short(i16::MAX),
+                i64::from(u32::MAX),
+            ),
         ];
 
         for (pickup_delay, expected_nbt, expected_restored) in cases {

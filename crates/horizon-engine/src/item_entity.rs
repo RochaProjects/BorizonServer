@@ -17,7 +17,7 @@ pub(crate) struct DroppedItem {
     pub(crate) velocity: [f64; 3],
     pub(crate) age: i32,
     pub(crate) ticks: u32,
-    pub(crate) pickup_delay: u32,
+    pub(crate) pickup_delay: i64,
     pub(crate) on_ground: bool,
 }
 
@@ -97,8 +97,8 @@ fn same_item_and_components(first: &Stack, second: &Stack) -> bool {
 }
 
 fn is_mergeable(item: &DroppedItem, age: i32, max_stack: i32) -> bool {
-    item.pickup_delay != i16::MAX as u32
-        && item.pickup_delay != u32::MAX
+    item.pickup_delay != i64::from(i16::MAX)
+        && item.pickup_delay != i64::from(u32::MAX)
         && age < 6000
         && (item.stack.count as i64) < i64::from(max_stack)
 }
@@ -158,7 +158,7 @@ impl ItemEntityStore {
                 velocity,
                 age: 0,
                 ticks: 0,
-                pickup_delay,
+                pickup_delay: i64::from(pickup_delay),
                 on_ground: false,
             },
         );
@@ -174,7 +174,7 @@ impl ItemEntityStore {
         velocity: [f64; 3],
         uuid: u128,
         age: i32,
-        pickup_delay: u32,
+        pickup_delay: i64,
         on_ground: bool,
     ) -> Result<i32, String> {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
@@ -265,8 +265,11 @@ impl ItemEntityStore {
                     .expect("item snapshot remains present");
                 item.age = item.age.saturating_add(1);
                 item.ticks = item.ticks.saturating_add(1);
-                if item.pickup_delay != i16::MAX as u32 && item.pickup_delay != u32::MAX {
-                    item.pickup_delay = item.pickup_delay.saturating_sub(1);
+                if item.pickup_delay > 0
+                    && item.pickup_delay != i64::from(i16::MAX)
+                    && item.pickup_delay != i64::from(u32::MAX)
+                {
+                    item.pickup_delay -= 1;
                 }
                 item.position = position;
                 item.on_ground = on_ground;
@@ -304,8 +307,8 @@ impl ItemEntityStore {
             if ticks.is_multiple_of(interval)
                 && ticks > 0
                 && age.saturating_sub(1) < 6000
-                && pickup_delay != i16::MAX as u32
-                && pickup_delay != u32::MAX
+                && pickup_delay != i64::from(i16::MAX)
+                && pickup_delay != i64::from(u32::MAX)
             {
                 let index = spatial_index.get_or_insert_with(|| {
                     let mut index: HashMap<ItemCell, Vec<i32>> = HashMap::new();
@@ -448,7 +451,7 @@ impl ItemEntityStore {
             let Some(item) = store.items.get_mut(&id) else {
                 continue;
             };
-            if item.pickup_delay > 0 {
+            if item.pickup_delay != 0 {
                 continue;
             }
             let item_min = [
@@ -534,6 +537,29 @@ mod tests {
         assert_eq!(pickups, vec![ItemPickup { id, amount: 3 }]);
         assert!(store.all().is_empty());
         assert_eq!(inventory.content_packet().items[9], Some(Stack::new(4, 3)));
+    }
+
+    #[test]
+    fn restored_negative_pickup_delay_is_not_normalized_to_collectible_zero() {
+        let store = ItemEntityStore::default();
+        store
+            .restore(
+                Stack::new(4, 1),
+                [0.5, 64.0, 0.5],
+                [0.0; 3],
+                0x1234,
+                0,
+                -1,
+                false,
+            )
+            .unwrap();
+        let mut inventory = PlayerInventory::default();
+        assert!(
+            store
+                .collect_near([0.5, 65.0, 0.5], &mut inventory, |_| 64)
+                .is_empty()
+        );
+        assert_eq!(store.all()[0].pickup_delay, -1);
     }
 
     #[test]
@@ -779,7 +805,7 @@ mod tests {
                 .find(|item| item.id == third)
                 .unwrap()
                 .pickup_delay,
-            u32::MAX
+            i64::from(u32::MAX)
         );
         assert_eq!(
             items
@@ -796,7 +822,7 @@ mod tests {
                 .find(|item| item.id == fifth)
                 .unwrap()
                 .pickup_delay,
-            i16::MAX as u32
+            i64::from(i16::MAX)
         );
     }
 }

@@ -65,6 +65,13 @@ Dependências de ordem: cortes 1 e 8 sustentam a segurança dos cortes 2–7; co
 - [x] `cargo test -p horizon-engine --lib` (112 aprovados), `cargo test -p horizon-protocol --lib` (454 aprovados, 1 ignorado), filtros de `horizon-world` para `entity_region_` e `local_world_runtime_owns_region_chunk_load_save_and_reopen`, `cargo +stable fmt --all -- --check`, `tools/check-server-only-deps.py` (105 nomes) e `git diff --check` passaram.
 - [ ] Esta evidência ainda usa fixture de runtime (inclusive para injetar o compound de mob opaco) e não equivale a simular mob, coleta/replicação real em cliente Java, `PreparedPlayWorld` com resources oficiais, persistência de estado ativo de mobs ou shutdown/flush/restart integral. B4/B5 e a estimativa global permanecem parciais (~40% ±5, sem recalibração).
 
+### Continuação — semântica assinada de `PickupDelay`, 2026-12-03
+
+- [x] Comparação somente leitura com `main/crates/horizon-client/src/entity_nbt.rs::item_entity_from_nbt` e `main/crates/horizon-client/src/game/item_entities.rs::playerTouch` confirmou que a referência lê `PickupDelay` como short assinado e só permite coleta quando o delay é exatamente zero. O destino convertia valores negativos a zero e permitia coleta de qualquer valor `<= 0`.
+- [x] `DroppedItem` mantém o delay interno como `i64`; o codec round-tripa delays assinados, preserva `-1` e continua mapeando o sentinela vanilla `32767` ao sentinela runtime existente. O tick reduz somente delays positivos, e a coleta exige zero. Regressões cobrem round-trip normal/negativo/sentinela e bloqueio de coleta para `-1`.
+- [x] `CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=1 cargo +stable test --locked -p horizon-engine --lib` (**113 aprovados**), `cargo +stable fmt --all -- --check`, `python3 tools/check-server-only-deps.py` (**105 nomes**) e `git diff --check` passaram; os quatro testes focados de delay também passaram.
+- [ ] A referência e as fixtures locais não substituem sessão Java 26.3. A migração ainda não valida coleta real por rede nem o ciclo com resources oficiais; B4/B5 e ~40% ±5 seguem parciais, sem recalibração.
+
 ### Próximas ações
 
 1. **Próximo — reforçar o ciclo B4/B5 no PLAY com resources oficiais:** o teste de engine percorre os helpers chamados pelos wrappers reais, mas ainda não constrói `PreparedPlayWorld` com bundle oficial; quando disponível, testar a ligação real sem inflar fixture com `ServerResources` artificial.

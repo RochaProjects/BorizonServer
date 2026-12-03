@@ -10997,6 +10997,11 @@ mod tests {
             1,
             "failed save must retain the runtime item entity"
         );
+        assert_eq!(
+            preserved.lock().unwrap().get(&chunk),
+            Some(&vec![opaque_entity.clone()]),
+            "failed save must retain opaque entity NBT for retry"
+        );
         assert!(
             !runtime
                 .lock()

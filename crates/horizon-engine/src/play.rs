@@ -10903,10 +10903,29 @@ mod tests {
         let ids = EntityIdAllocator::default();
         let items = ItemEntityStore::with_allocator(ids.clone());
         let orbs = ExperienceOrbStore::with_allocator(ids);
+        let item_uuid = 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef_u128;
+        items
+            .restore(
+                Stack::new(1, 3),
+                [2.5, 64.0, 2.5],
+                [0.0, 0.1, 0.0],
+                item_uuid,
+                -12,
+                20,
+                true,
+            )
+            .expect("insert test item entity");
         let uuid = 0xfeed_cafe_u128;
         orbs.restore(uuid, [1.5, 64.0, 1.5], [0.0, 0.0, 0.0], 7, 1, 0, false)
             .expect("insert test XP orb");
-        let builtin = Builtin::default();
+        let mut builtin = Builtin::default();
+        builtin.registries.insert(
+            "minecraft:item".into(),
+            horizon_protocol::registry::Ids::from_names(vec![
+                "minecraft:air".into(),
+                "minecraft:stone".into(),
+            ]),
+        );
         let dynamic = Dynamic::default();
         let saved_item_nbt = horizon_protocol::item::SavedNbtContext::new(&builtin, &dynamic);
         let loaded = Mutex::new(HashSet::from([chunk]));
@@ -10955,7 +10974,12 @@ mod tests {
         assert_eq!(
             orbs.all().len(),
             1,
-            "failed save must retain the runtime entity"
+            "failed save must retain the runtime XP orb"
+        );
+        assert_eq!(
+            items.all().len(),
+            1,
+            "failed save must retain the runtime item entity"
         );
         assert!(
             !runtime
@@ -10987,7 +11011,11 @@ mod tests {
         );
         assert!(
             orbs.all().is_empty(),
-            "entity store unload follows confirmed park"
+            "XP orb store unload follows confirmed park"
+        );
+        assert!(
+            items.all().is_empty(),
+            "item entity store unload follows confirmed park"
         );
         assert!(!loaded.lock().unwrap().contains(&chunk));
         runtime
@@ -11018,19 +11046,36 @@ mod tests {
             .load_entity_chunk(chunk, Limits::saved())
             .expect("read EntityStorage record after close and reopen")
             .expect("saved entity record survives runtime reopen");
-        assert_eq!(saved.len(), 1);
-        assert!(entity_persistence::decode(&saved[0], &saved_item_nbt).is_some());
+        assert_eq!(saved.len(), 2);
+        assert_eq!(
+            saved
+                .iter()
+                .filter(|tag| entity_persistence::decode(tag, &saved_item_nbt).is_some())
+                .count(),
+            2,
+            "the reopened record contains both supported entity types"
+        );
         load_runtime_entity_chunk(&mut runtime, &stores, chunk)
-            .expect("restore persisted XP orb into the PLAY entity store after reopen");
+            .expect("restore persisted item and XP orb into the PLAY stores after reopen");
+        let restored_item = items.all();
+        assert_eq!(restored_item.len(), 1);
+        assert_eq!(restored_item[0].uuid, item_uuid);
+        assert_eq!(restored_item[0].stack, Stack::new(1, 3));
+        assert_eq!(restored_item[0].position, [2.5, 64.0, 2.5]);
+        assert_eq!(restored_item[0].velocity, [0.0, 0.1, 0.0]);
+        assert_eq!(restored_item[0].age, -12);
+        assert_eq!(restored_item[0].pickup_delay, 20);
+        assert!(restored_item[0].on_ground);
         assert_eq!(orbs.all().len(), 1);
         assert_eq!(orbs.all()[0].uuid, uuid);
         load_runtime_entity_chunk(&mut runtime, &stores, chunk)
             .expect("a second load of the reopened entity chunk is idempotent");
         assert_eq!(
-            orbs.all().len(),
+            items.all().len(),
             1,
-            "entity record must not duplicate on reopen"
+            "item UUID must not duplicate on reopen"
         );
+        assert_eq!(orbs.all().len(), 1, "orb UUID must not duplicate on reopen");
 
         drop(runtime);
         std::fs::remove_dir_all(world_root).expect("remove temporary test world");

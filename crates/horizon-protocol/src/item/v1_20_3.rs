@@ -234,7 +234,7 @@ fn from_tag(saved: &Tag, known: Option<(i32, i32)>) -> Result<Stack> {
         Some(values) => values,
         None => (
             id_tag("minecraft:item", saved.get("id"))?,
-            number(saved.get("count"), 1),
+            number(saved.get("count").or_else(|| saved.get("Count")), 1),
         ),
     };
     let mut stack = Stack::new(item, count);

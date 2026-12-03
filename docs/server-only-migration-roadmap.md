@@ -32,7 +32,7 @@ Esta seção é o plano ativo e prevalece sobre prioridades/checklists históric
 - [x] A matriz A1 exige diferenciar código equivalente já presente do que deve ser portado, extraído ou adaptado, com ação e dependências rastreáveis por jornada. Evita reescrever sistemas equivalentes e evita cópia cega de `Game`, `Hub` ou streaming misto.
 - [x] Adicionada tarefa recorrente T5 para as ondas de porte: `horizon-world` server-safe; sessão/persistência da referência dedicada; gameplay que vive sob `horizon-client` (AI, mobs, comandos e travel) com adapters server-owned; remoção do client somente após prova de inalcançabilidade no grafo.
 - [x] Ordem de dependências explicitada: fechar EntityStorage/tickets; matriz e harness; owner/persistência/unload; colisão/movimento/survival e mutações; itens/menus/progresso/comandos; entidades/AI; dimensões/worldgen/travel; regressão e release.
-- [ ] Isto conclui o **planejamento**, não a migração. As regressões world-owner e engine-level cobrem park/reload/reopen, falha/retry, seleção de retiring entity chunks via `player_chunks`, limpeza pós-park, fechamento/reabertura de `LocalWorldRuntime` e restore idempotente do XP-orb após reopen. Ainda faltam `PreparedPlayWorld` com resources reais, jornada com cliente Java e shutdown/restart integral do servidor. `main` continua somente leitura; ~40% ±5 não foi recalculado.
+- [ ] Isto conclui o **planejamento**, não a migração. As regressões world-owner e engine-level cobrem park/reload/reopen, falha/retry, seleção de retiring entity chunks via `player_chunks`, limpeza pós-park, fechamento/reabertura de `LocalWorldRuntime` e restore idempotente de item entity e XP-orb após reopen. Ainda faltam `PreparedPlayWorld` com resources reais, jornada com cliente Java e shutdown/restart integral do servidor. `main` continua somente leitura; ~40% ±5 não foi recalculado.
 
 ### Ordem de execução e critérios de saída
 
@@ -58,10 +58,17 @@ Dependências de ordem: cortes 1 e 8 sustentam a segurança dos cortes 2–7; co
 - [x] Validação no workspace: `cargo +stable fmt --all`, `cargo +stable check --locked -p horizon-engine`, `cargo +stable test --locked -p horizon-engine --lib` (**89 aprovados**), `cargo +stable fmt --all -- --check` e `git diff --check` passaram.
 - [ ] Este corte não está concluído: o leitor de console continua sendo thread detached; handlers de sinal são Unix-only; não há teste de integração disparando `stop` com sessão PLAY ativa, nem prova de flush/reabertura completa do mundo. Manter o estado 1 e 8 como parcial.
 
+### Execução adicional — persistência de item entity e XP-orb, 2026-12-03
+
+- [x] A regressão `play_entity_chunk_save_precedes_park_and_retries_after_io_failure` agora percorre ambos os tipos suportados pelos codecs: item entity sintética e XP-orb. Confirma save-before-park, retenção de ambos em falha de I/O, limpeza após park, persistência no `EntityStorage` após close/reopen e restore de UUID/campos sem duplicação.
+- [x] A fixture usa IDs explícitos `minecraft:air` (0) e `minecraft:stone` (1). A prova descobriu e corrigiu um defeito no bridge SavedNbt: o leitor ignorava `Count` (formato legado salvo no NBT) e assumia count 1; agora aceita `count` e o `Count` vanilla sem relaxar a verificação de round-trip lossless.
+- [x] `cargo test -p horizon-engine --lib` (110 testes), filtros de `horizon-world` para `entity_region_` e `local_world_runtime_owns_region_chunk_load_save_and_reopen`, `cargo +stable fmt --all -- --check`, `tools/check-server-only-deps.py` (105 nomes) e `git diff --check` passaram.
+- [ ] Esta evidência ainda usa fixture de runtime e não equivale a coleta/replicação real em cliente Java, `PreparedPlayWorld` com resources oficiais, persistência de mob entities ou shutdown/flush/restart integral. B4/B5 e a estimativa global permanecem parciais (~40% ±5, sem recalibração).
+
 ### Próximas ações
 
-1. **Próximo — completar o ciclo B4/B5 no PLAY:** `play_entity_chunk_save_precedes_park_and_retries_after_io_failure` percorre o helper chamado pelo wrapper real: coleta de `player_chunks`, troca do centro (0,0)→(40,0), seleção do chunk aposentado, falha/retry, park, limpeza e reopen do `LocalWorldRuntime` com restore idempotente. A fixture injeta callbacks de tick mínimos e não constrói `PreparedPlayWorld`/bundle; próxima lacuna é testar essa ligação com resources oficiais quando disponíveis, sem inflar a fixture com um `ServerResources` artificial.
-2. **Fechar B5:** validar coleta/replicação e save/reopen em sessão real Java, além do shutdown/flush/restart integral do servidor. Tipos de entidade não simulados continuam fora da prova.
+1. **Próximo — reforçar o ciclo B4/B5 no PLAY com resources oficiais:** o teste de engine percorre os helpers chamados pelos wrappers reais, mas ainda não constrói `PreparedPlayWorld` com bundle oficial; quando disponível, testar a ligação real sem inflar fixture com `ServerResources` artificial.
+2. **Fechar B5:** validar coleta/replicação e save/reopen em sessão real Java, além do shutdown/flush/restart integral do servidor. Mob entities e tipos não simulados continuam fora da prova.
 3. **T1/A1 + T2/A3:** preencher a matriz por família do inventário vanilla e criar fixtures/oráculo antes das portas grandes. A matriz deve separar módulos equivalentes já disponíveis dos blocos que precisam ser portados/adaptados, conforme o procedimento no plano detalhado.
 4. **T3/B1–B4:** consolidar owner/tick, round-trip de chunk/player e tickets/unload; só então avançar a sequência C1–F5 por owners completos, reaproveitando áreas server-safe da `main` e adaptando as bordas documentadas.
 5. Não alegar conclusão global: cortes de gameplay continuam parciais, e runtime headless completo/cliente Java exigem provas próprias. `main` permanece referência somente de leitura.
@@ -520,7 +527,7 @@ Esta atualização supersede a nota do snapshot abaixo que ainda listava orbes d
 | Combate PvP/PvE | 🔶 dano PvP básico entre jogadores, `pvp`, alcance e cooldown; armas, armadura equipada, knockback, eventos para observadores e PvE pendentes |
 | Mobs | ❌ |
 | Dimensões Nether e End | ❌ |
-| Persistência de item/mob entities no chunk | ❌ |
+| Persistência de item/mob entities no chunk | 🔶 item entity e XP-orb têm save-before-park/restore testados via EntityStorage após close/reopen; mobs e fluxo integrado de sessão/shutdown ainda não comprovados |
 
 Progresso estimado para “servidor vanilla 26.3 jogável com paridade ampla com `main`”: **~37%** (estimativa de engenharia, não métrica automática). A base aceita cliente Java e cobre chunks, mineração, inventário, survival básico, crafting 2×2/mesa, baús persistidos e um primeiro caminho de dano PvP. Movimento, itens, loot, PvP completo e advancements seguem parciais. Mobs/IA, dimensões/portais, block entities, várias famílias de itens e o ciclo completo de persistência/shutdown ainda pesam bastante. Não é percentual de build nem de crates migrados, e não substitui validação end-to-end.
 

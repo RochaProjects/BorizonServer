@@ -11034,6 +11034,10 @@ mod tests {
             "item entity store unload follows confirmed park"
         );
         assert!(!loaded.lock().unwrap().contains(&chunk));
+        assert!(
+            !preserved.lock().unwrap().contains_key(&chunk),
+            "opaque entity memory is cleared only after confirmed park"
+        );
         runtime
             .lock()
             .unwrap()

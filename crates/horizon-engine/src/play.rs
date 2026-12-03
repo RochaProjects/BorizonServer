@@ -11172,7 +11172,7 @@ mod tests {
         assert_eq!(restored_orbs[0].velocity, [0.25, 0.0, -0.125]);
         assert_eq!(restored_orbs[0].value, 13);
         assert_eq!(restored_orbs[0].count, 2);
-        assert_eq!(restored_orbs[0].age, -25);
+        assert_eq!(restored_orbs[0].age, 0);
         assert!(restored_orbs[0].on_ground);
         let raw_tags = raw.lock().unwrap();
         assert_eq!(

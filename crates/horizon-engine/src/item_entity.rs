@@ -567,6 +567,46 @@ mod tests {
     }
 
     #[test]
+    fn positive_pickup_delay_decrements_only_on_entity_tick_then_allows_collection() {
+        let store = ItemEntityStore::default();
+        let id = store
+            .restore(
+                Stack::new(4, 1),
+                [0.5, 64.0, 0.5],
+                [0.0; 3],
+                0x5678,
+                0,
+                1,
+                false,
+            )
+            .unwrap();
+        let mut inventory = PlayerInventory::default();
+        assert!(
+            store
+                .collect_near([0.5, 65.0, 0.5], &mut inventory, |_| 64)
+                .is_empty()
+        );
+
+        store.tick(|_, _| Ok(None)).unwrap();
+        assert_eq!(store.all()[0].pickup_delay, 1);
+        assert!(
+            store
+                .collect_near([0.5, 65.0, 0.5], &mut inventory, |_| 64)
+                .is_empty()
+        );
+
+        store
+            .tick(|item, _| Ok(Some((item.position, true))))
+            .unwrap();
+        assert_eq!(store.all()[0].pickup_delay, 0);
+        assert_eq!(
+            store.collect_near([0.5, 65.0, 0.5], &mut inventory, |_| 64),
+            vec![ItemPickup { id, amount: 1 }]
+        );
+        assert!(store.all().is_empty());
+    }
+
+    #[test]
     fn stationary_items_merge_on_forty_tick_cadence_and_preserve_stack_components() {
         let store = ItemEntityStore::default();
         let mut first = Stack::new(4, 30);

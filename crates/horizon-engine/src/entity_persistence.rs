@@ -205,7 +205,7 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 .clamp(1, i32::MAX as i64) as u32,
             age: number(tag.get("Age"))
                 .unwrap_or(0)
-                .clamp(i16::MIN as i64, i16::MAX as i64) as i32,
+                .clamp(0, i16::MAX as i64) as i32,
             on_ground,
         }),
         _ => None,
@@ -371,7 +371,70 @@ mod tests {
     }
 
     #[test]
-    fn experience_orb_round_trip_keeps_unmodeled_vanilla_fields() {
+    fn experience_orb_age_matches_vanilla_nonnegative_short_load_and_save() {
+        let nbt = SavedNbtContext::new(&Builtin::default(), &Dynamic::default());
+        let uuid = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+        for (input_age, restored_age) in [
+            (i16::MIN, 0),
+            (-1, 0),
+            (0, 0),
+            (i16::MAX, i32::from(i16::MAX)),
+        ] {
+            let raw = Tag::compound([
+                ("id", Tag::String("minecraft:experience_orb".into())),
+                ("UUID", uuid_tag(uuid)),
+                (
+                    "Pos",
+                    Tag::List(
+                        [0.5f64, 64.0, 0.5]
+                            .map(|value| Tag::Double(value.to_bits()))
+                            .into(),
+                    ),
+                ),
+                (
+                    "Motion",
+                    Tag::List([0.0f64; 3].map(|value| Tag::Double(value.to_bits())).into()),
+                ),
+                ("Age", Tag::Short(input_age)),
+                ("Value", Tag::Short(7)),
+                ("Count", Tag::Int(1)),
+            ]);
+            let Some(RestoredEntity::ExperienceOrb {
+                uuid: restored_uuid,
+                age,
+                value,
+                count,
+                position,
+                velocity,
+                on_ground,
+            }) = decode(&raw, &nbt)
+            else {
+                panic!("expected a supported saved XP-orb");
+            };
+            assert_eq!(restored_uuid, uuid);
+            assert_eq!(age, restored_age);
+            assert_eq!(value, 7);
+            assert_eq!(count, 1);
+            let orb = ExperienceOrb {
+                id: 1,
+                uuid,
+                position,
+                velocity,
+                value,
+                count,
+                age,
+                on_ground,
+                following: None,
+            };
+            assert_eq!(
+                encode_orb(&orb, None).get("Age"),
+                Some(&Tag::Short(restored_age as i16))
+            );
+        }
+    }
+
+    #[test]
+    fn experience_orb_round_trip_normalizes_age_and_keeps_unmodeled_fields() {
         let uuid = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
         let rotation = Tag::List(vec![
             Tag::Float(90.0f32.to_bits()),
@@ -414,7 +477,7 @@ mod tests {
             panic!("expected a supported saved orb");
         };
         assert_eq!(decoded_uuid, uuid);
-        assert_eq!(age, -200);
+        assert_eq!(age, 0);
         assert_eq!(value, 7);
 
         let orb = ExperienceOrb {
@@ -432,7 +495,7 @@ mod tests {
         assert_eq!(saved.get("Rotation"), Some(&rotation));
         assert_eq!(saved.get("fall_distance"), Some(&fall_distance));
         assert_eq!(saved.get("Health"), Some(&health));
-        assert_eq!(saved.get("Age"), Some(&Tag::Short(-200)));
+        assert_eq!(saved.get("Age"), Some(&Tag::Short(0)));
         assert_eq!(saved.get("custom_data"), Some(&custom));
     }
 }

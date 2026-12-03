@@ -85,9 +85,22 @@ Dependências de ordem: cortes 1 e 8 sustentam a segurança dos cortes 2–7; co
 - [x] Quatro testes filtrados passaram, inclusive `item_pickup_delay_preserves_signed_values_and_vanilla_sentinel` e `restored_negative_pickup_delay_is_not_normalized_to_collectible_zero`; suíte completa `horizon-engine --lib`: 113 aprovados. `fmt --check`, gate server-only (105 nomes) e `git diff --check` passaram.
 - [ ] Isto amplia somente a evidência local da regra `PickupDelay`; não valida pacotes de pickup, sessão Java, resources oficiais nem shutdown/restart integral. B4/B5 e ~40% ±5 seguem parciais, sem recalibração.
 
+### Continuação — delay positivo e tick de entity chunk ativo, 2026-12-03
+
+- [x] Novo teste restaura item com `PickupDelay=1`, confirma que não é coletável antes do tick, que um callback sem chunk ativo não avança idade nem delay, e que o tick elegível decrementa para zero e permite a coleta. Assim, a regressão cobre pausa do temporizador fora do entity-ticking, não só o caso de delay negativo.
+- [x] O teste focal passou; suíte `horizon-engine --lib`: **114 aprovados**; `fmt --check`, gate server-only (105 nomes) e `git diff --check` passaram.
+- [ ] É teste de store com callback sintético, não valida tickets/chunk pelo cliente Java ou pickup por pacote de rede. B4/B5 e ~40% ±5 permanecem parciais.
+
+### Continuação — normalização de `Age` de XP-orb, 2026-12-03
+
+- [x] Comparação com `main/crates/horizon-client/src/entity_nbt/orb.rs::orbs_from_nbt` encontrou que a referência carrega `Age` com `max(0)`, enquanto o destino mantinha o valor negativo. O codec agora normaliza idades negativas a zero, limita o campo ao short positivo e salva de volta esse estado normalizado.
+- [x] Testes cobrem `i16::MIN`, `-1`, `0` e `i16::MAX`, além de NBT auxiliar não modelado; a fixture vertical com `Age=-25` agora verifica restore como zero e mantém UUID, posição, velocidade, valor, count e OnGround. Uma primeira execução expôs as duas expectativas antigas incompatíveis, ajustadas antes da validação final.
+- [x] Teste focal passou; suíte `horizon-engine --lib`: **115 aprovados**; `fmt --check`, gate server-only (105 nomes) e `git diff --check` passaram.
+- [ ] A correção é local aos campos NBT do orb e não prova simulação Java, pickup/replicação de rede ou shutdown/restart integral. B4/B5 e ~40% ±5 seguem parciais.
+
 ### Próximas ações
 
-1. **Próximo corte local — completar matriz de lifecycle dos valores de `PickupDelay`:** comparar contra a referência os limites positivos/sentinela e garantir comportamento de tick/coleta em fronteiras, mantendo as provas persistentes existentes; isso não substitui a jornada Java.
+1. **Próximo corte local — pickup de XP-orb com `Count>1`:** comparar `ExperienceOrb.playerTouch`/`tick_experience` e fazer cada coleta retirar um ponto de count e entregar o valor de um orb, conservando UUID/runtime ID até esgotar; testar cooldown e persistência do restante sem alegar prova Java.
 2. **Gate externo pendente — reforçar o ciclo B4/B5 no PLAY com resources oficiais:** o teste de engine percorre os helpers chamados pelos wrappers reais, mas ainda não constrói `PreparedPlayWorld` com bundle oficial; quando disponível, testar a ligação real sem inflar fixture com `ServerResources` artificial. Não baixar JAR nem aceitar EULA sem autorização explícita.
 3. **Fechar B5:** validar coleta/replicação e save/reopen em sessão real Java, além do shutdown/flush/restart integral do servidor. Mob entities e tipos não simulados continuam fora da prova.
 4. **T1/A1 + T2/A3:** preencher a matriz por família do inventário vanilla e criar fixtures/oráculo antes das portas grandes. A matriz deve separar módulos equivalentes já disponíveis do que deve ser portado/adaptado, conforme o procedimento no plano detalhado.

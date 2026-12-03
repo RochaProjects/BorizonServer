@@ -10916,8 +10916,16 @@ mod tests {
             )
             .expect("insert test item entity");
         let uuid = 0xfeed_cafe_u128;
-        orbs.restore(uuid, [1.5, 64.0, 1.5], [0.0, 0.0, 0.0], 7, 1, 0, false)
-            .expect("insert test XP orb");
+        orbs.restore(
+            uuid,
+            [1.5, 64.0, 1.5],
+            [0.25, 0.0, -0.125],
+            13,
+            2,
+            -25,
+            true,
+        )
+        .expect("insert test XP orb");
         let mut builtin = Builtin::default();
         builtin.registries.insert(
             "minecraft:item".into(),
@@ -11105,8 +11113,15 @@ mod tests {
         assert_eq!(restored_item[0].age, -12);
         assert_eq!(restored_item[0].pickup_delay, 20);
         assert!(restored_item[0].on_ground);
-        assert_eq!(orbs.all().len(), 1);
-        assert_eq!(orbs.all()[0].uuid, uuid);
+        let restored_orbs = orbs.all();
+        assert_eq!(restored_orbs.len(), 1);
+        assert_eq!(restored_orbs[0].uuid, uuid);
+        assert_eq!(restored_orbs[0].position, [1.5, 64.0, 1.5]);
+        assert_eq!(restored_orbs[0].velocity, [0.25, 0.0, -0.125]);
+        assert_eq!(restored_orbs[0].value, 13);
+        assert_eq!(restored_orbs[0].count, 2);
+        assert_eq!(restored_orbs[0].age, -25);
+        assert!(restored_orbs[0].on_ground);
         let raw_tags = raw.lock().unwrap();
         assert_eq!(
             raw_tags

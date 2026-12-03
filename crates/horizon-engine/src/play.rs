@@ -10954,7 +10954,39 @@ mod tests {
             ("CustomName", Tag::String("opaque fixture".into())),
             ("FixturePayload", Tag::Int(42)),
         ]);
-        let preserved = Mutex::new(HashMap::from([(chunk, vec![opaque_entity.clone()])]));
+        let invalid_item_uuid = 0x8877_6655_4433_2211_0099_aabb_ccdd_eeff_u128;
+        let invalid_empty_item = Tag::compound([
+            ("id", Tag::String("minecraft:item".into())),
+            (
+                "UUID",
+                Tag::IntArray(
+                    invalid_item_uuid
+                        .to_be_bytes()
+                        .chunks_exact(4)
+                        .map(|word| i32::from_be_bytes(word.try_into().unwrap()))
+                        .collect(),
+                ),
+            ),
+            (
+                "Pos",
+                Tag::List([2.5f64, 64.0, 2.5].map(|v| Tag::Double(v.to_bits())).into()),
+            ),
+            (
+                "Motion",
+                Tag::List([0.0f64; 3].map(|v| Tag::Double(v.to_bits())).into()),
+            ),
+            (
+                "Item",
+                Tag::compound([
+                    ("id", Tag::String("minecraft:stone".into())),
+                    ("Count", Tag::Byte(0)),
+                ]),
+            ),
+        ]);
+        let preserved = Mutex::new(HashMap::from([(
+            chunk,
+            vec![opaque_entity.clone(), invalid_empty_item.clone()],
+        )]));
         let raw = Mutex::new(HashMap::from([
             (item_uuid, Tag::compound([("FixtureItem", Tag::Int(7))])),
             (
@@ -11013,7 +11045,7 @@ mod tests {
         );
         assert_eq!(
             preserved.lock().unwrap().get(&chunk),
-            Some(&vec![opaque_entity.clone()]),
+            Some(&vec![opaque_entity.clone(), invalid_empty_item.clone()]),
             "failed save must retain opaque entity NBT for retry"
         );
         let retained_raw = raw.lock().unwrap();
@@ -11105,10 +11137,14 @@ mod tests {
             .load_entity_chunk(chunk, Limits::saved())
             .expect("read EntityStorage record after close and reopen")
             .expect("saved entity record survives runtime reopen");
-        assert_eq!(saved.len(), 3);
+        assert_eq!(saved.len(), 4);
         assert!(
             saved.contains(&opaque_entity),
             "unsupported mob NBT stays opaque"
+        );
+        assert!(
+            saved.contains(&invalid_empty_item),
+            "invalid supported entity NBT stays opaque instead of being dropped"
         );
         assert_eq!(
             saved
@@ -11154,8 +11190,8 @@ mod tests {
         drop(raw_tags);
         assert_eq!(
             preserved.lock().unwrap().get(&chunk),
-            Some(&vec![opaque_entity.clone()]),
-            "unsupported entity NBT is preserved when the chunk is restored"
+            Some(&vec![opaque_entity.clone(), invalid_empty_item.clone()]),
+            "unsupported and invalid entity NBT are preserved when the chunk is restored"
         );
         load_runtime_entity_chunk(&mut runtime, &stores, chunk)
             .expect("a second load of the reopened entity chunk is idempotent");
@@ -11167,11 +11203,52 @@ mod tests {
         assert_eq!(orbs.all().len(), 1, "orb UUID must not duplicate on reopen");
         assert_eq!(
             preserved.lock().unwrap().get(&chunk),
-            Some(&vec![opaque_entity]),
+            Some(&vec![opaque_entity.clone(), invalid_empty_item.clone()]),
             "repeated load does not duplicate the opaque entity"
         );
 
+        assert!(items.remove(restored_item[0].id));
+        assert!(orbs.take_one_for_player([1.5, 64.0, 1.5]).is_some());
+        save_runtime_entity_chunks_for(&mut runtime, &stores, None)
+            .expect("save entity removals after item/orb pickup");
+        runtime
+            .dimension_mut("minecraft:overworld")
+            .expect("test Overworld remains registered")
+            .sync_regions()
+            .expect("flush entity removals before the next runtime reopen");
         drop(runtime);
+
+        let mut reopened = LocalWorldRuntime::open(&world_root, &[])
+            .expect("reopen after persisting collected item and XP orb");
+        assert!(
+            reopened
+                .add_dimension(ResidentDimension::new(
+                    "minecraft:overworld",
+                    ResidentLevel::new(registry, -64, 384, 0)
+                        .expect("create post-pickup test resident level"),
+                    Ticks::new(0),
+                ))
+                .expect("register post-pickup test Overworld")
+        );
+        let remaining = reopened
+            .dimension_mut("minecraft:overworld")
+            .expect("post-pickup Overworld is registered")
+            .load_entity_chunk(chunk, Limits::saved())
+            .expect("read entity chunk after post-pickup reopen")
+            .expect("opaque records remain after supported entities are collected");
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&opaque_entity));
+        assert!(remaining.contains(&invalid_empty_item));
+        assert!(
+            remaining
+                .iter()
+                .all(|tag| entity_persistence::decode(tag, &saved_item_nbt).is_none())
+        );
+        load_runtime_entity_chunk(&mut reopened, &stores, chunk)
+            .expect("restore only opaque records after the post-pickup reopen");
+        assert!(items.all().is_empty(), "collected item does not respawn");
+        assert!(orbs.all().is_empty(), "collected XP orb does not respawn");
+        drop(reopened);
         std::fs::remove_dir_all(world_root).expect("remove temporary test world");
     }
 

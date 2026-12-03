@@ -72,6 +72,12 @@ Dependências de ordem: cortes 1 e 8 sustentam a segurança dos cortes 2–7; co
 - [x] `CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=1 cargo +stable test --locked -p horizon-engine --lib` (**113 aprovados**), `cargo +stable fmt --all -- --check`, `python3 tools/check-server-only-deps.py` (**105 nomes**) e `git diff --check` passaram; os quatro testes focados de delay também passaram.
 - [ ] A referência e as fixtures locais não substituem sessão Java 26.3. A migração ainda não valida coleta real por rede nem o ciclo com resources oficiais; B4/B5 e ~40% ±5 seguem parciais, sem recalibração.
 
+### Continuação — retenção e remoção persistente de item entities, 2026-12-03
+
+- [x] A regressão vertical `play_entity_chunk_save_precedes_park_and_retries_after_io_failure` agora inclui em EntityStorage um `minecraft:item` com `Count=0`, além do `minecraft:zombie` opaco. Após park, sync e reabertura do `LocalWorldRuntime`, ambos os compounds persistem e são mantidos opacos no mapa preservado; somente item válido e XP-orb são restaurados nos stores, e um segundo load continua idempotente.
+- [x] A mesma fixture agora remove o item e consome o orb pelos stores, salva e sincroniza os entity regions, fecha/reabre o runtime pela segunda vez e confirma que restam somente os dois registros opacos; item e orb suportados não ressurgem nem são reinstalados nos stores. O teste focal passou (**1 teste**) e a suíte completa do `horizon-engine` passou (**113 testes**), seguida de `fmt --check`, gate server-only (**105 nomes**) e `git diff --check`.
+- [ ] A remoção é exercitada pelos stores/helpers locais, não por coleta de pacotes de cliente; a fixture também não corrige NBT inválido e não substitui sessão Java, resources oficiais ou shutdown/restart integral. B4/B5 e ~40% ±5 seguem parciais, sem recalibração.
+
 ### Próximas ações
 
 1. **Próximo — reforçar o ciclo B4/B5 no PLAY com resources oficiais:** o teste de engine percorre os helpers chamados pelos wrappers reais, mas ainda não constrói `PreparedPlayWorld` com bundle oficial; quando disponível, testar a ligação real sem inflar fixture com `ServerResources` artificial.

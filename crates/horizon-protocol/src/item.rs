@@ -1512,6 +1512,33 @@ mod tests {
     }
 
     #[test]
+    fn saved_item_nbt_accepts_legacy_and_lowercase_count_fields() {
+        let builtin = crate::registry::Builtin {
+            registries: std::collections::HashMap::from([(
+                "minecraft:item".into(),
+                crate::registry::Ids::from_names(vec![
+                    "minecraft:air".into(),
+                    "minecraft:stone".into(),
+                ]),
+            )]),
+        };
+        let context = SavedNbtContext::new(&builtin, &crate::registry::Dynamic::default());
+
+        for count in [
+            Tag::compound([
+                ("id", Tag::String("minecraft:stone".into())),
+                ("Count", Tag::Byte(3)),
+            ]),
+            Tag::compound([
+                ("id", Tag::String("minecraft:stone".into())),
+                ("count", Tag::Int(3)),
+            ]),
+        ] {
+            assert_eq!(context.read(&count).unwrap(), Stack::new(1, 3));
+        }
+    }
+
+    #[test]
     fn items_nested_without_end_are_refused_instead_of_overflowing_the_stack() {
         // About 1.2 MB, under the 2 MiB frame cap: without a limit this aborts the process.
         assert!(read_on_network_stack(nested_bundles(200_000)).is_err());

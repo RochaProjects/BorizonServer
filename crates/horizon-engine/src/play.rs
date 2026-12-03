@@ -10947,7 +10947,13 @@ mod tests {
             ("FixturePayload", Tag::Int(42)),
         ]);
         let preserved = Mutex::new(HashMap::from([(chunk, vec![opaque_entity.clone()])]));
-        let raw = Mutex::new(HashMap::new());
+        let raw = Mutex::new(HashMap::from([
+            (item_uuid, Tag::compound([("FixtureItem", Tag::Int(7))])),
+            (
+                uuid,
+                Tag::compound([("FixtureOrb", Tag::String("preserve".into()))]),
+            ),
+        ]));
         let stores = PlayEntityChunkStores {
             saved_item_nbt: &saved_item_nbt,
             item_entities: &items,
@@ -11043,6 +11049,10 @@ mod tests {
             !preserved.lock().unwrap().contains_key(&chunk),
             "opaque entity memory is cleared only after confirmed park"
         );
+        assert!(
+            raw.lock().unwrap().is_empty(),
+            "raw modeled-entity tags are cleared only after confirmed park"
+        );
         runtime
             .lock()
             .unwrap()
@@ -11097,6 +11107,20 @@ mod tests {
         assert!(restored_item[0].on_ground);
         assert_eq!(orbs.all().len(), 1);
         assert_eq!(orbs.all()[0].uuid, uuid);
+        let raw_tags = raw.lock().unwrap();
+        assert_eq!(
+            raw_tags
+                .get(&item_uuid)
+                .and_then(|tag| tag.get("FixtureItem")),
+            Some(&Tag::Int(7)),
+            "item's opaque NBT returns from EntityStorage"
+        );
+        assert_eq!(
+            raw_tags.get(&uuid).and_then(|tag| tag.get("FixtureOrb")),
+            Some(&Tag::String("preserve".into())),
+            "orb's opaque NBT returns from EntityStorage"
+        );
+        drop(raw_tags);
         assert_eq!(
             preserved.lock().unwrap().get(&chunk),
             Some(&vec![opaque_entity.clone()]),

@@ -10911,7 +10911,7 @@ mod tests {
                 [0.0, 0.1, 0.0],
                 item_uuid,
                 -12,
-                20,
+                -1,
                 true,
             )
             .expect("insert test item entity");
@@ -11163,7 +11163,7 @@ mod tests {
         assert_eq!(restored_item[0].position, [2.5, 64.0, 2.5]);
         assert_eq!(restored_item[0].velocity, [0.0, 0.1, 0.0]);
         assert_eq!(restored_item[0].age, -12);
-        assert_eq!(restored_item[0].pickup_delay, 20);
+        assert_eq!(restored_item[0].pickup_delay, -1);
         assert!(restored_item[0].on_ground);
         let restored_orbs = orbs.all();
         assert_eq!(restored_orbs.len(), 1);

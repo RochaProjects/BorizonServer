@@ -1525,6 +1525,39 @@ fn load_runtime_entity_chunk(
     Ok(())
 }
 
+fn reconcile_player_chunks_from_runtime(
+    runtime: &Mutex<LocalWorldRuntime<'static>>,
+    player_chunks: &Mutex<HashMap<i32, ChunkPos>>,
+    stores: &PlayEntityChunkStores<'_>,
+    view_distance: i32,
+    simulation_distance: i32,
+    resolve_block: impl FnMut(&str) -> Option<TickTypeId>,
+    resolve_fluid: impl FnMut(&str) -> Option<TickTypeId>,
+) -> Result<(), String> {
+    let mut players = player_chunks
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+        .map(|chunk| (chunk.x, chunk.z))
+        .collect::<Vec<_>>();
+    players.sort_unstable();
+
+    let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
+    let (reconcile_result, parked_entities) = reconcile_runtime_player_chunks(
+        &mut runtime,
+        stores,
+        players,
+        view_distance,
+        simulation_distance,
+        resolve_block,
+        resolve_fluid,
+    )?;
+    drop(runtime);
+    unload_parked_entity_chunks(stores, &parked_entities);
+    reconcile_result?;
+    Ok(())
+}
+
 fn reconcile_runtime_player_chunks(
     runtime: &mut LocalWorldRuntime<'static>,
     stores: &PlayEntityChunkStores<'_>,
@@ -2803,33 +2836,16 @@ impl PreparedPlayWorld {
     }
 
     fn reconcile_player_chunks(&self) -> Result<(), String> {
-        let mut players = self
-            .player_chunks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .values()
-            .map(|chunk| (chunk.x, chunk.z))
-            .collect::<Vec<_>>();
-        players.sort_unstable();
-
-        let mut runtime = self
-            .runtime
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let stores = self.entity_chunk_stores();
-        let (reconcile_result, parked_entities) = reconcile_runtime_player_chunks(
-            &mut runtime,
+        reconcile_player_chunks_from_runtime(
+            &self.runtime,
+            &self.player_chunks,
             &stores,
-            players,
             self.view_distance,
             self.simulation_distance,
             |name| resolve_block_tick(&self.resources, name),
             resolve_fluid_tick,
-        )?;
-        drop(runtime);
-        unload_parked_entity_chunks(&stores, &parked_entities);
-        reconcile_result?;
-        Ok(())
+        )
     }
 
     fn resolve_player_move(
@@ -10906,26 +10922,30 @@ mod tests {
             preserved_entities: &preserved,
             raw_entity_tags: &raw,
         };
-        let (initial_result, initially_parked) = reconcile_runtime_player_chunks(
-            &mut runtime,
+        let runtime = Mutex::new(runtime);
+        let player_chunks = Mutex::new(HashMap::from([(1, chunk)]));
+        reconcile_player_chunks_from_runtime(
+            &runtime,
+            &player_chunks,
             &stores,
-            vec![(chunk.x, chunk.z)],
             0,
             0,
             |_| None,
             |_| None,
         )
         .expect("install the minimal player's initial chunk ticket");
-        initial_result.expect("keep the ticketed fixture chunk active");
-        assert!(initially_parked.is_empty());
 
         let blocked_region = world_root.join("entities/r.0.0.mca");
         std::fs::create_dir_all(&blocked_region).expect("create deterministic region-path blocker");
+        player_chunks
+            .lock()
+            .unwrap()
+            .insert(1, ChunkPos::new(40, 0));
 
-        let failed = reconcile_runtime_player_chunks(
-            &mut runtime,
+        let failed = reconcile_player_chunks_from_runtime(
+            &runtime,
+            &player_chunks,
             &stores,
-            vec![(40, 0)],
             0,
             0,
             |_| None,
@@ -10939,60 +10959,77 @@ mod tests {
         );
         assert!(
             !runtime
+                .lock()
+                .unwrap()
                 .dimension("minecraft:overworld")
                 .expect("test Overworld is registered")
                 .is_chunk_parked(chunk)
         );
 
         std::fs::remove_dir_all(&blocked_region).expect("remove region-path blocker");
-        let (reconcile_result, parked) = reconcile_runtime_player_chunks(
-            &mut runtime,
+        reconcile_player_chunks_from_runtime(
+            &runtime,
+            &player_chunks,
             &stores,
-            vec![(40, 0)],
             0,
             0,
             |_| None,
             |_| None,
         )
         .expect("persist retiring entity chunk before retrying ticket reconciliation");
-        reconcile_result.expect("reconcile clean chunk after durable entity save");
-        assert_eq!(parked, HashSet::from([chunk]));
-        assert_eq!(
-            orbs.all().len(),
-            1,
-            "store remains until park confirmation is handled"
-        );
         assert!(
             runtime
+                .lock()
+                .unwrap()
                 .dimension("minecraft:overworld")
                 .expect("test Overworld is registered")
                 .is_chunk_parked(chunk)
         );
-
-        unload_parked_entity_chunks(&stores, &parked);
         assert!(
             orbs.all().is_empty(),
             "entity store unload follows confirmed park"
         );
         assert!(!loaded.lock().unwrap().contains(&chunk));
+        runtime
+            .lock()
+            .unwrap()
+            .dimension("minecraft:overworld")
+            .expect("test Overworld is registered")
+            .sync_regions()
+            .expect("flush entity-region bytes before closing the runtime");
+        drop(runtime);
+
+        let mut reopened = LocalWorldRuntime::open(&world_root, &[])
+            .expect("reopen the local world runtime after ticket-driven park");
+        assert!(
+            reopened
+                .add_dimension(ResidentDimension::new(
+                    "minecraft:overworld",
+                    ResidentLevel::new(registry, -64, 384, 0)
+                        .expect("create reopened test resident level"),
+                    Ticks::new(0),
+                ))
+                .expect("register reopened test Overworld")
+        );
+        let mut runtime = reopened;
         let saved = runtime
             .dimension_mut("minecraft:overworld")
-            .expect("test Overworld is registered")
+            .expect("reopened test Overworld is registered")
             .load_entity_chunk(chunk, Limits::saved())
-            .expect("read saved EntityStorage record")
-            .expect("saved entity record exists");
+            .expect("read EntityStorage record after close and reopen")
+            .expect("saved entity record survives runtime reopen");
         assert_eq!(saved.len(), 1);
         assert!(entity_persistence::decode(&saved[0], &saved_item_nbt).is_some());
         load_runtime_entity_chunk(&mut runtime, &stores, chunk)
-            .expect("restore persisted XP orb into the PLAY entity store");
+            .expect("restore persisted XP orb into the PLAY entity store after reopen");
         assert_eq!(orbs.all().len(), 1);
         assert_eq!(orbs.all()[0].uuid, uuid);
         load_runtime_entity_chunk(&mut runtime, &stores, chunk)
-            .expect("a second load of the same entity chunk is idempotent");
+            .expect("a second load of the reopened entity chunk is idempotent");
         assert_eq!(
             orbs.all().len(),
             1,
-            "entity record must not duplicate on reload"
+            "entity record must not duplicate on reopen"
         );
 
         drop(runtime);

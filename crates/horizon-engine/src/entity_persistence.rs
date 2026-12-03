@@ -317,6 +317,42 @@ mod tests {
     }
 
     #[test]
+    fn item_entity_with_zero_count_is_not_restored() {
+        let builtin = Builtin {
+            registries: std::collections::HashMap::from([(
+                "minecraft:item".into(),
+                Ids::from_names(vec!["minecraft:air".into(), "minecraft:stone".into()]),
+            )]),
+        };
+        let nbt = SavedNbtContext::new(&builtin, &Dynamic::default());
+        let invalid = Tag::compound([
+            ("id", Tag::String("minecraft:item".into())),
+            ("UUID", uuid_tag(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10)),
+            (
+                "Pos",
+                Tag::List(
+                    [1.5f64, 64.0, -2.5]
+                        .map(|v| Tag::Double(v.to_bits()))
+                        .into(),
+                ),
+            ),
+            (
+                "Motion",
+                Tag::List([0.0f64; 3].map(|v| Tag::Double(v.to_bits())).into()),
+            ),
+            (
+                "Item",
+                Tag::compound([
+                    ("id", Tag::String("minecraft:stone".into())),
+                    ("Count", Tag::Byte(0)),
+                ]),
+            ),
+        ]);
+
+        assert!(decode(&invalid, &nbt).is_none());
+    }
+
+    #[test]
     fn experience_orb_round_trip_keeps_unmodeled_vanilla_fields() {
         let uuid = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
         let rotation = Tag::List(vec![

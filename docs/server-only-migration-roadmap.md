@@ -60,10 +60,10 @@ Dependências de ordem: cortes 1 e 8 sustentam a segurança dos cortes 2–7; co
 
 ### Execução adicional — persistência de item entity e XP-orb, 2026-12-03
 
-- [x] A regressão `play_entity_chunk_save_precedes_park_and_retries_after_io_failure` agora percorre ambos os tipos suportados pelos codecs: item entity sintética e XP-orb. Confirma save-before-park, retenção de ambos em falha de I/O, limpeza após park, persistência no `EntityStorage` após close/reopen e restore de UUID/campos sem duplicação.
+- [x] A regressão `play_entity_chunk_save_precedes_park_and_retries_after_io_failure` agora percorre item entity sintética e XP-orb e mantém um compound `minecraft:zombie` não suportado de forma opaca. Confirma save-before-park, retenção dos stores simulados em falha de I/O, limpeza após park, persistência dos três registros no `EntityStorage` após close/reopen, restore de UUID/campos sem duplicação e preservação do compound opaco sem alegar simulação de mob.
 - [x] A fixture usa IDs explícitos `minecraft:air` (0) e `minecraft:stone` (1). A prova descobriu e corrigiu um defeito no bridge SavedNbt: o leitor ignorava `Count` (formato legado salvo no NBT) e assumia count 1; agora aceita `count` e o `Count` vanilla sem relaxar a verificação de round-trip lossless; teste unitário cobre os dois formatos diretamente.
 - [x] `cargo test -p horizon-engine --lib` (110 aprovados), `cargo test -p horizon-protocol --lib` (454 aprovados, 1 ignorado), filtros de `horizon-world` para `entity_region_` e `local_world_runtime_owns_region_chunk_load_save_and_reopen`, `cargo +stable fmt --all -- --check`, `tools/check-server-only-deps.py` (105 nomes) e `git diff --check` passaram.
-- [ ] Esta evidência ainda usa fixture de runtime e não equivale a coleta/replicação real em cliente Java, `PreparedPlayWorld` com resources oficiais, persistência de mob entities ou shutdown/flush/restart integral. B4/B5 e a estimativa global permanecem parciais (~40% ±5, sem recalibração).
+- [ ] Esta evidência ainda usa fixture de runtime (inclusive para injetar o compound de mob opaco) e não equivale a simular mob, coleta/replicação real em cliente Java, `PreparedPlayWorld` com resources oficiais, persistência de estado ativo de mobs ou shutdown/flush/restart integral. B4/B5 e a estimativa global permanecem parciais (~40% ±5, sem recalibração).
 
 ### Próximas ações
 

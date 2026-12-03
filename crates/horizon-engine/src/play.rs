@@ -10930,7 +10930,23 @@ mod tests {
         let saved_item_nbt = horizon_protocol::item::SavedNbtContext::new(&builtin, &dynamic);
         let loaded = Mutex::new(HashSet::from([chunk]));
         let dirty = Mutex::new(HashSet::new());
-        let preserved = Mutex::new(HashMap::new());
+        let opaque_uuid = 0x9988_7766_5544_3322_1100_aabb_ccdd_eeff_u128;
+        let opaque_entity = Tag::compound([
+            ("id", Tag::String("minecraft:zombie".into())),
+            (
+                "UUID",
+                Tag::IntArray(
+                    opaque_uuid
+                        .to_be_bytes()
+                        .chunks_exact(4)
+                        .map(|word| i32::from_be_bytes(word.try_into().unwrap()))
+                        .collect(),
+                ),
+            ),
+            ("CustomName", Tag::String("opaque fixture".into())),
+            ("FixturePayload", Tag::Int(42)),
+        ]);
+        let preserved = Mutex::new(HashMap::from([(chunk, vec![opaque_entity.clone()])]));
         let raw = Mutex::new(HashMap::new());
         let stores = PlayEntityChunkStores {
             saved_item_nbt: &saved_item_nbt,
@@ -11046,7 +11062,11 @@ mod tests {
             .load_entity_chunk(chunk, Limits::saved())
             .expect("read EntityStorage record after close and reopen")
             .expect("saved entity record survives runtime reopen");
-        assert_eq!(saved.len(), 2);
+        assert_eq!(saved.len(), 3);
+        assert!(
+            saved.contains(&opaque_entity),
+            "unsupported mob NBT stays opaque"
+        );
         assert_eq!(
             saved
                 .iter()
@@ -11068,6 +11088,11 @@ mod tests {
         assert!(restored_item[0].on_ground);
         assert_eq!(orbs.all().len(), 1);
         assert_eq!(orbs.all()[0].uuid, uuid);
+        assert_eq!(
+            preserved.lock().unwrap().get(&chunk),
+            Some(&vec![opaque_entity.clone()]),
+            "unsupported entity NBT is preserved when the chunk is restored"
+        );
         load_runtime_entity_chunk(&mut runtime, &stores, chunk)
             .expect("a second load of the reopened entity chunk is idempotent");
         assert_eq!(
@@ -11076,6 +11101,11 @@ mod tests {
             "item UUID must not duplicate on reopen"
         );
         assert_eq!(orbs.all().len(), 1, "orb UUID must not duplicate on reopen");
+        assert_eq!(
+            preserved.lock().unwrap().get(&chunk),
+            Some(&vec![opaque_entity]),
+            "repeated load does not duplicate the opaque entity"
+        );
 
         drop(runtime);
         std::fs::remove_dir_all(world_root).expect("remove temporary test world");

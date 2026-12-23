@@ -1635,13 +1635,14 @@ fn load_runtime_entity_chunk(
                 health,
                 max_health,
                 on_ground,
+                persistent,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
                     .ok_or_else(|| format!("mob kind {kind} lost its definition during restore"));
                 match restored.and_then(|definition| {
                     stores.mob_entities.restore(
                         definition, uuid, position, velocity, yaw, pitch, health, max_health,
-                        on_ground,
+                        on_ground, persistent,
                     )
                 }) {
                     Ok(_) => {
@@ -2374,6 +2375,41 @@ impl PlayServer {
                     )?;
                     if outcome.died {
                         spawn_mob_death_loot(world, &mob.kind, outcome.position, false)?;
+                    }
+                }
+            }
+        }
+        // Despawn: non-persistent hostile mobs vanish on peaceful, beyond
+        // 128 blocks from every player, or randomly (1/800 per tick)
+        // beyond 32. Passive and persistent mobs never despawn here.
+        {
+            let players = world.player_broadcast.all();
+            if !players.is_empty() || world.difficulty == 0 {
+                for mob in world.mob_entities.all() {
+                    if mob.persistent
+                        || !crate::mob_entity::definition(&mob.kind)
+                            .is_some_and(|definition| definition.hostile)
+                    {
+                        continue;
+                    }
+                    let nearest_squared = players
+                        .iter()
+                        .map(|player| {
+                            (0..3)
+                                .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                                .sum::<f64>()
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    let despawn = world.difficulty == 0
+                        || nearest_squared > 128.0 * 128.0
+                        || (nearest_squared > 32.0 * 32.0
+                            && (mob.uuid as u64 ^ mob.age_ticks).is_multiple_of(800));
+                    if despawn && world.mob_entities.remove(mob.id) {
+                        world
+                            .entity_chunks_to_save
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(entity_chunk(mob.position));
                     }
                 }
             }
@@ -7536,9 +7572,12 @@ fn process_use_item_on(
                 .map(|value| value as f32)
                 .filter(|value| value.is_finite() && *value > 0.0)
                 .unwrap_or(definition.max_health);
-            world
-                .mob_entities
-                .spawn(definition, position, player.yaw + 180.0, max_health)?;
+            let spawned_id =
+                world
+                    .mob_entities
+                    .spawn(definition, position, player.yaw + 180.0, max_health)?;
+            // Spawn-egg mobs are persistence-required in vanilla.
+            world.mob_entities.set_persistent(spawned_id);
             world
                 .entity_chunks_to_save
                 .lock()
@@ -13695,6 +13734,39 @@ mod tests {
             "zombie must ignite in bright daylight: {burner:?}"
         );
         assert!(world.mob_entities.remove(burner_id));
+
+        // Despawn: a non-persistent hostile beyond 128 blocks vanishes on
+        // the shared tick; a persistent one (spawn egg) stays.
+        world.player_broadcast.publish(BroadcastedPlayer {
+            entity_id: drop_viewer.entity_id,
+            uuid: 13,
+            name: "viewer".into(),
+            position: [0.5, 64.0, 0.5],
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: true,
+            game_mode: 0,
+            shared_flags: 0,
+            frozen_ticks: 0,
+            pose: PlayerPose::Standing,
+            effects: Vec::new(),
+            equipment: Vec::new(),
+            using_hand: None,
+        });
+        let far_id = world
+            .mob_entities
+            .spawn(crate::mob_entity::ZOMBIE, [200.5, 64.0, 0.5], 0.0, 20.0)
+            .expect("spawn far zombie");
+        let kept_id = world
+            .mob_entities
+            .spawn(crate::mob_entity::ZOMBIE, [210.5, 64.0, 0.5], 0.0, 20.0)
+            .expect("spawn persistent far zombie");
+        world.mob_entities.set_persistent(kept_id);
+        PlayServer::tick_shared_world(&world, false).expect("tick despawn");
+        assert!(world.mob_entities.get(far_id).is_none());
+        assert!(world.mob_entities.get(kept_id).is_some());
+        assert!(world.mob_entities.remove(kept_id));
+        world.player_broadcast.remove(drop_viewer.entity_id);
         world
             .remove_player_chunk(drop_viewer.entity_id)
             .expect("release the viewer chunk ticket again");

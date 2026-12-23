@@ -39,6 +39,7 @@ pub(crate) enum RestoredEntity {
         health: f32,
         max_health: f32,
         on_ground: bool,
+        persistent: bool,
     },
 }
 
@@ -276,6 +277,7 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 health,
                 max_health,
                 on_ground,
+                persistent: number(tag.get("PersistenceRequired")).is_some_and(|value| value != 0),
             })
         }
     }
@@ -365,6 +367,7 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
             ]),
         ),
         ("Health", Tag::Float(mob.health.to_bits())),
+        ("PersistenceRequired", Tag::Byte(i8::from(mob.persistent))),
     ] {
         put(&mut tag, key, value);
     }
@@ -666,6 +669,7 @@ mod tests {
             attack_cooldown: 0,
             blocked_horizontal: false,
             fire_ticks: 0,
+            persistent: true,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

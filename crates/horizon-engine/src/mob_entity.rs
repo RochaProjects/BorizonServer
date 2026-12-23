@@ -93,6 +93,8 @@ pub(crate) struct MobEntity {
     pub(crate) blocked_horizontal: bool,
     /// Remaining fire ticks; burning mobs take fire damage in the tick.
     pub(crate) fire_ticks: i32,
+    /// `PersistenceRequired`: spawn-egg/named mobs never despawn.
+    pub(crate) persistent: bool,
 }
 
 /// One tick of AI steering: desired horizontal velocity, optional jump
@@ -171,6 +173,7 @@ impl MobEntityStore {
                 attack_cooldown: 0,
                 blocked_horizontal: false,
                 fire_ticks: 0,
+                persistent: false,
             },
         );
         Ok(id)
@@ -192,6 +195,7 @@ impl MobEntityStore {
         health: f32,
         max_health: f32,
         on_ground: bool,
+        persistent: bool,
     ) -> Result<i32, String> {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(existing) = store.mobs.values().find(|mob| mob.uuid == uuid) {
@@ -219,6 +223,7 @@ impl MobEntityStore {
                 attack_cooldown: 0,
                 blocked_horizontal: false,
                 fire_ticks: 0,
+                persistent,
             },
         );
         Ok(id)
@@ -304,6 +309,13 @@ impl MobEntityStore {
             store.mobs.remove(&id);
         }
         Some(outcome)
+    }
+
+    pub(crate) fn set_persistent(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.persistent = true;
+        }
     }
 
     /// Set the mob on fire for at least `ticks` (daylight burning).
@@ -436,6 +448,7 @@ mod tests {
                 12.0,
                 20.0,
                 true,
+                false,
             )
             .unwrap();
         let second = store
@@ -449,6 +462,7 @@ mod tests {
                 12.0,
                 20.0,
                 true,
+                false,
             )
             .unwrap();
         assert_eq!(first, second);

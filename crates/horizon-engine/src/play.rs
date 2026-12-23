@@ -6040,16 +6040,17 @@ impl PreparedPlayWorld {
 fn handle_chat_command(
     writer: &mut horizon_protocol::connection::ConnWriter,
     command: &str,
-    player: &PlayerSession,
+    player: &mut PlayerSession,
     world: Option<&PreparedPlayWorld>,
 ) -> Result<(), String> {
-    let player_name = player.name.as_str();
+    let player_name = player.name.clone();
+    let player_name = player_name.as_str();
     let permission = world.map_or(0, |world| world.permission_level(player.uuid, player_name));
     let args: Vec<&str> = command.trim_start_matches('/').split_whitespace().collect();
     let name = args.first().copied().unwrap_or_default();
     let content = match name {
         "help" | "?" => {
-            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon"
+            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode"
                 .to_string()
         }
         "summon" => {
@@ -6105,6 +6106,34 @@ fn handle_chat_command(
                 }
                 (false, _, _, _) => "You do not have permission to use this command".to_string(),
                 _ => "Unknown or incomplete command: /summon".to_string(),
+            }
+        }
+        "gamemode" => {
+            // Vanilla /gamemode <mode> for self, operator level 2.
+            let mode = match args.get(1).copied() {
+                Some("survival" | "0") => Some(0),
+                Some("creative" | "1") => Some(1),
+                Some("adventure" | "2") => Some(2),
+                Some("spectator" | "3") => Some(3),
+                _ => None,
+            };
+            match (permission >= 2, mode) {
+                (true, Some(mode)) => {
+                    player.game_mode = mode;
+                    writer
+                        .send(
+                            &play::Clientbound::GameEvent(play::GameEvent {
+                                event: 3,
+                                param: mode as f32,
+                            })
+                            .encode(),
+                        )
+                        .map_err(|error| format!("send gamemode change: {error}"))?;
+                    let name = ["Survival", "Creative", "Adventure", "Spectator"][mode as usize];
+                    format!("Set own game mode to {name} Mode")
+                }
+                (false, _) => "You do not have permission to use this command".to_string(),
+                _ => "Unknown or incomplete command: /gamemode".to_string(),
             }
         }
         "gamerule" => {
@@ -12086,7 +12115,7 @@ mod tests {
         for (command, expected) in [
             (
                 "help",
-                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon",
+                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode",
             ),
             (
                 "gamerule advance_time",
@@ -12126,7 +12155,7 @@ mod tests {
             ),
             (
                 "gamemode creative",
-                "Unknown or incomplete command: /gamemode",
+                "You do not have permission to use this command",
             ),
         ] {
             process_play_packet(
@@ -14107,7 +14136,7 @@ mod tests {
         handle_chat_command(
             &mut drop_writer,
             "summon cow 0.5 64 0.5",
-            &drop_viewer,
+            &mut drop_viewer,
             Some(&world),
         )
         .expect("summon a cow as operator");
@@ -14120,6 +14149,24 @@ mod tests {
         assert_eq!(summoned.len(), 1);
         assert_eq!(summoned[0].kind, "minecraft:cow");
         assert!(world.mob_entities.remove(summoned[0].id));
+        handle_chat_command(
+            &mut drop_writer,
+            "gamemode creative",
+            &mut drop_viewer,
+            Some(&world),
+        )
+        .expect("switch gamemode as operator");
+        assert_eq!(drop_viewer.game_mode, 1);
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::GameEvent(play::GameEvent { event: 3, param })
+                if param == 1.0
+        ));
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::SystemChat(_)
+        ));
+        drop_viewer.game_mode = 0;
         world.ops.clear();
 
         // The fixture used several independent PlayerSession owners. Release

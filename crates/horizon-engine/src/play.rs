@@ -111,6 +111,9 @@ pub(crate) struct PreparedPlayWorld {
     loot_random: Mutex<LegacyRandom>,
     random_sequences: Mutex<horizon_world::random_sequences::RandomSequences>,
     player_broadcast: PlayerBroadcast,
+    /// Operator entries from `ops.json` beside the world directory:
+    /// (uuid, name, permission level).
+    ops: Vec<(u128, String, i32)>,
 }
 
 struct PlayEntityChunkStores<'a> {
@@ -2822,6 +2825,7 @@ impl PreparedPlayWorld {
             loot_random: Mutex::new(LegacyRandom::new(seed)),
             random_sequences: Mutex::new(random_sequences),
             player_broadcast: PlayerBroadcast::default(),
+            ops: load_ops(world_root),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -4389,6 +4393,7 @@ fn centers_distance_key(centers: &[ChunkPos], position: ChunkPos) -> i128 {
 #[derive(Clone, Debug)]
 struct PlayerSession {
     entity_id: i32,
+    uuid: u128,
     name: String,
     position: [f64; 3],
     chunk_center: ChunkPos,
@@ -4657,6 +4662,7 @@ impl PlayerSession {
         let chunk_center = chunk_center(spawn);
         let mut player = Self {
             entity_id,
+            uuid: 0,
             name: "Player".into(),
             position: spawn,
             chunk_center,
@@ -4924,6 +4930,7 @@ fn serve_until_disconnect_with_player_data(
     player.player_random =
         LegacyRandom::new((player_uuid as u64 ^ (player_uuid >> 64) as u64) as i64);
     player.name = player_name;
+    player.uuid = player_uuid;
     player.yaw = yaw;
     player.pitch = pitch;
     player.selected_slot = selected_slot.clamp(0, 8);
@@ -5993,30 +6000,117 @@ fn apply_pending_player_attacks(
     Ok(())
 }
 
-/// Minimal unsigned command surface until the vanilla command tree is ported:
-/// known commands answer, unknown ones get the vanilla-style error, and no
-/// command packet may end the PLAY session.
+/// Operator list from `ops.json` in the server directory (the world
+/// directory's parent, where vanilla keeps it). A missing or unreadable
+/// file means no operators, never a startup failure.
+fn load_ops(world_root: &Path) -> Vec<(u128, String, i32)> {
+    let Some(server_root) = world_root.parent() else {
+        return Vec::new();
+    };
+    let mut ops = horizon_server_files::user_lists::OpList::new(server_root.join("ops.json"));
+    if ops.load().is_err() {
+        return Vec::new();
+    }
+    ops.entries()
+        .into_iter()
+        .map(|entry| (entry.user.id, entry.user.name.clone(), entry.level))
+        .collect()
+}
+
+impl PreparedPlayWorld {
+    /// Permission level from `ops.json`, matched by UUID or by name
+    /// (offline-mode operators are usually added by name).
+    fn permission_level(&self, uuid: u128, name: &str) -> i32 {
+        self.ops
+            .iter()
+            .filter(|(op_uuid, op_name, _)| {
+                (uuid != 0 && *op_uuid == uuid) || op_name.eq_ignore_ascii_case(name)
+            })
+            .map(|(_, _, level)| *level)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// Minimal unsigned command surface until the vanilla command tree is
+/// ported: known commands answer, unknown ones get the vanilla-style
+/// error, and no command packet may end the PLAY session. Write commands
+/// (`/summon`, `/time set`, `/gamerule` setter) require operator level 2
+/// from `ops.json`, like vanilla.
 fn handle_chat_command(
     writer: &mut horizon_protocol::connection::ConnWriter,
     command: &str,
-    player_name: &str,
+    player: &PlayerSession,
     world: Option<&PreparedPlayWorld>,
 ) -> Result<(), String> {
-    let name = command
-        .trim_start_matches('/')
-        .split_whitespace()
-        .next()
-        .unwrap_or_default();
+    let player_name = player.name.as_str();
+    let permission = world.map_or(0, |world| world.permission_level(player.uuid, player_name));
+    let args: Vec<&str> = command.trim_start_matches('/').split_whitespace().collect();
+    let name = args.first().copied().unwrap_or_default();
     let content = match name {
         "help" | "?" => {
-            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule"
+            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon"
                 .to_string()
+        }
+        "summon" => {
+            // Vanilla /summon <entity> [x y z], operator level 2. Only
+            // kinds with a mob definition can be summoned so far.
+            let kind = args.get(1).map(|kind| {
+                if kind.contains(':') {
+                    kind.to_string()
+                } else {
+                    format!("minecraft:{kind}")
+                }
+            });
+            let position = match args.len() {
+                2 => Some(player.position),
+                5 => {
+                    let parsed: Option<Vec<f64>> =
+                        args[2..5].iter().map(|arg| arg.parse().ok()).collect();
+                    parsed
+                        .filter(|coords| coords.iter().all(|value| value.is_finite()))
+                        .map(|coords| [coords[0], coords[1], coords[2]])
+                }
+                _ => None,
+            };
+            match (permission >= 2, kind, position, world) {
+                (true, Some(kind), Some(position), Some(world)) => {
+                    match crate::mob_entity::definition(&kind) {
+                        Some(definition) => {
+                            let max_health = world
+                                .resources
+                                .entity_attribute_default(&kind, "minecraft:max_health")
+                                .map(|value| value as f32)
+                                .filter(|value| value.is_finite() && *value > 0.0)
+                                .unwrap_or(definition.max_health);
+                            match world.mob_entities.spawn(
+                                definition,
+                                position,
+                                player.yaw + 180.0,
+                                max_health,
+                            ) {
+                                Ok(_) => {
+                                    world
+                                        .entity_chunks_to_save
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner())
+                                        .insert(entity_chunk(position));
+                                    format!("Summoned new {kind}")
+                                }
+                                Err(error) => format!("Could not summon {kind}: {error}"),
+                            }
+                        }
+                        None => format!("Unknown entity type: {kind}"),
+                    }
+                }
+                (false, _, _, _) => "You do not have permission to use this command".to_string(),
+                _ => "Unknown or incomplete command: /summon".to_string(),
+            }
         }
         "gamerule" => {
             // Vanilla /gamerule <rule> reports the value; the setter form
-            // needs the permission system and stays unknown.
-            let mut args = command.trim_start_matches('/').split_whitespace().skip(1);
-            match (args.next(), args.next()) {
+            // requires operator level 2.
+            match (args.get(1), args.get(2)) {
                 (Some(rule), None) => {
                     let value = world.map_or_else(
                         || horizon_world::gamerules::GameRules::default().get(rule),
@@ -6034,6 +6128,22 @@ fn handle_chat_command(
                         None => "Unknown or incomplete command: /gamerule".to_string(),
                     }
                 }
+                (Some(rule), Some(value)) if permission >= 2 => match world {
+                    Some(world) => {
+                        let mut runtime = world
+                            .runtime
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if runtime.game_rules_mut().set_string(rule, value) {
+                            let current = runtime.game_rules().get(rule);
+                            format!("Gamerule {rule} is now set to: {}", current.unwrap())
+                        } else {
+                            "Unknown or incomplete command: /gamerule".to_string()
+                        }
+                    }
+                    None => "Unknown or incomplete command: /gamerule".to_string(),
+                },
+                (Some(_), Some(_)) => "You do not have permission to use this command".to_string(),
                 _ => "Unknown or incomplete command: /gamerule".to_string(),
             }
         }
@@ -6043,13 +6153,8 @@ fn handle_chat_command(
         }
         "difficulty" => {
             // Vanilla /difficulty with no argument reports the level; the
-            // setter form needs the permission system and stays unknown.
-            let has_argument = command
-                .trim_start_matches('/')
-                .split_whitespace()
-                .nth(1)
-                .is_some();
-            if has_argument {
+            // setter waits for difficulty to become mutable world state.
+            if args.len() > 1 {
                 "Unknown or incomplete command: /difficulty".to_string()
             } else {
                 let level = world.map_or(2, |world| world.difficulty).clamp(0, 3);
@@ -6083,9 +6188,8 @@ fn handle_chat_command(
             )
         }
         "time" => {
-            // Vanilla /time query <daytime|gametime|day> (read-only; the
-            // set/add forms need the permission system and stay unknown).
-            let mut args = command.trim_start_matches('/').split_whitespace().skip(1);
+            // Vanilla /time query <daytime|gametime|day> for everyone;
+            // /time set <day|noon|night|midnight|value> for operators.
             let (day_time, game_time) = world.map_or((0, 0), |world| {
                 let runtime = world
                     .runtime
@@ -6098,11 +6202,36 @@ fn handle_chat_command(
                     runtime.game_time(),
                 )
             });
-            match (args.next(), args.next()) {
+            match (args.get(1).copied(), args.get(2).copied()) {
                 (Some("query"), Some("daytime")) => format!("The time is {day_time}"),
                 (Some("query"), Some("gametime")) => format!("The time is {game_time}"),
                 (Some("query"), Some("day")) => {
                     format!("The day is {}", day_time.div_euclid(24_000))
+                }
+                (Some("set"), Some(value)) if permission >= 2 => {
+                    let target = match value {
+                        "day" => Some(1_000),
+                        "noon" => Some(6_000),
+                        "night" => Some(13_000),
+                        "midnight" => Some(18_000),
+                        other => other.parse::<i64>().ok(),
+                    };
+                    match (target, world) {
+                        (Some(target), Some(world)) => {
+                            let mut runtime = world
+                                .runtime
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if let Some(dimension) = runtime.dimension_mut("minecraft:overworld") {
+                                dimension.set_day_time(target);
+                            }
+                            format!("Set the time to {target}")
+                        }
+                        _ => "Unknown or incomplete command: /time".to_string(),
+                    }
+                }
+                (Some("set"), Some(_)) => {
+                    "You do not have permission to use this command".to_string()
                 }
                 _ => "Unknown or incomplete command: /time".to_string(),
             }
@@ -6210,12 +6339,12 @@ fn process_play_packet(
         }
         play::Serverbound::ChatAck(_) => {}
         play::Serverbound::ChatCommand(packet) => {
-            handle_chat_command(writer, &packet.command, &player.name, world)?;
+            handle_chat_command(writer, &packet.command, player, world)?;
         }
         play::Serverbound::ChatCommandSigned(packet) => {
             // Secure chat is disabled on this offline listener; the command
             // text is still authoritative for the unsigned command surface.
-            handle_chat_command(writer, &packet.command, &player.name, world)?;
+            handle_chat_command(writer, &packet.command, player, world)?;
         }
         play::Serverbound::RecipeBookChangeSettings(packet) => {
             if let Ok(index) = usize::try_from(packet.book_type)
@@ -11957,7 +12086,7 @@ mod tests {
         for (command, expected) in [
             (
                 "help",
-                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule",
+                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon",
             ),
             (
                 "gamerule advance_time",
@@ -11965,7 +12094,7 @@ mod tests {
             ),
             (
                 "gamerule advance_time false",
-                "Unknown or incomplete command: /gamerule",
+                "You do not have permission to use this command",
             ),
             (
                 "gamerule nao_existe",
@@ -11979,7 +12108,18 @@ mod tests {
             ),
             ("time query daytime", "The time is 0"),
             ("time query day", "The day is 0"),
-            ("time set day", "Unknown or incomplete command: /time"),
+            (
+                "time set day",
+                "You do not have permission to use this command",
+            ),
+            (
+                "summon zombie",
+                "You do not have permission to use this command",
+            ),
+            (
+                "gamerule mob_drops false",
+                "You do not have permission to use this command",
+            ),
             (
                 "list",
                 "There are 1 of a max of 1 players online: BorizonTest",
@@ -12766,6 +12906,7 @@ mod tests {
                 horizon_world::random_sequences::RandomSequences::default(),
             ),
             player_broadcast: PlayerBroadcast::default(),
+            ops: Vec::new(),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");
@@ -13959,6 +14100,27 @@ mod tests {
         world
             .remove_player_chunk(drop_viewer.entity_id)
             .expect("release the viewer chunk ticket again");
+
+        // Operator commands: an ops.json entry unlocks /summon.
+        world.ops.push((0, "viewer".into(), 4));
+        drop_viewer.name = "viewer".into();
+        handle_chat_command(
+            &mut drop_writer,
+            "summon cow 0.5 64 0.5",
+            &drop_viewer,
+            Some(&world),
+        )
+        .expect("summon a cow as operator");
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::SystemChat(play::SystemChat { content, .. })
+                if content == horizon_world::nbt::Tag::String("Summoned new minecraft:cow".into())
+        ));
+        let summoned = world.mob_entities.all();
+        assert_eq!(summoned.len(), 1);
+        assert_eq!(summoned[0].kind, "minecraft:cow");
+        assert!(world.mob_entities.remove(summoned[0].id));
+        world.ops.clear();
 
         // The fixture used several independent PlayerSession owners. Release
         // their ticket sources before the lifecycle assertions below.

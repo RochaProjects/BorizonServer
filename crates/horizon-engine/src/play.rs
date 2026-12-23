@@ -307,6 +307,14 @@ impl ChunkRequestQueue {
         Err(())
     }
 
+    fn pending_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending
+            .len()
+    }
+
     fn close(&self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.closed = true;
@@ -384,6 +392,17 @@ impl ChunkGeneration {
                                     idle_state.worker_became_active();
                                     idle = false;
                                 }
+                                let work_started = Instant::now();
+                                let work_label = format!(
+                                    "{} ({},{})",
+                                    match &work {
+                                        ChunkWork::Terrain(_) => "terrain",
+                                        ChunkWork::Features(..) => "features",
+                                        ChunkWork::Light(..) => "light",
+                                    },
+                                    work.position().x,
+                                    work.position().z
+                                );
                                 let result = match work {
                                     ChunkWork::Terrain(position) => {
                                         let result = worker
@@ -468,6 +487,12 @@ impl ChunkGeneration {
                                         ChunkWorkResult::Light(position, result)
                                     }
                                 };
+                                if work_started.elapsed() > Duration::from_secs(5) {
+                                    eprintln!(
+                                        "chunk generation: slow {work_label} job took {:?}",
+                                        work_started.elapsed()
+                                    );
+                                }
                                 if results.send(result).is_err() {
                                     break;
                                 }
@@ -503,6 +528,41 @@ impl ChunkGeneration {
             decoration_budget,
             light_budget,
         })
+    }
+
+    /// One-line pipeline state for `BORIZON_CHUNK_DEBUG=1` diagnostics.
+    fn debug_summary(&self) -> String {
+        let pipeline = self
+            .pipeline
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        format!(
+            "targets={} feature_targets={} terrain_targets={} protos={} features={} lit={} delivered={} terrain_jobs={} feature_jobs={} light_jobs={} saved_checked={} queued={}",
+            pipeline.targets.len(),
+            pipeline.feature_targets.len(),
+            pipeline.terrain_targets.len(),
+            pipeline.protos.len(),
+            pipeline.features.len(),
+            pipeline.lit.len(),
+            pipeline.delivered.len(),
+            pipeline.terrain_jobs.len(),
+            pipeline.feature_jobs.len(),
+            pipeline.light_jobs.len(),
+            pipeline.saved_checked.len(),
+            self.requests.pending_len(),
+        ) + &format!(
+            " terrain_job_positions={:?} feature_job_positions={:?}",
+            pipeline
+                .terrain_jobs
+                .iter()
+                .map(|position| (position.x, position.z))
+                .collect::<Vec<_>>(),
+            pipeline
+                .feature_jobs
+                .iter()
+                .map(|position| (position.x, position.z))
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// Add a chunk to the desired view. The scheduler expands it into the
@@ -701,24 +761,31 @@ impl ChunkPipeline {
             }
         }
 
-        // A proto is only useful while an unfinished FEATURES center or an
-        // unlit target can read its 3×3 region. Keeping every terrain support
-        // chunk until it leaves the player's view retains hundreds of large
-        // protos after their packet has already been produced.
-        let mut needed_protos = HashSet::new();
-        for center in self
-            .feature_targets
-            .difference(&self.features)
-            .chain(self.targets.difference(&self.lit))
-        {
-            needed_protos.extend(region_positions(*center));
-        }
+        let needed_protos = self.needed_protos();
         self.protos
             .retain(|position, _| needed_protos.contains(position));
         self.saved_chunks
             .retain(|position, _| self.terrain_targets.contains(position));
         self.saved_checked
             .retain(|position| self.terrain_targets.contains(position));
+    }
+
+    /// Protos an unfinished FEATURES center or an unlit target can still
+    /// read through its 3×3 region. Keeping every terrain support chunk
+    /// until it leaves the player's view retains hundreds of large protos
+    /// after their packet has already been produced, and regenerating the
+    /// dropped ones starves the frontier: terrain work is restricted to
+    /// this set for the same reason retention is.
+    fn needed_protos(&self) -> HashSet<ChunkPos> {
+        let mut needed = HashSet::new();
+        for center in self
+            .feature_targets
+            .difference(&self.features)
+            .chain(self.targets.difference(&self.lit))
+        {
+            needed.extend(region_positions(*center));
+        }
+        needed
     }
 
     fn priority_at(&self, stage: i128, position: ChunkPos) -> i128 {
@@ -783,12 +850,15 @@ impl ChunkPipeline {
             }
         }
 
+        let needed_protos = self.needed_protos();
         let mut terrain = self
             .terrain_targets
             .iter()
             .copied()
             .filter(|position| {
-                !self.protos.contains_key(position) && !self.terrain_jobs.contains(position)
+                needed_protos.contains(position)
+                    && !self.protos.contains_key(position)
+                    && !self.terrain_jobs.contains(position)
             })
             .collect::<Vec<_>>();
         terrain.sort_by_key(|position| self.priority_at(2, *position));
@@ -3207,6 +3277,12 @@ impl PreparedPlayWorld {
             .values()
             .copied()
             .collect::<Vec<_>>();
+        if std::env::var_os("BORIZON_CHUNK_DEBUG").is_some() {
+            static POLLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if POLLS.fetch_add(1, Ordering::Relaxed) % 100 == 0 {
+                eprintln!("chunk pipeline: {}", generation.debug_summary());
+            }
+        }
         for (position, (packet, chunk_data)) in
             self.advance_chunk_generation(generation, &centers, self.view_distance)?
         {
@@ -10703,6 +10779,48 @@ mod tests {
         pipeline.set_view(&[ChunkPos::new(100, 100)], 4);
         assert!(pipeline.missing_delivered(&HashSet::new()).is_empty());
         assert!(pipeline.delivered.is_empty());
+    }
+
+    #[test]
+    fn terrain_work_is_restricted_to_protos_the_frontier_still_needs() {
+        // Regression: dropped protos of finished center chunks were
+        // regenerated forever (center-first priority), consuming the whole
+        // terrain budget and starving feature/light progress at view 10.
+        let center = ChunkPos::new(0, 0);
+        let mut pipeline = ChunkPipeline::default();
+        pipeline.set_view(&[center], 4);
+        let queue = ChunkRequestQueue::default();
+        pipeline
+            .schedule(&queue, 6, 4, 8)
+            .expect("schedule frontier terrain");
+        assert!(
+            !pipeline.terrain_jobs.is_empty(),
+            "an unfinished view must schedule terrain work"
+        );
+        assert!(
+            pipeline
+                .terrain_jobs
+                .iter()
+                .all(|position| pipeline.needed_protos().contains(position)),
+            "terrain jobs must be needed protos"
+        );
+
+        // Finish every feature and light target, drop all protos (as
+        // set_view retention does), and schedule again: no terrain work may
+        // be created for chunks nobody can read any more.
+        pipeline.features = pipeline.feature_targets.clone();
+        pipeline.lit = pipeline.targets.clone();
+        pipeline.protos.clear();
+        pipeline.terrain_jobs.clear();
+        let queue = ChunkRequestQueue::default();
+        pipeline
+            .schedule(&queue, 6, 4, 8)
+            .expect("schedule finished view");
+        assert!(
+            pipeline.terrain_jobs.is_empty(),
+            "finished chunks must not be regenerated: {:?}",
+            pipeline.terrain_jobs
+        );
     }
 
     #[test]

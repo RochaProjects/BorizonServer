@@ -5495,6 +5495,91 @@ fn process_player_attack(
         outcome.position,
         if outcome.died { 3 } else { 2 },
     )?;
+    if outcome.died {
+        spawn_mob_death_loot(world, &mob.kind, outcome.position)?;
+    }
+    Ok(())
+}
+
+/// Death drops for a player-killed mob: the entity loot table
+/// (`minecraft:entities/<kind>`, gated by the `mob_drops` gamerule) plus
+/// the kind's experience reward as orbs. Equipment drops wait for the
+/// equipment slice; the loot context already names the killing player so
+/// `killed_by_player` pools roll.
+fn spawn_mob_death_loot(
+    world: &PreparedPlayWorld,
+    kind: &str,
+    position: [f64; 3],
+) -> Result<(), String> {
+    let mob_drops = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .game_rules()
+        .bool("mob_drops");
+    if mob_drops && let Some((namespace, name)) = kind.split_once(':') {
+        let table = format!("{namespace}:entities/{name}");
+        let params = horizon_world::loot::EntityLootParams {
+            this: horizon_world::loot::LootEntity::new(kind),
+            damage: Some(horizon_world::loot::LootDamage {
+                kind: "minecraft:player_attack".into(),
+                source: Some(horizon_world::loot::LootEntity::new("minecraft:player")),
+                direct: Some(horizon_world::loot::LootEntity::new("minecraft:player")),
+            }),
+            player: Some(horizon_world::loot::LootEntity::new("minecraft:player")),
+            luck: 0.0,
+        };
+        let loot = &world.resources.loot;
+        let drops = if let Some(sequence) = loot.random_sequence(&table) {
+            let mut sequences = world
+                .random_sequences
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let drops =
+                loot.roll_entity(&table, sequences.get(sequence, world.world_seed), &params);
+            horizon_world::world_saved_data::WorldSavedData::new(&world.world_root)
+                .save_random_sequences(&sequences)
+                .map_err(|error| format!("save mob loot random sequence: {error}"))?;
+            drops
+        } else {
+            let mut random = world
+                .loot_random
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            loot.roll_entity(&table, &mut *random, &params)
+        };
+        let mut random = world
+            .loot_random
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for drop in drops {
+            if drop.count <= 0 {
+                continue;
+            }
+            let stack = block_loot_stack(&drop, world)?;
+            let velocity = [
+                random.next_double() * 0.2 - 0.1,
+                0.2,
+                random.next_double() * 0.2 - 0.1,
+            ];
+            world.item_entities.spawn(
+                stack,
+                [position[0], position[1] + 0.5, position[2]],
+                velocity,
+            )?;
+        }
+    }
+    if let Some(definition) = crate::mob_entity::definition(kind)
+        && definition.xp_reward > 0
+    {
+        let mut random = world
+            .loot_random
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        world
+            .experience_orbs
+            .spawn_reward(definition.xp_reward, position, &mut *random)?;
+    }
     Ok(())
 }
 
@@ -7250,8 +7335,43 @@ fn process_use_item_on(
         },
     );
     let mut placed = false;
+    let mut spawned = false;
     if interaction == horizon_world::level::InteractionResult::Pass {
-        if let Some(item) = held_item.as_deref()
+        // Spawn egg for a kind with a mob definition: the mob appears in
+        // the cell the clicked face points at, facing the player. Kinds
+        // without a definition yet do nothing and keep the egg.
+        if let Some(kind) = held_item
+            .as_deref()
+            .and_then(|item| item.strip_suffix("_spawn_egg"))
+            && let Some(definition) = crate::mob_entity::definition(kind)
+        {
+            let normal = face.normal();
+            let position = [
+                f64::from(pos.x + normal[0]) + 0.5,
+                f64::from(pos.y + normal[1]),
+                f64::from(pos.z + normal[2]) + 0.5,
+            ];
+            let max_health = world
+                .resources
+                .entity_attribute_default(kind, "minecraft:max_health")
+                .map(|value| value as f32)
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(definition.max_health);
+            world
+                .mob_entities
+                .spawn(definition, position, player.yaw + 180.0, max_health)?;
+            world
+                .entity_chunks_to_save
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(entity_chunk(position));
+            spawned = true;
+            if player.game_mode != 1 {
+                player
+                    .inventory
+                    .consume_hand(action.hand, player.selected_slot);
+            }
+        } else if let Some(item) = held_item.as_deref()
             && world.resources.behaviours.item_binding(item).is_some()
         {
             let outcome = dimension.resident_mut().place_block(
@@ -7349,7 +7469,7 @@ fn process_use_item_on(
     if let Some(pos) = crafting_table_to_open {
         open_crafting_table_menu(writer, player, world, pos)?;
     }
-    if placed {
+    if placed || spawned {
         writer
             .send(
                 &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
@@ -13242,6 +13362,75 @@ mod tests {
             play::Clientbound::RemoveEntities(play::RemoveEntities { ids })
                 if ids == vec![zombie_id]
         ));
+
+        // Death drops: 5 XP as orbs and only zombie-table items.
+        let xp_total: i32 = world
+            .experience_orbs
+            .all()
+            .iter()
+            .map(|orb| orb.value * orb.count as i32)
+            .sum();
+        assert_eq!(xp_total, 5, "zombie experience reward");
+        for item in world.item_entities.all() {
+            let name = world.resources.item_ids.name(item.stack.item).unwrap();
+            assert!(
+                matches!(
+                    name,
+                    "minecraft:rotten_flesh"
+                        | "minecraft:iron_ingot"
+                        | "minecraft:carrot"
+                        | "minecraft:potato"
+                ),
+                "unexpected zombie drop {name}"
+            );
+        }
+        world.item_entities.remove_chunks(&HashSet::from([(0, 0)]));
+        world
+            .experience_orbs
+            .remove_chunks(&HashSet::from([(0, 0)]));
+
+        // Spawn egg: a zombie egg used on the stone floor spawns a full
+        // health zombie (max health from attributes.json) and is consumed.
+        let egg_id = world
+            .resources
+            .item_ids
+            .id("minecraft:zombie_spawn_egg")
+            .expect("vanilla zombie spawn egg");
+        assert!(
+            drop_viewer
+                .inventory
+                .set_creative_slot(36, Some(Stack::new(egg_id, 1)))
+        );
+        process_use_item_on(
+            &mut drop_writer,
+            &mut drop_viewer,
+            play::UseItemOn {
+                hand: 0,
+                pos: [0, 63, 0],
+                face: 1,
+                cursor: [0.5, 0.5, 0.5],
+                inside: false,
+                world_border: false,
+                sequence: 48,
+            },
+            Some(&world),
+        )
+        .expect("use the zombie spawn egg on the floor");
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::BlockChangedAck(play::BlockChangedAck { sequence: 48 })
+        ));
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::ContainerSetContent(play::ContainerSetContent { items, .. })
+                if items[36].is_none()
+        ));
+        let egg_zombie = world.mob_entities.all();
+        assert_eq!(egg_zombie.len(), 1);
+        assert_eq!(egg_zombie[0].position, [0.5, 64.0, 0.5]);
+        assert_eq!(egg_zombie[0].health, 20.0);
+        assert_eq!(egg_zombie[0].max_health, 20.0);
+        assert!(world.mob_entities.remove(egg_zombie[0].id));
 
         // The fixture used several independent PlayerSession owners. Release
         // their ticket sources before the lifecycle assertions below.

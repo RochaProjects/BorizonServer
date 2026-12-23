@@ -26,6 +26,8 @@ pub(crate) struct MobDefinition {
     /// Fallback when a saved compound carries no max_health attribute;
     /// fresh spawns take the value from `attributes.json` instead.
     pub(crate) max_health: f32,
+    /// Experience dropped when a player lands the killing blow.
+    pub(crate) xp_reward: u32,
 }
 
 /// First vertical slice (E4 order): zombie, 0.6 × 1.95 as in the reference.
@@ -35,6 +37,7 @@ pub(crate) const ZOMBIE: MobDefinition = MobDefinition {
     height: 1.95,
     step_height: 0.6,
     max_health: 20.0,
+    xp_reward: 5,
 };
 
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {

@@ -555,6 +555,13 @@ impl ServerResources {
     pub(crate) fn mob_effect_name(&self, id: i32) -> Option<&str> {
         self.mob_effect_ids.name(id)
     }
+
+    /// Default attribute base for an entity kind from `attributes.json`
+    /// (the official runtime export), e.g. a zombie's max health.
+    pub(crate) fn entity_attribute_default(&self, kind: &str, attribute: &str) -> Option<f64> {
+        let id = self.player_attributes.id(attribute)?;
+        self.player_attributes.default_base(kind, id)
+    }
 }
 
 fn parse_consume_effects(

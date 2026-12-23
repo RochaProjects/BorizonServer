@@ -145,7 +145,11 @@ struct ChunkPipeline {
     light_jobs: HashSet<ChunkPos>,
     features: HashSet<ChunkPos>,
     lit: HashSet<ChunkPos>,
-    delivered: HashSet<ChunkPos>,
+    /// Payloads already handed to the packet cache, retained while the chunk
+    /// stays in view so a cache prune (last player leaving, a move race)
+    /// can be repaired by re-emitting instead of stranding a rejoin waiting
+    /// for a chunk the pipeline considers delivered.
+    delivered: HashMap<ChunkPos, (Vec<u8>, horizon_world::chunk::ChunkData)>,
     rank: HashMap<ChunkPos, usize>,
     rank_origins: HashSet<ChunkPos>,
 }
@@ -167,7 +171,7 @@ impl Default for ChunkPipeline {
             light_jobs: HashSet::new(),
             features: HashSet::new(),
             lit: HashSet::new(),
-            delivered: HashSet::new(),
+            delivered: HashMap::new(),
             rank: HashMap::new(),
             rank_origins: HashSet::new(),
         }
@@ -555,6 +559,7 @@ impl ChunkGeneration {
         centers: &[ChunkPos],
         radius: i32,
         saved_snapshots: HashMap<ChunkPos, Option<horizon_world::chunk::ChunkData>>,
+        cached_packets: &HashSet<ChunkPos>,
     ) -> Result<
         (
             Vec<(ChunkPos, (Vec<u8>, horizon_world::chunk::ChunkData))>,
@@ -619,14 +624,13 @@ impl ChunkGeneration {
                     let chunk = result?;
                     if pipeline.targets.contains(&position) {
                         pipeline.lit.insert(position);
-                        if pipeline.delivered.insert(position) {
-                            ready.push((position, chunk));
-                        }
+                        pipeline.delivered.insert(position, chunk);
                     }
                 }
             }
         }
 
+        ready.extend(pipeline.missing_delivered(cached_packets));
         pipeline.schedule(
             &self.requests,
             self.generation_budget,
@@ -671,7 +675,7 @@ impl ChunkPipeline {
             .retain(|position| self.feature_targets.contains(position));
         self.lit.retain(|position| self.targets.contains(position));
         self.delivered
-            .retain(|position| self.targets.contains(position));
+            .retain(|position, _| self.targets.contains(position));
 
         let rank_origins = if centers.is_empty() {
             self.requested.clone()
@@ -722,6 +726,26 @@ impl ChunkPipeline {
         stage * (1_i128 << 100)
             + centers_distance_key(&self.centers, position) * (1_i128 << 32)
             + rank as i128
+    }
+
+    /// Delivered payloads whose packet is no longer in the packet cache.
+    /// The cache is pruned independently of this pipeline (a player leaving
+    /// or moving), so without re-emitting, a rejoin to the same view would
+    /// wait forever for chunks already marked delivered.
+    fn missing_delivered(
+        &self,
+        cached_packets: &HashSet<ChunkPos>,
+    ) -> Vec<(ChunkPos, (Vec<u8>, horizon_world::chunk::ChunkData))> {
+        let mut missing = self
+            .delivered
+            .iter()
+            .filter(|(position, _)| {
+                self.targets.contains(position) && !cached_packets.contains(position)
+            })
+            .map(|(position, payload)| (*position, payload.clone()))
+            .collect::<Vec<_>>();
+        missing.sort_by_key(|(position, _)| (position.x, position.z));
+        missing
     }
 
     fn schedule(
@@ -2417,7 +2441,7 @@ impl PreparedPlayWorld {
             release_on_drop: true,
         };
         self.set_player_chunk(player_id, player_chunk)?;
-        let initial_chunks = self.prepare_player_chunks(player_chunk)?;
+        let initial_chunks = self.prepare_player_chunks(player_chunk, Some(&shutdown))?;
         for position in region_positions(player_chunk) {
             self.ensure_entity_chunk_loaded(position)?;
         }
@@ -2705,10 +2729,17 @@ impl PreparedPlayWorld {
         first_error.map_or(Ok(()), Err)
     }
 
-    fn prepare_player_chunks(&self, center: ChunkPos) -> Result<Vec<Vec<u8>>, String> {
+    fn prepare_player_chunks(
+        &self,
+        center: ChunkPos,
+        shutdown: Option<&AtomicBool>,
+    ) -> Result<Vec<Vec<u8>>, String> {
         let expected = region_positions(center);
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
+            if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err("server is shutting down".into());
+            }
             self.poll_chunk_generation()?;
             let cache = self
                 .chunk_packet_cache
@@ -2734,7 +2765,7 @@ impl PreparedPlayWorld {
                     center.x, center.z
                 ));
             }
-            thread::sleep(Duration::from_millis(2));
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -3097,7 +3128,15 @@ impl PreparedPlayWorld {
     ) -> Result<Vec<(ChunkPos, (Vec<u8>, horizon_world::chunk::ChunkData))>, String> {
         let positions = generation.saved_snapshot_positions(centers, radius);
         let snapshots = self.load_saved_chunk_snapshots(positions)?;
-        let (ready, final_writes) = generation.advance(centers, radius, snapshots)?;
+        let cached_packets = self
+            .chunk_packet_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .keys()
+            .copied()
+            .collect::<HashSet<_>>();
+        let (ready, final_writes) =
+            generation.advance(centers, radius, snapshots, &cached_packets)?;
         self.apply_saved_final_writes(final_writes)?;
         Ok(ready)
     }
@@ -3138,7 +3177,7 @@ impl PreparedPlayWorld {
                     center.x, center.z
                 ));
             }
-            thread::sleep(Duration::from_millis(2));
+            thread::sleep(Duration::from_millis(10));
         }
         let mut runtime = self
             .runtime
@@ -3215,7 +3254,7 @@ impl PreparedPlayWorld {
                     position.x, position.z
                 ));
             }
-            thread::sleep(Duration::from_millis(2));
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -9685,7 +9724,7 @@ fn respawn_player(
         ];
         let candidate_center = chunk_center(candidate);
         world.set_player_chunk(player.entity_id, candidate_center)?;
-        let candidate_chunks = world.prepare_player_chunks(candidate_center)?;
+        let candidate_chunks = world.prepare_player_chunks(candidate_center, None)?;
         if let Some((position, yaw, pitch)) = resolve_forced_respawn_point(world, point)? {
             spawn = position;
             center = candidate_center;
@@ -9695,11 +9734,11 @@ fn respawn_player(
         } else {
             player.respawn_point = None;
             world.set_player_chunk(player.entity_id, default_center)?;
-            initial_chunks = world.prepare_player_chunks(default_center)?;
+            initial_chunks = world.prepare_player_chunks(default_center, None)?;
         }
     } else {
         world.set_player_chunk(player.entity_id, default_center)?;
-        initial_chunks = world.prepare_player_chunks(default_center)?;
+        initial_chunks = world.prepare_player_chunks(default_center, None)?;
     }
     for position in region_positions(center) {
         world.ensure_entity_chunk_loaded(position)?;
@@ -10572,6 +10611,41 @@ mod tests {
             horizon_world::nbt::Tag::Int(position.z),
         );
         horizon_world::chunk::ChunkData::new(nbt).expect("clone valid Anvil chunk NBT")
+    }
+
+    #[test]
+    fn delivered_chunks_are_reemitted_when_the_packet_cache_loses_them() {
+        // Regression: the last player leaving pruned the packet cache to
+        // empty while the pipeline kept the view marked delivered, so a
+        // rejoin to the same view waited out the whole preparation timeout.
+        let center = ChunkPos::new(-1, -1);
+        let mut pipeline = ChunkPipeline::default();
+        pipeline.set_view(&[center], 4);
+        let data = horizon_world::chunk::ChunkData::new(horizon_world::nbt::NamedTag {
+            name: "".into(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                ("xPos", Tag::Int(center.x)),
+                ("zPos", Tag::Int(center.z)),
+                ("sections", Tag::List(Vec::new())),
+            ]),
+        })
+        .expect("create empty chunk fixture");
+        pipeline.delivered.insert(center, (vec![1, 2, 3], data));
+        pipeline.lit.insert(center);
+
+        let cached = HashSet::from([center]);
+        assert!(pipeline.missing_delivered(&cached).is_empty());
+
+        let missing = pipeline.missing_delivered(&HashSet::new());
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].0, center);
+        assert_eq!(missing[0].1.0, vec![1, 2, 3]);
+
+        // Leaving the view entirely still forgets the retained payload.
+        pipeline.set_view(&[ChunkPos::new(100, 100)], 4);
+        assert!(pipeline.missing_delivered(&HashSet::new()).is_empty());
+        assert!(pipeline.delivered.is_empty());
     }
 
     #[test]

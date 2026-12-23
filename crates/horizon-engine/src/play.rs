@@ -11620,6 +11620,11 @@ mod tests {
         let (interaction_server_pipe, interaction_client_pipe) = Pipe::pair();
         let (_, mut interaction_writer) = Connection::local(interaction_server_pipe).split();
         let mut interaction_client = Connection::local(interaction_client_pipe);
+        // Fail fast instead of hanging the suite if a packet never arrives.
+        interaction_client
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let mut interactor = PlayerSession::new(spawn, 4, 12);
         interactor.loaded = true;
         interactor.awaiting_teleport = None;
@@ -11670,6 +11675,11 @@ mod tests {
         let (movement_server_pipe, movement_client_pipe) = Pipe::pair();
         let (_, mut movement_writer) = Connection::local(movement_server_pipe).split();
         let mut movement_client = Connection::local(movement_client_pipe);
+        // Fail fast instead of hanging the suite if a packet never arrives.
+        movement_client
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let mut mover = PlayerSession::new(spawn, 1, 9);
         mover.loaded = true;
         mover.awaiting_teleport = None;
@@ -11721,8 +11731,59 @@ mod tests {
             0,
             Some(&world),
         )
-        .expect("stream chunks before accepting movement into the next view");
+        .expect("accept movement into the next chunk view");
         assert_eq!(streamer.position, [32.5, 65.0, 0.5]);
+        // Movement only moves the view center and queues the new column;
+        // chunk packets are sent by the session tick's streaming step, as in
+        // vanilla, not synchronously from the movement packet.
+        let (id, payload) = movement_client.recv().unwrap();
+        match play::Clientbound::decode(id, &payload).unwrap() {
+            play::Clientbound::SetChunkCacheCenter(center) => {
+                assert_eq!((center.x, center.z), (2, 0));
+            }
+            packet => panic!("expected the chunk view center update, got {packet:?}"),
+        }
+        assert_eq!(streamer.chunk_center, ChunkPos::new(2, 0));
+        for z in -1..=1 {
+            assert!(
+                streamer.chunk_queue.contains(&ChunkPos::new(3, z)),
+                "crossing into chunk x=2 must queue the x=3 column"
+            );
+        }
+        // Drive one streaming tick with the new column's packets cached (the
+        // generation pipeline that fills the cache is covered by the spawn
+        // view test and the protocol probe).
+        streamer
+            .chunk_queue
+            .retain(|chunk| chunk.x == 3 && (-1..=1).contains(&chunk.z));
+        streamer.unacknowledged_batches = 0;
+        for z in -1..=1 {
+            let position = ChunkPos::new(3, z);
+            let proto = generator_worker
+                .generate_proto(position)
+                .expect("generate streamed column chunk");
+            let (packet, _) = encode_center_chunk(
+                &proto,
+                horizon_protocol::chunk::LightData {
+                    sky_mask: Vec::new(),
+                    block_mask: Vec::new(),
+                    empty_sky_mask: Vec::new(),
+                    empty_block_mask: Vec::new(),
+                    sky: Vec::new(),
+                    block: Vec::new(),
+                },
+                &world.resources,
+            )
+            .expect("encode streamed column chunk packet");
+            world
+                .chunk_packet_cache
+                .lock()
+                .unwrap()
+                .insert(position, packet);
+        }
+        world
+            .stream_chunks(&mut movement_writer, &mut streamer)
+            .expect("stream the queued chunk column on the session tick");
         let mut streamed_chunks = Vec::new();
         let mut finished = false;
         while !finished {
@@ -11735,14 +11796,16 @@ mod tests {
                     assert_eq!(batch.size, 3);
                     finished = true;
                 }
-                play::Clientbound::SetChunkCacheCenter(center) => {
-                    assert_eq!((center.x, center.z), (2, 0));
-                }
-                play::Clientbound::ForgetLevelChunk(_) | play::Clientbound::ChunkBatchStart(_) => {}
-                packet => panic!("unexpected packet during chunk view shift: {packet:?}"),
+                play::Clientbound::ChunkBatchStart(_) => {}
+                packet => panic!("unexpected packet during chunk streaming: {packet:?}"),
             }
         }
+        streamed_chunks.sort_unstable();
         assert_eq!(streamed_chunks, vec![(3, -1), (3, 0), (3, 1)]);
+        assert!(
+            (-1..=1).all(|z| streamer.sent_chunks.contains(&ChunkPos::new(3, z))),
+            "streamed chunks must be marked sent"
+        );
 
         let mut blocked_streamer = PlayerSession::new([47.5, 65.0, 0.5], 3, 11);
         blocked_streamer.loaded = true;
@@ -11832,6 +11895,11 @@ mod tests {
         let (tool_server_pipe, tool_client_pipe) = Pipe::pair();
         let (_, mut tool_writer) = Connection::local(tool_server_pipe).split();
         let mut tool_client = Connection::local(tool_client_pipe);
+        // Fail fast instead of hanging the suite if a packet never arrives.
+        tool_client
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let preexisting_item_ids = world
             .item_entities
             .all()
@@ -11847,6 +11915,11 @@ mod tests {
         let (viewer_server_pipe, viewer_client_pipe) = Pipe::pair();
         let (_, mut viewer_writer) = Connection::local(viewer_server_pipe).split();
         let mut viewer_client = Connection::local(viewer_client_pipe);
+        // Fail fast instead of hanging the suite if a packet never arrives.
+        viewer_client
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let mut nearby_viewer = PlayerSession::new(spawn, 6, 14);
         nearby_viewer.loaded = true;
         nearby_viewer.awaiting_teleport = None;
@@ -11947,6 +12020,11 @@ mod tests {
         let (server_pipe, client_pipe) = Pipe::pair();
         let (_, mut writer) = Connection::local(server_pipe).split();
         let mut client = Connection::local(client_pipe);
+        // Fail fast instead of hanging the suite if a packet never arrives.
+        client
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let mut player = PlayerSession::new(spawn, 1, 9);
         player.world_update_cursor = world.latest_block_update();
         player.level_event_cursor = world.latest_level_event_sequence();
@@ -12147,15 +12225,27 @@ mod tests {
             .registry
             .default_state("minecraft:dirt")
             .expect("vanilla dirt state");
-        assert_eq!(
-            set_world_block_state(&world, BlockPos::new(0, 63, 0), stone),
-            Some(air)
-        );
+        // The loot pop has a randomized position and velocity, so the floor
+        // must be a platform: a single block lets the item fly past it and
+        // fall out of the fixture.
+        for x in -2..=2 {
+            for z in -2..=2 {
+                assert_eq!(
+                    set_world_block_state(&world, BlockPos::new(x, 63, z), stone),
+                    Some(air)
+                );
+            }
+        }
         assert_eq!(set_world_block_state(&world, target, dirt), Some(air));
         world.runtime.lock().unwrap().take_block_changes();
         let (drop_server_pipe, drop_client_pipe) = Pipe::pair();
         let (_, mut drop_writer) = Connection::local(drop_server_pipe).split();
         let mut drop_client = Connection::local(drop_client_pipe);
+        // Fail fast instead of hanging the suite if a packet never arrives.
+        drop_client
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let mut drop_viewer = PlayerSession::new(spawn, 5, 13);
         drop_viewer.loaded = true;
         drop_viewer.awaiting_teleport = None;
@@ -12233,7 +12323,14 @@ mod tests {
                 })
                 .expect("simulate a dropped item using official block collisions");
         }
-        assert!(world.item_entities.all()[0].on_ground);
+        assert!(
+            world.item_entities.all()[0].on_ground,
+            "dropped item must land on the stone floor: {:?}",
+            world.item_entities.all()[0]
+        );
+        // Stand next to wherever the randomized pop landed before collecting.
+        let landed = world.item_entities.all()[0].position;
+        drop_viewer.position = [landed[0], landed[1] + 1.0, landed[2]];
         sync_item_entities(&mut drop_writer, &mut drop_viewer, &world)
             .expect("collect the grounded item and synchronize inventory");
         assert!(matches!(
@@ -12314,7 +12411,8 @@ mod tests {
             play::UseItemOn {
                 hand: 0,
                 pos: [0, 63, 0],
-                face: 5,
+                // Up face: the east neighbour is part of the loot floor now.
+                face: 1,
                 cursor: [0.5, 0.5, 0.5],
                 inside: false,
                 world_border: false,
@@ -12324,7 +12422,7 @@ mod tests {
         )
         .expect("place the collected vanilla block item");
         assert_eq!(
-            world_block_state(&world, BlockPos::new(1, 63, 0)),
+            world_block_state(&world, BlockPos::new(0, 64, 0)),
             dirt,
             "BlockItem placement must use the vanilla behaviour table"
         );
@@ -12381,7 +12479,8 @@ mod tests {
                 owned_chunk_count
             );
             assert_eq!(dimension.parked_chunk_count(), 0);
-            assert_eq!(dimension.resident().level().block_state(target), air);
+            // The dirt placed above the loot floor survives park/reactivate.
+            assert_eq!(dimension.resident().level().block_state(target), dirt);
         }
         world
             .finish_player_session(9)

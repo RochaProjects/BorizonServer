@@ -15,6 +15,7 @@ use crate::{
     login::ConfiguredConnection,
     mob_entity::{MobEntity, MobEntityStore},
     play_chunk,
+    projectile_entity::{ProjectileEntity, ProjectileEntityStore},
     resources::ServerResources,
 };
 #[cfg(test)]
@@ -103,6 +104,7 @@ pub(crate) struct PreparedPlayWorld {
     item_entities: ItemEntityStore,
     experience_orbs: ExperienceOrbStore,
     mob_entities: MobEntityStore,
+    projectile_entities: ProjectileEntityStore,
     loaded_entity_chunks: Mutex<HashSet<ChunkPos>>,
     entity_chunks_to_save: Mutex<HashSet<ChunkPos>>,
     preserved_entities: Mutex<HashMap<ChunkPos, Vec<Tag>>>,
@@ -2257,6 +2259,30 @@ impl PlayServer {
                 let dz = target.position[2] - mob.position[2];
                 let horizontal = (dx * dx + dz * dz).sqrt();
                 let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                if definition.ranged && horizontal <= 16.0 {
+                    // Ranged hostiles hold a firing band: back away inside
+                    // 8 blocks, stand and shoot out to 16.
+                    let speed = world
+                        .resources
+                        .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                        .unwrap_or(0.25)
+                        / 2.0;
+                    let velocity = if horizontal < 8.0 && horizontal > 0.001 {
+                        [-dx / horizontal * speed, -dz / horizontal * speed]
+                    } else {
+                        [0.0, 0.0]
+                    };
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity,
+                        jump_velocity: mob.blocked_horizontal.then(|| {
+                            world
+                                .resources
+                                .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
+                                .unwrap_or(0.42)
+                        }),
+                        yaw,
+                    });
+                }
                 if horizontal <= 1.2 {
                     return Some(crate::mob_entity::MobSteer {
                         velocity: [0.0, 0.0],
@@ -2317,7 +2343,7 @@ impl PlayServer {
         for mob in world.mob_entities.all() {
             if mob.attack_cooldown > 0
                 || !crate::mob_entity::definition(&mob.kind)
-                    .is_some_and(|definition| definition.hostile)
+                    .is_some_and(|definition| definition.hostile && !definition.ranged)
             {
                 continue;
             }
@@ -2342,6 +2368,100 @@ impl PlayServer {
                     attacker_name: None,
                 },
             );
+        }
+        // Ranged hostiles shoot arrows at targets inside 16 blocks.
+        for mob in world.mob_entities.all() {
+            if mob.attack_cooldown > 0
+                || !crate::mob_entity::definition(&mob.kind)
+                    .is_some_and(|definition| definition.ranged)
+            {
+                continue;
+            }
+            let Some(target) = nearest_target(mob.position, 16.0) else {
+                continue;
+            };
+            if !world.mob_entities.try_shoot(mob.id) {
+                continue;
+            }
+            let eye = [mob.position[0], mob.position[1] + 1.6, mob.position[2]];
+            let aim = [
+                target.position[0],
+                target.position[1] + 1.4,
+                target.position[2],
+            ];
+            let delta = [aim[0] - eye[0], aim[1] - eye[1], aim[2] - eye[2]];
+            let horizontal = (delta[0] * delta[0] + delta[2] * delta[2]).sqrt();
+            let length = (horizontal * horizontal + delta[1] * delta[1])
+                .sqrt()
+                .max(0.001);
+            let speed = 1.6;
+            let velocity = [
+                delta[0] / length * speed,
+                delta[1] / length * speed + horizontal * 0.02,
+                delta[2] / length * speed,
+            ];
+            let damage = [0.0, 3.0, 4.0, 5.0][world.difficulty.clamp(0, 3) as usize];
+            let _ =
+                world
+                    .projectile_entities
+                    .spawn("minecraft:arrow", eye, velocity, damage, mob.id);
+        }
+        // Projectiles: arrow physics on the shared tick, then player hits.
+        world.projectile_entities.tick(|projectile, wanted| {
+            let block = BlockPos::new(
+                projectile.position[0].floor() as i32,
+                projectile.position[1].floor() as i32,
+                projectile.position[2].floor() as i32,
+            );
+            if !resident.level().is_loaded(block)
+                || !entity_ticking.entity_ticking_at(block.x, block.z)
+            {
+                return Ok(None);
+            }
+            match crate::play_collision::resolve_mob_move(
+                resident.level(),
+                border.geometry(),
+                &world.resources,
+                projectile.id,
+                projectile.position,
+                wanted,
+                false,
+                0.5,
+                0.5,
+                0.0,
+            ) {
+                Ok(moved) => Ok(Some(moved)),
+                Err(error) if error.contains("unloaded chunk") => Ok(None),
+                Err(error) => Err(format!("tick projectile {}: {error}", projectile.id)),
+            }
+        })?;
+        for projectile in world.projectile_entities.all() {
+            if projectile.in_ground {
+                continue;
+            }
+            for player in &mob_targets {
+                if player.entity_id == projectile.owner_id {
+                    continue;
+                }
+                let inside = segment_hits_player(
+                    projectile.previous_position,
+                    projectile.position,
+                    player.position,
+                );
+                if inside {
+                    world.player_broadcast.queue_attack(
+                        player.entity_id,
+                        PendingPlayerAttack {
+                            damage: projectile.damage,
+                            source_yaw: projectile.yaw,
+                            damage_name: "minecraft:arrow",
+                            attacker_name: None,
+                        },
+                    );
+                    world.projectile_entities.remove(projectile.id);
+                    break;
+                }
+            }
         }
         // Daylight burning for undead: bright sky ignites, fire deals 1
         // damage every 20 ticks, and a fire death drops loot without XP.
@@ -2816,7 +2936,8 @@ impl PreparedPlayWorld {
             entity_ids: entity_ids.clone(),
             item_entities: ItemEntityStore::with_allocator(entity_ids.clone()),
             experience_orbs: ExperienceOrbStore::with_allocator(entity_ids.clone()),
-            mob_entities: MobEntityStore::with_allocator(entity_ids),
+            mob_entities: MobEntityStore::with_allocator(entity_ids.clone()),
+            projectile_entities: ProjectileEntityStore::with_allocator(entity_ids),
             loaded_entity_chunks: Mutex::new(HashSet::new()),
             entity_chunks_to_save: Mutex::new(HashSet::new()),
             preserved_entities: Mutex::new(HashMap::new()),
@@ -4456,6 +4577,7 @@ struct PlayerSession {
     known_item_entities: HashMap<i32, DroppedItem>,
     known_experience_orbs: HashMap<i32, ExperienceOrb>,
     known_mob_entities: HashMap<i32, MobEntity>,
+    known_projectile_entities: HashMap<i32, ProjectileEntity>,
     /// entity_id → last-seen snapshot for other players; used to send diffs.
     known_players: HashMap<i32, BroadcastedPlayer>,
 }
@@ -4725,6 +4847,7 @@ impl PlayerSession {
             known_item_entities: HashMap::new(),
             known_experience_orbs: HashMap::new(),
             known_mob_entities: HashMap::new(),
+            known_projectile_entities: HashMap::new(),
             known_players: HashMap::new(),
         };
         // The spawn batch is sent first, but the rest of the announced view
@@ -5229,6 +5352,7 @@ fn run_play_session(
                 }
                 sync_experience_orbs(writer, player, world)?;
                 sync_mob_entities(writer, player, world)?;
+                sync_projectile_entities(writer, player, world)?;
                 sync_other_players(writer, player, world)?;
                 publish_player_state(player, world);
             }
@@ -10442,6 +10566,120 @@ fn sync_mob_entities(
     Ok(())
 }
 
+/// Swept segment vs the player box expanded by the vanilla projectile
+/// margin (0.3): fast arrows move more than a box width per tick.
+fn segment_hits_player(from: [f64; 3], to: [f64; 3], player: [f64; 3]) -> bool {
+    let min = [player[0] - 0.6, player[1] - 0.3, player[2] - 0.6];
+    let max = [player[0] + 0.6, player[1] + 2.1, player[2] + 0.6];
+    let mut t_min = 0.0f64;
+    let mut t_max = 1.0f64;
+    for axis in 0..3 {
+        let direction = to[axis] - from[axis];
+        if direction.abs() < 1.0e-9 {
+            if from[axis] < min[axis] || from[axis] > max[axis] {
+                return false;
+            }
+            continue;
+        }
+        let mut t1 = (min[axis] - from[axis]) / direction;
+        let mut t2 = (max[axis] - from[axis]) / direction;
+        if t1 > t2 {
+            std::mem::swap(&mut t1, &mut t2);
+        }
+        t_min = t_min.max(t1);
+        t_max = t_max.min(t2);
+        if t_min > t_max {
+            return false;
+        }
+    }
+    true
+}
+
+fn sync_projectile_entities(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    if !player.loaded {
+        return Ok(());
+    }
+    let mut visible = HashSet::new();
+    for projectile in world.projectile_entities.all() {
+        if !player
+            .sent_chunks
+            .contains(&entity_chunk(projectile.position))
+        {
+            continue;
+        }
+        let Some(entity_kind) = world
+            .resources
+            .builtin_registries
+            .get("minecraft:entity_type")
+            .and_then(|ids| ids.id(&projectile.kind))
+        else {
+            continue;
+        };
+        visible.insert(projectile.id);
+        if let Some(previous) = player.known_projectile_entities.get(&projectile.id) {
+            if previous.position != projectile.position {
+                writer
+                    .send(
+                        &play::Clientbound::EntityPositionSync(play::EntityPositionSync {
+                            id: projectile.id,
+                            path: play::PositionPath::Linear(projectile.position),
+                            yaw: projectile.yaw,
+                            pitch: projectile.pitch,
+                            on_ground: projectile.in_ground,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("sync projectile position: {error}"))?;
+            }
+            player
+                .known_projectile_entities
+                .insert(projectile.id, projectile);
+            continue;
+        }
+        writer
+            .send(
+                &play::Clientbound::AddEntity(play::AddEntity {
+                    id: projectile.id,
+                    uuid: projectile.uuid,
+                    kind: entity_kind,
+                    position: projectile.position,
+                    velocity: projectile.velocity,
+                    pitch: (projectile.pitch * 256.0 / 360.0) as i8,
+                    yaw: (projectile.yaw * 256.0 / 360.0) as i8,
+                    head_yaw: (projectile.yaw * 256.0 / 360.0) as i8,
+                    data: projectile.owner_id,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("send projectile spawn: {error}"))?;
+        player
+            .known_projectile_entities
+            .insert(projectile.id, projectile);
+    }
+    let stale: Vec<i32> = player
+        .known_projectile_entities
+        .keys()
+        .copied()
+        .filter(|id| !visible.contains(id))
+        .collect();
+    if !stale.is_empty() {
+        writer
+            .send(
+                &play::Clientbound::RemoveEntities(play::RemoveEntities { ids: stale.clone() })
+                    .encode(),
+            )
+            .map_err(|error| format!("remove stale projectiles: {error}"))?;
+        for id in stale {
+            player.known_projectile_entities.remove(&id);
+        }
+    }
+    Ok(())
+}
+
 fn send_mob_health(
     writer: &mut horizon_protocol::connection::ConnWriter,
     world: &PreparedPlayWorld,
@@ -10745,6 +10983,9 @@ fn advance_player_mining(
 ) -> Result<(), String> {
     let Some(world) = world else {
         player.server_tick = player.server_tick.wrapping_add(1);
+        if let Some(health) = player.health_state.as_mut() {
+            health.tick_hurt_cooldown();
+        }
         return Ok(());
     };
     let runtime = world
@@ -10801,6 +11042,9 @@ fn advance_player_mining(
         destroy_player_block(writer, player, world, digging)?;
     }
     player.server_tick = player.server_tick.wrapping_add(1);
+    if let Some(health) = player.health_state.as_mut() {
+        health.tick_hurt_cooldown();
+    }
     send_pending_block_updates(writer, player, world)?;
     Ok(())
 }
@@ -12924,7 +13168,8 @@ mod tests {
             entity_ids: entity_ids.clone(),
             item_entities: ItemEntityStore::with_allocator(entity_ids.clone()),
             experience_orbs: ExperienceOrbStore::with_allocator(entity_ids.clone()),
-            mob_entities: MobEntityStore::with_allocator(entity_ids),
+            mob_entities: MobEntityStore::with_allocator(entity_ids.clone()),
+            projectile_entities: ProjectileEntityStore::with_allocator(entity_ids),
             loaded_entity_chunks: Mutex::new(HashSet::new()),
             entity_chunks_to_save: Mutex::new(HashSet::new()),
             preserved_entities: Mutex::new(HashMap::new()),
@@ -14129,6 +14374,78 @@ mod tests {
         world
             .remove_player_chunk(drop_viewer.entity_id)
             .expect("release the viewer chunk ticket again");
+
+        // Ranged hostile: a skeleton ten blocks away shoots an arrow that
+        // flies on the shared tick and hurts the player on impact.
+        // The fixture viewer's hand-picked entity id can collide with the
+        // allocator's next id; burn one spawn so the arrow's owner check
+        // does not mistake the viewer for the shooter.
+        let mut skeleton_id = world
+            .mob_entities
+            .spawn(crate::mob_entity::SKELETON, [10.5, 64.0, 4.5], 0.0, 20.0)
+            .expect("spawn skeleton");
+        if skeleton_id == drop_viewer.entity_id {
+            assert!(world.mob_entities.remove(skeleton_id));
+            skeleton_id = world
+                .mob_entities
+                .spawn(crate::mob_entity::SKELETON, [10.5, 64.0, 4.5], 0.0, 20.0)
+                .expect("respawn skeleton with a fresh id");
+        }
+        world.player_broadcast.publish(BroadcastedPlayer {
+            entity_id: drop_viewer.entity_id,
+            uuid: 13,
+            name: "viewer".into(),
+            position: [0.5, 64.0, 4.5],
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: true,
+            game_mode: 0,
+            shared_flags: 0,
+            frozen_ticks: 0,
+            pose: PlayerPose::Standing,
+            effects: Vec::new(),
+            equipment: Vec::new(),
+            using_hand: None,
+        });
+        world
+            .set_player_chunk(drop_viewer.entity_id, ChunkPos::new(0, 0))
+            .expect("install the viewer chunk ticket for the skeleton");
+        // Decay the zombie hit's hurt cooldown as session ticks would.
+        if let Some(health) = drop_viewer.health_state.as_mut() {
+            for _ in 0..20 {
+                health.tick_hurt_cooldown();
+            }
+        }
+        let health_before = drop_viewer.health;
+        let mut arrow_seen = false;
+        for _ in 0..60 {
+            PlayServer::tick_shared_world(&world, false).expect("tick skeleton shot");
+            if !world.projectile_entities.all().is_empty() {
+                arrow_seen = true;
+            }
+            apply_pending_player_attacks(&mut drop_writer, &mut drop_viewer, Some(&world))
+                .expect("apply arrow hit");
+            if drop_viewer.health < health_before {
+                break;
+            }
+        }
+        assert!(arrow_seen, "skeleton must shoot an arrow");
+        assert!(
+            drop_viewer.health < health_before,
+            "arrow must hurt the player"
+        );
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::HurtAnimation(packet) if packet.id == drop_viewer.entity_id
+        ));
+        assert!(world.mob_entities.remove(skeleton_id));
+        for projectile in world.projectile_entities.all() {
+            world.projectile_entities.remove(projectile.id);
+        }
+        world.player_broadcast.remove(drop_viewer.entity_id);
+        world
+            .remove_player_chunk(drop_viewer.entity_id)
+            .expect("release the viewer chunk ticket after the skeleton");
 
         // Operator commands: an ops.json entry unlocks /summon.
         world.ops.push((0, "viewer".into(), 4));

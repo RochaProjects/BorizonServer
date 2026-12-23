@@ -32,6 +32,9 @@ pub(crate) struct MobDefinition {
     pub(crate) hostile: bool,
     /// Undead that ignite in daylight (`burn_in_daylight` entity tag).
     pub(crate) burns_in_daylight: bool,
+    /// Ranged hostiles keep their distance and shoot projectiles instead
+    /// of meleeing (skeleton family).
+    pub(crate) ranged: bool,
 }
 
 /// First vertical slice (E4 order): zombie, 0.6 × 1.95 as in the reference.
@@ -44,6 +47,7 @@ pub(crate) const ZOMBIE: MobDefinition = MobDefinition {
     xp_reward: (5, 5),
     hostile: true,
     burns_in_daylight: true,
+    ranged: false,
 };
 
 /// Second family, proving the owner is not zombie-shaped: passive, wider,
@@ -57,6 +61,7 @@ pub(crate) const COW: MobDefinition = MobDefinition {
     xp_reward: (1, 3),
     hostile: false,
     burns_in_daylight: false,
+    ranged: false,
 };
 
 pub(crate) const PIG: MobDefinition = MobDefinition {
@@ -68,6 +73,7 @@ pub(crate) const PIG: MobDefinition = MobDefinition {
     xp_reward: (1, 3),
     hostile: false,
     burns_in_daylight: false,
+    ranged: false,
 };
 
 pub(crate) const SHEEP: MobDefinition = MobDefinition {
@@ -79,6 +85,19 @@ pub(crate) const SHEEP: MobDefinition = MobDefinition {
     xp_reward: (1, 3),
     hostile: false,
     burns_in_daylight: false,
+    ranged: false,
+};
+
+pub(crate) const SKELETON: MobDefinition = MobDefinition {
+    kind: "minecraft:skeleton",
+    width: 0.6,
+    height: 1.99,
+    step_height: 0.6,
+    max_health: 20.0,
+    xp_reward: (5, 5),
+    hostile: true,
+    burns_in_daylight: true,
+    ranged: true,
 };
 
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
@@ -87,6 +106,7 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:cow" => Some(COW),
         "minecraft:pig" => Some(PIG),
         "minecraft:sheep" => Some(SHEEP),
+        "minecraft:skeleton" => Some(SKELETON),
         _ => None,
     }
 }
@@ -357,6 +377,19 @@ impl MobEntityStore {
         match store.mobs.get_mut(&id) {
             Some(mob) if mob.attack_cooldown <= 0 && mob.health > 0.0 => {
                 mob.attack_cooldown = 20;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Claim a ranged shot if the cooldown elapsed; vanilla skeletons
+    /// shoot roughly every 2 seconds at this slice's fidelity.
+    pub(crate) fn try_shoot(&self, id: i32) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        match store.mobs.get_mut(&id) {
+            Some(mob) if mob.attack_cooldown <= 0 && mob.health > 0.0 => {
+                mob.attack_cooldown = 40;
                 true
             }
             _ => false,

@@ -214,6 +214,14 @@ impl PlayerHealth {
             .map_err(|error| format!("read player health: {error}"))
     }
 
+    /// Vanilla living tick: the hurt cooldown (`invulnerableTime`) and
+    /// hurt animation timers decay once per server tick.
+    pub(crate) fn tick_hurt_cooldown(&mut self) {
+        self.hurt.cooldown = (self.hurt.cooldown - 1).max(0);
+        self.hurt.hurt_time = (self.hurt.hurt_time - 1).max(0);
+        self.hurt.no_action_time = self.hurt.no_action_time.saturating_add(1);
+    }
+
     pub(crate) fn is_dead(&self) -> bool {
         self.dead
     }

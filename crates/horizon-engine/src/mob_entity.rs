@@ -66,6 +66,20 @@ pub(crate) struct MobEntity {
     /// 20; while it is above 10 only the excess over `last_hurt` applies.
     pub(crate) invulnerable_time: i32,
     pub(crate) last_hurt: f32,
+    /// Ticks until the mob may melee again (vanilla attack cooldown 20).
+    pub(crate) attack_cooldown: i32,
+    /// Horizontal movement was clipped by collision last tick; the AI
+    /// steers a jump from this, like a one-block step it cannot take.
+    pub(crate) blocked_horizontal: bool,
+}
+
+/// One tick of AI steering: desired horizontal velocity, optional jump
+/// velocity, and the yaw the mob should face.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MobSteer {
+    pub(crate) velocity: [f64; 2],
+    pub(crate) jump_velocity: Option<f64>,
+    pub(crate) yaw: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -132,6 +146,8 @@ impl MobEntityStore {
                 age_ticks: 0,
                 invulnerable_time: 0,
                 last_hurt: 0.0,
+                attack_cooldown: 0,
+                blocked_horizontal: false,
             },
         );
         Ok(id)
@@ -177,6 +193,8 @@ impl MobEntityStore {
                 age_ticks: 0,
                 invulnerable_time: 0,
                 last_hurt: 0.0,
+                attack_cooldown: 0,
+                blocked_horizontal: false,
             },
         );
         Ok(id)
@@ -264,12 +282,26 @@ impl MobEntityStore {
         Some(outcome)
     }
 
+    /// Claim a melee swing: succeeds only off cooldown and restarts the
+    /// vanilla 20-tick attack cooldown.
+    pub(crate) fn try_attack(&self, id: i32) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        match store.mobs.get_mut(&id) {
+            Some(mob) if mob.attack_cooldown <= 0 && mob.health > 0.0 => {
+                mob.attack_cooldown = 20;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Advance loaded mobs once on the shared server tick. Returning `None`
     /// from `move_mob` means the mob's collision chunks are not resident or
     /// not entity-ticking; vanilla freezes entities there, so age and the
     /// hurt cooldown do not advance either.
     pub(crate) fn tick(
         &self,
+        mut steer: impl FnMut(&MobEntity) -> Option<MobSteer>,
         mut move_mob: impl FnMut(&MobEntity, [f64; 3]) -> Result<Option<([f64; 3], bool)>, String>,
     ) -> Result<(), String> {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
@@ -280,8 +312,19 @@ impl MobEntityStore {
                 continue;
             };
             let mut velocity = snapshot.velocity;
+            let mut yaw = snapshot.yaw;
+            if let Some(steer) = steer(&snapshot) {
+                velocity[0] = steer.velocity[0];
+                velocity[2] = steer.velocity[1];
+                if let Some(jump) = steer.jump_velocity
+                    && snapshot.on_ground
+                {
+                    velocity[1] = jump;
+                }
+                yaw = steer.yaw;
+            }
             // Living gravity default (attributes.json carries the per-kind
-            // value; the owner applies the shared 0.08 until AI/attributes
+            // value; the owner applies the shared 0.08 until attributes
             // are wired per mob) and vanilla air drag.
             velocity[1] -= 0.08;
             let wanted = std::array::from_fn(|axis| snapshot.position[axis] + velocity[axis]);
@@ -303,12 +346,19 @@ impl MobEntityStore {
                 .mobs
                 .get_mut(&id)
                 .expect("mob snapshot remains present");
+            mob.blocked_horizontal = [0, 2]
+                .iter()
+                .any(|axis| (position[*axis] - wanted[*axis]).abs() > 1.0e-7);
             mob.position = position;
             mob.velocity = velocity;
+            mob.yaw = yaw;
             mob.on_ground = on_ground;
             mob.age_ticks = mob.age_ticks.saturating_add(1);
             if mob.invulnerable_time > 0 {
                 mob.invulnerable_time -= 1;
+            }
+            if mob.attack_cooldown > 0 {
+                mob.attack_cooldown -= 1;
             }
         }
         Ok(())
@@ -408,7 +458,7 @@ mod tests {
     #[test]
     fn tick_freezes_when_chunks_are_not_entity_ticking() {
         let (store, id) = store_with_zombie();
-        store.tick(|_, _| Ok(None)).unwrap();
+        store.tick(|_| None, |_, _| Ok(None)).unwrap();
         let mob = store.get(id).unwrap();
         assert_eq!(mob.position, [0.5, 64.0, 0.5]);
         assert_eq!(mob.age_ticks, 0);
@@ -418,7 +468,9 @@ mod tests {
     fn tick_applies_gravity_and_ground_drag() {
         let (store, id) = store_with_zombie();
         // Free fall: the mover accepts the wanted position.
-        store.tick(|_, wanted| Ok(Some((wanted, false)))).unwrap();
+        store
+            .tick(|_| None, |_, wanted| Ok(Some((wanted, false))))
+            .unwrap();
         let mob = store.get(id).unwrap();
         assert!(mob.position[1] < 64.0);
         assert_eq!(mob.age_ticks, 1);

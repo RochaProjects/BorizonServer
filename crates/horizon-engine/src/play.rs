@@ -1895,7 +1895,10 @@ struct PlayerBroadcast {
 struct PendingPlayerAttack {
     damage: f32,
     source_yaw: f32,
-    attacker_name: String,
+    /// Damage type id: `minecraft:player_attack` or `minecraft:mob_attack`.
+    damage_name: &'static str,
+    /// Set only for player attackers (death-message attribution).
+    attacker_name: Option<String>,
 }
 
 impl PlayerBroadcast {
@@ -2183,36 +2186,128 @@ impl PlayServer {
                 Err(error) => Err(format!("tick experience orb {}: {error}", orb.id)),
             }
         })?;
-        world.mob_entities.tick(|mob, wanted| {
-            let block = BlockPos::new(
-                mob.position[0].floor() as i32,
-                mob.position[1].floor() as i32,
-                mob.position[2].floor() as i32,
+        // Mob AI (first slice): hostile mobs steer toward the nearest
+        // survival/adventure player inside their follow range and melee
+        // when close. Pathfinding, senses and goals are the E3 extraction;
+        // this is straight-line steering with a jump when blocked, using
+        // attribute defaults from the official bundle.
+        let mob_targets: Vec<BroadcastedPlayer> = if world.difficulty == 0 {
+            Vec::new()
+        } else {
+            world
+                .player_broadcast
+                .all()
+                .into_iter()
+                .filter(|player| matches!(player.game_mode, 0 | 2))
+                .collect()
+        };
+        let nearest_target = |position: [f64; 3], follow_range: f64| {
+            mob_targets
+                .iter()
+                .map(|player| {
+                    let dx = player.position[0] - position[0];
+                    let dy = player.position[1] - position[1];
+                    let dz = player.position[2] - position[2];
+                    (dx * dx + dy * dy + dz * dz, player)
+                })
+                .filter(|(distance_squared, _)| *distance_squared <= follow_range * follow_range)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, player)| player)
+        };
+        world.mob_entities.tick(
+            |mob| {
+                let follow_range = world
+                    .resources
+                    .entity_attribute_default(&mob.kind, "minecraft:follow_range")
+                    .unwrap_or(16.0);
+                let target = nearest_target(mob.position, follow_range)?;
+                let dx = target.position[0] - mob.position[0];
+                let dz = target.position[2] - mob.position[2];
+                let horizontal = (dx * dx + dz * dz).sqrt();
+                let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                if horizontal <= 1.2 {
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity: [0.0, 0.0],
+                        jump_velocity: None,
+                        yaw,
+                    });
+                }
+                // movement_speed is an attribute scale, not blocks/tick;
+                // half of it matches the zombie's vanilla chase pace until
+                // the living travel kernel is ported per mob.
+                let speed = world
+                    .resources
+                    .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                    .unwrap_or(0.23)
+                    / 2.0;
+                Some(crate::mob_entity::MobSteer {
+                    velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                    jump_velocity: mob.blocked_horizontal.then(|| {
+                        world
+                            .resources
+                            .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
+                            .unwrap_or(0.42)
+                    }),
+                    yaw,
+                })
+            },
+            |mob, wanted| {
+                let block = BlockPos::new(
+                    mob.position[0].floor() as i32,
+                    mob.position[1].floor() as i32,
+                    mob.position[2].floor() as i32,
+                );
+                if !resident.level().is_loaded(block)
+                    || !entity_ticking.entity_ticking_at(block.x, block.z)
+                {
+                    return Ok(None);
+                }
+                let step_height = crate::mob_entity::definition(&mob.kind)
+                    .map_or(0.6, |definition| definition.step_height);
+                match crate::play_collision::resolve_mob_move(
+                    resident.level(),
+                    border.geometry(),
+                    &world.resources,
+                    mob.id,
+                    mob.position,
+                    wanted,
+                    mob.on_ground,
+                    mob.width,
+                    mob.height,
+                    step_height,
+                ) {
+                    Ok(moved) => Ok(Some(moved)),
+                    Err(error) if error.contains("unloaded chunk") => Ok(None),
+                    Err(error) => Err(format!("tick mob {}: {error}", mob.id)),
+                }
+            },
+        )?;
+        for mob in world.mob_entities.all() {
+            if mob.attack_cooldown > 0 {
+                continue;
+            }
+            let Some(target) = nearest_target(mob.position, 2.2) else {
+                continue;
+            };
+            if !world.mob_entities.try_attack(mob.id) {
+                continue;
+            }
+            let damage = world
+                .resources
+                .entity_attribute_default(&mob.kind, "minecraft:attack_damage")
+                .unwrap_or(1.0) as f32;
+            let dx = target.position[0] - mob.position[0];
+            let dz = target.position[2] - mob.position[2];
+            world.player_broadcast.queue_attack(
+                target.entity_id,
+                PendingPlayerAttack {
+                    damage,
+                    source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
+                    damage_name: "minecraft:mob_attack",
+                    attacker_name: None,
+                },
             );
-            if !resident.level().is_loaded(block)
-                || !entity_ticking.entity_ticking_at(block.x, block.z)
-            {
-                return Ok(None);
-            }
-            let step_height = crate::mob_entity::definition(&mob.kind)
-                .map_or(0.6, |definition| definition.step_height);
-            match crate::play_collision::resolve_mob_move(
-                resident.level(),
-                border.geometry(),
-                &world.resources,
-                mob.id,
-                mob.position,
-                wanted,
-                mob.on_ground,
-                mob.width,
-                mob.height,
-                step_height,
-            ) {
-                Ok(moved) => Ok(Some(moved)),
-                Err(error) if error.contains("unloaded chunk") => Ok(None),
-                Err(error) => Err(format!("tick mob {}: {error}", mob.id)),
-            }
-        })?;
+        }
         let changes = runtime.take_block_changes();
         let events = runtime.take_level_events();
         let save_result = if autosave {
@@ -5443,7 +5538,8 @@ fn process_player_attack(
             PendingPlayerAttack {
                 damage: damage as f32,
                 source_yaw,
-                attacker_name: attacker.name.clone(),
+                damage_name: "minecraft:player_attack",
+                attacker_name: Some(attacker.name.clone()),
             },
         );
         return Ok(());
@@ -5605,11 +5701,13 @@ fn apply_pending_player_attacks(
                 2 => horizon_world::food::Difficulty::Normal,
                 _ => horizon_world::food::Difficulty::Hard,
             },
-            "minecraft:player_attack",
+            attack.damage_name,
             attack.damage,
         )?;
-        if player.health < health_before {
-            player.last_player_attacker = Some((attack.attacker_name, player.server_tick));
+        if player.health < health_before
+            && let Some(attacker_name) = attack.attacker_name
+        {
+            player.last_player_attacker = Some((attacker_name, player.server_tick));
         }
         writer
             .send(
@@ -13341,7 +13439,7 @@ mod tests {
         for _ in 0..11 {
             world
                 .mob_entities
-                .tick(|mob, _| Ok(Some((mob.position, true))))
+                .tick(|_| None, |mob, _| Ok(Some((mob.position, true))))
                 .expect("decay zombie hurt cooldown");
         }
         drop_viewer.server_tick += 10;
@@ -13431,6 +13529,59 @@ mod tests {
         assert_eq!(egg_zombie[0].health, 20.0);
         assert_eq!(egg_zombie[0].max_health, 20.0);
         assert!(world.mob_entities.remove(egg_zombie[0].id));
+
+        // Mob AI slice: a zombie two blocks away steers toward the player
+        // on the shared tick and lands a melee hit through the pending
+        // attack queue (applied by the victim's own session).
+        drop_viewer.position = [0.5, 64.0, 0.5];
+        world.player_broadcast.publish(BroadcastedPlayer {
+            entity_id: drop_viewer.entity_id,
+            uuid: 13,
+            name: "viewer".into(),
+            position: drop_viewer.position,
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: true,
+            game_mode: 0,
+            shared_flags: 0,
+            frozen_ticks: 0,
+            pose: PlayerPose::Standing,
+            effects: Vec::new(),
+            equipment: Vec::new(),
+            using_hand: None,
+        });
+        world
+            .set_player_chunk(drop_viewer.entity_id, ChunkPos::new(0, 0))
+            .expect("install the viewer chunk ticket for entity ticking");
+        let hunter_id = world
+            .mob_entities
+            .spawn(crate::mob_entity::ZOMBIE, [2.5, 64.0, 0.5], 0.0, 20.0)
+            .expect("spawn hunting zombie");
+        for _ in 0..10 {
+            PlayServer::tick_shared_world(&world, false).expect("tick the shared world");
+        }
+        let hunter = world.mob_entities.get(hunter_id).expect("zombie alive");
+        assert!(
+            hunter.position[0] < 2.5,
+            "zombie must steer toward the player: {:?}",
+            hunter.position
+        );
+        let health_before = drop_viewer.health;
+        apply_pending_player_attacks(&mut drop_writer, &mut drop_viewer, Some(&world))
+            .expect("apply the zombie melee hit");
+        assert!(
+            drop_viewer.health < health_before,
+            "zombie attack_damage must hurt the player"
+        );
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::HurtAnimation(packet) if packet.id == drop_viewer.entity_id
+        ));
+        assert!(world.mob_entities.remove(hunter_id));
+        world.player_broadcast.remove(drop_viewer.entity_id);
+        world
+            .remove_player_chunk(drop_viewer.entity_id)
+            .expect("release the viewer chunk ticket");
 
         // The fixture used several independent PlayerSession owners. Release
         // their ticket sources before the lifecycle assertions below.

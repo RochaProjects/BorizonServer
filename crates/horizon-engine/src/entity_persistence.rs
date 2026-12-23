@@ -663,6 +663,8 @@ mod tests {
             age_ticks: 0,
             invulnerable_time: 0,
             last_hurt: 0.0,
+            attack_cooldown: 0,
+            blocked_horizontal: false,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

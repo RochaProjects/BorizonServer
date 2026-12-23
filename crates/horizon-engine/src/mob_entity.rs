@@ -1,0 +1,424 @@
+//! Server-owned living (mob) entities replicated to PLAY clients.
+//!
+//! This is the E1 generic owner the item/XP-orb stores were patterns for:
+//! one lifecycle (spawn/restore/remove), one tick driven by the shared
+//! server tick with the same freeze-outside-entity-ticking rule, and one
+//! hurt path following the reference cooldown semantics. Per-kind behaviour
+//! (AI, spawning, loot) layers on top; kinds without a definition here stay
+//! opaque preserved compounds in the entity chunks, exactly as before.
+
+use crate::entity_ids::EntityIdAllocator;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+    time::SystemTime,
+};
+
+/// Static per-kind facts the owner needs before the resource bundle grows an
+/// entity-types export. Attribute defaults (health, speed, gravity, ...)
+/// already come from `attributes.json`; only geometry lives here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MobDefinition {
+    pub(crate) kind: &'static str,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) step_height: f64,
+    /// Fallback when a saved compound carries no max_health attribute;
+    /// fresh spawns take the value from `attributes.json` instead.
+    pub(crate) max_health: f32,
+}
+
+/// First vertical slice (E4 order): zombie, 0.6 × 1.95 as in the reference.
+pub(crate) const ZOMBIE: MobDefinition = MobDefinition {
+    kind: "minecraft:zombie",
+    width: 0.6,
+    height: 1.95,
+    step_height: 0.6,
+    max_health: 20.0,
+};
+
+pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
+    match kind {
+        "minecraft:zombie" => Some(ZOMBIE),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MobEntity {
+    pub(crate) id: i32,
+    pub(crate) uuid: u128,
+    pub(crate) kind: String,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) position: [f64; 3],
+    pub(crate) velocity: [f64; 3],
+    pub(crate) yaw: f32,
+    pub(crate) pitch: f32,
+    pub(crate) health: f32,
+    pub(crate) max_health: f32,
+    pub(crate) on_ground: bool,
+    pub(crate) age_ticks: u64,
+    /// Vanilla hurt cooldown (`invulnerableTime`): a fresh hit sets it to
+    /// 20; while it is above 10 only the excess over `last_hurt` applies.
+    pub(crate) invulnerable_time: i32,
+    pub(crate) last_hurt: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MobHurt {
+    pub(crate) health: f32,
+    pub(crate) died: bool,
+    pub(crate) position: [f64; 3],
+}
+
+#[derive(Default)]
+struct Store {
+    mobs: HashMap<i32, MobEntity>,
+}
+
+/// Server-owned mob lifecycle shared by PLAY sessions.
+pub(crate) struct MobEntityStore {
+    store: Mutex<Store>,
+    entity_ids: EntityIdAllocator,
+}
+
+impl Default for MobEntityStore {
+    fn default() -> Self {
+        Self::with_allocator(EntityIdAllocator::default())
+    }
+}
+
+impl MobEntityStore {
+    pub(crate) fn with_allocator(entity_ids: EntityIdAllocator) -> Self {
+        Self {
+            store: Mutex::new(Store::default()),
+            entity_ids,
+        }
+    }
+
+    pub(crate) fn spawn(
+        &self,
+        definition: MobDefinition,
+        position: [f64; 3],
+        yaw: f32,
+        max_health: f32,
+    ) -> Result<i32, String> {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let id = self.entity_ids.allocate()?;
+        let time = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let uuid = time.rotate_left(17) ^ (id as u128).wrapping_mul(0x9e3779b97f4a7c15);
+        store.mobs.insert(
+            id,
+            MobEntity {
+                id,
+                uuid,
+                kind: definition.kind.to_owned(),
+                width: definition.width,
+                height: definition.height,
+                position,
+                velocity: [0.0; 3],
+                yaw,
+                pitch: 0.0,
+                health: max_health,
+                max_health,
+                on_ground: false,
+                age_ticks: 0,
+                invulnerable_time: 0,
+                last_hurt: 0.0,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Restore a saved mob under a fresh runtime ID with its persistent
+    /// UUID. Restoring a UUID that is already live is idempotent: the
+    /// existing entity wins and no duplicate is created (chunk reload and
+    /// save-before-park races must never double a mob).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore(
+        &self,
+        definition: MobDefinition,
+        uuid: u128,
+        position: [f64; 3],
+        velocity: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+        health: f32,
+        max_health: f32,
+        on_ground: bool,
+    ) -> Result<i32, String> {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = store.mobs.values().find(|mob| mob.uuid == uuid) {
+            return Ok(existing.id);
+        }
+        let id = self.entity_ids.allocate()?;
+        store.mobs.insert(
+            id,
+            MobEntity {
+                id,
+                uuid,
+                kind: definition.kind.to_owned(),
+                width: definition.width,
+                height: definition.height,
+                position,
+                velocity,
+                yaw,
+                pitch,
+                health: health.clamp(0.0, max_health.max(0.0)),
+                max_health,
+                on_ground,
+                age_ticks: 0,
+                invulnerable_time: 0,
+                last_hurt: 0.0,
+            },
+        );
+        Ok(id)
+    }
+
+    pub(crate) fn get(&self, id: i32) -> Option<MobEntity> {
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .mobs
+            .get(&id)
+            .cloned()
+    }
+
+    pub(crate) fn all(&self) -> Vec<MobEntity> {
+        let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let mut result: Vec<_> = store.mobs.values().cloned().collect();
+        result.sort_unstable_by_key(|mob| mob.id);
+        result
+    }
+
+    /// Idempotent removal: removing a gone mob is not an error.
+    pub(crate) fn remove(&self, id: i32) -> bool {
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .mobs
+            .remove(&id)
+            .is_some()
+    }
+
+    /// Remove entities after their chunks were durably written and parked.
+    pub(crate) fn remove_chunks(&self, chunks: &HashSet<(i32, i32)>) {
+        if chunks.is_empty() {
+            return;
+        }
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .mobs
+            .retain(|_, mob| {
+                let chunk = (
+                    (mob.position[0].floor() as i32).div_euclid(16),
+                    (mob.position[2].floor() as i32).div_euclid(16),
+                );
+                !chunks.contains(&chunk)
+            });
+    }
+
+    /// Apply one hit with the reference cooldown rule. Returns `None` when
+    /// the hit is refused (unknown/dead mob, or a weaker hit inside the
+    /// cooldown window). A lethal hit removes the mob from the store; the
+    /// caller owns death presentation (status event, drops, XP).
+    pub(crate) fn hurt(&self, id: i32, damage: f32, knockback: [f64; 3]) -> Option<MobHurt> {
+        if !damage.is_finite() || damage <= 0.0 {
+            return None;
+        }
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let mob = store.mobs.get_mut(&id)?;
+        if mob.health <= 0.0 {
+            return None;
+        }
+        let applied = if mob.invulnerable_time > 10 {
+            if damage <= mob.last_hurt {
+                return None;
+            }
+            damage - mob.last_hurt
+        } else {
+            mob.last_hurt = damage;
+            mob.invulnerable_time = 20;
+            damage
+        };
+        mob.health = (mob.health - applied).max(0.0);
+        for axis in 0..3 {
+            mob.velocity[axis] += knockback[axis];
+        }
+        let outcome = MobHurt {
+            health: mob.health,
+            died: mob.health <= 0.0,
+            position: mob.position,
+        };
+        if outcome.died {
+            store.mobs.remove(&id);
+        }
+        Some(outcome)
+    }
+
+    /// Advance loaded mobs once on the shared server tick. Returning `None`
+    /// from `move_mob` means the mob's collision chunks are not resident or
+    /// not entity-ticking; vanilla freezes entities there, so age and the
+    /// hurt cooldown do not advance either.
+    pub(crate) fn tick(
+        &self,
+        mut move_mob: impl FnMut(&MobEntity, [f64; 3]) -> Result<Option<([f64; 3], bool)>, String>,
+    ) -> Result<(), String> {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let mut ids: Vec<_> = store.mobs.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(snapshot) = store.mobs.get(&id).cloned() else {
+                continue;
+            };
+            let mut velocity = snapshot.velocity;
+            // Living gravity default (attributes.json carries the per-kind
+            // value; the owner applies the shared 0.08 until AI/attributes
+            // are wired per mob) and vanilla air drag.
+            velocity[1] -= 0.08;
+            let wanted = std::array::from_fn(|axis| snapshot.position[axis] + velocity[axis]);
+            let Some((position, on_ground)) = move_mob(&snapshot, wanted)? else {
+                continue;
+            };
+            for axis in [0, 2] {
+                if (position[axis] - wanted[axis]).abs() > 1.0e-7 {
+                    velocity[axis] = 0.0;
+                }
+                velocity[axis] *= if on_ground { 0.546 } else { 0.91 };
+            }
+            if on_ground && wanted[1] != position[1] {
+                velocity[1] = 0.0;
+            } else {
+                velocity[1] *= 0.98;
+            }
+            let mob = store
+                .mobs
+                .get_mut(&id)
+                .expect("mob snapshot remains present");
+            mob.position = position;
+            mob.velocity = velocity;
+            mob.on_ground = on_ground;
+            mob.age_ticks = mob.age_ticks.saturating_add(1);
+            if mob.invulnerable_time > 0 {
+                mob.invulnerable_time -= 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store_with_zombie() -> (MobEntityStore, i32) {
+        let store = MobEntityStore::default();
+        let id = store
+            .spawn(ZOMBIE, [0.5, 64.0, 0.5], 0.0, 20.0)
+            .expect("spawn zombie");
+        (store, id)
+    }
+
+    #[test]
+    fn spawn_allocates_positive_id_and_full_health() {
+        let (store, id) = store_with_zombie();
+        let mob = store.get(id).expect("mob present");
+        assert!(id > 0);
+        assert_eq!(mob.kind, "minecraft:zombie");
+        assert_eq!(mob.health, 20.0);
+        assert_eq!(store.all().len(), 1);
+    }
+
+    #[test]
+    fn restore_same_uuid_is_idempotent() {
+        let store = MobEntityStore::default();
+        let first = store
+            .restore(
+                ZOMBIE,
+                42,
+                [0.0, 64.0, 0.0],
+                [0.0; 3],
+                0.0,
+                0.0,
+                12.0,
+                20.0,
+                true,
+            )
+            .unwrap();
+        let second = store
+            .restore(
+                ZOMBIE,
+                42,
+                [9.0, 64.0, 9.0],
+                [0.0; 3],
+                0.0,
+                0.0,
+                12.0,
+                20.0,
+                true,
+            )
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(store.all().len(), 1);
+        assert_eq!(store.get(first).unwrap().position, [0.0, 64.0, 0.0]);
+    }
+
+    #[test]
+    fn remove_is_idempotent_and_remove_chunks_parks_by_chunk() {
+        let (store, id) = store_with_zombie();
+        let far = store.spawn(ZOMBIE, [100.5, 64.0, 0.5], 0.0, 20.0).unwrap();
+        store.remove_chunks(&HashSet::from([(0, 0)]));
+        assert!(store.get(id).is_none());
+        assert!(store.get(far).is_some());
+        assert!(store.remove(far));
+        assert!(!store.remove(far));
+    }
+
+    #[test]
+    fn hurt_cooldown_applies_only_the_excess() {
+        let (store, id) = store_with_zombie();
+        let first = store.hurt(id, 5.0, [0.0; 3]).expect("fresh hit");
+        assert_eq!(first.health, 15.0);
+        assert!(!first.died);
+        // Weaker hit inside the window is refused entirely.
+        assert!(store.hurt(id, 3.0, [0.0; 3]).is_none());
+        // Stronger hit applies only the excess over the previous hit.
+        let excess = store.hurt(id, 8.0, [0.0; 3]).expect("excess hit");
+        assert_eq!(excess.health, 12.0);
+    }
+
+    #[test]
+    fn lethal_hit_removes_the_mob() {
+        let (store, id) = store_with_zombie();
+        let outcome = store.hurt(id, 25.0, [0.4, 0.4, 0.0]).expect("lethal hit");
+        assert!(outcome.died);
+        assert_eq!(outcome.health, 0.0);
+        assert!(store.get(id).is_none());
+        assert!(store.hurt(id, 1.0, [0.0; 3]).is_none());
+    }
+
+    #[test]
+    fn tick_freezes_when_chunks_are_not_entity_ticking() {
+        let (store, id) = store_with_zombie();
+        store.tick(|_, _| Ok(None)).unwrap();
+        let mob = store.get(id).unwrap();
+        assert_eq!(mob.position, [0.5, 64.0, 0.5]);
+        assert_eq!(mob.age_ticks, 0);
+    }
+
+    #[test]
+    fn tick_applies_gravity_and_ground_drag() {
+        let (store, id) = store_with_zombie();
+        // Free fall: the mover accepts the wanted position.
+        store.tick(|_, wanted| Ok(Some((wanted, false)))).unwrap();
+        let mob = store.get(id).unwrap();
+        assert!(mob.position[1] < 64.0);
+        assert_eq!(mob.age_ticks, 1);
+        assert!(mob.velocity[1] < 0.0);
+    }
+}

@@ -7,6 +7,7 @@ mod inventory;
 mod item_entity;
 mod light;
 pub mod login;
+mod mob_entity;
 mod play;
 mod play_chunk;
 mod play_collision;

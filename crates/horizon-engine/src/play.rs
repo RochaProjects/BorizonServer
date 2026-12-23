@@ -13,6 +13,7 @@ use crate::{
     inventory::PlayerInventory,
     item_entity::{DroppedItem, ItemEntityStore},
     login::ConfiguredConnection,
+    mob_entity::{MobEntity, MobEntityStore},
     play_chunk,
     resources::ServerResources,
 };
@@ -101,6 +102,7 @@ pub(crate) struct PreparedPlayWorld {
     entity_ids: EntityIdAllocator,
     item_entities: ItemEntityStore,
     experience_orbs: ExperienceOrbStore,
+    mob_entities: MobEntityStore,
     loaded_entity_chunks: Mutex<HashSet<ChunkPos>>,
     entity_chunks_to_save: Mutex<HashSet<ChunkPos>>,
     preserved_entities: Mutex<HashMap<ChunkPos, Vec<Tag>>>,
@@ -115,6 +117,7 @@ struct PlayEntityChunkStores<'a> {
     saved_item_nbt: &'a horizon_protocol::item::SavedNbtContext,
     item_entities: &'a ItemEntityStore,
     experience_orbs: &'a ExperienceOrbStore,
+    mob_entities: &'a MobEntityStore,
     loaded_entity_chunks: &'a Mutex<HashSet<ChunkPos>>,
     entity_chunks_to_save: &'a Mutex<HashSet<ChunkPos>>,
     preserved_entities: &'a Mutex<HashMap<ChunkPos, Vec<Tag>>>,
@@ -1405,10 +1408,12 @@ fn save_runtime_entity_chunks_for(
     let mut all_items = stores.item_entities.all();
     all_items.sort_unstable_by_key(|item| item.id);
     let all_orbs = stores.experience_orbs.all();
+    let all_mobs = stores.mob_entities.all();
     let live_uuids = all_items
         .iter()
         .map(|item| item.uuid)
         .chain(all_orbs.iter().map(|orb| orb.uuid))
+        .chain(all_mobs.iter().map(|mob| mob.uuid))
         .collect::<HashSet<_>>();
     let items = all_items
         .iter()
@@ -1420,6 +1425,12 @@ fn save_runtime_entity_chunks_for(
         .iter()
         .filter(|orb| {
             selected_chunks.is_none_or(|chunks| chunks.contains(&entity_chunk(orb.position)))
+        })
+        .collect::<Vec<_>>();
+    let mobs = all_mobs
+        .iter()
+        .filter(|mob| {
+            selected_chunks.is_none_or(|chunks| chunks.contains(&entity_chunk(mob.position)))
         })
         .collect::<Vec<_>>();
     let mut by_chunk = HashMap::<ChunkPos, Vec<Tag>>::new();
@@ -1444,6 +1455,13 @@ fn save_runtime_entity_chunks_for(
             .entry(chunk)
             .or_default()
             .push(entity_persistence::encode_orb(orb, raw.get(&orb.uuid)));
+    }
+    for mob in &mobs {
+        let chunk = entity_chunk(mob.position);
+        by_chunk
+            .entry(chunk)
+            .or_default()
+            .push(entity_persistence::encode_mob(mob, raw.get(&mob.uuid)));
     }
     drop(raw);
 
@@ -1497,6 +1515,7 @@ fn save_runtime_entity_chunks_for(
         .iter()
         .map(|item| entity_chunk(item.position))
         .chain(all_orbs.iter().map(|orb| entity_chunk(orb.position)))
+        .chain(all_mobs.iter().map(|mob| entity_chunk(mob.position)))
         .chain(
             stores
                 .preserved_entities
@@ -1606,6 +1625,36 @@ fn load_runtime_entity_chunk(
                 }
                 Err(_) => preserved.push(tag),
             },
+            Some(RestoredEntity::Mob {
+                kind,
+                uuid,
+                position,
+                velocity,
+                yaw,
+                pitch,
+                health,
+                max_health,
+                on_ground,
+            }) => {
+                let restored = crate::mob_entity::definition(&kind)
+                    .ok_or_else(|| format!("mob kind {kind} lost its definition during restore"));
+                match restored.and_then(|definition| {
+                    stores.mob_entities.restore(
+                        definition, uuid, position, velocity, yaw, pitch, health, max_health,
+                        on_ground,
+                    )
+                }) {
+                    Ok(_) => {
+                        stores
+                            .raw_entity_tags
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(uuid, tag);
+                        has_saved_entities = true;
+                    }
+                    Err(_) => preserved.push(tag),
+                }
+            }
             None => preserved.push(tag),
         }
     }
@@ -1743,6 +1792,7 @@ fn unload_parked_entity_chunks(stores: &PlayEntityChunkStores<'_>, chunks: &Hash
         .collect::<HashSet<_>>();
     stores.item_entities.remove_chunks(&coordinates);
     stores.experience_orbs.remove_chunks(&coordinates);
+    stores.mob_entities.remove_chunks(&coordinates);
     stores
         .loaded_entity_chunks
         .lock()
@@ -1764,6 +1814,7 @@ fn unload_parked_entity_chunks(stores: &PlayEntityChunkStores<'_>, chunks: &Hash
         .into_iter()
         .map(|item| item.uuid)
         .chain(stores.experience_orbs.all().into_iter().map(|orb| orb.uuid))
+        .chain(stores.mob_entities.all().into_iter().map(|mob| mob.uuid))
         .collect::<HashSet<_>>();
     let preserved = stores
         .preserved_entities
@@ -2132,6 +2183,36 @@ impl PlayServer {
                 Err(error) => Err(format!("tick experience orb {}: {error}", orb.id)),
             }
         })?;
+        world.mob_entities.tick(|mob, wanted| {
+            let block = BlockPos::new(
+                mob.position[0].floor() as i32,
+                mob.position[1].floor() as i32,
+                mob.position[2].floor() as i32,
+            );
+            if !resident.level().is_loaded(block)
+                || !entity_ticking.entity_ticking_at(block.x, block.z)
+            {
+                return Ok(None);
+            }
+            let step_height = crate::mob_entity::definition(&mob.kind)
+                .map_or(0.6, |definition| definition.step_height);
+            match crate::play_collision::resolve_mob_move(
+                resident.level(),
+                border.geometry(),
+                &world.resources,
+                mob.id,
+                mob.position,
+                wanted,
+                mob.on_ground,
+                mob.width,
+                mob.height,
+                step_height,
+            ) {
+                Ok(moved) => Ok(Some(moved)),
+                Err(error) if error.contains("unloaded chunk") => Ok(None),
+                Err(error) => Err(format!("tick mob {}: {error}", mob.id)),
+            }
+        })?;
         let changes = runtime.take_block_changes();
         let events = runtime.take_level_events();
         let save_result = if autosave {
@@ -2245,6 +2326,7 @@ impl PreparedPlayWorld {
             saved_item_nbt: &self.resources.saved_item_nbt,
             item_entities: &self.item_entities,
             experience_orbs: &self.experience_orbs,
+            mob_entities: &self.mob_entities,
             loaded_entity_chunks: &self.loaded_entity_chunks,
             entity_chunks_to_save: &self.entity_chunks_to_save,
             preserved_entities: &self.preserved_entities,
@@ -2425,7 +2507,8 @@ impl PreparedPlayWorld {
             level_events: Mutex::new(LevelEventLog::default()),
             entity_ids: entity_ids.clone(),
             item_entities: ItemEntityStore::with_allocator(entity_ids.clone()),
-            experience_orbs: ExperienceOrbStore::with_allocator(entity_ids),
+            experience_orbs: ExperienceOrbStore::with_allocator(entity_ids.clone()),
+            mob_entities: MobEntityStore::with_allocator(entity_ids),
             loaded_entity_chunks: Mutex::new(HashSet::new()),
             entity_chunks_to_save: Mutex::new(HashSet::new()),
             preserved_entities: Mutex::new(HashMap::new()),
@@ -4037,6 +4120,7 @@ struct PlayerSession {
     level_event_cursor: u64,
     known_item_entities: HashMap<i32, DroppedItem>,
     known_experience_orbs: HashMap<i32, ExperienceOrb>,
+    known_mob_entities: HashMap<i32, MobEntity>,
     /// entity_id → last-seen snapshot for other players; used to send diffs.
     known_players: HashMap<i32, BroadcastedPlayer>,
 }
@@ -4304,6 +4388,7 @@ impl PlayerSession {
             level_event_cursor: 0,
             known_item_entities: HashMap::new(),
             known_experience_orbs: HashMap::new(),
+            known_mob_entities: HashMap::new(),
             known_players: HashMap::new(),
         };
         // The spawn batch is sent first, but the rest of the announced view
@@ -4806,6 +4891,7 @@ fn run_play_session(
                     previous_inventory = player.inventory.clone();
                 }
                 sync_experience_orbs(writer, player, world)?;
+                sync_mob_entities(writer, player, world)?;
                 sync_other_players(writer, player, world)?;
                 publish_player_state(player, world);
             }
@@ -5217,9 +5303,97 @@ fn advance_player_survival(
     Ok(())
 }
 
-/// Accept a melee attack only against a connected player inside the server-side
-/// interaction range. Damage is queued for the target's session thread so no
-/// session state is mutated cross-thread.
+/// Melee attributes of the attacker with held-item modifiers applied:
+/// (entity interaction range, attack damage, attack speed).
+fn attacker_melee_attributes(
+    attacker: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<Option<(f64, f64, f64)>, String> {
+    let equipment_modifiers = attacker.inventory.equipped_attribute_modifiers(
+        attacker.selected_slot,
+        &world.resources.item_ids,
+        &world.resources.item_defaults,
+    );
+    let Some(health) = attacker.health_state.as_mut() else {
+        return Ok(None);
+    };
+    if health.is_dead() {
+        return Ok(None);
+    }
+    health.apply_equipment_modifiers(&equipment_modifiers)?;
+    let values = (
+        health.attribute_value("minecraft:entity_interaction_range", 3.0),
+        health.attribute_value("minecraft:attack_damage", 1.0),
+        health.attribute_value("minecraft:attack_speed", 4.0),
+    );
+    health.clear_equipment_modifiers()?;
+    Ok(Some(values))
+}
+
+/// Eye-to-box reach check shared by player and mob targets. Measure from
+/// the attacker's eye to the nearest point on the target box, matching
+/// entity reach checks more closely than comparing feet positions.
+fn melee_in_range(
+    attacker: &PlayerSession,
+    target_position: [f64; 3],
+    half_width: f64,
+    height: f64,
+    attack_range: f64,
+) -> bool {
+    if !attack_range.is_finite() || attack_range <= 0.0 {
+        return false;
+    }
+    let eye = [
+        attacker.position[0],
+        attacker.position[1] + 1.62,
+        attacker.position[2],
+    ];
+    let closest = [
+        eye[0].clamp(
+            target_position[0] - half_width,
+            target_position[0] + half_width,
+        ),
+        eye[1].clamp(target_position[1], target_position[1] + height),
+        eye[2].clamp(
+            target_position[2] - half_width,
+            target_position[2] + half_width,
+        ),
+    ];
+    let distance_squared = (eye[0] - closest[0]).powi(2)
+        + (eye[1] - closest[1]).powi(2)
+        + (eye[2] - closest[2]).powi(2);
+    distance_squared <= attack_range.powi(2)
+}
+
+/// Charged melee damage, stamping the attack tick. `Player.attack` scales
+/// damage while the attack-strength ticker refills; a partly charged hit
+/// remains valid, with the vanilla 20% floor. Two hits in one tick are
+/// refused.
+fn charged_melee_damage(
+    attacker: &mut PlayerSession,
+    base_damage: f64,
+    attack_speed: f64,
+) -> Option<f64> {
+    let cooldown_ticks = (20.0 / attack_speed.max(0.1)).ceil() as u64;
+    let elapsed_ticks = attacker
+        .last_attack_tick
+        .map(|last| attacker.server_tick.saturating_sub(last))
+        .unwrap_or(cooldown_ticks);
+    if elapsed_ticks == 0 {
+        return None;
+    }
+    attacker.last_attack_tick = Some(attacker.server_tick);
+    if !base_damage.is_finite() || base_damage <= 0.0 {
+        return None;
+    }
+    let strength = (elapsed_ticks as f64 / cooldown_ticks.max(1) as f64).clamp(0.0, 1.0);
+    Some(base_damage * (0.2 + strength * strength * 0.8))
+}
+
+/// Accept a melee attack against a connected player (queued for the
+/// target's session thread, gated by the `pvp` gamerule) or a server-owned
+/// mob (applied to the shared store at once), inside the server-side
+/// interaction range either way.
 fn process_player_attack(
     attacker: &mut PlayerSession,
     target_id: i32,
@@ -5231,101 +5405,96 @@ fn process_player_attack(
     if !attacker.loaded || !matches!(attacker.game_mode, 0 | 2) || attacker.health <= 0.0 {
         return Ok(());
     }
-    let target = world
+    let player_target = world
         .player_broadcast
         .all()
         .into_iter()
         .find(|target| target.entity_id == target_id);
-    let Some(target) = target else {
-        return Ok(());
-    };
-    if target.entity_id == attacker.entity_id || target.game_mode == 3 {
-        return Ok(());
-    }
-    let pvp_enabled = world
-        .runtime
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .game_rules()
-        .bool("pvp");
-    if !pvp_enabled {
-        return Ok(());
-    }
-
-    let equipment_modifiers = attacker.inventory.equipped_attribute_modifiers(
-        attacker.selected_slot,
-        &world.resources.item_ids,
-        &world.resources.item_defaults,
-    );
-    let (attack_range, base_damage, attack_speed) = {
-        let health = attacker.health_state.as_mut();
-        let Some(health) = health else {
-            return Ok(());
-        };
-        if health.is_dead() {
+    if let Some(target) = player_target {
+        if target.entity_id == attacker.entity_id || target.game_mode == 3 {
             return Ok(());
         }
-        health.apply_equipment_modifiers(&equipment_modifiers)?;
-        let values = (
-            health.attribute_value("minecraft:entity_interaction_range", 3.0),
-            health.attribute_value("minecraft:attack_damage", 1.0),
-            health.attribute_value("minecraft:attack_speed", 4.0),
+        let pvp_enabled = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .game_rules()
+            .bool("pvp");
+        if !pvp_enabled {
+            return Ok(());
+        }
+        let Some((attack_range, base_damage, attack_speed)) =
+            attacker_melee_attributes(attacker, world)?
+        else {
+            return Ok(());
+        };
+        // Player's standing hit box is 0.6 × 1.8.
+        if !melee_in_range(attacker, target.position, 0.3, 1.8, attack_range) {
+            return Ok(());
+        }
+        let Some(damage) = charged_melee_damage(attacker, base_damage, attack_speed) else {
+            return Ok(());
+        };
+        let dx = target.position[0] - attacker.position[0];
+        let dz = target.position[2] - attacker.position[2];
+        let source_yaw = (-(dx as f32)).atan2(dz as f32).to_degrees();
+        world.player_broadcast.queue_attack(
+            target_id,
+            PendingPlayerAttack {
+                damage: damage as f32,
+                source_yaw,
+                attacker_name: attacker.name.clone(),
+            },
         );
-        health.clear_equipment_modifiers()?;
-        values
+        return Ok(());
+    }
+
+    let Some(mob) = world.mob_entities.get(target_id) else {
+        return Ok(());
     };
-    if !attack_range.is_finite() || attack_range <= 0.0 {
+    let Some((attack_range, base_damage, attack_speed)) =
+        attacker_melee_attributes(attacker, world)?
+    else {
+        return Ok(());
+    };
+    if !melee_in_range(
+        attacker,
+        mob.position,
+        mob.width / 2.0,
+        mob.height,
+        attack_range,
+    ) {
         return Ok(());
     }
-
-    // Player's standing hit box is 0.6 × 1.8. Measure from the attacker's
-    // eye to the nearest point on the target box, matching entity reach checks
-    // more closely than comparing the two feet positions.
-    let eye = [
-        attacker.position[0],
-        attacker.position[1] + 1.62,
-        attacker.position[2],
-    ];
-    let closest = [
-        eye[0].clamp(target.position[0] - 0.3, target.position[0] + 0.3),
-        eye[1].clamp(target.position[1], target.position[1] + 1.8),
-        eye[2].clamp(target.position[2] - 0.3, target.position[2] + 0.3),
-    ];
-    let distance_squared = (eye[0] - closest[0]).powi(2)
-        + (eye[1] - closest[1]).powi(2)
-        + (eye[2] - closest[2]).powi(2);
-    if distance_squared > attack_range.powi(2) {
+    let Some(damage) = charged_melee_damage(attacker, base_damage, attack_speed) else {
         return Ok(());
-    }
-
-    let cooldown_ticks = (20.0 / attack_speed.max(0.1)).ceil() as u64;
-    let elapsed_ticks = attacker
-        .last_attack_tick
-        .map(|last| attacker.server_tick.saturating_sub(last))
-        .unwrap_or(cooldown_ticks);
-    if elapsed_ticks == 0 {
+    };
+    let dx = mob.position[0] - attacker.position[0];
+    let dz = mob.position[2] - attacker.position[2];
+    let horizontal = (dx * dx + dz * dz).sqrt();
+    let knockback = if horizontal > 1.0e-6 {
+        [dx / horizontal * 0.4, 0.1, dz / horizontal * 0.4]
+    } else {
+        [0.0, 0.1, 0.0]
+    };
+    let Some(outcome) = world.mob_entities.hurt(target_id, damage as f32, knockback) else {
         return Ok(());
-    }
-    attacker.last_attack_tick = Some(attacker.server_tick);
-    if !base_damage.is_finite() || base_damage <= 0.0 {
-        return Ok(());
-    }
-    // Player.attack scales damage while the attack-strength ticker refills;
-    // a partly charged hit remains valid, with the vanilla 20% floor.
-    let strength = (elapsed_ticks as f64 / cooldown_ticks.max(1) as f64).clamp(0.0, 1.0);
-    let damage = base_damage * (0.2 + strength * strength * 0.8);
-
-    let dx = target.position[0] - attacker.position[0];
-    let dz = target.position[2] - attacker.position[2];
-    let source_yaw = (-(dx as f32)).atan2(dz as f32).to_degrees();
-    world.player_broadcast.queue_attack(
+    };
+    // The mob's chunk must be rewritten even if it died before any autosave
+    // tracked it, or the saved compound would resurrect it.
+    world
+        .entity_chunks_to_save
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(entity_chunk(outcome.position));
+    // Vanilla entity status: 2 = hurt, 3 = death. Observers (including the
+    // attacker) learn health through the metadata sync; a dead mob leaves
+    // their view through the stale-entity removal in `sync_mob_entities`.
+    world.publish_entity_status(
         target_id,
-        PendingPlayerAttack {
-            damage: damage as f32,
-            source_yaw,
-            attacker_name: attacker.name.clone(),
-        },
-    );
+        outcome.position,
+        if outcome.died { 3 } else { 2 },
+    )?;
     Ok(())
 }
 
@@ -9525,6 +9694,126 @@ fn publish_player_state(player: &PlayerSession, world: &PreparedPlayWorld) {
     // tick, do not re-insert a stale snapshot.
 }
 
+/// Replicate server-owned mobs to this session, mirroring
+/// `sync_item_entities`: new in a sent chunk -> AddEntity + health metadata,
+/// moved -> position/motion, hurt -> health metadata, gone or out of view ->
+/// RemoveEntities. A mob whose kind is missing from the entity-type registry
+/// is skipped rather than ending the session.
+fn sync_mob_entities(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    if !player.loaded {
+        return Ok(());
+    }
+    let mut visible = HashSet::new();
+    for mob in world.mob_entities.all() {
+        if !player.sent_chunks.contains(&entity_chunk(mob.position)) {
+            continue;
+        }
+        let Some(entity_kind) = world
+            .resources
+            .builtin_registries
+            .get("minecraft:entity_type")
+            .and_then(|ids| ids.id(&mob.kind))
+        else {
+            continue;
+        };
+        visible.insert(mob.id);
+        if let Some(previous) = player.known_mob_entities.get(&mob.id) {
+            if previous.position != mob.position || previous.yaw != mob.yaw {
+                writer
+                    .send(
+                        &play::Clientbound::EntityPositionSync(play::EntityPositionSync {
+                            id: mob.id,
+                            path: play::PositionPath::Linear(mob.position),
+                            yaw: mob.yaw,
+                            pitch: mob.pitch,
+                            on_ground: mob.on_ground,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("sync mob position: {error}"))?;
+            }
+            if previous.velocity != mob.velocity {
+                writer
+                    .send(
+                        &play::Clientbound::SetEntityMotion(play::SetEntityMotion {
+                            id: mob.id,
+                            velocity: mob.velocity,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("sync mob velocity: {error}"))?;
+            }
+            if previous.health != mob.health {
+                send_mob_health(writer, world, &mob)?;
+            }
+            player.known_mob_entities.insert(mob.id, mob);
+            continue;
+        }
+        writer
+            .send(
+                &play::Clientbound::AddEntity(play::AddEntity {
+                    id: mob.id,
+                    uuid: mob.uuid,
+                    kind: entity_kind,
+                    position: mob.position,
+                    velocity: mob.velocity,
+                    pitch: (mob.pitch * 256.0 / 360.0) as i8,
+                    yaw: (mob.yaw * 256.0 / 360.0) as i8,
+                    head_yaw: (mob.yaw * 256.0 / 360.0) as i8,
+                    data: 0,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("send mob entity spawn: {error}"))?;
+        send_mob_health(writer, world, &mob)?;
+        player.known_mob_entities.insert(mob.id, mob);
+    }
+    let stale: Vec<i32> = player
+        .known_mob_entities
+        .keys()
+        .copied()
+        .filter(|id| !visible.contains(id))
+        .collect();
+    if !stale.is_empty() {
+        writer
+            .send(
+                &play::Clientbound::RemoveEntities(play::RemoveEntities { ids: stale.clone() })
+                    .encode(),
+            )
+            .map_err(|error| format!("remove stale mob entities: {error}"))?;
+        for id in stale {
+            player.known_mob_entities.remove(&id);
+        }
+    }
+    Ok(())
+}
+
+fn send_mob_health(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    world: &PreparedPlayWorld,
+    mob: &MobEntity,
+) -> Result<(), String> {
+    // LivingEntity health metadata; the ID is the one the resource exporter
+    // read from the official runtime (shared with the player path).
+    writer
+        .send(
+            &play::Clientbound::SetEntityData(play::SetEntityData {
+                id: mob.id,
+                values: vec![(
+                    world.resources.player_float_ids.health,
+                    entity_data::serializer::FLOAT,
+                    EntityDataValue::Float(mob.health),
+                )],
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("send mob health metadata: {error}"))
+}
+
 /// Replicate other connected players to this session. The pattern mirrors
 /// `sync_item_entities`: new → AddEntity+PlayerInfoUpdate, moved → positional
 /// packets, gone → RemoveEntities+PlayerInfoRemove.
@@ -11458,10 +11747,12 @@ mod tests {
                 Tag::compound([("FixtureOrb", Tag::String("preserve".into()))]),
             ),
         ]));
+        let mobs = MobEntityStore::default();
         let stores = PlayEntityChunkStores {
             saved_item_nbt: &saved_item_nbt,
             item_entities: &items,
             experience_orbs: &orbs,
+            mob_entities: &mobs,
             loaded_entity_chunks: &loaded,
             entity_chunks_to_save: &dirty,
             preserved_entities: &preserved,
@@ -11944,7 +12235,8 @@ mod tests {
             level_events: Mutex::new(LevelEventLog::default()),
             entity_ids: entity_ids.clone(),
             item_entities: ItemEntityStore::with_allocator(entity_ids.clone()),
-            experience_orbs: ExperienceOrbStore::with_allocator(entity_ids),
+            experience_orbs: ExperienceOrbStore::with_allocator(entity_ids.clone()),
+            mob_entities: MobEntityStore::with_allocator(entity_ids),
             loaded_entity_chunks: Mutex::new(HashSet::new()),
             entity_chunks_to_save: Mutex::new(HashSet::new()),
             preserved_entities: Mutex::new(HashMap::new()),
@@ -12864,6 +13156,92 @@ mod tests {
                 if items[36].is_none()
         ));
         assert!(world.item_entities.all().is_empty());
+
+        // Mob vertical slice: a server-owned zombie replicates to a loaded
+        // viewer, takes a charged melee hit through the attack packet path,
+        // and leaves the view when the second hit kills it.
+        let zombie_id = world
+            .mob_entities
+            .spawn(crate::mob_entity::ZOMBIE, [1.5, 64.0, 0.5], 90.0, 2.0)
+            .expect("spawn fixture zombie");
+        drop_viewer.position = spawn;
+        drop_viewer.health_state = Some(
+            crate::survival::PlayerHealth::new(
+                world.resources.player_attributes.clone(),
+                world.resources.player_float_ids,
+                20.0,
+            )
+            .expect("initialize attacker health state"),
+        );
+        drop_viewer.health = 20.0;
+        drop_viewer.level_event_cursor = world.latest_level_event_sequence();
+        sync_mob_entities(&mut drop_writer, &mut drop_viewer, &world)
+            .expect("replicate zombie to its loaded viewer");
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::AddEntity(packet)
+                if packet.id == zombie_id
+                    && packet.kind
+                        == world
+                            .resources
+                            .builtin_registries
+                            .get("minecraft:entity_type")
+                            .and_then(|ids| ids.id("minecraft:zombie"))
+                            .unwrap()
+        ));
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::SetEntityData(packet) if packet.id == zombie_id
+        ));
+        process_player_attack(&mut drop_viewer, zombie_id, Some(&world))
+            .expect("attack the zombie through the melee path");
+        assert_eq!(
+            world.mob_entities.get(zombie_id).map(|mob| mob.health),
+            Some(1.0),
+            "one charged fist hit deals the player attack_damage default"
+        );
+        send_pending_level_events(&mut drop_writer, &mut drop_viewer, &world)
+            .expect("deliver the zombie hurt status");
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::EntityEvent(play::EntityEvent { id, event: 2 })
+                if id == zombie_id
+        ));
+        sync_mob_entities(&mut drop_writer, &mut drop_viewer, &world)
+            .expect("sync zombie knockback and health");
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::SetEntityMotion(packet) if packet.id == zombie_id
+        ));
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::SetEntityData(packet) if packet.id == zombie_id
+        ));
+        // Let the hurt cooldown decay and recharge the attack strength.
+        for _ in 0..11 {
+            world
+                .mob_entities
+                .tick(|mob, _| Ok(Some((mob.position, true))))
+                .expect("decay zombie hurt cooldown");
+        }
+        drop_viewer.server_tick += 10;
+        process_player_attack(&mut drop_viewer, zombie_id, Some(&world))
+            .expect("land the killing hit");
+        assert!(world.mob_entities.get(zombie_id).is_none());
+        send_pending_level_events(&mut drop_writer, &mut drop_viewer, &world)
+            .expect("deliver the zombie death status");
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::EntityEvent(play::EntityEvent { id, event: 3 })
+                if id == zombie_id
+        ));
+        sync_mob_entities(&mut drop_writer, &mut drop_viewer, &world)
+            .expect("remove the dead zombie from the viewer");
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::RemoveEntities(play::RemoveEntities { ids })
+                if ids == vec![zombie_id]
+        ));
 
         // The fixture used several independent PlayerSession owners. Release
         // their ticket sources before the lifecycle assertions below.

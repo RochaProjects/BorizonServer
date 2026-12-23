@@ -4,7 +4,7 @@
 //! the modeled item/orb state to and from vanilla entity compounds. Other entity
 //! kinds remain opaque compounds owned by the PLAY world.
 
-use crate::{experience_orb::ExperienceOrb, item_entity::DroppedItem};
+use crate::{experience_orb::ExperienceOrb, item_entity::DroppedItem, mob_entity::MobEntity};
 use horizon_protocol::item::SavedNbtContext;
 use horizon_world::nbt::Tag;
 
@@ -25,6 +25,19 @@ pub(crate) enum RestoredEntity {
         value: i32,
         count: u32,
         age: i32,
+        on_ground: bool,
+    },
+    /// A living kind with a definition in `mob_entity`; every other living
+    /// kind stays an opaque preserved compound until its slice lands.
+    Mob {
+        kind: String,
+        uuid: u128,
+        position: [f64; 3],
+        velocity: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+        health: f32,
+        max_health: f32,
         on_ground: bool,
     },
 }
@@ -164,6 +177,42 @@ fn base_tag(
     tag
 }
 
+fn float_value(tag: Option<&Tag>) -> Option<f32> {
+    match tag? {
+        Tag::Float(value) => Some(f32::from_bits(*value)),
+        Tag::Double(value) => Some(f64::from_bits(*value) as f32),
+        other => number(Some(other)).map(|value| value as f32),
+    }
+    .filter(|value| value.is_finite())
+}
+
+fn rotation(tag: Option<&Tag>) -> (f32, f32) {
+    let Some(Tag::List(values)) = tag else {
+        return (0.0, 0.0);
+    };
+    let [yaw, pitch] = values.as_slice() else {
+        return (0.0, 0.0);
+    };
+    (
+        float_value(Some(yaw)).unwrap_or(0.0),
+        float_value(Some(pitch)).unwrap_or(0.0),
+    )
+}
+
+/// Saved `attributes` list: `[{id: "minecraft:max_health", base: 20.0}]`.
+/// Modifiers are preserved opaquely in the raw compound; only the base is
+/// read, matching what the owner currently models.
+fn saved_max_health(tag: &Tag) -> Option<f32> {
+    let Tag::List(entries) = tag.get("attributes")? else {
+        return None;
+    };
+    entries.iter().find_map(|entry| {
+        (tag_string(entry.get("id")).as_deref() == Some("minecraft:max_health"))
+            .then(|| float_value(entry.get("base")))
+            .flatten()
+    })
+}
+
 pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity> {
     let kind = tag_string(tag.get("id"))?;
     let uuid = uuid_from_tag(tag.get("UUID"))?;
@@ -208,7 +257,27 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 .clamp(0, i16::MAX as i64) as i32,
             on_ground,
         }),
-        _ => None,
+        _ => {
+            let definition = crate::mob_entity::definition(&kind)?;
+            let (yaw, pitch) = rotation(tag.get("Rotation"));
+            let max_health = saved_max_health(tag)
+                .filter(|value| *value > 0.0)
+                .unwrap_or(definition.max_health);
+            let health = float_value(tag.get("Health"))
+                .unwrap_or(max_health)
+                .clamp(0.0, max_health);
+            Some(RestoredEntity::Mob {
+                kind,
+                uuid,
+                position,
+                velocity,
+                yaw,
+                pitch,
+                health,
+                max_health,
+                on_ground,
+            })
+        }
     }
 }
 
@@ -269,6 +338,33 @@ pub(crate) fn encode_orb(orb: &ExperienceOrb, raw: Option<&Tag>) -> Tag {
         ),
         ("Value", Tag::Short(orb.value as i16)),
         ("Count", Tag::Int(orb.count.min(i32::MAX as u32) as i32)),
+    ] {
+        put(&mut tag, key, value);
+    }
+    tag
+}
+
+pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
+    let mut tag = base_tag(
+        &mob.kind,
+        mob.uuid,
+        mob.position,
+        mob.velocity,
+        mob.on_ground,
+        raw,
+    );
+    // Modeled fields win over the preserved compound; everything else the
+    // save carried (equipment, effects, custom data) rides along untouched
+    // until its own slice models it.
+    for (key, value) in [
+        (
+            "Rotation",
+            Tag::List(vec![
+                Tag::Float(mob.yaw.to_bits()),
+                Tag::Float(mob.pitch.to_bits()),
+            ]),
+        ),
+        ("Health", Tag::Float(mob.health.to_bits())),
     ] {
         put(&mut tag, key, value);
     }
@@ -497,5 +593,97 @@ mod tests {
         assert_eq!(saved.get("Health"), Some(&health));
         assert_eq!(saved.get("Age"), Some(&Tag::Short(0)));
         assert_eq!(saved.get("custom_data"), Some(&custom));
+    }
+    #[test]
+    fn zombie_round_trip_keeps_health_rotation_and_unmodeled_fields() {
+        let nbt = SavedNbtContext::new(&Builtin::default(), &Dynamic::default());
+        let uuid = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+        let custom = Tag::String("preserve".into());
+        let raw = Tag::compound([
+            ("id", Tag::String("minecraft:zombie".into())),
+            ("UUID", uuid_tag(uuid)),
+            (
+                "Pos",
+                Tag::List(
+                    [1.5f64, 64.0, -2.5]
+                        .map(|v| Tag::Double(v.to_bits()))
+                        .into(),
+                ),
+            ),
+            (
+                "Motion",
+                Tag::List([0.0f64; 3].map(|v| Tag::Double(v.to_bits())).into()),
+            ),
+            (
+                "Rotation",
+                Tag::List(vec![
+                    Tag::Float(90.0f32.to_bits()),
+                    Tag::Float(10.0f32.to_bits()),
+                ]),
+            ),
+            ("Health", Tag::Float(13.5f32.to_bits())),
+            (
+                "attributes",
+                Tag::List(vec![Tag::compound([
+                    ("id", Tag::String("minecraft:max_health".into())),
+                    ("base", Tag::Double(24.0f64.to_bits())),
+                ])]),
+            ),
+            ("custom_data", custom.clone()),
+        ]);
+        let Some(RestoredEntity::Mob {
+            kind,
+            health,
+            max_health,
+            yaw,
+            pitch,
+            ..
+        }) = decode(&raw, &nbt)
+        else {
+            panic!("expected a supported saved zombie");
+        };
+        assert_eq!(kind, "minecraft:zombie");
+        assert_eq!(health, 13.5);
+        assert_eq!(max_health, 24.0);
+        assert_eq!((yaw, pitch), (90.0, 10.0));
+
+        let mob = MobEntity {
+            id: 7,
+            uuid,
+            kind,
+            width: 0.6,
+            height: 1.95,
+            position: [2.5, 64.0, -2.5],
+            velocity: [0.0; 3],
+            yaw: 45.0,
+            pitch: 0.0,
+            health: 9.0,
+            max_health,
+            on_ground: true,
+            age_ticks: 0,
+            invulnerable_time: 0,
+            last_hurt: 0.0,
+        };
+        let saved = encode_mob(&mob, Some(&raw));
+        assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));
+        assert_eq!(saved.get("custom_data"), Some(&custom));
+        assert!(matches!(
+            decode(&saved, &nbt),
+            Some(RestoredEntity::Mob { health, .. }) if health == 9.0
+        ));
+    }
+
+    #[test]
+    fn living_kind_without_definition_stays_opaque() {
+        let nbt = SavedNbtContext::new(&Builtin::default(), &Dynamic::default());
+        let raw = Tag::compound([
+            ("id", Tag::String("minecraft:cow".into())),
+            ("UUID", uuid_tag(3)),
+            (
+                "Pos",
+                Tag::List([0.5f64, 64.0, 0.5].map(|v| Tag::Double(v.to_bits())).into()),
+            ),
+        ]);
+        assert!(decode(&raw, &nbt).is_none());
     }
 }

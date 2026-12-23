@@ -5370,6 +5370,34 @@ fn apply_pending_player_attacks(
     Ok(())
 }
 
+/// Minimal unsigned command surface until the vanilla command tree is ported:
+/// known commands answer, unknown ones get the vanilla-style error, and no
+/// command packet may end the PLAY session.
+fn handle_chat_command(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    command: &str,
+) -> Result<(), String> {
+    let name = command
+        .trim_start_matches('/')
+        .split_whitespace()
+        .next()
+        .unwrap_or_default();
+    let content = match name {
+        "help" | "?" => "Available commands: /help".to_string(),
+        "" => "Unknown or incomplete command".to_string(),
+        other => format!("Unknown or incomplete command: /{other}"),
+    };
+    writer
+        .send(
+            &play::Clientbound::SystemChat(play::SystemChat {
+                content: horizon_world::nbt::Tag::String(content.as_str().into()),
+                overlay: false,
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("answer PLAY chat command: {error}"))
+}
+
 fn process_play_packet(
     writer: &mut horizon_protocol::connection::ConnWriter,
     packet: play::Serverbound,
@@ -5458,6 +5486,14 @@ fn process_play_packet(
                 .map_err(|error| format!("echo offline PLAY chat: {error}"))?;
         }
         play::Serverbound::ChatAck(_) => {}
+        play::Serverbound::ChatCommand(packet) => {
+            handle_chat_command(writer, &packet.command)?;
+        }
+        play::Serverbound::ChatCommandSigned(packet) => {
+            // Secure chat is disabled on this offline listener; the command
+            // text is still authoritative for the unsigned command surface.
+            handle_chat_command(writer, &packet.command)?;
+        }
         play::Serverbound::RecipeBookChangeSettings(packet) => {
             if let Ok(index) = usize::try_from(packet.book_type)
                 && let Some(settings) = player.recipe_book_settings.get_mut(index)
@@ -10998,6 +11034,43 @@ mod tests {
                 overlay: false,
             })
         );
+    }
+
+    #[test]
+    fn chat_commands_answer_without_ending_the_play_session() {
+        let (server_pipe, client_pipe) = Pipe::pair();
+        let (_, mut writer) = Connection::local(server_pipe).split();
+        let mut client = Connection::local(client_pipe);
+        let mut player = PlayerSession::new([0.5, 64.0, 0.5], 1, 9);
+        let mut pending_keepalive = None;
+        let mut last_keepalive = Instant::now();
+
+        for (command, expected) in [
+            ("help", "Available commands: /help"),
+            (
+                "gamemode creative",
+                "Unknown or incomplete command: /gamemode",
+            ),
+        ] {
+            process_play_packet(
+                &mut writer,
+                play::Serverbound::ChatCommand(play::ChatCommand {
+                    command: command.into(),
+                }),
+                &mut player,
+                &mut pending_keepalive,
+                &mut last_keepalive,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                receive_clientbound(&mut client),
+                play::Clientbound::SystemChat(play::SystemChat {
+                    content: horizon_world::nbt::Tag::String(expected.into()),
+                    overlay: false,
+                })
+            );
+        }
     }
 
     #[test]

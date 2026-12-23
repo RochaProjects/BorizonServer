@@ -44,6 +44,10 @@ java -cp "$build_dir/classes:$classpath" \
   dev.horizonlab.parity.VanillaLightOcclusionExporter "$work_dir/light-occlusion.json"
 java -cp "$build_dir/classes:$classpath" \
   dev.horizonlab.parity.VanillaServerPlayerResourcesExporter "$resources_dir"
+# Id tables of the 1.13-era data fixers, for upgrading pre-1.13 saves
+# (horizon-world's datafix/tables.rs reads datafix-tables.json).
+java -cp "$build_dir/classes:$classpath" \
+  dev.horizonlab.parity.VanillaDataFixTablesExporter "$work_dir/datafix-tables.json"
 
 python3 - "$work_dir/facts.json" "$work_dir/block_flags.json" <<'PY'
 import json
@@ -59,7 +63,7 @@ pathlib.Path(sys.argv[2]).write_text(
 )
 PY
 
-for file in facts.json block-behaviours.json gameplay-facts.json light-occlusion.json; do
+for file in facts.json block-behaviours.json gameplay-facts.json light-occlusion.json datafix-tables.json; do
   [[ -s "$work_dir/$file" ]] || { echo "server block exporter did not produce $file" >&2; exit 1; }
   install -m 0644 "$work_dir/$file" "$resources_dir/$file"
 done

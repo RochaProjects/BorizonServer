@@ -30,7 +30,7 @@ The input resource directory must already contain `facts.json`, `worldgen/block_
 
 ## Root block registry and gameplay facts
 
-`export-server-block-data.sh` creates `facts.json`, `block-behaviours.json`, `gameplay-facts.json`, `movement-properties.nbt`, `landing-definitions.json` and `worldgen/block_flags.json` from the vanilla 26.3 server runtime. `facts.json` comes from the same server-side exporter used by the prepare pipeline, so its rows include the `air` and `fluid` columns consumed by Horizon. Movement coefficients and landing callback bindings are read from vanilla's built-in block registry/classes; no client jar, client assets or client libraries are used.
+`export-server-block-data.sh` creates `facts.json`, `block-behaviours.json`, `gameplay-facts.json`, `movement-properties.nbt`, `landing-definitions.json`, `datafix-tables.json` (the 1.13-era data-fixer id tables horizon-world needs to upgrade pre-1.13 saves) and `worldgen/block_flags.json` from the vanilla 26.3 server runtime. `facts.json` comes from the same server-side exporter used by the prepare pipeline, so its rows include the `air` and `fluid` columns consumed by Horizon. Movement coefficients and landing callback bindings are read from vanilla's built-in block registry/classes; no client jar, client assets or client libraries are used.
 
 ```sh
 tools/server-data/export-server-block-data.sh \

@@ -9093,6 +9093,19 @@ fn sync_experience_orbs(
                     )
                     .map_err(|error| format!("sync experience after orb pickup: {error}"))?;
             }
+            // Vanilla removes the orb in the same tick as the final take;
+            // without this the collector kept a ghost entity until the next
+            // sync found it stale. A partial pickup leaves it known/alive.
+            if pickup.exhausted && player.known_experience_orbs.remove(&pickup.id).is_some() {
+                writer
+                    .send(
+                        &play::Clientbound::RemoveEntities(play::RemoveEntities {
+                            ids: vec![pickup.id],
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("remove exhausted experience orb: {error}"))?;
+            }
         }
     }
     let stale: Vec<i32> = player

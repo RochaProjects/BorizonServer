@@ -78,6 +78,10 @@ fn pull_toward_player(position: [f64; 3], velocity: [f64; 3], target: [f64; 3]) 
 pub(crate) struct ExperiencePickup {
     pub(crate) id: i32,
     pub(crate) value: u32,
+    /// True when this unit was the orb's last `Count` and the entity is gone,
+    /// so the session can send `RemoveEntities` in the same tick as the take
+    /// animation instead of one sync later.
+    pub(crate) exhausted: bool,
 }
 
 #[derive(Default)]
@@ -396,7 +400,11 @@ impl ExperienceOrbStore {
         } else {
             orb.count -= 1;
         }
-        Some(ExperiencePickup { id, value })
+        Some(ExperiencePickup {
+            id,
+            value,
+            exhausted: removed,
+        })
     }
 }
 
@@ -638,7 +646,8 @@ mod tests {
             store.take_one_for_player([0.0; 3]),
             Some(ExperiencePickup {
                 id: first,
-                value: 3
+                value: 3,
+                exhausted: false
             })
         );
         assert_eq!(store.all().len(), 1);
@@ -648,7 +657,8 @@ mod tests {
             store.take_one_for_player([0.0; 3]),
             Some(ExperiencePickup {
                 id: first,
-                value: 3
+                value: 3,
+                exhausted: true
             })
         );
         assert!(store.all().is_empty());

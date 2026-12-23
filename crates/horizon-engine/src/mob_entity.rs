@@ -88,6 +88,18 @@ pub(crate) const SHEEP: MobDefinition = MobDefinition {
     ranged: false,
 };
 
+pub(crate) const CHICKEN: MobDefinition = MobDefinition {
+    kind: "minecraft:chicken",
+    width: 0.4,
+    height: 0.7,
+    step_height: 0.6,
+    max_health: 4.0,
+    xp_reward: (1, 3),
+    hostile: false,
+    burns_in_daylight: false,
+    ranged: false,
+};
+
 pub(crate) const SKELETON: MobDefinition = MobDefinition {
     kind: "minecraft:skeleton",
     width: 0.6,
@@ -107,6 +119,7 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:pig" => Some(PIG),
         "minecraft:sheep" => Some(SHEEP),
         "minecraft:skeleton" => Some(SKELETON),
+        "minecraft:chicken" => Some(CHICKEN),
         _ => None,
     }
 }

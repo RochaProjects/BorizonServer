@@ -69,7 +69,7 @@ pub struct TerrainRegion<'r, B: TerrainBlockStates> {
     world_seed: Option<i64>,
     /// `schedule_block_tick`'s recent states and their blocks' default states
     /// (the registry resolves those by name).
-    tick_defaults: Vec<(BlockStateId, BlockStateId)>,
+    tick_defaults: Vec<(BlockStateId, TickTypeId)>,
 }
 /// Where each chunk of a region sits in its list: a grid over the chunks'
 /// bounding box while it is small (the usual square of neighbours), else a
@@ -380,25 +380,25 @@ impl<B: TerrainBlockStates> PlacementContext for TerrainRegion<'_, B> {
         delay: i32,
     ) -> Result<(), PlacementQueryError> {
         let known = self.tick_defaults.iter().find(|(s, _)| *s == block);
-        let block = match known {
-            Some(&(_, default)) => default,
+        let kind = match known {
+            Some(&(_, kind)) => kind,
             None => {
                 let registry = self.chunks[0].registry();
-                let state = registry
-                    .state(block)
-                    .ok_or(RegionError::InvalidTickState(block))?;
-                // Default state IDs provide one identity per block, separate from fluids.
-                let default = registry
-                    .default_state(&state.name)
+                // Scheduled block ticks carry the registry-order block index
+                // (the identity level tick execution and saved-tick encoding
+                // use), not a block-state ID.
+                let kind = registry
+                    .block_index(block)
+                    .map(|index| TickTypeId(u32::from(index)))
                     .ok_or(RegionError::InvalidTickState(block))?;
                 if self.tick_defaults.len() >= 16 {
                     self.tick_defaults.clear();
                 }
-                self.tick_defaults.push((block, default));
-                default
+                self.tick_defaults.push((block, kind));
+                kind
             }
         };
-        self.request_tick(TickKind::Block, position, TickTypeId(block.0), delay)
+        self.request_tick(TickKind::Block, position, kind, delay)
             .map_err(Into::into)
     }
     fn schedule_fluid_tick(

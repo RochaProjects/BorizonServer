@@ -272,6 +272,25 @@ impl BlockRegistry {
         self.defaults.get(name).copied()
     }
 
+    /// Registry-order block index of the block owning `id` (vanilla's `Block`
+    /// registry ID, the identity scheduled block ticks carry). States of one
+    /// block are contiguous, so this counts the distinct blocks before `id`.
+    pub fn block_index(&self, id: BlockStateId) -> Option<u16> {
+        let target = self.state(id)?;
+        let mut index = 0u16;
+        let mut previous: Option<&str> = None;
+        for state in &self.states[..=id.0 as usize] {
+            if previous != Some(state.name.as_str()) {
+                if state.name == target.name {
+                    return Some(index);
+                }
+                index = index.checked_add(1)?;
+                previous = Some(state.name.as_str());
+            }
+        }
+        None
+    }
+
     /// The values `property` takes on `block`, in `Property.getPossibleValues`
     /// order. The state list is in `StateDefinition` order (properties sorted
     /// by name, values in their own order), so a value's first appearance is
@@ -474,6 +493,19 @@ mod tests {
             ),
         ]))
         .unwrap()
+    }
+
+    #[test]
+    fn block_index_is_the_registry_order_block_not_the_state() {
+        let registry = registry();
+        // air, stone, log (3 states), door (3 states): state IDs and block
+        // indexes diverge as soon as a block has more than one state.
+        assert_eq!(registry.block_index(BlockStateId(0)), Some(0));
+        assert_eq!(registry.block_index(BlockStateId(1)), Some(1));
+        assert_eq!(registry.block_index(BlockStateId(2)), Some(2));
+        assert_eq!(registry.block_index(BlockStateId(4)), Some(2));
+        assert_eq!(registry.block_index(BlockStateId(7)), Some(3));
+        assert_eq!(registry.block_index(BlockStateId(8)), None);
     }
 
     fn materialized(name: &str, properties: &[(&str, Tag)]) -> Tag {

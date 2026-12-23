@@ -480,10 +480,16 @@ pub(crate) fn save(
             }
         },
     };
+    let is_new_player = existing.is_none();
     let mut root = existing.unwrap_or_else(|| Tag::Compound(Default::default()));
     // PlayerDataStorage applies this before mutating/saving player state. Keep
     // older player files structurally upgraded before writing DataVersion 26.3.
-    horizon_world::datafix::update_player(&mut root);
+    // A brand-new player has no saved data to upgrade: running the fixer on an
+    // empty compound would read the missing DataVersion as a pre-1.13 save and
+    // demand the legacy datafix tables for a player who never existed.
+    if !is_new_player {
+        horizon_world::datafix::update_player(&mut root);
+    }
     if let Some(point) = respawn_point {
         save_respawn_point(&mut root, point);
     }
@@ -749,6 +755,59 @@ mod tests {
         assert_eq!(load_fall_distance(&saved), 4.75);
         let restored = load(&world, uuid, &item_nbt).unwrap().unwrap();
         assert_eq!(restored.fall_distance, 4.75);
+        fs::remove_dir_all(world).unwrap();
+    }
+
+    #[test]
+    fn saving_a_brand_new_player_does_not_run_the_legacy_datafixer() {
+        // Regression: save() used to run update_player on an empty compound
+        // for a player with no file yet, which reads the missing DataVersion
+        // as a pre-1.13 save and panics without the legacy datafix tables.
+        let world = std::env::temp_dir().join(format!(
+            "borizon-playerdata-new-player-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(world.join("players/data")).unwrap();
+        let uuid = 0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20;
+        let builtin = horizon_protocol::registry::Builtin::default();
+        let dynamic = horizon_protocol::registry::Dynamic::default();
+        let item_nbt = SavedNbtContext::new(&builtin, &dynamic);
+        save(
+            &world,
+            uuid,
+            [0.5, 80.0, 0.5],
+            0.0,
+            0.0,
+            0.0,
+            0,
+            &PlayerInventory::default(),
+            &item_nbt,
+            20.0,
+            FoodData::default(),
+            0,
+            300,
+            0,
+            0.0,
+            0,
+            0,
+            &[],
+            None,
+            [(false, false); 4],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+
+        let saved = read_dat(&path(&world, uuid)).unwrap().unwrap();
+        assert_eq!(
+            saved.get("DataVersion"),
+            Some(&Tag::Int(horizon_world::datafix::CURRENT))
+        );
+        assert!(load(&world, uuid, &item_nbt).unwrap().is_some());
         fs::remove_dir_all(world).unwrap();
     }
 

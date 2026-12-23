@@ -118,6 +118,10 @@ pub(crate) struct ServerResources {
 /// Load only gameplay resources. Client model bindings, textures, fonts, audio,
 /// shaders and other presentation assets are deliberately not read here.
 pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
+    // The legacy datafix tables live in the prepared bundle; without this the
+    // fixer falls back to a checkout-relative path that a deployed server
+    // does not have.
+    horizon_world::datafix::set_resources(root);
     if !root.is_dir() {
         return Err(format!(
             "server resource directory does not exist: {}",

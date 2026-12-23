@@ -2414,6 +2414,99 @@ impl PlayServer {
                 }
             }
         }
+        // Natural monster spawning (first slice): every second, each
+        // survival player gets a few attempts at a dark, solid-ground spot
+        // 24-32 blocks away, under the vanilla monster cap. Biome spawn
+        // lists, pack spawning and structure spawns are the E6 extraction;
+        // zombies are the only monster kind with a definition so far.
+        if runtime.game_time().rem_euclid(20) == 0
+            && world.difficulty > 0
+            && runtime.game_rules().bool("spawn_mobs")
+            && runtime.game_rules().bool("spawn_monsters")
+        {
+            let players: Vec<_> = world
+                .player_broadcast
+                .all()
+                .into_iter()
+                .filter(|player| matches!(player.game_mode, 0 | 2))
+                .collect();
+            let hostile_count = world
+                .mob_entities
+                .all()
+                .iter()
+                .filter(|mob| {
+                    crate::mob_entity::definition(&mob.kind)
+                        .is_some_and(|definition| definition.hostile)
+                })
+                .count();
+            if !players.is_empty() && hostile_count < 70 * players.len() {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                for player in &players {
+                    for _ in 0..4 {
+                        let angle = random.next_double() * std::f64::consts::TAU;
+                        let distance = 24.0 + random.next_double() * 8.0;
+                        let x = (player.position[0] + angle.sin() * distance).floor() as i32;
+                        let z = (player.position[2] + angle.cos() * distance).floor() as i32;
+                        let top = player.position[1].floor() as i32 + 8;
+                        let bottom = player.position[1].floor() as i32 - 16;
+                        let level = resident.level();
+                        let Some(ground_y) = monster_spawn_ground_y(
+                            x,
+                            z,
+                            top,
+                            bottom,
+                            |pos| {
+                                level.is_loaded(pos)
+                                    && world
+                                        .resources
+                                        .behaviours
+                                        .facts(level.block_state(pos))
+                                        .flags
+                                        & state_flags::FULL_COLLISION
+                                        != 0
+                            },
+                            |pos| {
+                                level.is_loaded(pos)
+                                    && world
+                                        .resources
+                                        .behaviours
+                                        .facts(level.block_state(pos))
+                                        .flags
+                                        & state_flags::COLLISION_EMPTY
+                                        != 0
+                            },
+                            |pos| {
+                                (level.sky_light(pos) - level.sky_darken())
+                                    .max(level.block_light(pos))
+                            },
+                        ) else {
+                            continue;
+                        };
+                        let position = [
+                            f64::from(x) + 0.5,
+                            f64::from(ground_y + 1),
+                            f64::from(z) + 0.5,
+                        ];
+                        let max_health = world
+                            .resources
+                            .entity_attribute_default("minecraft:zombie", "minecraft:max_health")
+                            .map(|value| value as f32)
+                            .filter(|value| value.is_finite() && *value > 0.0)
+                            .unwrap_or(crate::mob_entity::ZOMBIE.max_health);
+                        world.mob_entities.spawn(
+                            crate::mob_entity::ZOMBIE,
+                            position,
+                            (random.next_double() * 360.0) as f32,
+                            max_health,
+                        )?;
+                        break;
+                    }
+                }
+            }
+        }
         let changes = runtime.take_block_changes();
         let events = runtime.take_level_events();
         let save_result = if autosave {
@@ -5794,6 +5887,26 @@ fn spawn_mob_death_loot(
             .spawn_reward(reward, position, &mut *random)?;
     }
     Ok(())
+}
+
+/// Ground search for a natural monster spawn: the highest solid block in
+/// the column window with two open blocks above it and raw brightness at
+/// most 7 at feet level (vanilla monster darkness, simplified).
+fn monster_spawn_ground_y(
+    x: i32,
+    z: i32,
+    top: i32,
+    bottom: i32,
+    mut is_solid: impl FnMut(BlockPos) -> bool,
+    mut is_open: impl FnMut(BlockPos) -> bool,
+    mut brightness: impl FnMut(BlockPos) -> i32,
+) -> Option<i32> {
+    (bottom..=top).rev().find(|y| {
+        is_solid(BlockPos::new(x, *y, z))
+            && is_open(BlockPos::new(x, y + 1, z))
+            && is_open(BlockPos::new(x, y + 2, z))
+            && brightness(BlockPos::new(x, y + 1, z)) <= 7
+    })
 }
 
 fn apply_pending_player_attacks(
@@ -11760,6 +11873,33 @@ mod tests {
                 content: horizon_world::nbt::Tag::String("<BorizonTest> hello".into()),
                 overlay: false,
             })
+        );
+    }
+
+    #[test]
+    fn monster_spawn_ground_needs_dark_solid_ground_with_headroom() {
+        // Solid floor at y=63, open above, dark: spawns on the floor.
+        assert_eq!(
+            monster_spawn_ground_y(0, 0, 72, 48, |pos| pos.y == 63, |pos| pos.y > 63, |_| 0),
+            Some(63)
+        );
+        // Bright feet level refuses the same column.
+        assert_eq!(
+            monster_spawn_ground_y(0, 0, 72, 48, |pos| pos.y == 63, |pos| pos.y > 63, |_| 15),
+            None
+        );
+        // A ceiling one block above the floor refuses it too.
+        assert_eq!(
+            monster_spawn_ground_y(
+                0,
+                0,
+                72,
+                48,
+                |pos| pos.y == 63 || pos.y == 65,
+                |pos| pos.y == 64,
+                |_| 0
+            ),
+            None
         );
     }
 

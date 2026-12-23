@@ -684,7 +684,7 @@ mod tests {
     fn living_kind_without_definition_stays_opaque() {
         let nbt = SavedNbtContext::new(&Builtin::default(), &Dynamic::default());
         let raw = Tag::compound([
-            ("id", Tag::String("minecraft:cow".into())),
+            ("id", Tag::String("minecraft:creeper".into())),
             ("UUID", uuid_tag(3)),
             (
                 "Pos",

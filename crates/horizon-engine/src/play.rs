@@ -5385,7 +5385,29 @@ fn handle_chat_command(
         .next()
         .unwrap_or_default();
     let content = match name {
-        "help" | "?" => "Available commands: /help, /list, /time query".to_string(),
+        "help" | "?" => {
+            "Available commands: /help, /list, /time query, /seed, /difficulty".to_string()
+        }
+        "seed" => {
+            // Vanilla /seed (read-only): the prepared world's seed.
+            format!("Seed: [{}]", world.map_or(0, |world| world.world_seed))
+        }
+        "difficulty" => {
+            // Vanilla /difficulty with no argument reports the level; the
+            // setter form needs the permission system and stays unknown.
+            let has_argument = command
+                .trim_start_matches('/')
+                .split_whitespace()
+                .nth(1)
+                .is_some();
+            if has_argument {
+                "Unknown or incomplete command: /difficulty".to_string()
+            } else {
+                let level = world.map_or(2, |world| world.difficulty).clamp(0, 3);
+                let name = ["Peaceful", "Easy", "Normal", "Hard"][level as usize];
+                format!("The difficulty is {name}")
+            }
+        }
         "list" => {
             // Vanilla /list: roster from the shared player broadcast (the
             // same owner that feeds the tab-list), sorted for a stable
@@ -11099,7 +11121,16 @@ mod tests {
         let mut last_keepalive = Instant::now();
 
         for (command, expected) in [
-            ("help", "Available commands: /help, /list, /time query"),
+            (
+                "help",
+                "Available commands: /help, /list, /time query, /seed, /difficulty",
+            ),
+            ("seed", "Seed: [0]"),
+            ("difficulty", "The difficulty is Normal"),
+            (
+                "difficulty hard",
+                "Unknown or incomplete command: /difficulty",
+            ),
             ("time query daytime", "The time is 0"),
             ("time query day", "The day is 0"),
             ("time set day", "Unknown or incomplete command: /time"),

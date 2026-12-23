@@ -1083,6 +1083,15 @@ enum PublishedLevelEvent {
         pos: [i32; 3],
         progress: i32,
     },
+    /// An item entity or experience orb was collected; observers who know
+    /// the entity play the take animation toward the collector. The
+    /// collector already received it directly and skips this event.
+    TakeItem {
+        item_id: i32,
+        collector_id: i32,
+        amount: i32,
+        position: [f64; 3],
+    },
 }
 
 #[derive(Default)]
@@ -3546,6 +3555,27 @@ impl PreparedPlayWorld {
                     entity_id,
                     position,
                     event,
+                },
+            )
+    }
+
+    fn publish_take_item(
+        &self,
+        item_id: i32,
+        collector_id: i32,
+        amount: i32,
+        position: [f64; 3],
+    ) -> Result<(), String> {
+        self.level_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append(
+                "minecraft:overworld".into(),
+                PublishedLevelEvent::TakeItem {
+                    item_id,
+                    collector_id,
+                    amount,
+                    position,
                 },
             )
     }
@@ -8850,6 +8880,29 @@ fn send_pending_level_events(
                     )
                     .map_err(|error| format!("send PLAY consumable particle: {error}"))?;
             }
+            PublishedLevelEvent::TakeItem {
+                item_id,
+                collector_id,
+                amount,
+                ..
+            } => {
+                if collector_id == player.entity_id
+                    || (!player.known_item_entities.contains_key(&item_id)
+                        && !player.known_experience_orbs.contains_key(&item_id))
+                {
+                    continue;
+                }
+                writer
+                    .send(
+                        &play::Clientbound::TakeItemEntity(play::TakeItemEntity {
+                            item: item_id,
+                            player: collector_id,
+                            amount,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send PLAY take item animation: {error}"))?;
+            }
             PublishedLevelEvent::EntityStatus {
                 entity_id, event, ..
             } => {
@@ -8902,6 +8955,7 @@ fn sync_item_entities(
                 .encode(),
             )
             .map_err(|error| format!("send collected item animation: {error}"))?;
+        world.publish_take_item(pickup.id, player.entity_id, pickup.amount, pickup.position)?;
     }
     if !pickups.is_empty() {
         writer
@@ -9091,6 +9145,7 @@ fn sync_experience_orbs(
                     .encode(),
                 )
                 .map_err(|error| format!("send collected experience orb animation: {error}"))?;
+            world.publish_take_item(pickup.id, player.entity_id, 1, pickup.position)?;
             let (remaining_xp, repaired) = player.inventory.mend_equipped(
                 player.selected_slot,
                 pickup.value,
@@ -9212,7 +9267,8 @@ fn event_pos(event: &PublishedLevelEvent) -> [i32; 3] {
         | PublishedLevelEvent::Crack { pos, .. } => *pos,
         PublishedLevelEvent::PlayerSound { position, .. }
         | PublishedLevelEvent::ItemParticle { position, .. }
-        | PublishedLevelEvent::EntityStatus { position, .. } => {
+        | PublishedLevelEvent::EntityStatus { position, .. }
+        | PublishedLevelEvent::TakeItem { position, .. } => {
             position.map(|value| value.floor() as i32)
         }
     }
@@ -9226,7 +9282,8 @@ fn event_location(event: &PublishedLevelEvent) -> [f64; 3] {
         PublishedLevelEvent::Crack { pos, .. } => pos.map(f64::from),
         PublishedLevelEvent::PlayerSound { position, .. }
         | PublishedLevelEvent::ItemParticle { position, .. }
-        | PublishedLevelEvent::EntityStatus { position, .. } => *position,
+        | PublishedLevelEvent::EntityStatus { position, .. }
+        | PublishedLevelEvent::TakeItem { position, .. } => *position,
     }
 }
 
@@ -12289,6 +12346,29 @@ mod tests {
             item_stack_id,
             world.resources.item_ids.id("minecraft:dirt").unwrap()
         );
+        // A second viewer who knows the item must see the take animation
+        // when the first viewer collects it, without collecting it itself.
+        let (observer_server_pipe, observer_client_pipe) = Pipe::pair();
+        let (_, mut observer_writer) = Connection::local(observer_server_pipe).split();
+        let mut observer_client = Connection::local(observer_client_pipe);
+        observer_client
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut observer = PlayerSession::new(spawn, 6, 14);
+        observer.loaded = true;
+        observer.awaiting_teleport = None;
+        observer.level_event_cursor = world.latest_level_event_sequence();
+        sync_item_entities(&mut observer_writer, &mut observer, &world)
+            .expect("replicate dropped item to the observer");
+        assert!(matches!(
+            receive_clientbound(&mut observer_client),
+            play::Clientbound::AddEntity(packet) if packet.id == item_id
+        ));
+        assert!(matches!(
+            receive_clientbound(&mut observer_client),
+            play::Clientbound::SetEntityData(packet) if packet.id == item_id
+        ));
 
         for _ in 0..40 {
             let runtime = world.runtime.lock().unwrap();
@@ -12329,6 +12409,8 @@ mod tests {
             world.item_entities.all()[0]
         );
         // Stand next to wherever the randomized pop landed before collecting.
+        drop_viewer.level_event_cursor = world.latest_level_event_sequence();
+        observer.level_event_cursor = world.latest_level_event_sequence();
         let landed = world.item_entities.all()[0].position;
         drop_viewer.position = [landed[0], landed[1] + 1.0, landed[2]];
         sync_item_entities(&mut drop_writer, &mut drop_viewer, &world)
@@ -12353,6 +12435,32 @@ mod tests {
             play::Clientbound::RemoveEntities(play::RemoveEntities { ids })
                 if ids == vec![item_id]
         ));
+        send_pending_level_events(&mut observer_writer, &mut observer, &world)
+            .expect("deliver the take animation to the observer");
+        assert!(matches!(
+            receive_clientbound(&mut observer_client),
+            play::Clientbound::TakeItemEntity(play::TakeItemEntity {
+                item,
+                player: 13,
+                amount: 1,
+            }) if item == item_id
+        ));
+        // The collector already got the animation directly; the shared
+        // event must not replay it.
+        send_pending_level_events(&mut drop_writer, &mut drop_viewer, &world)
+            .expect("collector consumes its own take event");
+        drop_client
+            .reader
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        assert!(
+            drop_client.recv().is_err(),
+            "collector must not receive the take animation twice"
+        );
+        drop_client
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
         let mut click_keepalive = None;
         let mut click_last_keepalive = Instant::now();
         process_play_packet(

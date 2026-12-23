@@ -82,6 +82,8 @@ pub(crate) struct ExperiencePickup {
     /// so the session can send `RemoveEntities` in the same tick as the take
     /// animation instead of one sync later.
     pub(crate) exhausted: bool,
+    /// Where the orb was taken from, for the observer take animation.
+    pub(crate) position: [f64; 3],
 }
 
 #[derive(Default)]
@@ -393,6 +395,7 @@ impl ExperienceOrbStore {
             (0..3).all(|axis| pmin[axis] < omax[axis] && pmax[axis] > omin[axis])
         })?;
         let orb = store.orbs.get_mut(&id)?;
+        let position = orb.position;
         let value = orb.value.max(0) as u32;
         let removed = orb.count <= 1;
         if removed {
@@ -404,6 +407,7 @@ impl ExperienceOrbStore {
             id,
             value,
             exhausted: removed,
+            position,
         })
     }
 }
@@ -642,25 +646,16 @@ mod tests {
         assert_eq!(merged[0].id, first);
         assert_eq!(merged[0].value, 3);
         assert_eq!(merged[0].count, 2);
+        let partial = store.take_one_for_player([0.0; 3]).unwrap();
         assert_eq!(
-            store.take_one_for_player([0.0; 3]),
-            Some(ExperiencePickup {
-                id: first,
-                value: 3,
-                exhausted: false
-            })
+            (partial.id, partial.value, partial.exhausted),
+            (first, 3, false)
         );
         assert_eq!(store.all().len(), 1);
         assert_eq!(store.all()[0].id, first, "runtime entity id remains stable");
         assert_eq!(store.all()[0].count, 1);
-        assert_eq!(
-            store.take_one_for_player([0.0; 3]),
-            Some(ExperiencePickup {
-                id: first,
-                value: 3,
-                exhausted: true
-            })
-        );
+        let last = store.take_one_for_player([0.0; 3]).unwrap();
+        assert_eq!((last.id, last.value, last.exhausted), (first, 3, true));
         assert!(store.all().is_empty());
     }
 

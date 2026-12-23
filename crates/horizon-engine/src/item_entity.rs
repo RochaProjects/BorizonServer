@@ -25,6 +25,8 @@ pub(crate) struct DroppedItem {
 pub(crate) struct ItemPickup {
     pub(crate) id: i32,
     pub(crate) amount: i32,
+    /// Where the item was taken from, for the observer take animation.
+    pub(crate) position: [f64; 3],
 }
 
 #[derive(Default)]
@@ -480,7 +482,11 @@ impl ItemEntityStore {
                 continue;
             }
             item.stack.count -= moved;
-            picked.push(ItemPickup { id, amount: moved });
+            picked.push(ItemPickup {
+                id,
+                amount: moved,
+                position: item.position,
+            });
         }
         store.items.retain(|_, item| item.stack.count > 0);
         picked
@@ -534,7 +540,14 @@ mod tests {
         assert_eq!(store.all()[0].pickup_delay, 0);
         let mut inventory = PlayerInventory::default();
         let pickups = store.collect_near([0.5, 65.0, 0.5], &mut inventory, |_| 64);
-        assert_eq!(pickups, vec![ItemPickup { id, amount: 3 }]);
+        assert_eq!(
+            pickups,
+            vec![ItemPickup {
+                id,
+                amount: 3,
+                position: [0.5, 64.0, 0.5]
+            }]
+        );
         assert!(store.all().is_empty());
         assert_eq!(inventory.content_packet().items[9], Some(Stack::new(4, 3)));
     }
@@ -601,7 +614,11 @@ mod tests {
         assert_eq!(store.all()[0].pickup_delay, 0);
         assert_eq!(
             store.collect_near([0.5, 65.0, 0.5], &mut inventory, |_| 64),
-            vec![ItemPickup { id, amount: 1 }]
+            vec![ItemPickup {
+                id,
+                amount: 1,
+                position: [0.5, 64.0, 0.5]
+            }]
         );
         assert!(store.all().is_empty());
     }

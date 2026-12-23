@@ -2373,10 +2373,21 @@ impl PlayServer {
                         outcome.position,
                         if outcome.died { 3 } else { 2 },
                     )?;
+                    world.publish_mob_sound(
+                        &mob.kind,
+                        outcome.position,
+                        if outcome.died { "death" } else { "hurt" },
+                    )?;
                     if outcome.died {
                         spawn_mob_death_loot(world, &mob.kind, outcome.position, false)?;
                     }
                 }
+            }
+        }
+        // Ambient mob sounds, roughly vanilla cadence.
+        for mob in world.mob_entities.all() {
+            if mob.age_ticks > 0 && (mob.uuid as u64 ^ mob.age_ticks).is_multiple_of(997) {
+                world.publish_mob_sound(&mob.kind, mob.position, "ambient")?;
             }
         }
         // Despawn: non-persistent hostile mobs vanish on peaceful, beyond
@@ -4010,6 +4021,31 @@ impl PreparedPlayWorld {
                     event,
                 },
             )
+    }
+
+    /// Mob hurt/death/ambient sound (`entity.<kind>.<event>`), hostile or
+    /// neutral source by definition. Unknown sound names are skipped.
+    fn publish_mob_sound(&self, kind: &str, position: [f64; 3], event: &str) -> Result<(), String> {
+        let Some((_, name)) = kind.split_once(':') else {
+            return Ok(());
+        };
+        let Some(id) = self
+            .resources
+            .builtin_registries
+            .get("minecraft:sound_event")
+            .and_then(|ids| ids.id(&format!("minecraft:entity.{name}.{event}")))
+        else {
+            return Ok(());
+        };
+        let hostile =
+            crate::mob_entity::definition(kind).is_some_and(|definition| definition.hostile);
+        self.publish_player_sound(
+            position,
+            crate::resources::SoundEventRef::Registry(id),
+            1.0,
+            1.0,
+            if hostile { 5 } else { 6 },
+        )
     }
 
     fn publish_take_item(
@@ -5789,6 +5825,11 @@ fn process_player_attack(
         target_id,
         outcome.position,
         if outcome.died { 3 } else { 2 },
+    )?;
+    world.publish_mob_sound(
+        &mob.kind,
+        outcome.position,
+        if outcome.died { "death" } else { "hurt" },
     )?;
     if outcome.died {
         spawn_mob_death_loot(world, &mob.kind, outcome.position, true)?;
@@ -13685,6 +13726,10 @@ mod tests {
             play::Clientbound::EntityEvent(play::EntityEvent { id, event: 2 })
                 if id == zombie_id
         ));
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::Sound(_)
+        ));
         sync_mob_entities(&mut drop_writer, &mut drop_viewer, &world)
             .expect("sync zombie knockback and health");
         assert!(matches!(
@@ -13712,6 +13757,10 @@ mod tests {
             receive_clientbound(&mut drop_client),
             play::Clientbound::EntityEvent(play::EntityEvent { id, event: 3 })
                 if id == zombie_id
+        ));
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::Sound(_)
         ));
         sync_mob_entities(&mut drop_writer, &mut drop_viewer, &world)
             .expect("remove the dead zombie from the viewer");

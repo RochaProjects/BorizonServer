@@ -59,10 +59,34 @@ pub(crate) const COW: MobDefinition = MobDefinition {
     burns_in_daylight: false,
 };
 
+pub(crate) const PIG: MobDefinition = MobDefinition {
+    kind: "minecraft:pig",
+    width: 0.9,
+    height: 0.9,
+    step_height: 0.6,
+    max_health: 10.0,
+    xp_reward: (1, 3),
+    hostile: false,
+    burns_in_daylight: false,
+};
+
+pub(crate) const SHEEP: MobDefinition = MobDefinition {
+    kind: "minecraft:sheep",
+    width: 0.9,
+    height: 1.3,
+    step_height: 0.6,
+    max_health: 8.0,
+    xp_reward: (1, 3),
+    hostile: false,
+    burns_in_daylight: false,
+};
+
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
     match kind {
         "minecraft:zombie" => Some(ZOMBIE),
         "minecraft:cow" => Some(COW),
+        "minecraft:pig" => Some(PIG),
+        "minecraft:sheep" => Some(SHEEP),
         _ => None,
     }
 }

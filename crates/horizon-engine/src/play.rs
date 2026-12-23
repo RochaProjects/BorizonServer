@@ -5376,6 +5376,8 @@ fn apply_pending_player_attacks(
 fn handle_chat_command(
     writer: &mut horizon_protocol::connection::ConnWriter,
     command: &str,
+    player_name: &str,
+    world: Option<&PreparedPlayWorld>,
 ) -> Result<(), String> {
     let name = command
         .trim_start_matches('/')
@@ -5383,7 +5385,57 @@ fn handle_chat_command(
         .next()
         .unwrap_or_default();
     let content = match name {
-        "help" | "?" => "Available commands: /help".to_string(),
+        "help" | "?" => "Available commands: /help, /list, /time query".to_string(),
+        "list" => {
+            // Vanilla /list: roster from the shared player broadcast (the
+            // same owner that feeds the tab-list), sorted for a stable
+            // answer; without a world the caller is the only known player.
+            let mut names: Vec<String> = world
+                .map(|world| {
+                    world
+                        .player_broadcast
+                        .all()
+                        .into_iter()
+                        .map(|player| player.name)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !names.iter().any(|known| known == player_name) {
+                names.push(player_name.to_string());
+            }
+            names.sort();
+            format!(
+                "There are {} of a max of {} players online: {}",
+                names.len(),
+                world.map_or(names.len(), |world| world.max_players),
+                names.join(", ")
+            )
+        }
+        "time" => {
+            // Vanilla /time query <daytime|gametime|day> (read-only; the
+            // set/add forms need the permission system and stay unknown).
+            let mut args = command.trim_start_matches('/').split_whitespace().skip(1);
+            let (day_time, game_time) = world.map_or((0, 0), |world| {
+                let runtime = world
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                (
+                    runtime
+                        .dimension("minecraft:overworld")
+                        .map_or(0, |dimension| dimension.day_time()),
+                    runtime.game_time(),
+                )
+            });
+            match (args.next(), args.next()) {
+                (Some("query"), Some("daytime")) => format!("The time is {day_time}"),
+                (Some("query"), Some("gametime")) => format!("The time is {game_time}"),
+                (Some("query"), Some("day")) => {
+                    format!("The day is {}", day_time.div_euclid(24_000))
+                }
+                _ => "Unknown or incomplete command: /time".to_string(),
+            }
+        }
         "" => "Unknown or incomplete command".to_string(),
         other => format!("Unknown or incomplete command: /{other}"),
     };
@@ -5487,12 +5539,12 @@ fn process_play_packet(
         }
         play::Serverbound::ChatAck(_) => {}
         play::Serverbound::ChatCommand(packet) => {
-            handle_chat_command(writer, &packet.command)?;
+            handle_chat_command(writer, &packet.command, &player.name, world)?;
         }
         play::Serverbound::ChatCommandSigned(packet) => {
             // Secure chat is disabled on this offline listener; the command
             // text is still authoritative for the unsigned command surface.
-            handle_chat_command(writer, &packet.command)?;
+            handle_chat_command(writer, &packet.command, &player.name, world)?;
         }
         play::Serverbound::RecipeBookChangeSettings(packet) => {
             if let Ok(index) = usize::try_from(packet.book_type)
@@ -11042,11 +11094,19 @@ mod tests {
         let (_, mut writer) = Connection::local(server_pipe).split();
         let mut client = Connection::local(client_pipe);
         let mut player = PlayerSession::new([0.5, 64.0, 0.5], 1, 9);
+        player.name = "BorizonTest".into();
         let mut pending_keepalive = None;
         let mut last_keepalive = Instant::now();
 
         for (command, expected) in [
-            ("help", "Available commands: /help"),
+            ("help", "Available commands: /help, /list, /time query"),
+            ("time query daytime", "The time is 0"),
+            ("time query day", "The day is 0"),
+            ("time set day", "Unknown or incomplete command: /time"),
+            (
+                "list",
+                "There are 1 of a max of 1 players online: BorizonTest",
+            ),
             (
                 "gamemode creative",
                 "Unknown or incomplete command: /gamemode",

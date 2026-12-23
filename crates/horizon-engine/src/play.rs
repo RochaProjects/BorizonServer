@@ -55,7 +55,7 @@ use std::{
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -93,7 +93,7 @@ pub(crate) struct PreparedPlayWorld {
     view_distance: i32,
     simulation_distance: i32,
     game_mode: i32,
-    difficulty: i32,
+    difficulty: AtomicI32,
     max_players: usize,
     hardcore: bool,
     runtime: Mutex<LocalWorldRuntime<'static>>,
@@ -2197,7 +2197,7 @@ impl PlayServer {
         // when close. Pathfinding, senses and goals are the E3 extraction;
         // this is straight-line steering with a jump when blocked, using
         // attribute defaults from the official bundle.
-        let mob_targets: Vec<BroadcastedPlayer> = if world.difficulty == 0 {
+        let mob_targets: Vec<BroadcastedPlayer> = if world.difficulty() == 0 {
             Vec::new()
         } else {
             world
@@ -2400,7 +2400,7 @@ impl PlayServer {
                 delta[1] / length * speed + horizontal * 0.02,
                 delta[2] / length * speed,
             ];
-            let damage = [0.0, 3.0, 4.0, 5.0][world.difficulty.clamp(0, 3) as usize];
+            let damage = [0.0, 3.0, 4.0, 5.0][world.difficulty().clamp(0, 3) as usize];
             let _ =
                 world
                     .projectile_entities
@@ -2518,7 +2518,7 @@ impl PlayServer {
         // beyond 32. Passive and persistent mobs never despawn here.
         {
             let players = world.player_broadcast.all();
-            if !players.is_empty() || world.difficulty == 0 {
+            if !players.is_empty() || world.difficulty() == 0 {
                 for mob in world.mob_entities.all() {
                     if mob.persistent
                         || !crate::mob_entity::definition(&mob.kind)
@@ -2534,7 +2534,7 @@ impl PlayServer {
                                 .sum::<f64>()
                         })
                         .fold(f64::INFINITY, f64::min);
-                    let despawn = world.difficulty == 0
+                    let despawn = world.difficulty() == 0
                         || nearest_squared > 128.0 * 128.0
                         || (nearest_squared > 32.0 * 32.0
                             && (mob.uuid as u64 ^ mob.age_ticks).is_multiple_of(800));
@@ -2554,7 +2554,7 @@ impl PlayServer {
         // lists, pack spawning and structure spawns are the E6 extraction;
         // zombies are the only monster kind with a definition so far.
         if runtime.game_time().rem_euclid(20) == 0
-            && world.difficulty > 0
+            && world.difficulty() > 0
             && runtime.game_rules().bool("spawn_mobs")
             && runtime.game_rules().bool("spawn_monsters")
         {
@@ -2926,7 +2926,7 @@ impl PreparedPlayWorld {
             view_distance: view_distance.clamp(2, 32),
             simulation_distance: simulation_distance.clamp(2, 32),
             game_mode: game_mode.clamp(0, 3),
-            difficulty: difficulty.clamp(0, 3),
+            difficulty: AtomicI32::new(difficulty.clamp(0, 3)),
             max_players: max_players.max(1),
             hardcore,
             runtime: Mutex::new(runtime),
@@ -3101,7 +3101,7 @@ impl PreparedPlayWorld {
                 enforces_secure_chat: false,
             }),
             play::Clientbound::ChangeDifficulty(play::ChangeDifficulty {
-                difficulty: self.difficulty,
+                difficulty: self.difficulty(),
                 locked: false,
             }),
             play::Clientbound::PlayerAbilities(play::PlayerAbilities {
@@ -5423,7 +5423,7 @@ fn advance_player_survival(
             runtime.game_rules().bool("drowning_damage"),
         )
     };
-    let difficulty = match world.difficulty {
+    let difficulty = match world.difficulty() {
         0 => horizon_world::food::Difficulty::Peaceful,
         1 => horizon_world::food::Difficulty::Easy,
         2 => horizon_world::food::Difficulty::Normal,
@@ -6097,7 +6097,7 @@ fn apply_pending_player_attacks(
         hurt_player_environmentally(
             player,
             world,
-            match world.difficulty {
+            match world.difficulty() {
                 0 => horizon_world::food::Difficulty::Peaceful,
                 1 => horizon_world::food::Difficulty::Easy,
                 2 => horizon_world::food::Difficulty::Normal,
@@ -6144,6 +6144,14 @@ fn load_ops(world_root: &Path) -> Vec<(u128, String, i32)> {
 impl PreparedPlayWorld {
     /// Permission level from `ops.json`, matched by UUID or by name
     /// (offline-mode operators are usually added by name).
+    fn difficulty(&self) -> i32 {
+        self.difficulty.load(Ordering::Relaxed)
+    }
+
+    fn set_difficulty(&self, level: i32) {
+        self.difficulty.store(level.clamp(0, 3), Ordering::Relaxed);
+    }
+
     fn permission_level(&self, uuid: u128, name: &str) -> i32 {
         self.ops
             .iter()
@@ -6328,14 +6336,40 @@ fn handle_chat_command(
             format!("Seed: [{}]", world.map_or(0, |world| world.world_seed))
         }
         "difficulty" => {
-            // Vanilla /difficulty with no argument reports the level; the
-            // setter waits for difficulty to become mutable world state.
-            if args.len() > 1 {
-                "Unknown or incomplete command: /difficulty".to_string()
-            } else {
-                let level = world.map_or(2, |world| world.difficulty).clamp(0, 3);
-                let name = ["Peaceful", "Easy", "Normal", "Hard"][level as usize];
-                format!("The difficulty is {name}")
+            // Vanilla /difficulty reports the level; with an argument it
+            // sets it (operator level 2).
+            let level = match args.get(1).copied() {
+                None => None,
+                Some("peaceful" | "0") => Some(0),
+                Some("easy" | "1") => Some(1),
+                Some("normal" | "2") => Some(2),
+                Some("hard" | "3") => Some(3),
+                Some(_) => Some(-1),
+            };
+            match (args.len(), level, permission >= 2, world) {
+                (1, _, _, _) => {
+                    let level = world.map_or(2, |world| world.difficulty()).clamp(0, 3);
+                    let name = ["Peaceful", "Easy", "Normal", "Hard"][level as usize];
+                    format!("The difficulty is {name}")
+                }
+                (2, Some(level), true, Some(world)) if level >= 0 => {
+                    world.set_difficulty(level);
+                    writer
+                        .send(
+                            &play::Clientbound::ChangeDifficulty(play::ChangeDifficulty {
+                                difficulty: level,
+                                locked: false,
+                            })
+                            .encode(),
+                        )
+                        .map_err(|error| format!("send difficulty change: {error}"))?;
+                    let name = ["Peaceful", "Easy", "Normal", "Hard"][level as usize];
+                    format!("The difficulty has been set to {name}")
+                }
+                (2, Some(_), false, _) => {
+                    "You do not have permission to use this command".to_string()
+                }
+                _ => "Unknown or incomplete command: /difficulty".to_string(),
             }
         }
         "list" => {
@@ -7350,7 +7384,7 @@ fn add_status_effect(
         let resistance_amplifier = player_effect_amplifier(player, "minecraft:resistance");
         if let Some(health) = player.health_state.as_mut() {
             let amount = 6.0 * 2.0_f32.powi(spec.amplifier.min(30));
-            let difficulty = match world.difficulty {
+            let difficulty = match world.difficulty() {
                 0 => horizon_world::food::Difficulty::Peaceful,
                 1 => horizon_world::food::Difficulty::Easy,
                 2 => horizon_world::food::Difficulty::Normal,
@@ -7802,7 +7836,7 @@ fn advance_status_effects(
     player: &mut PlayerSession,
     world: &PreparedPlayWorld,
 ) -> Result<(), String> {
-    let difficulty = match world.difficulty {
+    let difficulty = match world.difficulty() {
         0 => horizon_world::food::Difficulty::Peaceful,
         1 => horizon_world::food::Difficulty::Easy,
         2 => horizon_world::food::Difficulty::Normal,
@@ -11298,7 +11332,7 @@ fn respawn_player(
     writer
         .send(
             &play::Clientbound::ChangeDifficulty(play::ChangeDifficulty {
-                difficulty: world.difficulty,
+                difficulty: world.difficulty(),
                 locked: false,
             })
             .encode(),
@@ -11575,7 +11609,7 @@ fn update_player_movement(
                                     world, resolved, sound_name, *volume, *pitch,
                                 )?;
                             }
-                            let difficulty = match world.difficulty {
+                            let difficulty = match world.difficulty() {
                                 0 => horizon_world::food::Difficulty::Peaceful,
                                 1 => horizon_world::food::Difficulty::Easy,
                                 2 => horizon_world::food::Difficulty::Normal,
@@ -12400,7 +12434,7 @@ mod tests {
             ("difficulty", "The difficulty is Normal"),
             (
                 "difficulty hard",
-                "Unknown or incomplete command: /difficulty",
+                "You do not have permission to use this command",
             ),
             ("time query daytime", "The time is 0"),
             ("time query day", "The day is 0"),
@@ -13185,7 +13219,7 @@ mod tests {
             view_distance: DEFAULT_VIEW_DISTANCE,
             simulation_distance: DEFAULT_SIMULATION_DISTANCE,
             game_mode: 0,
-            difficulty: 1,
+            difficulty: AtomicI32::new(1),
             max_players: 20,
             hardcore: false,
             runtime: Mutex::new(runtime),
@@ -14528,6 +14562,26 @@ mod tests {
             receive_clientbound(&mut drop_client),
             play::Clientbound::SystemChat(_)
         ));
+        handle_chat_command(
+            &mut drop_writer,
+            "difficulty hard",
+            &mut drop_viewer,
+            Some(&world),
+        )
+        .expect("set difficulty as operator");
+        assert_eq!(world.difficulty(), 3);
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::ChangeDifficulty(play::ChangeDifficulty {
+                difficulty: 3,
+                locked: false
+            })
+        ));
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::SystemChat(_)
+        ));
+        world.set_difficulty(1);
         world.ops.clear();
 
         // The fixture used several independent PlayerSession owners. Release

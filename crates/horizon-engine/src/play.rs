@@ -2216,6 +2216,34 @@ impl PlayServer {
         };
         world.mob_entities.tick(
             |mob| {
+                let definition = crate::mob_entity::definition(&mob.kind)?;
+                if !definition.hostile {
+                    // Passive wander: a deterministic heading per mob per
+                    // 4-second phase, idle one phase in three. Goals and
+                    // pathfinding replace this in the E3 extraction.
+                    let phase = mob.age_ticks / 80;
+                    let hash = mob.uuid.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(23)
+                        ^ (phase as u128).wrapping_mul(0xbf58476d1ce4e5b9);
+                    if hash % 3 == 0 {
+                        return None;
+                    }
+                    let angle = (hash % 628) as f64 / 100.0;
+                    let speed = world
+                        .resources
+                        .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                        .unwrap_or(0.2)
+                        / 4.0;
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity: [angle.sin() * speed, angle.cos() * speed],
+                        jump_velocity: mob.blocked_horizontal.then(|| {
+                            world
+                                .resources
+                                .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
+                                .unwrap_or(0.42)
+                        }),
+                        yaw: angle.to_degrees() as f32,
+                    });
+                }
                 let follow_range = world
                     .resources
                     .entity_attribute_default(&mob.kind, "minecraft:follow_range")
@@ -2283,7 +2311,10 @@ impl PlayServer {
             },
         )?;
         for mob in world.mob_entities.all() {
-            if mob.attack_cooldown > 0 {
+            if mob.attack_cooldown > 0
+                || !crate::mob_entity::definition(&mob.kind)
+                    .is_some_and(|definition| definition.hostile)
+            {
                 continue;
             }
             let Some(target) = nearest_target(mob.position, 2.2) else {
@@ -2307,6 +2338,45 @@ impl PlayServer {
                     attacker_name: None,
                 },
             );
+        }
+        // Daylight burning for undead: bright sky ignites, fire deals 1
+        // damage every 20 ticks, and a fire death drops loot without XP.
+        let day_time = runtime
+            .dimension("minecraft:overworld")
+            .map_or(0, |dimension| dimension.day_time())
+            .rem_euclid(24_000);
+        for mob in world.mob_entities.all() {
+            let Some(definition) = crate::mob_entity::definition(&mob.kind) else {
+                continue;
+            };
+            if definition.burns_in_daylight && day_time < 12_000 {
+                let block = BlockPos::new(
+                    mob.position[0].floor() as i32,
+                    (mob.position[1] + mob.height).floor() as i32,
+                    mob.position[2].floor() as i32,
+                );
+                let sky = resident.level().sky_light(block) - resident.level().sky_darken();
+                if sky >= 12 {
+                    world.mob_entities.ignite(mob.id, 160);
+                }
+            }
+            if mob.fire_ticks > 0 && mob.age_ticks.is_multiple_of(20) {
+                if let Some(outcome) = world.mob_entities.hurt(mob.id, 1.0, [0.0; 3]) {
+                    world
+                        .entity_chunks_to_save
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(entity_chunk(outcome.position));
+                    world.publish_entity_status(
+                        mob.id,
+                        outcome.position,
+                        if outcome.died { 3 } else { 2 },
+                    )?;
+                    if outcome.died {
+                        spawn_mob_death_loot(world, &mob.kind, outcome.position, false)?;
+                    }
+                }
+            }
         }
         let changes = runtime.take_block_changes();
         let events = runtime.take_level_events();
@@ -5592,20 +5662,21 @@ fn process_player_attack(
         if outcome.died { 3 } else { 2 },
     )?;
     if outcome.died {
-        spawn_mob_death_loot(world, &mob.kind, outcome.position)?;
+        spawn_mob_death_loot(world, &mob.kind, outcome.position, true)?;
     }
     Ok(())
 }
 
-/// Death drops for a player-killed mob: the entity loot table
-/// (`minecraft:entities/<kind>`, gated by the `mob_drops` gamerule) plus
-/// the kind's experience reward as orbs. Equipment drops wait for the
-/// equipment slice; the loot context already names the killing player so
-/// `killed_by_player` pools roll.
+/// Death drops for a mob: the entity loot table
+/// (`minecraft:entities/<kind>`, gated by the `mob_drops` gamerule), plus
+/// the kind's experience reward as orbs when a player landed the killing
+/// blow (vanilla drops no XP otherwise). Equipment drops wait for the
+/// equipment slice.
 fn spawn_mob_death_loot(
     world: &PreparedPlayWorld,
     kind: &str,
     position: [f64; 3],
+    killed_by_player: bool,
 ) -> Result<(), String> {
     let mob_drops = world
         .runtime
@@ -5617,12 +5688,13 @@ fn spawn_mob_death_loot(
         let table = format!("{namespace}:entities/{name}");
         let params = horizon_world::loot::EntityLootParams {
             this: horizon_world::loot::LootEntity::new(kind),
-            damage: Some(horizon_world::loot::LootDamage {
+            damage: killed_by_player.then(|| horizon_world::loot::LootDamage {
                 kind: "minecraft:player_attack".into(),
                 source: Some(horizon_world::loot::LootEntity::new("minecraft:player")),
                 direct: Some(horizon_world::loot::LootEntity::new("minecraft:player")),
             }),
-            player: Some(horizon_world::loot::LootEntity::new("minecraft:player")),
+            player: killed_by_player
+                .then(|| horizon_world::loot::LootEntity::new("minecraft:player")),
             luck: 0.0,
         };
         let loot = &world.resources.loot;
@@ -5665,16 +5737,25 @@ fn spawn_mob_death_loot(
             )?;
         }
     }
-    if let Some(definition) = crate::mob_entity::definition(kind)
-        && definition.xp_reward > 0
+    if killed_by_player
+        && let Some(definition) = crate::mob_entity::definition(kind)
+        && definition.xp_reward.1 > 0
     {
         let mut random = world
             .loot_random
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let (min, max) = definition.xp_reward;
+        let reward = if max > min {
+            random
+                .next_int_between_inclusive(min as i32, max as i32)
+                .unwrap_or(min as i32) as u32
+        } else {
+            min
+        };
         world
             .experience_orbs
-            .spawn_reward(definition.xp_reward, position, &mut *random)?;
+            .spawn_reward(reward, position, &mut *random)?;
     }
     Ok(())
 }
@@ -13582,6 +13663,41 @@ mod tests {
         world
             .remove_player_chunk(drop_viewer.entity_id)
             .expect("release the viewer chunk ticket");
+
+        // Passive family + daylight burning: a cow wanders without ever
+        // attacking, and a zombie left in bright daylight ignites.
+        world
+            .set_player_chunk(drop_viewer.entity_id, ChunkPos::new(0, 0))
+            .expect("reinstall the viewer chunk ticket");
+        let cow_id = world
+            .mob_entities
+            .spawn(crate::mob_entity::COW, [0.5, 64.0, 2.5], 0.0, 10.0)
+            .expect("spawn fixture cow");
+        let cow_start = world.mob_entities.get(cow_id).unwrap().position;
+        for _ in 0..240 {
+            PlayServer::tick_shared_world(&world, false).expect("tick cow wander");
+        }
+        let cow = world.mob_entities.get(cow_id).expect("cow alive");
+        assert_ne!(cow.position, cow_start, "cow must wander");
+        assert_eq!(cow.health, 10.0, "cow does not burn or fight");
+        assert!(world.mob_entities.remove(cow_id));
+
+        let burner_id = world
+            .mob_entities
+            .spawn(crate::mob_entity::ZOMBIE, [0.5, 64.0, 0.5], 0.0, 20.0)
+            .expect("spawn daylight zombie");
+        for _ in 0..25 {
+            PlayServer::tick_shared_world(&world, false).expect("tick daylight burning");
+        }
+        let burner = world.mob_entities.get(burner_id).expect("zombie alive");
+        assert!(
+            burner.fire_ticks > 0 || burner.health < 20.0,
+            "zombie must ignite in bright daylight: {burner:?}"
+        );
+        assert!(world.mob_entities.remove(burner_id));
+        world
+            .remove_player_chunk(drop_viewer.entity_id)
+            .expect("release the viewer chunk ticket again");
 
         // The fixture used several independent PlayerSession owners. Release
         // their ticket sources before the lifecycle assertions below.

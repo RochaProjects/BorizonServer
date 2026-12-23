@@ -26,8 +26,12 @@ pub(crate) struct MobDefinition {
     /// Fallback when a saved compound carries no max_health attribute;
     /// fresh spawns take the value from `attributes.json` instead.
     pub(crate) max_health: f32,
-    /// Experience dropped when a player lands the killing blow.
-    pub(crate) xp_reward: u32,
+    /// Experience range dropped when a player lands the killing blow.
+    pub(crate) xp_reward: (u32, u32),
+    /// Hostile mobs chase and melee players; passive mobs wander.
+    pub(crate) hostile: bool,
+    /// Undead that ignite in daylight (`burn_in_daylight` entity tag).
+    pub(crate) burns_in_daylight: bool,
 }
 
 /// First vertical slice (E4 order): zombie, 0.6 × 1.95 as in the reference.
@@ -37,12 +41,28 @@ pub(crate) const ZOMBIE: MobDefinition = MobDefinition {
     height: 1.95,
     step_height: 0.6,
     max_health: 20.0,
-    xp_reward: 5,
+    xp_reward: (5, 5),
+    hostile: true,
+    burns_in_daylight: true,
+};
+
+/// Second family, proving the owner is not zombie-shaped: passive, wider,
+/// no daylight burning, variable XP.
+pub(crate) const COW: MobDefinition = MobDefinition {
+    kind: "minecraft:cow",
+    width: 0.9,
+    height: 1.4,
+    step_height: 0.6,
+    max_health: 10.0,
+    xp_reward: (1, 3),
+    hostile: false,
+    burns_in_daylight: false,
 };
 
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
     match kind {
         "minecraft:zombie" => Some(ZOMBIE),
+        "minecraft:cow" => Some(COW),
         _ => None,
     }
 }
@@ -71,6 +91,8 @@ pub(crate) struct MobEntity {
     /// Horizontal movement was clipped by collision last tick; the AI
     /// steers a jump from this, like a one-block step it cannot take.
     pub(crate) blocked_horizontal: bool,
+    /// Remaining fire ticks; burning mobs take fire damage in the tick.
+    pub(crate) fire_ticks: i32,
 }
 
 /// One tick of AI steering: desired horizontal velocity, optional jump
@@ -148,6 +170,7 @@ impl MobEntityStore {
                 last_hurt: 0.0,
                 attack_cooldown: 0,
                 blocked_horizontal: false,
+                fire_ticks: 0,
             },
         );
         Ok(id)
@@ -195,6 +218,7 @@ impl MobEntityStore {
                 last_hurt: 0.0,
                 attack_cooldown: 0,
                 blocked_horizontal: false,
+                fire_ticks: 0,
             },
         );
         Ok(id)
@@ -282,6 +306,14 @@ impl MobEntityStore {
         Some(outcome)
     }
 
+    /// Set the mob on fire for at least `ticks` (daylight burning).
+    pub(crate) fn ignite(&self, id: i32, ticks: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.fire_ticks = mob.fire_ticks.max(ticks);
+        }
+    }
+
     /// Claim a melee swing: succeeds only off cooldown and restarts the
     /// vanilla 20-tick attack cooldown.
     pub(crate) fn try_attack(&self, id: i32) -> bool {
@@ -359,6 +391,9 @@ impl MobEntityStore {
             }
             if mob.attack_cooldown > 0 {
                 mob.attack_cooldown -= 1;
+            }
+            if mob.fire_ticks > 0 {
+                mob.fire_ticks -= 1;
             }
         }
         Ok(())

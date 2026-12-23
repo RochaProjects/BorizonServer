@@ -5386,7 +5386,33 @@ fn handle_chat_command(
         .unwrap_or_default();
     let content = match name {
         "help" | "?" => {
-            "Available commands: /help, /list, /time query, /seed, /difficulty".to_string()
+            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule"
+                .to_string()
+        }
+        "gamerule" => {
+            // Vanilla /gamerule <rule> reports the value; the setter form
+            // needs the permission system and stays unknown.
+            let mut args = command.trim_start_matches('/').split_whitespace().skip(1);
+            match (args.next(), args.next()) {
+                (Some(rule), None) => {
+                    let value = world.map_or_else(
+                        || horizon_world::gamerules::GameRules::default().get(rule),
+                        |world| {
+                            world
+                                .runtime
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .game_rules()
+                                .get(rule)
+                        },
+                    );
+                    match value {
+                        Some(value) => format!("Gamerule {rule} is currently set to: {value}"),
+                        None => "Unknown or incomplete command: /gamerule".to_string(),
+                    }
+                }
+                _ => "Unknown or incomplete command: /gamerule".to_string(),
+            }
         }
         "seed" => {
             // Vanilla /seed (read-only): the prepared world's seed.
@@ -11123,7 +11149,19 @@ mod tests {
         for (command, expected) in [
             (
                 "help",
-                "Available commands: /help, /list, /time query, /seed, /difficulty",
+                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule",
+            ),
+            (
+                "gamerule advance_time",
+                "Gamerule advance_time is currently set to: true",
+            ),
+            (
+                "gamerule advance_time false",
+                "Unknown or incomplete command: /gamerule",
+            ),
+            (
+                "gamerule nao_existe",
+                "Unknown or incomplete command: /gamerule",
             ),
             ("seed", "Seed: [0]"),
             ("difficulty", "The difficulty is Normal"),

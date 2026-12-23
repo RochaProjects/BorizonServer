@@ -6174,7 +6174,7 @@ fn handle_chat_command(
     let name = args.first().copied().unwrap_or_default();
     let content = match name {
         "help" | "?" => {
-            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode"
+            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp"
                 .to_string()
         }
         "summon" => {
@@ -6230,6 +6230,29 @@ fn handle_chat_command(
                 }
                 (false, _, _, _) => "You do not have permission to use this command".to_string(),
                 _ => "Unknown or incomplete command: /summon".to_string(),
+            }
+        }
+        "tp" | "teleport" => {
+            // Vanilla /tp <x> <y> <z> for self, operator level 2.
+            let position = if args.len() == 4 {
+                let parsed: Option<Vec<f64>> =
+                    args[1..4].iter().map(|arg| arg.parse().ok()).collect();
+                parsed
+                    .filter(|coords| coords.iter().all(|value| value.is_finite()))
+                    .map(|coords| [coords[0], coords[1], coords[2]])
+            } else {
+                None
+            };
+            match (permission >= 2, position) {
+                (true, Some(position)) => {
+                    player.send_correction(writer, position)?;
+                    format!(
+                        "Teleported {} to {}, {}, {}",
+                        player_name, position[0], position[1], position[2]
+                    )
+                }
+                (false, _) => "You do not have permission to use this command".to_string(),
+                _ => "Unknown or incomplete command: /tp".to_string(),
             }
         }
         "gamemode" => {
@@ -12359,7 +12382,7 @@ mod tests {
         for (command, expected) in [
             (
                 "help",
-                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode",
+                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp",
             ),
             (
                 "gamerule advance_time",
@@ -12399,6 +12422,10 @@ mod tests {
             ),
             (
                 "gamemode creative",
+                "You do not have permission to use this command",
+            ),
+            (
+                "tp 0 64 0",
                 "You do not have permission to use this command",
             ),
         ] {
@@ -14484,6 +14511,23 @@ mod tests {
             play::Clientbound::SystemChat(_)
         ));
         drop_viewer.game_mode = 0;
+        handle_chat_command(
+            &mut drop_writer,
+            "tp 1.5 65 2.5",
+            &mut drop_viewer,
+            Some(&world),
+        )
+        .expect("teleport as operator");
+        assert_eq!(drop_viewer.position, [1.5, 65.0, 2.5]);
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::PlayerPosition(play::PlayerPosition { position, .. })
+                if position == [1.5, 65.0, 2.5]
+        ));
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::SystemChat(_)
+        ));
         world.ops.clear();
 
         // The fixture used several independent PlayerSession owners. Release

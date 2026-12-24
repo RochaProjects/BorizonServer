@@ -2465,16 +2465,22 @@ impl PlayServer {
                     .save_weather(&weather);
             }
         }
-        // Sleep: when every survival/adventure player sleeps through
-        // the night, jump to morning (vanilla ServerLevel sleep skip;
-        // players_sleeping_percentage gamerule is a later slice).
+        // Sleep: when enough survival/adventure players sleep through
+        // the night (players_sleeping_percentage), jump to morning and
+        // clear the weather like vanilla ServerLevel sleep skip.
         {
             let players = world.player_broadcast.all();
             let eligible: Vec<_> = players
                 .iter()
                 .filter(|player| matches!(player.game_mode, 0 | 2))
                 .collect();
-            if !eligible.is_empty() && eligible.iter().all(|player| player.sleeping) {
+            let sleeping = eligible.iter().filter(|player| player.sleeping).count();
+            let percentage = runtime
+                .game_rules()
+                .int("players_sleeping_percentage")
+                .clamp(0, 100) as usize;
+            let needed = ((eligible.len() * percentage).div_ceil(100)).max(1);
+            if !eligible.is_empty() && sleeping >= needed {
                 let day_time = runtime
                     .dimension("minecraft:overworld")
                     .map_or(0, |dimension| dimension.day_time());
@@ -2483,6 +2489,13 @@ impl PlayServer {
                     && let Some(dimension) = runtime.dimension_mut("minecraft:overworld")
                 {
                     dimension.set_day_time(day_time - daytime + 24_000);
+                    let mut weather = world
+                        .weather
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    weather.raining = false;
+                    weather.thundering = false;
+                    weather.clear_time = weather.clear_time.max(12_000);
                 }
             }
         }

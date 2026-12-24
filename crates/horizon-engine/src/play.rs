@@ -119,9 +119,9 @@ pub(crate) struct PreparedPlayWorld {
     /// Overworld weather state (`weather.dat`), ticked on the shared tick.
     weather: Mutex<horizon_world::weather::Weather>,
     whitelist_enabled: AtomicBool,
-    /// World border (size, center x/z); damage enforcement is a later
-    /// slice, the state and commands land first.
-    world_border: Mutex<(f64, [f64; 2])>,
+    /// World border state; sessions diff it into border packets and
+    /// the player tick applies outside-border damage.
+    world_border: Mutex<WorldBorderState>,
     world_spawn_override: Mutex<Option<[i32; 3]>>,
     /// Scoreboard objectives (name -> criterion), scores, display
     /// slots (DisplaySlot id -> objective) and teams (name -> members);
@@ -130,6 +130,45 @@ pub(crate) struct PreparedPlayWorld {
     scoreboard_scores: Mutex<std::collections::HashMap<(String, String), i32>>,
     scoreboard_display: Mutex<std::collections::HashMap<i32, String>>,
     teams: Mutex<std::collections::HashMap<String, Vec<String>>>,
+}
+
+/// Vanilla world border defaults (damage 0.2/block beyond a 5-block
+/// safe zone, warning 5 blocks / 15 seconds).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WorldBorderState {
+    size: f64,
+    center: [f64; 2],
+    warning_blocks: i32,
+    warning_time: i32,
+    damage_per_block: f64,
+    safe_zone: f64,
+}
+
+impl Default for WorldBorderState {
+    fn default() -> Self {
+        Self {
+            size: 59_999_968.0,
+            center: [0.0, 0.0],
+            warning_blocks: 5,
+            warning_time: 15,
+            damage_per_block: 0.2,
+            safe_zone: 5.0,
+        }
+    }
+}
+
+/// Outside-border damage for one application (every 10 ticks), per the
+/// reference `LivingEntity.baseTick`: beyond the safe zone the amount
+/// is `floor(blocks_beyond * damage_per_block)`, at least 1.
+fn border_damage_amount(border: &WorldBorderState, position: [f64; 3]) -> Option<f32> {
+    if border.damage_per_block <= 0.0 {
+        return None;
+    }
+    let half = border.size / 2.0;
+    let dx = (position[0] - border.center[0]).abs() - half;
+    let dz = (position[2] - border.center[1]).abs() - half;
+    let beyond = dx.max(dz) - border.safe_zone;
+    (beyond > 0.0).then(|| (beyond * border.damage_per_block).floor().max(1.0) as f32)
 }
 
 struct PlayEntityChunkStores<'a> {
@@ -6012,7 +6051,7 @@ impl PreparedPlayWorld {
                     .unwrap_or_default(),
             ),
             whitelist_enabled: AtomicBool::new(whitelist_enabled_in_properties(world_root)),
-            world_border: Mutex::new((59_999_968.0, [0.0, 0.0])),
+            world_border: Mutex::new(WorldBorderState::default()),
             world_spawn_override: Mutex::new(None),
             scoreboard_objectives: Mutex::new(std::collections::HashMap::new()),
             scoreboard_scores: Mutex::new(std::collections::HashMap::new()),
@@ -7757,6 +7796,7 @@ struct PlayerSession {
     known_scores: HashMap<(String, String), i32>,
     known_display: HashMap<i32, String>,
     known_teams: HashMap<String, Vec<String>>,
+    known_border: Option<WorldBorderState>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -8030,6 +8070,7 @@ impl PlayerSession {
             known_scores: HashMap::new(),
             known_display: HashMap::new(),
             known_teams: HashMap::new(),
+            known_border: None,
         };
         // The spawn batch is sent first, but the rest of the announced view
         // must already be queued even if the player remains in this chunk.
@@ -8561,6 +8602,7 @@ fn run_play_session(
                 sync_projectile_entities(writer, player, world)?;
                 sync_other_players(writer, player, world)?;
                 sync_scoreboard(writer, player, world)?;
+                sync_world_border(writer, player, world)?;
                 publish_player_state(player, world);
             }
             next_tick += SERVER_TICK;
@@ -8770,6 +8812,21 @@ fn advance_player_survival(
     }
     if player.frozen_ticks >= 140 && player.server_tick.is_multiple_of(40) {
         hurt_player_environmentally(player, world, difficulty, "minecraft:freeze", 1.0)?;
+    }
+    if player.server_tick.is_multiple_of(10) {
+        let border = *world
+            .world_border
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(amount) = border_damage_amount(&border, player.position) {
+            hurt_player_environmentally(
+                player,
+                world,
+                difficulty,
+                "minecraft:outside_border",
+                amount,
+            )?;
+        }
     }
     let previous_air = player.air;
     let can_drown = environment_contact.eyes_in_drowning_water
@@ -11669,13 +11726,13 @@ fn handle_chat_command(
             } else {
                 match (args.get(1).copied(), world) {
                     (Some("get"), Some(world)) => {
-                        let (size, center) = *world
+                        let border = *world
                             .world_border
                             .lock()
                             .unwrap_or_else(|error| error.into_inner());
                         format!(
-                            "The world border is currently {size} blocks wide (center {}, {})",
-                            center[0], center[1]
+                            "The world border is currently {} blocks wide (center {}, {})",
+                            border.size, border.center[0], border.center[1]
                         )
                     }
                     (Some("set"), Some(world)) => {
@@ -11685,7 +11742,7 @@ fn handle_chat_command(
                                     .world_border
                                     .lock()
                                     .unwrap_or_else(|error| error.into_inner())
-                                    .0 = size;
+                                    .size = size;
                                 format!("Set the world border to {size} blocks wide")
                             }
                             _ => "Unknown or incomplete command: /worldborder".to_string(),
@@ -11698,8 +11755,8 @@ fn handle_chat_command(
                                     .world_border
                                     .lock()
                                     .unwrap_or_else(|error| error.into_inner());
-                                border.0 = (border.0 + delta).max(1.0);
-                                format!("Set the world border to {} blocks wide", border.0)
+                                border.size = (border.size + delta).max(1.0);
+                                format!("Set the world border to {} blocks wide", border.size)
                             }
                             _ => "Unknown or incomplete command: /worldborder".to_string(),
                         }
@@ -11715,11 +11772,57 @@ fn handle_chat_command(
                                     .world_border
                                     .lock()
                                     .unwrap_or_else(|error| error.into_inner())
-                                    .1 = [coords[0], coords[1]];
+                                    .center = [coords[0], coords[1]];
                                 format!(
                                     "Set the world border center to {}, {}",
                                     coords[0], coords[1]
                                 )
+                            }
+                            _ => "Unknown or incomplete command: /worldborder".to_string(),
+                        }
+                    }
+                    (Some("warning"), Some(world)) => {
+                        // Vanilla /worldborder warning distance|time <value>.
+                        let value = args.get(3).and_then(|v| v.parse::<i32>().ok());
+                        match (args.get(2).copied(), value) {
+                            (Some("distance"), Some(value)) if value >= 0 => {
+                                world
+                                    .world_border
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .warning_blocks = value;
+                                format!("Set world border warning to {value} blocks away")
+                            }
+                            (Some("time"), Some(value)) if value >= 0 => {
+                                world
+                                    .world_border
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .warning_time = value;
+                                format!("Set world border warning to {value} seconds away")
+                            }
+                            _ => "Unknown or incomplete command: /worldborder".to_string(),
+                        }
+                    }
+                    (Some("damage"), Some(world)) => {
+                        // Vanilla /worldborder damage amount|buffer <value>.
+                        let value = args.get(3).and_then(|v| v.parse::<f64>().ok());
+                        match (args.get(2).copied(), value) {
+                            (Some("amount"), Some(value)) if value >= 0.0 => {
+                                world
+                                    .world_border
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .damage_per_block = value;
+                                format!("Set world border damage amount to {value} per block")
+                            }
+                            (Some("buffer"), Some(value)) if value >= 0.0 => {
+                                world
+                                    .world_border
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .safe_zone = value;
+                                format!("Set world border damage buffer to {value} blocks")
                             }
                             _ => "Unknown or incomplete command: /worldborder".to_string(),
                         }
@@ -17927,6 +18030,89 @@ fn send_mob_metadata(
 
 /// Diff the shared scoreboard/team state into this session's display:
 /// objectives, scores, display slots and teams (vanilla packets).
+
+/// Send the world border to this session: initialize once, then diffs.
+fn sync_world_border(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    if !player.loaded {
+        return Ok(());
+    }
+    let border = *world
+        .world_border
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    match player.known_border {
+        None => {
+            writer
+                .send(
+                    &play::Clientbound::InitializeBorder(play::InitializeBorder {
+                        center_x: border.center[0],
+                        center_z: border.center[1],
+                        old_size: border.size,
+                        new_size: border.size,
+                        lerp_time: 0,
+                        absolute_max_size: 29_999_984,
+                        warning_blocks: border.warning_blocks,
+                        warning_time: border.warning_time,
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("initialize world border: {error}"))?;
+        }
+        Some(previous) if previous != border => {
+            if previous.center != border.center {
+                writer
+                    .send(
+                        &play::Clientbound::SetBorderCenter(play::SetBorderCenter {
+                            x: border.center[0],
+                            z: border.center[1],
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("set border center: {error}"))?;
+            }
+            if previous.size != border.size {
+                writer
+                    .send(
+                        &play::Clientbound::SetBorderSize(play::SetBorderSize {
+                            size: border.size,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("set border size: {error}"))?;
+            }
+            if previous.warning_blocks != border.warning_blocks {
+                writer
+                    .send(
+                        &play::Clientbound::SetBorderWarningDistance(
+                            play::SetBorderWarningDistance {
+                                blocks: border.warning_blocks,
+                            },
+                        )
+                        .encode(),
+                    )
+                    .map_err(|error| format!("set border warning distance: {error}"))?;
+            }
+            if previous.warning_time != border.warning_time {
+                writer
+                    .send(
+                        &play::Clientbound::SetBorderWarningDelay(play::SetBorderWarningDelay {
+                            delay: border.warning_time,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("set border warning delay: {error}"))?;
+            }
+        }
+        _ => {}
+    }
+    player.known_border = Some(border);
+    Ok(())
+}
+
 fn sync_scoreboard(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -19738,6 +19924,27 @@ mod tests {
     }
 
     #[test]
+    fn border_damage_starts_beyond_the_safe_zone() {
+        let border = WorldBorderState {
+            size: 100.0,
+            ..WorldBorderState::default()
+        };
+        // Inside and inside the 5-block safe zone: no damage.
+        assert_eq!(border_damage_amount(&border, [0.0, 64.0, 0.0]), None);
+        assert_eq!(border_damage_amount(&border, [54.0, 64.0, 0.0]), None);
+        // 1 block beyond the safe zone: floor(0.2) raised to the minimum 1.
+        assert_eq!(border_damage_amount(&border, [56.0, 64.0, 0.0]), Some(1.0));
+        // 25 blocks beyond: floor(25 * 0.2) = 5.
+        assert_eq!(border_damage_amount(&border, [0.0, 64.0, -80.0]), Some(5.0));
+        // Damage amount zero disables it entirely.
+        let harmless = WorldBorderState {
+            damage_per_block: 0.0,
+            ..border
+        };
+        assert_eq!(border_damage_amount(&harmless, [500.0, 64.0, 0.0]), None);
+    }
+
+    #[test]
     fn mob_path_routes_around_a_wall_and_steps_up() {
         // Floor at y=63 everywhere; wall column x=2 (z -1..=1) two high.
         let solid = |cell: [i32; 3]| {
@@ -20680,7 +20887,7 @@ mod tests {
             ops: Mutex::new(Vec::new()),
             weather: Mutex::new(horizon_world::weather::Weather::default()),
             whitelist_enabled: AtomicBool::new(false),
-            world_border: Mutex::new((59_999_968.0, [0.0, 0.0])),
+            world_border: Mutex::new(WorldBorderState::default()),
             world_spawn_override: Mutex::new(None),
             scoreboard_objectives: Mutex::new(std::collections::HashMap::new()),
             scoreboard_scores: Mutex::new(std::collections::HashMap::new()),

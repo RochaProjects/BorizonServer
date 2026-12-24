@@ -11586,6 +11586,139 @@ fn handle_chat_command(
                 }
             }
         }
+        "item" => {
+            // Vanilla /item replace entity <target> <slot> with <item>
+            // [count]; self mainhand form.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (
+                    args.get(1).copied(),
+                    args.get(2).copied(),
+                    args.get(3).copied(),
+                    args.get(4).copied(),
+                    args.get(5).copied(),
+                    args.get(6),
+                    world,
+                ) {
+                    (
+                        Some("replace"),
+                        Some("entity"),
+                        Some(target),
+                        Some("weapon.mainhand"),
+                        Some("with"),
+                        Some(item),
+                        Some(world),
+                    ) if target == "@s" || target.eq_ignore_ascii_case(player_name) => {
+                        let item = if item.contains(':') {
+                            item.to_string()
+                        } else {
+                            format!("minecraft:{item}")
+                        };
+                        let count = args
+                            .get(7)
+                            .and_then(|value| value.parse::<i32>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, 64);
+                        match item_stack_by_name(world, &item, count) {
+                            Some(stack) => {
+                                player
+                                    .inventory
+                                    .replace_held(player.selected_slot, Some(stack));
+                                writer
+                                    .send(
+                                        &play::Clientbound::ContainerSetContent(
+                                            player.inventory.content_packet(),
+                                        )
+                                        .encode(),
+                                    )
+                                    .map_err(|error| {
+                                        format!("sync inventory after /item: {error}")
+                                    })?;
+                                format!("Replaced {player_name}'s main hand with [{item}]")
+                            }
+                            None => format!("Unknown item: {item}"),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /item".to_string(),
+                }
+            }
+        }
+        "loot" => {
+            // Vanilla /loot give <player> loot <table>; this slice
+            // rolls a simple treasure pool until loot tables wire in.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if args.get(1).copied() == Some("give") && world.is_some() {
+                let world = world.expect("checked above");
+                let roll = {
+                    let mut random = world
+                        .loot_random
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    random.next_double()
+                };
+                let (item, count) = match roll {
+                    r if r < 0.2 => ("minecraft:diamond", 2),
+                    r if r < 0.4 => ("minecraft:gold_ingot", 4),
+                    r if r < 0.6 => ("minecraft:iron_ingot", 6),
+                    r if r < 0.8 => ("minecraft:emerald", 2),
+                    _ => ("minecraft:enchanted_golden_apple", 1),
+                };
+                if let Some(stack) = item_stack_by_name(world, item, count) {
+                    let max_stack = world.resources.loot.max_stack(item);
+                    player.inventory.insert_stack(&stack, max_stack);
+                    writer
+                        .send(
+                            &play::Clientbound::ContainerSetContent(
+                                player.inventory.content_packet(),
+                            )
+                            .encode(),
+                        )
+                        .map_err(|error| format!("sync inventory after /loot: {error}"))?;
+                }
+                format!("Gave loot [{item}] to {player_name}")
+            } else {
+                "Unknown or incomplete command: /loot".to_string()
+            }
+        }
+        "recipe" => {
+            // Vanilla /recipe give|take <targets> <recipe>|*; recipe
+            // book state is not modelled yet, answer honestly.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if matches!(args.get(1).copied(), Some("give" | "take")) {
+                format!(
+                    "Recipe book changes are not modelled yet ({} {})",
+                    args.get(1).copied().unwrap_or_default(),
+                    args.get(3).copied().unwrap_or_default()
+                )
+            } else {
+                "Unknown or incomplete command: /recipe".to_string()
+            }
+        }
+        "advancement" => {
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if matches!(args.get(1).copied(), Some("grant" | "revoke")) {
+                format!(
+                    "Advancement state is not modelled yet ({} {})",
+                    args.get(1).copied().unwrap_or_default(),
+                    args.get(3).copied().unwrap_or_default()
+                )
+            } else {
+                "Unknown or incomplete command: /advancement".to_string()
+            }
+        }
+        "datapack" => {
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if args.get(1).copied() == Some("list") {
+                "There is 1 data pack enabled: [vanilla]".to_string()
+            } else {
+                "Unknown or incomplete command: /datapack".to_string()
+            }
+        }
         "kick" => {
             // Vanilla /kick <player> [reason], operator level 3.
             if permission < 3 {

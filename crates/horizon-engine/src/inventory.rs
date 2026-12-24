@@ -970,6 +970,18 @@ impl PlayerInventory {
         self.enchantment_level_in_slot(8, enchantment_id)
     }
 
+    /// `/item replace entity @s weapon.mainhand with <item>`.
+    pub(crate) fn replace_held(&mut self, selected: i16, stack: Option<Stack>) -> bool {
+        let Ok(selected) = usize::try_from(selected) else {
+            return false;
+        };
+        if selected >= 9 {
+            return false;
+        }
+        self.slots[36 + selected] = stack;
+        true
+    }
+
     /// Custom name text of the held stack (name tags), if any.
     pub(crate) fn held_custom_name(&self, selected: i16) -> Option<String> {
         let stack = self.hotbar(selected)?;

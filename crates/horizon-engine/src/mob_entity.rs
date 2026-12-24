@@ -1050,6 +1050,8 @@ pub(crate) struct MobEntity {
     /// Age tick until which a fed adult is in love mode (breeding).
     pub(crate) love_until: u64,
     pub(crate) baby: bool,
+    /// Feet in water this tick (set by the shared tick pre-pass).
+    pub(crate) in_water: bool,
 }
 
 /// Vanilla creeper fuse length (`maxSwell`, 1.5 seconds).
@@ -1150,6 +1152,7 @@ impl MobEntityStore {
                 frightened_until: 0,
                 love_until: 0,
                 baby: false,
+                in_water: false,
             },
         );
         Ok(id)
@@ -1206,6 +1209,7 @@ impl MobEntityStore {
                 frightened_until: 0,
                 love_until: 0,
                 baby: false,
+                in_water: false,
             },
         );
         Ok(id)
@@ -1398,6 +1402,13 @@ impl MobEntityStore {
         }
     }
 
+    pub(crate) fn set_in_water(&self, id: i32, in_water: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.in_water = in_water;
+        }
+    }
+
     pub(crate) fn set_aggro(&self, id: i32) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
@@ -1485,7 +1496,9 @@ impl MobEntityStore {
             // are wired per mob) and vanilla air drag. Flyers hold
             // altitude instead; their steering sets vertical velocity.
             if !definition(&snapshot.kind).is_some_and(|definition| definition.flies) {
-                velocity[1] -= 0.08;
+                // Water: slow sink instead of full gravity; steering
+                // buoyancy (land mobs) layers on top via vertical velocity.
+                velocity[1] -= if snapshot.in_water { 0.01 } else { 0.08 };
             }
             let wanted = std::array::from_fn(|axis| snapshot.position[axis] + velocity[axis]);
             let Some((position, on_ground)) = move_mob(&snapshot, wanted)? else {
@@ -1500,7 +1513,11 @@ impl MobEntityStore {
             if on_ground && wanted[1] != position[1] {
                 velocity[1] = 0.0;
             } else {
-                velocity[1] *= 0.98;
+                velocity[1] *= if snapshot.in_water { 0.8 } else { 0.98 };
+            }
+            if snapshot.in_water {
+                velocity[0] *= 0.8;
+                velocity[2] *= 0.8;
             }
             let mob = store
                 .mobs

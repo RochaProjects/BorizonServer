@@ -2411,6 +2411,28 @@ impl PlayServer {
             .unwrap_or_default();
             world.mob_entities.set_path(mob.id, path);
         }
+        // Water occupancy for buoyancy (feet block fluid).
+        for mob in world.mob_entities.all() {
+            let pos = BlockPos::new(
+                mob.position[0].floor() as i32,
+                mob.position[1].floor() as i32,
+                mob.position[2].floor() as i32,
+            );
+            let in_water = resident.level().is_loaded(pos)
+                && matches!(
+                    world
+                        .resources
+                        .behaviours
+                        .facts(resident.level().block_state(pos))
+                        .fluid
+                        .kind()
+                        .index(),
+                    1 | 2
+                );
+            if in_water != mob.in_water {
+                world.mob_entities.set_in_water(mob.id, in_water);
+            }
+        }
         // Hostile mob positions for iron-golem defence steering.
         let hostile_positions: Vec<[f64; 3]> = world
             .mob_entities
@@ -2625,9 +2647,13 @@ impl PlayServer {
                 let aim_horizontal = (adx * adx + adz * adz).sqrt().max(0.001);
                 Some(crate::mob_entity::MobSteer {
                     velocity: [adx / aim_horizontal * speed, adz / aim_horizontal * speed],
-                    vertical_velocity: definition.flies.then(|| {
-                        ((target.position[1] + 1.0 - mob.position[1]) * 0.1).clamp(-0.2, 0.2)
-                    }),
+                    vertical_velocity: if definition.flies {
+                        Some(((target.position[1] + 1.0 - mob.position[1]) * 0.1).clamp(-0.2, 0.2))
+                    } else if mob.in_water {
+                        Some(0.04)
+                    } else {
+                        None
+                    },
                     jump_velocity: mob.blocked_horizontal.then(|| {
                         world
                             .resources

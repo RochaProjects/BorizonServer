@@ -676,6 +676,7 @@ mod tests {
             frightened_until: 0,
             love_until: 0,
             baby: false,
+            in_water: false,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

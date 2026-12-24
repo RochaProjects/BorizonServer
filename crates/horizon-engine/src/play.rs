@@ -18060,7 +18060,9 @@ fn sync_mob_entities(
                     .map_err(|error| format!("send mob saddle: {error}"))?;
             }
             let passengers: Vec<i32> = mob.rider.into_iter().collect();
-            if player.known_passengers.get(&mob.id) != Some(&passengers) {
+            if player.known_passengers.get(&mob.id) != Some(&passengers)
+                && (!passengers.is_empty() || player.known_passengers.contains_key(&mob.id))
+            {
                 writer
                     .send(
                         &play::Clientbound::SetPassengers(play::SetPassengers {

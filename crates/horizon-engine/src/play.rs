@@ -5266,6 +5266,18 @@ impl PlayServer {
                 }
             }
         }
+        // Allays duplicate with amethyst is a later slice; they hum
+        // near their owner meanwhile.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:allay" && mob.owner.is_some() && mob.age_ticks % 200 == 0 {
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.allay.ambient_with_item",
+                    0.5,
+                    1.0,
+                )?;
+            }
+        }
         world.mob_entities.regrow_wool();
         world.mob_entities.expire_lifetimes();
         // Ambient mob sounds, roughly vanilla cadence.

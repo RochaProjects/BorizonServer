@@ -48,6 +48,9 @@ pub(crate) struct MobDefinition {
     pub(crate) attacks_hostiles: bool,
     /// Projectile kind for ranged families (arrow, small fireball, potion).
     pub(crate) projectile: &'static str,
+    /// Flying families: no gravity in the owner tick, steering holds
+    /// altitude toward the target/wander heading.
+    pub(crate) flies: bool,
 }
 
 /// First vertical slice (E4 order): zombie, 0.6 × 1.95 as in the reference.
@@ -67,6 +70,7 @@ pub(crate) const ZOMBIE: MobDefinition = MobDefinition {
     hops_and_splits: false,
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
+    flies: false,
 };
 
 /// Second family, proving the owner is not zombie-shaped: passive, wider,
@@ -87,6 +91,7 @@ pub(crate) const COW: MobDefinition = MobDefinition {
     hops_and_splits: false,
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
+    flies: false,
 };
 
 pub(crate) const PIG: MobDefinition = MobDefinition {
@@ -105,6 +110,7 @@ pub(crate) const PIG: MobDefinition = MobDefinition {
     hops_and_splits: false,
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
+    flies: false,
 };
 
 pub(crate) const SHEEP: MobDefinition = MobDefinition {
@@ -123,6 +129,7 @@ pub(crate) const SHEEP: MobDefinition = MobDefinition {
     hops_and_splits: false,
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
+    flies: false,
 };
 
 pub(crate) const CHICKEN: MobDefinition = MobDefinition {
@@ -141,6 +148,7 @@ pub(crate) const CHICKEN: MobDefinition = MobDefinition {
     hops_and_splits: false,
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
+    flies: false,
 };
 
 pub(crate) const SKELETON: MobDefinition = MobDefinition {
@@ -159,6 +167,7 @@ pub(crate) const SKELETON: MobDefinition = MobDefinition {
     hops_and_splits: false,
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
+    flies: false,
 };
 
 pub(crate) const CREEPER: MobDefinition = MobDefinition {
@@ -177,6 +186,7 @@ pub(crate) const CREEPER: MobDefinition = MobDefinition {
     hops_and_splits: false,
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
+    flies: false,
 };
 
 pub(crate) const SPIDER: MobDefinition = MobDefinition {
@@ -195,6 +205,7 @@ pub(crate) const SPIDER: MobDefinition = MobDefinition {
     hops_and_splits: false,
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
+    flies: false,
 };
 
 macro_rules! variant {
@@ -218,6 +229,7 @@ macro_rules! variant {
             hops_and_splits: false,
             attacks_hostiles: false,
             projectile: "minecraft:arrow",
+            flies: false,
         };
     };
 }
@@ -275,6 +287,7 @@ pub(crate) const ENDERMAN: MobDefinition = MobDefinition {
     hops_and_splits: false,
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
+    flies: false,
 };
 
 /// Medium slime (size 2): 1.04 × 1.04, health size². Death splits into
@@ -296,6 +309,7 @@ pub(crate) const SLIME: MobDefinition = MobDefinition {
     hops_and_splits: true,
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
+    flies: false,
 };
 
 pub(crate) const MAGMA_CUBE: MobDefinition = MobDefinition {
@@ -314,6 +328,7 @@ pub(crate) const MAGMA_CUBE: MobDefinition = MobDefinition {
     hops_and_splits: true,
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
+    flies: false,
 };
 
 pub(crate) const IRON_GOLEM: MobDefinition = MobDefinition {
@@ -332,6 +347,7 @@ pub(crate) const IRON_GOLEM: MobDefinition = MobDefinition {
     hops_and_splits: false,
     attacks_hostiles: true,
     projectile: "minecraft:arrow",
+    flies: false,
 };
 
 variant!(
@@ -406,6 +422,7 @@ pub(crate) const BLAZE: MobDefinition = MobDefinition {
     hops_and_splits: false,
     attacks_hostiles: false,
     projectile: "minecraft:small_fireball",
+    flies: false,
 };
 
 pub(crate) const WITCH: MobDefinition = MobDefinition {
@@ -424,7 +441,37 @@ pub(crate) const WITCH: MobDefinition = MobDefinition {
     hops_and_splits: false,
     attacks_hostiles: false,
     projectile: "minecraft:potion",
+    flies: false,
 };
+
+macro_rules! flyer {
+    ($name:ident, $kind:literal, $w:expr, $h:expr, $hp:expr, $hostile:expr, $xp:expr) => {
+        pub(crate) const $name: MobDefinition = MobDefinition {
+            kind: $kind,
+            width: $w,
+            height: $h,
+            step_height: 0.6,
+            max_health: $hp,
+            xp_reward: $xp,
+            hostile: $hostile,
+            burns_in_daylight: false,
+            ranged: false,
+            explodes: false,
+            neutral_in_daylight: false,
+            neutral_until_provoked: false,
+            hops_and_splits: false,
+            attacks_hostiles: false,
+            projectile: "minecraft:arrow",
+            flies: true,
+        };
+    };
+}
+
+flyer!(PHANTOM, "minecraft:phantom", 0.9, 0.5, 20.0, true, (5, 5));
+flyer!(BAT, "minecraft:bat", 0.5, 0.9, 6.0, false, (0, 0));
+flyer!(BEE, "minecraft:bee", 0.7, 0.6, 10.0, false, (1, 3));
+flyer!(PARROT, "minecraft:parrot", 0.5, 0.9, 6.0, false, (1, 3));
+flyer!(ALLAY, "minecraft:allay", 0.35, 0.6, 20.0, false, (0, 0));
 
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
     match kind {
@@ -452,6 +499,11 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:squid" => Some(SQUID),
         "minecraft:blaze" => Some(BLAZE),
         "minecraft:witch" => Some(WITCH),
+        "minecraft:phantom" => Some(PHANTOM),
+        "minecraft:bat" => Some(BAT),
+        "minecraft:bee" => Some(BEE),
+        "minecraft:parrot" => Some(PARROT),
+        "minecraft:allay" => Some(ALLAY),
         _ => None,
     }
 }
@@ -513,6 +565,8 @@ pub(crate) struct MobSteer {
     pub(crate) velocity: [f64; 2],
     pub(crate) jump_velocity: Option<f64>,
     pub(crate) yaw: f32,
+    /// Vertical velocity for flyers; `None` keeps physics in charge.
+    pub(crate) vertical_velocity: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -855,12 +909,18 @@ impl MobEntityStore {
                 {
                     velocity[1] = jump;
                 }
+                if let Some(vertical) = steer.vertical_velocity {
+                    velocity[1] = vertical;
+                }
                 yaw = steer.yaw;
             }
             // Living gravity default (attributes.json carries the per-kind
             // value; the owner applies the shared 0.08 until attributes
-            // are wired per mob) and vanilla air drag.
-            velocity[1] -= 0.08;
+            // are wired per mob) and vanilla air drag. Flyers hold
+            // altitude instead; their steering sets vertical velocity.
+            if !definition(&snapshot.kind).is_some_and(|definition| definition.flies) {
+                velocity[1] -= 0.08;
+            }
             let wanted = std::array::from_fn(|axis| snapshot.position[axis] + velocity[axis]);
             let Some((position, on_ground)) = move_mob(&snapshot, wanted)? else {
                 continue;

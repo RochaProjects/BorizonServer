@@ -2353,6 +2353,7 @@ impl PlayServer {
                                 velocity: [0.0, 0.0],
                                 jump_velocity: None,
                                 yaw,
+                                vertical_velocity: None,
                             });
                         }
                         let speed = world
@@ -2369,6 +2370,7 @@ impl PlayServer {
                                     .unwrap_or(0.42)
                             }),
                             yaw,
+                            vertical_velocity: None,
                         });
                     }
                 }
@@ -2393,6 +2395,10 @@ impl PlayServer {
                         / 4.0;
                     return Some(crate::mob_entity::MobSteer {
                         velocity: [angle.sin() * speed, angle.cos() * speed],
+                        vertical_velocity: definition.flies.then(|| {
+                            ((mob.age_ticks % 40) as f64 / 40.0 * std::f64::consts::TAU).sin()
+                                * 0.05
+                        }),
                         jump_velocity: mob.blocked_horizontal.then(|| {
                             world
                                 .resources
@@ -2433,6 +2439,7 @@ impl PlayServer {
                                 .unwrap_or(0.42)
                         }),
                         yaw,
+                        vertical_velocity: None,
                     });
                 }
                 if horizontal <= 1.2 {
@@ -2440,6 +2447,7 @@ impl PlayServer {
                         velocity: [0.0, 0.0],
                         jump_velocity: None,
                         yaw,
+                        vertical_velocity: None,
                     });
                 }
                 if definition.hops_and_splits {
@@ -2450,6 +2458,7 @@ impl PlayServer {
                             velocity: [0.0, 0.0],
                             jump_velocity: None,
                             yaw,
+                            vertical_velocity: None,
                         });
                     }
                     let hop_speed = 0.22;
@@ -2457,6 +2466,7 @@ impl PlayServer {
                         velocity: [dx / horizontal * hop_speed, dz / horizontal * hop_speed],
                         jump_velocity: mob.on_ground.then_some(0.42),
                         yaw,
+                        vertical_velocity: None,
                     });
                 }
                 // movement_speed is an attribute scale, not blocks/tick;
@@ -2482,6 +2492,9 @@ impl PlayServer {
                 let aim_horizontal = (adx * adx + adz * adz).sqrt().max(0.001);
                 Some(crate::mob_entity::MobSteer {
                     velocity: [adx / aim_horizontal * speed, adz / aim_horizontal * speed],
+                    vertical_velocity: definition.flies.then(|| {
+                        ((target.position[1] + 1.0 - mob.position[1]) * 0.1).clamp(-0.2, 0.2)
+                    }),
                     jump_velocity: mob.blocked_horizontal.then(|| {
                         world
                             .resources

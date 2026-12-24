@@ -2228,6 +2228,42 @@ impl PlayServer {
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, player)| player)
         };
+        // Enderman stare aggro: a survival player looking straight at its
+        // head inside 64 blocks provokes it (vanilla Enderman.isLookingAtMe
+        // without the pumpkin/line-of-sight refinements yet).
+        for mob in world.mob_entities.all() {
+            if mob.aggro
+                || !crate::mob_entity::definition(&mob.kind)
+                    .is_some_and(|definition| definition.neutral_until_provoked)
+            {
+                continue;
+            }
+            let eye = [mob.position[0], mob.position[1] + 2.55, mob.position[2]];
+            for player in &mob_targets {
+                let delta = [
+                    eye[0] - player.position[0],
+                    eye[1] - (player.position[1] + 1.62),
+                    eye[2] - player.position[2],
+                ];
+                let distance =
+                    (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+                if distance > 64.0 || distance < 0.001 {
+                    continue;
+                }
+                let yaw = f64::from(player.yaw).to_radians();
+                let pitch = f64::from(player.pitch).to_radians();
+                let look = [
+                    -yaw.sin() * pitch.cos(),
+                    -pitch.sin(),
+                    yaw.cos() * pitch.cos(),
+                ];
+                let dot = (look[0] * delta[0] + look[1] * delta[1] + look[2] * delta[2]) / distance;
+                if dot > 0.995 {
+                    world.mob_entities.set_aggro(mob.id);
+                    break;
+                }
+            }
+        }
         // Pathfinding pre-pass (outside the store lock the tick holds):
         // hostile chasers refresh an A* path to their target twice a
         // second; steering follows waypoints when a path exists.
@@ -2286,7 +2322,10 @@ impl PlayServer {
                         mob.position[2].floor() as i32,
                     )) - resident.level().sky_darken()
                         >= 12;
-                if !definition.hostile || spider_neutral {
+                if !definition.hostile
+                    || spider_neutral
+                    || (definition.neutral_until_provoked && !mob.aggro)
+                {
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. Goals and
                     // pathfinding replace this in the E3 extraction.
@@ -2421,6 +2460,9 @@ impl PlayServer {
                 || !crate::mob_entity::definition(&mob.kind).is_some_and(|definition| {
                     definition.hostile && !definition.ranged && !definition.explodes
                 })
+                || (crate::mob_entity::definition(&mob.kind)
+                    .is_some_and(|definition| definition.neutral_until_provoked)
+                    && !mob.aggro)
                 || (crate::mob_entity::definition(&mob.kind)
                     .is_some_and(|definition| definition.neutral_in_daylight)
                     && day_time < 12_000
@@ -6211,8 +6253,67 @@ fn process_player_attack(
     )?;
     if outcome.died {
         spawn_mob_death_loot(world, &mob.kind, outcome.position, true)?;
+    } else if crate::mob_entity::definition(&mob.kind)
+        .is_some_and(|definition| definition.neutral_until_provoked)
+    {
+        // Provoked enderman: aggro and teleport away (vanilla teleports
+        // on hurt with high probability; deterministic here).
+        world.mob_entities.set_aggro(target_id);
+        if let Some(destination) = enderman_teleport_destination(world, outcome.position) {
+            world.mob_entities.teleport(target_id, destination);
+            world
+                .entity_chunks_to_save
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(entity_chunk(destination));
+            world.publish_named_sound(
+                destination,
+                "minecraft:entity.enderman.teleport",
+                1.0,
+                1.0,
+            )?;
+        }
     }
     Ok(())
+}
+
+/// Find a standable spot within 16 blocks for an enderman teleport:
+/// solid ground with three blocks of headroom, loaded chunks only.
+fn enderman_teleport_destination(world: &PreparedPlayWorld, from: [f64; 3]) -> Option<[f64; 3]> {
+    let mut random = world
+        .loot_random
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let level = runtime.dimension("minecraft:overworld")?.resident().level();
+    let solid = |pos: BlockPos| {
+        level.is_loaded(pos)
+            && world
+                .resources
+                .behaviours
+                .facts(level.block_state(pos))
+                .flags
+                & state_flags::FULL_COLLISION
+                != 0
+    };
+    for _ in 0..32 {
+        let x = (from[0] + (random.next_double() * 32.0 - 16.0)).floor() as i32;
+        let z = (from[2] + (random.next_double() * 32.0 - 16.0)).floor() as i32;
+        let top = from[1].floor() as i32 + 8;
+        for y in (top - 24..=top).rev() {
+            if solid(BlockPos::new(x, y, z))
+                && !solid(BlockPos::new(x, y + 1, z))
+                && !solid(BlockPos::new(x, y + 2, z))
+                && !solid(BlockPos::new(x, y + 3, z))
+            {
+                return Some([f64::from(x) + 0.5, f64::from(y + 1), f64::from(z) + 0.5]);
+            }
+        }
+    }
+    None
 }
 
 /// Death drops for a mob: the entity loot table

@@ -39,6 +39,9 @@ pub(crate) struct MobDefinition {
     pub(crate) explodes: bool,
     /// Spider family: neutral while the sky is bright, hostile in darkness.
     pub(crate) neutral_in_daylight: bool,
+    /// Enderman family: neutral until provoked (hurt or stared at),
+    /// teleports when hurt.
+    pub(crate) neutral_until_provoked: bool,
 }
 
 /// First vertical slice (E4 order): zombie, 0.6 × 1.95 as in the reference.
@@ -54,6 +57,7 @@ pub(crate) const ZOMBIE: MobDefinition = MobDefinition {
     ranged: false,
     explodes: false,
     neutral_in_daylight: false,
+    neutral_until_provoked: false,
 };
 
 /// Second family, proving the owner is not zombie-shaped: passive, wider,
@@ -70,6 +74,7 @@ pub(crate) const COW: MobDefinition = MobDefinition {
     ranged: false,
     explodes: false,
     neutral_in_daylight: false,
+    neutral_until_provoked: false,
 };
 
 pub(crate) const PIG: MobDefinition = MobDefinition {
@@ -84,6 +89,7 @@ pub(crate) const PIG: MobDefinition = MobDefinition {
     ranged: false,
     explodes: false,
     neutral_in_daylight: false,
+    neutral_until_provoked: false,
 };
 
 pub(crate) const SHEEP: MobDefinition = MobDefinition {
@@ -98,6 +104,7 @@ pub(crate) const SHEEP: MobDefinition = MobDefinition {
     ranged: false,
     explodes: false,
     neutral_in_daylight: false,
+    neutral_until_provoked: false,
 };
 
 pub(crate) const CHICKEN: MobDefinition = MobDefinition {
@@ -112,6 +119,7 @@ pub(crate) const CHICKEN: MobDefinition = MobDefinition {
     ranged: false,
     explodes: false,
     neutral_in_daylight: false,
+    neutral_until_provoked: false,
 };
 
 pub(crate) const SKELETON: MobDefinition = MobDefinition {
@@ -126,6 +134,7 @@ pub(crate) const SKELETON: MobDefinition = MobDefinition {
     ranged: true,
     explodes: false,
     neutral_in_daylight: false,
+    neutral_until_provoked: false,
 };
 
 pub(crate) const CREEPER: MobDefinition = MobDefinition {
@@ -140,6 +149,7 @@ pub(crate) const CREEPER: MobDefinition = MobDefinition {
     ranged: false,
     explodes: true,
     neutral_in_daylight: false,
+    neutral_until_provoked: false,
 };
 
 pub(crate) const SPIDER: MobDefinition = MobDefinition {
@@ -154,6 +164,78 @@ pub(crate) const SPIDER: MobDefinition = MobDefinition {
     ranged: false,
     explodes: false,
     neutral_in_daylight: true,
+    neutral_until_provoked: false,
+};
+
+macro_rules! variant {
+    ($name:ident, $kind:literal, $w:expr, $h:expr, $hp:expr, $hostile:expr, $burns:expr, $ranged:expr) => {
+        pub(crate) const $name: MobDefinition = MobDefinition {
+            kind: $kind,
+            width: $w,
+            height: $h,
+            step_height: 0.6,
+            max_health: $hp,
+            xp_reward: (5, 5),
+            hostile: $hostile,
+            burns_in_daylight: $burns,
+            ranged: $ranged,
+            explodes: false,
+            neutral_in_daylight: false,
+            neutral_until_provoked: false,
+        };
+    };
+}
+
+// Zombie/skeleton/spider variants: same owner behaviour, own geometry,
+// daylight rule and loot/attribute rows from the official bundle. Their
+// signature effects (husk hunger, stray slowness, cave-spider poison)
+// wait for the mob-effect-on-hit slice.
+variant!(HUSK, "minecraft:husk", 0.6, 1.95, 20.0, true, false, false);
+variant!(
+    DROWNED,
+    "minecraft:drowned",
+    0.6,
+    1.95,
+    20.0,
+    true,
+    false,
+    false
+);
+variant!(STRAY, "minecraft:stray", 0.6, 1.99, 20.0, true, true, true);
+variant!(
+    CAVE_SPIDER,
+    "minecraft:cave_spider",
+    0.7,
+    0.5,
+    12.0,
+    true,
+    false,
+    false
+);
+variant!(
+    WITHER_SKELETON,
+    "minecraft:wither_skeleton",
+    0.7,
+    2.4,
+    20.0,
+    true,
+    false,
+    false
+);
+
+pub(crate) const ENDERMAN: MobDefinition = MobDefinition {
+    kind: "minecraft:enderman",
+    width: 0.6,
+    height: 2.9,
+    step_height: 0.6,
+    max_health: 40.0,
+    xp_reward: (5, 5),
+    hostile: true,
+    burns_in_daylight: false,
+    ranged: false,
+    explodes: false,
+    neutral_in_daylight: false,
+    neutral_until_provoked: true,
 };
 
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
@@ -166,6 +248,12 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:chicken" => Some(CHICKEN),
         "minecraft:creeper" => Some(CREEPER),
         "minecraft:spider" => Some(SPIDER),
+        "minecraft:husk" => Some(HUSK),
+        "minecraft:drowned" => Some(DROWNED),
+        "minecraft:stray" => Some(STRAY),
+        "minecraft:cave_spider" => Some(CAVE_SPIDER),
+        "minecraft:wither_skeleton" => Some(WITHER_SKELETON),
+        "minecraft:enderman" => Some(ENDERMAN),
         _ => None,
     }
 }
@@ -203,6 +291,8 @@ pub(crate) struct MobEntity {
     /// Current pathfinding waypoints (block cells, start first), refreshed
     /// by the shared tick's pre-pass; empty means straight-line steering.
     pub(crate) path: Vec<[i32; 3]>,
+    /// Provoked neutral (enderman): hunts until death or despawn.
+    pub(crate) aggro: bool,
 }
 
 /// Vanilla creeper fuse length (`maxSwell`, 1.5 seconds).
@@ -297,6 +387,7 @@ impl MobEntityStore {
                 persistent: false,
                 swell: 0,
                 path: Vec::new(),
+                aggro: false,
             },
         );
         Ok(id)
@@ -349,6 +440,7 @@ impl MobEntityStore {
                 persistent,
                 swell: 0,
                 path: Vec::new(),
+                aggro: false,
             },
         );
         Ok(id)
@@ -474,6 +566,27 @@ impl MobEntityStore {
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(crate) fn set_aggro(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.aggro = true;
+        }
+    }
+
+    /// Move a mob instantly (enderman teleport), clearing velocity/path.
+    pub(crate) fn teleport(&self, id: i32, position: [f64; 3]) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        match store.mobs.get_mut(&id) {
+            Some(mob) => {
+                mob.position = position;
+                mob.velocity = [0.0; 3];
+                mob.path.clear();
+                true
+            }
+            None => false,
         }
     }
 

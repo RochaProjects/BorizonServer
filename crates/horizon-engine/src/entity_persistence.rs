@@ -672,6 +672,7 @@ mod tests {
             persistent: true,
             swell: 0,
             path: Vec::new(),
+            aggro: false,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

@@ -19276,6 +19276,19 @@ mod tests {
     }
 
     #[test]
+    fn block_coords_support_relative_tilde() {
+        assert_eq!(
+            parse_block_coords(&["~", "~2", "~-3"], [10.5, 64.0, -4.2]),
+            Some(vec![10, 66, -8])
+        );
+        assert_eq!(
+            parse_block_coords(&["1", "2", "3", "~1", "~", "~"], [0.0, 70.0, 0.0]),
+            Some(vec![1, 2, 3, 1, 70, 0])
+        );
+        assert!(parse_block_coords(&["x"], [0.0; 3]).is_none());
+    }
+
+    #[test]
     fn selector_parser_reads_base_and_arguments() {
         let selector = parse_selector("@e[type=zombie,limit=3,sort=nearest,distance=..16]")
             .expect("parse selector");

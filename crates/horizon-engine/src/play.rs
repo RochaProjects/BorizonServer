@@ -123,10 +123,12 @@ pub(crate) struct PreparedPlayWorld {
     /// slice, the state and commands land first.
     world_border: Mutex<(f64, [f64; 2])>,
     world_spawn_override: Mutex<Option<[i32; 3]>>,
-    /// Scoreboard objectives (name -> criterion) and teams
-    /// (name -> members); display packets are a later slice.
+    /// Scoreboard objectives (name -> criterion), scores, display
+    /// slots (DisplaySlot id -> objective) and teams (name -> members);
+    /// sessions diff these into display packets each tick.
     scoreboard_objectives: Mutex<std::collections::HashMap<String, String>>,
     scoreboard_scores: Mutex<std::collections::HashMap<(String, String), i32>>,
+    scoreboard_display: Mutex<std::collections::HashMap<i32, String>>,
     teams: Mutex<std::collections::HashMap<String, Vec<String>>>,
 }
 
@@ -6014,6 +6016,7 @@ impl PreparedPlayWorld {
             world_spawn_override: Mutex::new(None),
             scoreboard_objectives: Mutex::new(std::collections::HashMap::new()),
             scoreboard_scores: Mutex::new(std::collections::HashMap::new()),
+            scoreboard_display: Mutex::new(std::collections::HashMap::new()),
             teams: Mutex::new(std::collections::HashMap::new()),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
@@ -7749,6 +7752,11 @@ struct PlayerSession {
     known_projectile_entities: HashMap<i32, ProjectileEntity>,
     /// entity_id → last-seen snapshot for other players; used to send diffs.
     known_players: HashMap<i32, BroadcastedPlayer>,
+    /// Last scoreboard/team state this session was sent (display diff).
+    known_objectives: HashSet<String>,
+    known_scores: HashMap<(String, String), i32>,
+    known_display: HashMap<i32, String>,
+    known_teams: HashMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -8018,6 +8026,10 @@ impl PlayerSession {
             known_mob_entities: HashMap::new(),
             known_projectile_entities: HashMap::new(),
             known_players: HashMap::new(),
+            known_objectives: HashSet::new(),
+            known_scores: HashMap::new(),
+            known_display: HashMap::new(),
+            known_teams: HashMap::new(),
         };
         // The spawn batch is sent first, but the rest of the announced view
         // must already be queued even if the player remains in this chunk.
@@ -8548,6 +8560,7 @@ fn run_play_session(
                 sync_mob_entities(writer, player, world)?;
                 sync_projectile_entities(writer, player, world)?;
                 sync_other_players(writer, player, world)?;
+                sync_scoreboard(writer, player, world)?;
                 publish_player_state(player, world);
             }
             next_tick += SERVER_TICK;
@@ -11944,10 +11957,88 @@ fn handle_chat_command(
                                 .remove(*name)
                                 .is_some() =>
                         {
+                            world
+                                .scoreboard_scores
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .retain(|(_, objective), _| objective != name);
+                            world
+                                .scoreboard_display
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .retain(|_, objective| objective != name);
                             format!("Removed objective [{name}]")
                         }
                         _ => "Unknown objective".to_string(),
                     },
+                    (Some("objectives"), Some("setdisplay"), Some(world)) => {
+                        // Vanilla slot names; no objective clears the slot.
+                        let slot = match args.get(3).copied() {
+                            Some("list") => Some(0),
+                            Some("sidebar") => Some(1),
+                            Some("below_name") => Some(2),
+                            Some(other) => other
+                                .strip_prefix("sidebar.team.")
+                                .and_then(|color| {
+                                    [
+                                        "black", "dark_blue", "dark_green", "dark_aqua",
+                                        "dark_red", "dark_purple", "gold", "gray",
+                                        "dark_gray", "blue", "green", "aqua", "red",
+                                        "light_purple", "yellow", "white",
+                                    ]
+                                    .iter()
+                                    .position(|name| *name == color)
+                                    .map(|index| index as i32 + 3)
+                                }),
+                            None => None,
+                        };
+                        match slot {
+                            Some(slot) => {
+                                let mut display = world
+                                    .scoreboard_display
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                match args.get(4) {
+                                    Some(objective) => {
+                                        display.insert(slot, objective.to_string());
+                                        format!(
+                                            "Set display slot {} to [{objective}]",
+                                            args[3]
+                                        )
+                                    }
+                                    None => {
+                                        display.remove(&slot);
+                                        format!("Cleared display slot {}", args[3])
+                                    }
+                                }
+                            }
+                            None => "Unknown display slot".to_string(),
+                        }
+                    }
+                    (Some("players"), Some("reset"), Some(world)) => {
+                        match args.get(3) {
+                            Some(player_name_arg) => {
+                                let mut scores = world
+                                    .scoreboard_scores
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                match args.get(4) {
+                                    Some(objective) => {
+                                        scores.remove(&(
+                                            player_name_arg.to_string(),
+                                            objective.to_string(),
+                                        ));
+                                    }
+                                    None => scores
+                                        .retain(|(owner, _), _| owner != player_name_arg),
+                                }
+                                format!("Reset scores for {player_name_arg}")
+                            }
+                            None => {
+                                "Unknown or incomplete command: /scoreboard".to_string()
+                            }
+                        }
+                    }
                     (Some("players"), Some(action @ ("set" | "add" | "get")), Some(world)) => {
                         match (args.get(3), args.get(4)) {
                             (Some(player_name_arg), Some(objective)) => {
@@ -17833,6 +17924,197 @@ fn send_mob_metadata(
 /// Replicate other connected players to this session. The pattern mirrors
 /// `sync_item_entities`: new → AddEntity+PlayerInfoUpdate, moved → positional
 /// packets, gone → RemoveEntities+PlayerInfoRemove.
+
+/// Diff the shared scoreboard/team state into this session's display:
+/// objectives, scores, display slots and teams (vanilla packets).
+fn sync_scoreboard(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    if !player.loaded {
+        return Ok(());
+    }
+    let objectives = world
+        .scoreboard_objectives
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let scores = world
+        .scoreboard_scores
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let display = world
+        .scoreboard_display
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let teams = world
+        .teams
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if objectives.keys().collect::<HashSet<_>>()
+        == player.known_objectives.iter().collect::<HashSet<_>>()
+        && scores == player.known_scores
+        && display == player.known_display
+        && teams == player.known_teams
+    {
+        return Ok(());
+    }
+    let text = |value: &str| Tag::compound([("text", Tag::String(value.into()))]);
+    // Removed objectives first so scores/display referencing them die
+    // with the objective on the client.
+    for name in player
+        .known_objectives
+        .difference(&objectives.keys().cloned().collect::<HashSet<_>>())
+    {
+        writer
+            .send(
+                &play::Clientbound::SetObjective(play::SetObjective {
+                    name: name.clone(),
+                    method: 1,
+                    display: None,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("remove objective: {error}"))?;
+    }
+    for (name, criterion) in &objectives {
+        if !player.known_objectives.contains(name) {
+            writer
+                .send(
+                    &play::Clientbound::SetObjective(play::SetObjective {
+                        name: name.clone(),
+                        method: 0,
+                        display: Some((text(name), i32::from(criterion == "health"), None)),
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("add objective: {error}"))?;
+        }
+    }
+    for ((owner, objective), score) in &scores {
+        if player.known_scores.get(&(owner.clone(), objective.clone())) != Some(score) {
+            writer
+                .send(
+                    &play::Clientbound::SetScore(play::SetScore {
+                        owner: owner.clone(),
+                        objective: objective.clone(),
+                        score: *score,
+                        display: None,
+                        number_format: None,
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("set score: {error}"))?;
+        }
+    }
+    for (owner, objective) in player.known_scores.keys() {
+        if !scores.contains_key(&(owner.clone(), objective.clone()))
+            && objectives.contains_key(objective)
+        {
+            writer
+                .send(
+                    &play::Clientbound::ResetScore(play::ResetScore {
+                        owner: owner.clone(),
+                        objective: Some(objective.clone()),
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("reset score: {error}"))?;
+        }
+    }
+    for slot in 0..=18 {
+        let current = display.get(&slot);
+        if player.known_display.get(&slot) != current {
+            writer
+                .send(
+                    &play::Clientbound::SetDisplayObjective(play::SetDisplayObjective {
+                        slot,
+                        objective: current.cloned().unwrap_or_default(),
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("set display objective: {error}"))?;
+        }
+    }
+    for name in player.known_teams.keys() {
+        if !teams.contains_key(name) {
+            writer
+                .send(
+                    &play::Clientbound::SetPlayerTeam(play::SetPlayerTeam {
+                        name: name.clone(),
+                        method: 1,
+                        parameters: None,
+                        players: Vec::new(),
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("remove team: {error}"))?;
+        }
+    }
+    for (name, members) in &teams {
+        match player.known_teams.get(name) {
+            None => {
+                writer
+                    .send(
+                        &play::Clientbound::SetPlayerTeam(play::SetPlayerTeam {
+                            name: name.clone(),
+                            method: 0,
+                            parameters: Some(play::TeamParameters {
+                                display_name: text(name),
+                                prefix: text(""),
+                                suffix: text(""),
+                                name_tag_visibility: 0,
+                                collision_rule: 0,
+                                color: None,
+                                options: 1,
+                            }),
+                            players: members.clone(),
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("add team: {error}"))?;
+            }
+            Some(previous) if previous != members => {
+                let joined: Vec<_> = members
+                    .iter()
+                    .filter(|member| !previous.contains(member))
+                    .cloned()
+                    .collect();
+                let left: Vec<_> = previous
+                    .iter()
+                    .filter(|member| !members.contains(member))
+                    .cloned()
+                    .collect();
+                for (method, players) in [(3, joined), (4, left)] {
+                    if !players.is_empty() {
+                        writer
+                            .send(
+                                &play::Clientbound::SetPlayerTeam(play::SetPlayerTeam {
+                                    name: name.clone(),
+                                    method,
+                                    parameters: None,
+                                    players,
+                                })
+                                .encode(),
+                            )
+                            .map_err(|error| format!("update team members: {error}"))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    player.known_objectives = objectives.keys().cloned().collect();
+    player.known_scores = scores;
+    player.known_display = display;
+    player.known_teams = teams;
+    Ok(())
+}
+
 fn sync_other_players(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -20402,6 +20684,7 @@ mod tests {
             world_spawn_override: Mutex::new(None),
             scoreboard_objectives: Mutex::new(std::collections::HashMap::new()),
             scoreboard_scores: Mutex::new(std::collections::HashMap::new()),
+            scoreboard_display: Mutex::new(std::collections::HashMap::new()),
             teams: Mutex::new(std::collections::HashMap::new()),
         };
         PlayServer::tick_shared_world(&world, false)

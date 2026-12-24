@@ -9121,6 +9121,15 @@ fn process_player_attack(
         }
     } else if matches!(
         mob.kind.as_str(),
+        "minecraft:squid" | "minecraft:glow_squid"
+    ) {
+        // Ink cloud blinds the attacker briefly.
+        world
+            .player_broadcast
+            .queue_effect(attacker.entity_id, "minecraft:blindness", 100, 0, 0);
+        world.publish_named_sound(mob.position, "minecraft:entity.squid.squirt", 1.0, 1.0)?;
+    } else if matches!(
+        mob.kind.as_str(),
         "minecraft:llama" | "minecraft:trader_llama"
     ) {
         // Llama spit at the attacker.

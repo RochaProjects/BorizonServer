@@ -964,6 +964,17 @@ variant!(
     (5, 5)
 );
 
+flyer!(
+    ENDER_DRAGON,
+    "minecraft:ender_dragon",
+    16.0,
+    8.0,
+    200.0,
+    true,
+    (12000, 12000)
+);
+flyer!(WITHER, "minecraft:wither", 0.9, 3.5, 300.0, true, (50, 50));
+
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
     match kind {
         "minecraft:zombie" => Some(ZOMBIE),
@@ -1039,6 +1050,8 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:happy_ghast" => Some(HAPPY_GHAST),
         "minecraft:ghast" => Some(GHAST),
         "minecraft:zombified_piglin" => Some(ZOMBIFIED_PIGLIN),
+        "minecraft:ender_dragon" => Some(ENDER_DRAGON),
+        "minecraft:wither" => Some(WITHER),
         _ => None,
     }
 }

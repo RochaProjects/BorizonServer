@@ -1895,6 +1895,8 @@ struct PlayerBroadcast {
     /// Damage is applied by the target's owning session thread, never by the
     /// attacker thread. This keeps PlayerSession and its health owner single-writer.
     pending_attacks: Mutex<HashMap<i32, VecDeque<PendingPlayerAttack>>>,
+    /// Private messages (`/msg`) delivered by the target's session.
+    pending_messages: Mutex<HashMap<i32, VecDeque<String>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1957,6 +1959,37 @@ impl PlayerBroadcast {
         } else {
             false
         }
+    }
+
+    fn queue_message(&self, entity_id: i32, message: String) -> bool {
+        if !self
+            .players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&entity_id)
+        {
+            return false;
+        }
+        let mut pending = self
+            .pending_messages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let messages = pending.entry(entity_id).or_default();
+        if messages.len() < 64 {
+            messages.push_back(message);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_messages(&self, entity_id: i32) -> Vec<String> {
+        self.pending_messages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&entity_id)
+            .map(VecDeque::into)
+            .unwrap_or_default()
     }
 
     fn take_attacks(&self, entity_id: i32) -> Vec<PendingPlayerAttack> {
@@ -5879,6 +5912,19 @@ fn run_play_session(
             }
             advance_player_mining(writer, player, world)?;
             apply_pending_player_attacks(writer, player, world)?;
+            if let Some(world) = world {
+                for message in world.player_broadcast.take_messages(player.entity_id) {
+                    writer
+                        .send(
+                            &play::Clientbound::SystemChat(play::SystemChat {
+                                content: horizon_world::nbt::Tag::String(message.as_str().into()),
+                                overlay: false,
+                            })
+                            .encode(),
+                        )
+                        .map_err(|error| format!("deliver private message: {error}"))?;
+                }
+            }
             advance_player_survival(writer, player, world)?;
             if player.tick_floating() {
                 let reason = Tag::compound([(
@@ -7101,7 +7147,7 @@ fn handle_chat_command(
     let name = args.first().copied().unwrap_or_default();
     let content = match name {
         "help" | "?" => {
-            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect, /setblock, /fill"
+            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect, /setblock, /fill, /msg"
                 .to_string()
         }
         "summon" => {
@@ -7564,6 +7610,33 @@ fn handle_chat_command(
                 }
                 (false, _, _, _) => "You do not have permission to use this command".to_string(),
                 _ => "Unknown or incomplete command: /fill".to_string(),
+            }
+        }
+        "msg" | "tell" | "w" => {
+            // Vanilla /msg <player> <message> for everyone.
+            match (args.get(1).copied(), world) {
+                (Some(target_name), Some(world)) if args.len() >= 3 => {
+                    let message = args[2..].join(" ");
+                    let target = world
+                        .player_broadcast
+                        .all()
+                        .into_iter()
+                        .find(|player| player.name.eq_ignore_ascii_case(target_name));
+                    match target {
+                        Some(target) => {
+                            if world.player_broadcast.queue_message(
+                                target.entity_id,
+                                format!("{player_name} whispers to you: {message}"),
+                            ) {
+                                format!("You whisper to {}: {message}", target.name)
+                            } else {
+                                "Could not deliver the message".to_string()
+                            }
+                        }
+                        None => "No player was found".to_string(),
+                    }
+                }
+                _ => "Unknown or incomplete command: /msg".to_string(),
             }
         }
         "tp" | "teleport" => {
@@ -13790,7 +13863,7 @@ mod tests {
         for (command, expected) in [
             (
                 "help",
-                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect, /setblock, /fill",
+                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect, /setblock, /fill, /msg",
             ),
             (
                 "gamerule advance_time",

@@ -4346,6 +4346,20 @@ impl PlayServer {
                     )?;
                     if outcome.died {
                         deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                        if projectile.kind == "minecraft:wither_skull"
+                            && let Some(stack) =
+                                item_stack_by_name(world, "minecraft:wither_rose", 1)
+                        {
+                            let _ = world.item_entities.spawn(
+                                stack,
+                                [
+                                    outcome.position[0],
+                                    outcome.position[1] + 0.5,
+                                    outcome.position[2],
+                                ],
+                                [0.0, 0.2, 0.0],
+                            );
+                        }
                     }
                 }
                 break;
@@ -5332,6 +5346,9 @@ impl PlayServer {
                             .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
                             .sum::<f64>()
                             .sqrt();
+                        if other.kind == "minecraft:creeper" && distance <= radius {
+                            world.mob_entities.ignite_creeper(other.id);
+                        }
                         let damage = explosion_damage(radius, distance);
                         if damage > 0.0
                             && let Some(outcome) =

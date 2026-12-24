@@ -2999,6 +2999,79 @@ impl PlayServer {
                 }
             }
         }
+        // Lightning during thunder: rare strikes near a survival player
+        // damage and ignite nearby mobs, damage the player if close, and
+        // play the thunder sound. The bolt entity visual is a later slice.
+        {
+            let thundering = world
+                .weather
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .thundering;
+            if thundering && !mob_targets.is_empty() {
+                let roll = {
+                    let mut random = world
+                        .loot_random
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    random.next_double()
+                };
+                if roll < 0.0005 {
+                    let player = &mob_targets[0];
+                    let strike = [
+                        player.position[0] + (roll * 40_000.0) % 32.0 - 16.0,
+                        player.position[1],
+                        player.position[2] + (roll * 90_000.0) % 32.0 - 16.0,
+                    ];
+                    world.publish_named_sound(
+                        strike,
+                        "minecraft:entity.lightning_bolt.thunder",
+                        10000.0,
+                        1.0,
+                    )?;
+                    for mob in world.mob_entities.all() {
+                        let distance = (0..3)
+                            .map(|axis| (mob.position[axis] - strike[axis]).powi(2))
+                            .sum::<f64>()
+                            .sqrt();
+                        if distance <= 3.0 {
+                            world.mob_entities.ignite(mob.id, 160);
+                            if let Some(outcome) = world.mob_entities.hurt(mob.id, 5.0, [0.0; 3]) {
+                                world.publish_entity_status(
+                                    mob.id,
+                                    outcome.position,
+                                    if outcome.died { 3 } else { 2 },
+                                )?;
+                                if outcome.died {
+                                    deferred_mob_loot.push((
+                                        mob.kind.clone(),
+                                        outcome.position,
+                                        mob.width,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    for player in &mob_targets {
+                        let distance = (0..3)
+                            .map(|axis| (player.position[axis] - strike[axis]).powi(2))
+                            .sum::<f64>()
+                            .sqrt();
+                        if distance <= 3.0 {
+                            world.player_broadcast.queue_attack(
+                                player.entity_id,
+                                PendingPlayerAttack {
+                                    damage: 5.0,
+                                    source_yaw: player.yaw,
+                                    damage_name: "minecraft:lightning_bolt",
+                                    attacker_name: None,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
         // Ambient mob sounds, roughly vanilla cadence.
         for mob in world.mob_entities.all() {
             if mob.age_ticks > 0 && (mob.uuid as u64 ^ mob.age_ticks).is_multiple_of(997) {

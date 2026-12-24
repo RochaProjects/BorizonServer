@@ -3907,6 +3907,40 @@ impl PreparedPlayWorld {
         player_id: i32,
         shutdown: Arc<AtomicBool>,
     ) -> Result<(), String> {
+        // Ban enforcement: banned-players.json beside the world directory,
+        // matched by UUID or name (offline mode).
+        if let Some(server_root) = self.world_root.parent() {
+            let mut bans = horizon_server_files::user_lists::BanList::new(
+                server_root.join("banned-players.json"),
+            );
+            if bans.load().is_ok() {
+                let banned = bans.entries().into_iter().find(|entry| {
+                    (configured.profile.uuid != 0 && entry.user.id == configured.profile.uuid)
+                        || entry
+                            .user
+                            .name
+                            .eq_ignore_ascii_case(&configured.profile.name)
+                });
+                if let Some(entry) = banned {
+                    let reason_text = entry
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "Banned by an operator".to_string());
+                    let reason = horizon_world::nbt::Tag::compound([(
+                        "text",
+                        horizon_world::nbt::Tag::String(
+                            format!("You are banned from this server: {reason_text}")
+                                .as_str()
+                                .into(),
+                        ),
+                    )]);
+                    let _ = configured
+                        .connection
+                        .send(&play::Clientbound::Disconnect(Disconnect { reason }).encode());
+                    return Err(format!("banned player {} refused", configured.profile.name));
+                }
+            }
+        }
         let saved_player = crate::player_data::load(
             &self.world_root,
             configured.profile.uuid,
@@ -8308,6 +8342,69 @@ fn handle_chat_command(
                             format!("Made {display_name} a server operator")
                         } else {
                             format!("Made {display_name} no longer a server operator")
+                        }
+                    }
+                    _ => format!("Unknown or incomplete command: /{name}"),
+                }
+            }
+        }
+        "ban" | "pardon" => {
+            // Vanilla /ban <player> [reason] and /pardon <player>,
+            // operator level 3; persists to banned-players.json and kicks
+            // a banned online player.
+            if permission < 3 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), world) {
+                    (Some(target_name), Some(world)) => {
+                        let target = world
+                            .player_broadcast
+                            .all()
+                            .into_iter()
+                            .find(|player| player.name.eq_ignore_ascii_case(target_name));
+                        let (uuid, display_name) = match &target {
+                            Some(target) => (target.uuid, target.name.clone()),
+                            None => (0, target_name.to_string()),
+                        };
+                        let banning = name == "ban";
+                        let reason = if args.len() >= 3 {
+                            Some(args[2..].join(" "))
+                        } else {
+                            None
+                        };
+                        if let Some(server_root) = world.world_root.parent() {
+                            let mut list = horizon_server_files::user_lists::BanList::new(
+                                server_root.join("banned-players.json"),
+                            );
+                            let _ = list.load();
+                            let user = horizon_server_files::user_lists::NameAndId {
+                                id: uuid,
+                                name: display_name.clone(),
+                            };
+                            if banning {
+                                list.add(horizon_server_files::user_lists::BanEntry::new(
+                                    user,
+                                    Some(player_name.to_string()),
+                                    None,
+                                    reason.clone(),
+                                ));
+                            } else {
+                                list.remove(&user);
+                            }
+                            let _ = list.save();
+                        }
+                        if banning {
+                            if let Some(target) = target {
+                                world.player_broadcast.queue_kick(
+                                    target.entity_id,
+                                    reason
+                                        .clone()
+                                        .unwrap_or_else(|| "Banned by an operator".to_string()),
+                                );
+                            }
+                            format!("Banned {display_name}")
+                        } else {
+                            format!("Pardoned {display_name}")
                         }
                     }
                     _ => format!("Unknown or incomplete command: /{name}"),

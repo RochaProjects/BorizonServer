@@ -775,6 +775,8 @@ mod tests {
             villager_xp: 0,
             saddled: false,
             rider: None,
+            last_seen_pos: None,
+            last_seen_tick: 0,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

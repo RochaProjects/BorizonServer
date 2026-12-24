@@ -1434,6 +1434,10 @@ pub(crate) struct MobEntity {
     pub(crate) saddled: bool,
     /// Player entity ID riding this mob, if any (runtime only).
     pub(crate) rider: Option<i32>,
+    /// Last position a hostile actually saw its target (senses memory);
+    /// steering investigates it briefly after line of sight breaks.
+    pub(crate) last_seen_pos: Option<[f64; 3]>,
+    pub(crate) last_seen_tick: u64,
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -1589,6 +1593,8 @@ impl MobEntityStore {
                 villager_xp: 0,
                 saddled: false,
                 rider: None,
+                last_seen_pos: None,
+                last_seen_tick: 0,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -1676,6 +1682,8 @@ impl MobEntityStore {
                 villager_xp: 0,
                 saddled: false,
                 rider: None,
+                last_seen_pos: None,
+                last_seen_tick: 0,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -2044,6 +2052,14 @@ impl MobEntityStore {
             mob.on_ground = on_ground;
             mob.velocity = [0.0; 3];
             mob.fall_distance = 0.0;
+        }
+    }
+
+    pub(crate) fn remember_target(&self, id: i32, position: [f64; 3], tick: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.last_seen_pos = Some(position);
+            mob.last_seen_tick = tick;
         }
     }
 

@@ -2775,19 +2775,36 @@ impl PlayServer {
                 },
             )
         };
-        // Aggressive flag for metadata (drawn weapons/poses): hostile
-        // with a target inside follow range.
+        // Senses: a hostile acquires a target it can see (line of
+        // sight), hear at close range, or was provoked by; it remembers
+        // the last seen position for 5 seconds after sight breaks.
+        // The aggressive metadata flag follows the same rule.
         for mob in world.mob_entities.all() {
-            let aggressive = crate::mob_entity::definition(&mob.kind)
-                .is_some_and(|definition| definition.hostile)
-                && nearest_target(
-                    mob.position,
-                    world
-                        .resources
-                        .entity_attribute_default(&mob.kind, "minecraft:follow_range")
-                        .unwrap_or(16.0),
-                )
-                .is_some();
+            let hostile = crate::mob_entity::definition(&mob.kind)
+                .is_some_and(|definition| definition.hostile);
+            let mut aggressive = false;
+            if hostile {
+                let follow_range = world
+                    .resources
+                    .entity_attribute_default(&mob.kind, "minecraft:follow_range")
+                    .unwrap_or(16.0);
+                if let Some(target) = nearest_target(mob.position, follow_range) {
+                    let distance = (0..3)
+                        .map(|axis| (target.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    if distance <= 4.0 || mob.aggro || mob_sees_player(&mob, target) {
+                        world
+                            .mob_entities
+                            .remember_target(mob.id, target.position, mob.age_ticks);
+                        aggressive = true;
+                    }
+                }
+                if !aggressive {
+                    aggressive = mob.last_seen_pos.is_some()
+                        && mob.age_ticks.saturating_sub(mob.last_seen_tick) < 100;
+                }
+            }
             if aggressive != mob.aggressive {
                 world.mob_entities.set_aggressive(mob.id, aggressive);
             }
@@ -3245,8 +3262,23 @@ impl PlayServer {
                     .entity_attribute_default(&mob.kind, "minecraft:follow_range")
                     .unwrap_or(16.0);
                 let target = nearest_target(mob.position, follow_range)?;
-                let dx = target.position[0] - mob.position[0];
-                let dz = target.position[2] - mob.position[2];
+                // Senses gate: chase the player only while seen/heard/
+                // provoked; otherwise investigate the last seen spot
+                // for 5 seconds, then give up (idle this tick).
+                let target_distance = (0..3)
+                    .map(|axis| (target.position[axis] - mob.position[axis]).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                let effective =
+                    if target_distance <= 4.0 || mob.aggro || mob_sees_player(mob, target) {
+                        target.position
+                    } else if mob.age_ticks.saturating_sub(mob.last_seen_tick) < 100 {
+                        mob.last_seen_pos?
+                    } else {
+                        return None;
+                    };
+                let dx = effective[0] - mob.position[0];
+                let dz = effective[2] - mob.position[2];
                 let horizontal = (dx * dx + dz * dz).sqrt();
                 let yaw = (-dx).atan2(dz).to_degrees() as f32;
                 if mob.kind == "minecraft:evoker" {
@@ -3306,9 +3338,9 @@ impl PlayServer {
                         (0.0, 0.0)
                     };
                     let target_y = if swooping {
-                        target.position[1] + 0.5
+                        effective[1] + 0.5
                     } else {
-                        target.position[1] + 8.0
+                        effective[1] + 8.0
                     };
                     return Some(crate::mob_entity::MobSteer {
                         velocity: [vx, vz],
@@ -3533,6 +3565,9 @@ impl PlayServer {
             let Some(target) = nearest_target(mob.position, 2.2) else {
                 continue;
             };
+            if !mob_sees_player(&mob, target) {
+                continue;
+            }
             if mob.kind == "minecraft:piglin" && !mob.aggro && wearing_gold_armor(world, target) {
                 continue;
             }

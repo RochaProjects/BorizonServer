@@ -5110,6 +5110,36 @@ impl PlayServer {
                 }
             }
         }
+        // Pufferfish poison players who get too close in the water.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:pufferfish" && mob.age_ticks % 20 == 0 {
+                for player in &mob_targets {
+                    let distance_squared = (0..3)
+                        .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>();
+                    if distance_squared <= 2.25 {
+                        world.player_broadcast.queue_effect(
+                            player.entity_id,
+                            "minecraft:poison",
+                            140,
+                            0,
+                            0,
+                        );
+                        world.player_broadcast.queue_attack(
+                            player.entity_id,
+                            PendingPlayerAttack {
+                                damage: 1.0,
+                                source_yaw: player.yaw,
+                                damage_name: "minecraft:mob_attack",
+                                attacker_name: None,
+                                effect: None,
+                                knockback: [0.0; 3],
+                            },
+                        );
+                    }
+                }
+            }
+        }
         world.mob_entities.regrow_wool();
         world.mob_entities.expire_lifetimes();
         // Ambient mob sounds, roughly vanilla cadence.

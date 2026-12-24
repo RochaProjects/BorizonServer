@@ -2786,6 +2786,23 @@ impl PlayServer {
                 }
             }
         }
+        // Chickens lay an egg every 5-10 minutes (deterministic per mob
+        // from its UUID, inside the vanilla window).
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:chicken" {
+                let period = 6_000 + (mob.uuid as u64 % 6_000);
+                if mob.age_ticks > 0 && mob.age_ticks % period == 0 {
+                    if let Some(egg) = item_stack_by_name(world, "minecraft:egg", 1) {
+                        world.item_entities.spawn(
+                            egg,
+                            [mob.position[0], mob.position[1] + 0.3, mob.position[2]],
+                            [0.0, 0.1, 0.0],
+                        )?;
+                    }
+                    world.publish_mob_sound(&mob.kind, mob.position, "egg")?;
+                }
+            }
+        }
         // Ambient mob sounds, roughly vanilla cadence.
         for mob in world.mob_entities.all() {
             if mob.age_ticks > 0 && (mob.uuid as u64 ^ mob.age_ticks).is_multiple_of(997) {

@@ -2228,6 +2228,51 @@ impl PlayServer {
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, player)| player)
         };
+        // Pathfinding pre-pass (outside the store lock the tick holds):
+        // hostile chasers refresh an A* path to their target twice a
+        // second; steering follows waypoints when a path exists.
+        for mob in world.mob_entities.all() {
+            let Some(definition) = crate::mob_entity::definition(&mob.kind) else {
+                continue;
+            };
+            if !definition.hostile || definition.ranged || mob.age_ticks % 10 != 0 {
+                continue;
+            }
+            let follow_range = world
+                .resources
+                .entity_attribute_default(&mob.kind, "minecraft:follow_range")
+                .unwrap_or(16.0);
+            let Some(target) = nearest_target(mob.position, follow_range) else {
+                if !mob.path.is_empty() {
+                    world.mob_entities.set_path(mob.id, Vec::new());
+                }
+                continue;
+            };
+            let start = [
+                mob.position[0].floor() as i32,
+                mob.position[1].floor() as i32,
+                mob.position[2].floor() as i32,
+            ];
+            let goal = [
+                target.position[0].floor() as i32,
+                target.position[1].floor() as i32,
+                target.position[2].floor() as i32,
+            ];
+            let level = resident.level();
+            let path = find_mob_path(start, goal, |cell| {
+                let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                level.is_loaded(pos)
+                    && world
+                        .resources
+                        .behaviours
+                        .facts(level.block_state(pos))
+                        .flags
+                        & state_flags::FULL_COLLISION
+                        != 0
+            })
+            .unwrap_or_default();
+            world.mob_entities.set_path(mob.id, path);
+        }
         world.mob_entities.tick(
             |mob| {
                 let definition = crate::mob_entity::definition(&mob.kind)?;
@@ -2316,8 +2361,21 @@ impl PlayServer {
                     .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
                     .unwrap_or(0.23)
                     / 2.0;
+                // Follow the A* path when one exists: aim at the first
+                // waypoint still ahead, else straight at the target.
+                let (aim_x, aim_z) = mob
+                    .path
+                    .iter()
+                    .map(|cell| (f64::from(cell[0]) + 0.5, f64::from(cell[2]) + 0.5))
+                    .find(|(x, z)| {
+                        (x - mob.position[0]).powi(2) + (z - mob.position[2]).powi(2) > 0.36
+                    })
+                    .unwrap_or((target.position[0], target.position[2]));
+                let adx = aim_x - mob.position[0];
+                let adz = aim_z - mob.position[2];
+                let aim_horizontal = (adx * adx + adz * adz).sqrt().max(0.001);
                 Some(crate::mob_entity::MobSteer {
-                    velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                    velocity: [adx / aim_horizontal * speed, adz / aim_horizontal * speed],
                     jump_velocity: mob.blocked_horizontal.then(|| {
                         world
                             .resources
@@ -6261,6 +6319,93 @@ fn explosion_damage(radius: f64, distance: f64) -> f32 {
         return 0.0;
     }
     (((impact * impact + impact) / 2.0) * 7.0 * 2.0 * radius + 1.0) as f32
+}
+
+/// Grid A* for mob pathfinding (first E3 slice): 4-directional moves with
+/// one-block step up/down, a cell is passable when feet and head are free
+/// and the ground below is solid. Bounded node budget keeps a tick cheap;
+/// `None` means straight-line steering stays in charge. Doors, swimming,
+/// climbing and jump-over-gap are later E3 work.
+fn find_mob_path(
+    start: [i32; 3],
+    goal: [i32; 3],
+    mut is_solid: impl FnMut([i32; 3]) -> bool,
+) -> Option<Vec<[i32; 3]>> {
+    use std::collections::{BinaryHeap, HashMap};
+    let passable = |cell: [i32; 3], is_solid: &mut dyn FnMut([i32; 3]) -> bool| {
+        !is_solid(cell)
+            && !is_solid([cell[0], cell[1] + 1, cell[2]])
+            && is_solid([cell[0], cell[1] - 1, cell[2]])
+    };
+    if start == goal {
+        return Some(vec![start]);
+    }
+    let heuristic = |cell: [i32; 3]| {
+        (cell[0] - goal[0]).abs() + (cell[1] - goal[1]).abs() + (cell[2] - goal[2]).abs()
+    };
+    #[derive(Eq, PartialEq)]
+    struct Node {
+        cost: i32,
+        cell: [i32; 3],
+    }
+    impl Ord for Node {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            other.cost.cmp(&self.cost)
+        }
+    }
+    impl PartialOrd for Node {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    let mut open = BinaryHeap::new();
+    let mut came_from: HashMap<[i32; 3], [i32; 3]> = HashMap::new();
+    let mut best: HashMap<[i32; 3], i32> = HashMap::new();
+    open.push(Node {
+        cost: heuristic(start),
+        cell: start,
+    });
+    best.insert(start, 0);
+    let mut explored = 0;
+    while let Some(Node { cell, .. }) = open.pop() {
+        if cell == goal {
+            let mut path = vec![cell];
+            let mut current = cell;
+            while let Some(previous) = came_from.get(&current) {
+                current = *previous;
+                path.push(current);
+            }
+            path.reverse();
+            return Some(path);
+        }
+        explored += 1;
+        if explored > 512 {
+            return None;
+        }
+        let cell_cost = best[&cell];
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for dy in [0, 1, -1] {
+                let next = [cell[0] + dx, cell[1] + dy, cell[2] + dz];
+                if dy == 1 && is_solid([cell[0], cell[1] + 2, cell[2]]) {
+                    continue;
+                }
+                if !passable(next, &mut is_solid) {
+                    continue;
+                }
+                let cost = cell_cost + 1 + dy.abs();
+                if cost < *best.get(&next).unwrap_or(&i32::MAX) {
+                    best.insert(next, cost);
+                    came_from.insert(next, cell);
+                    open.push(Node {
+                        cost: cost + heuristic(next),
+                        cell: next,
+                    });
+                }
+                break;
+            }
+        }
+    }
+    None
 }
 
 fn monster_spawn_ground_y(
@@ -12677,6 +12822,28 @@ mod tests {
         assert!(explosion_damage(3.0, 3.0) < explosion_damage(3.0, 0.0));
         assert_eq!(explosion_damage(3.0, 6.0), 0.0);
         assert_eq!(explosion_damage(3.0, 9.0), 0.0);
+    }
+
+    #[test]
+    fn mob_path_routes_around_a_wall_and_steps_up() {
+        // Floor at y=63 everywhere; wall column x=2 (z -1..=1) two high.
+        let solid = |cell: [i32; 3]| {
+            cell[1] == 63 || (cell[0] == 2 && (-1..=1).contains(&cell[2]) && cell[1] <= 65)
+        };
+        let path = find_mob_path([0, 64, 0], [4, 64, 0], solid).expect("path around wall");
+        assert_eq!(path.first(), Some(&[0, 64, 0]));
+        assert_eq!(path.last(), Some(&[4, 64, 0]));
+        assert!(
+            path.iter()
+                .all(|cell| !(cell[0] == 2 && cell[2].abs() <= 1))
+        );
+        // Sealed goal: no path, steering falls back to straight line.
+        let sealed = |cell: [i32; 3]| cell[1] == 63 || cell[0] == 2;
+        assert!(find_mob_path([0, 64, 0], [4, 64, 0], sealed).is_none());
+        // One-block step up is allowed.
+        let step = |cell: [i32; 3]| cell[1] == 63 || (cell[0] >= 2 && cell[1] == 64);
+        let path = find_mob_path([0, 64, 0], [3, 65, 0], step).expect("step up path");
+        assert_eq!(path.last(), Some(&[3, 65, 0]));
     }
 
     #[test]

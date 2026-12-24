@@ -200,6 +200,9 @@ pub(crate) struct MobEntity {
     pub(crate) persistent: bool,
     /// Creeper fuse progress (`swell`); explodes at `CREEPER_MAX_SWELL`.
     pub(crate) swell: i32,
+    /// Current pathfinding waypoints (block cells, start first), refreshed
+    /// by the shared tick's pre-pass; empty means straight-line steering.
+    pub(crate) path: Vec<[i32; 3]>,
 }
 
 /// Vanilla creeper fuse length (`maxSwell`, 1.5 seconds).
@@ -293,6 +296,7 @@ impl MobEntityStore {
                 fire_ticks: 0,
                 persistent: false,
                 swell: 0,
+                path: Vec::new(),
             },
         );
         Ok(id)
@@ -344,6 +348,7 @@ impl MobEntityStore {
                 fire_ticks: 0,
                 persistent,
                 swell: 0,
+                path: Vec::new(),
             },
         );
         Ok(id)
@@ -469,6 +474,13 @@ impl MobEntityStore {
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(crate) fn set_path(&self, id: i32, path: Vec<[i32; 3]>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.path = path;
         }
     }
 

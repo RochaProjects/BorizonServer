@@ -12771,18 +12771,102 @@ fn handle_chat_command(
             }
         }
         "recipe" => {
-            // Vanilla /recipe give|take <targets> <recipe>|*; recipe
-            // book state is not modelled yet, answer honestly.
+            // Vanilla /recipe give|take <targets> <recipe>|*; self form
+            // over the session recipe book.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
-            } else if matches!(args.get(1).copied(), Some("give" | "take")) {
-                format!(
-                    "Recipe book changes are not modelled yet ({} {})",
-                    args.get(1).copied().unwrap_or_default(),
-                    args.get(3).copied().unwrap_or_default()
-                )
             } else {
-                "Unknown or incomplete command: /recipe".to_string()
+                match (args.get(1).copied(), args.get(2).copied(), args.get(3), world) {
+                    (Some(action @ ("give" | "take")), Some(target), Some(recipe), Some(world))
+                        if target == "@s" || target.eq_ignore_ascii_case(player_name) =>
+                    {
+                        let all: Vec<String> = world
+                            .resources
+                            .loot
+                            .crafting_recipes()
+                            .iter()
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        let wanted: Vec<String> = if *recipe == "*" {
+                            all.clone()
+                        } else {
+                            let id = if recipe.contains(':') {
+                                recipe.to_string()
+                            } else {
+                                format!("minecraft:{recipe}")
+                            };
+                            if all.contains(&id) {
+                                vec![id]
+                            } else {
+                                Vec::new()
+                            }
+                        };
+                        if wanted.is_empty() {
+                            format!("Unknown recipe: {recipe}")
+                        } else if action == "give" {
+                            let additions: BTreeSet<String> = wanted
+                                .iter()
+                                .filter(|id| !player.known_recipes.contains(*id))
+                                .cloned()
+                                .collect();
+                            player.known_recipes.extend(additions.iter().cloned());
+                            player.recipes_to_display.extend(additions.iter().cloned());
+                            // Resend the whole book replace-style: display
+                            // ids are positional in the known set.
+                            let entries = crate::crafting::recipe_book_entries(
+                                world.resources.loot.crafting_recipes(),
+                                &world.resources.item_ids,
+                                &world.resources.builtin_registries,
+                                &player.known_recipes,
+                                &player.recipes_to_display,
+                            );
+                            let _ = writer.send(
+                                &play::Clientbound::RecipeBookAdd(
+                                    horizon_protocol::packets::recipes::RecipeBookAdd {
+                                        entries,
+                                        replace: true,
+                                    },
+                                )
+                                .encode(),
+                            );
+                            format!(
+                                "Gave {} recipe(s) to {player_name}",
+                                additions.len()
+                            )
+                        } else {
+                            let removed: Vec<String> = wanted
+                                .iter()
+                                .filter(|id| player.known_recipes.contains(*id))
+                                .cloned()
+                                .collect();
+                            for id in &removed {
+                                player.known_recipes.remove(id);
+                                player.recipes_to_display.remove(id);
+                            }
+                            let entries = crate::crafting::recipe_book_entries(
+                                world.resources.loot.crafting_recipes(),
+                                &world.resources.item_ids,
+                                &world.resources.builtin_registries,
+                                &player.known_recipes,
+                                &player.recipes_to_display,
+                            );
+                            let _ = writer.send(
+                                &play::Clientbound::RecipeBookAdd(
+                                    horizon_protocol::packets::recipes::RecipeBookAdd {
+                                        entries,
+                                        replace: true,
+                                    },
+                                )
+                                .encode(),
+                            );
+                            format!(
+                                "Took {} recipe(s) from {player_name}",
+                                removed.len()
+                            )
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /recipe".to_string(),
+                }
             }
         }
         "advancement" => {

@@ -578,17 +578,25 @@ pub(crate) const ELDER_GUARDIAN: MobDefinition = MobDefinition {
     flies: false,
     beam: true,
 };
-variant!(
-    SHULKER,
-    "minecraft:shulker",
-    1.0,
-    1.0,
-    30.0,
-    true,
-    false,
-    true,
-    (5, 5)
-);
+pub(crate) const SHULKER: MobDefinition = MobDefinition {
+    kind: "minecraft:shulker",
+    width: 1.0,
+    height: 1.0,
+    step_height: 0.6,
+    max_health: 30.0,
+    xp_reward: (5, 5),
+    hostile: true,
+    burns_in_daylight: false,
+    ranged: true,
+    explodes: false,
+    neutral_in_daylight: false,
+    neutral_until_provoked: false,
+    hops_and_splits: false,
+    attacks_hostiles: false,
+    projectile: "minecraft:shulker_bullet",
+    flies: false,
+    beam: false,
+};
 flyer!(VEX, "minecraft:vex", 0.4, 0.8, 14.0, true, (5, 5));
 variant!(
     SILVERFISH,
@@ -1220,12 +1228,36 @@ pub(crate) fn melee_signature_effect(
     }
 }
 
+/// Witch potion choice (`Witch.performRangedAttack`): slowness at
+/// range, poison on healthy targets, weakness up close (25% roll),
+/// else harming. Splash durations are 3/4 of the bottled effect.
+/// Returns (instant damage, carried effect).
+pub(crate) fn witch_potion(
+    distance: f64,
+    target_health: f32,
+    has_slowness: bool,
+    has_poison: bool,
+    has_weakness: bool,
+    weakness_roll: f64,
+) -> (f32, Option<(&'static str, i32, i32)>) {
+    if distance >= 8.0 && !has_slowness {
+        (0.0, Some(("minecraft:slowness", 1350, 0)))
+    } else if target_health >= 8.0 && !has_poison {
+        (0.0, Some(("minecraft:poison", 675, 0)))
+    } else if distance <= 3.0 && !has_weakness && weakness_roll < 0.25 {
+        (0.0, Some(("minecraft:weakness", 1350, 0)))
+    } else {
+        (6.0, None)
+    }
+}
+
 /// Signature effect a ranged family's projectile carries on hit: stray
 /// arrows slow, bogged arrows poison (reference `performRangedAttack`).
 pub(crate) fn ranged_signature_effect(kind: &str) -> Option<(&'static str, i32, i32)> {
     match kind {
         "minecraft:stray" => Some(("minecraft:slowness", 600, 0)),
         "minecraft:bogged" => Some(("minecraft:poison", 100, 0)),
+        "minecraft:shulker" => Some(("minecraft:levitation", 200, 0)),
         _ => None,
     }
 }
@@ -2322,6 +2354,34 @@ mod tests {
         assert_eq!(
             actions,
             vec![(9, GhastAction::Warn), (19, GhastAction::Shoot)]
+        );
+    }
+
+    #[test]
+    fn witch_potion_choice_follows_reference_rules() {
+        assert_eq!(
+            witch_potion(10.0, 20.0, false, false, false, 0.9).1,
+            Some(("minecraft:slowness", 1350, 0))
+        );
+        assert_eq!(
+            witch_potion(10.0, 20.0, true, false, false, 0.9).1,
+            Some(("minecraft:poison", 675, 0))
+        );
+        assert_eq!(
+            witch_potion(2.0, 4.0, false, false, false, 0.1).1,
+            Some(("minecraft:weakness", 1350, 0))
+        );
+        assert_eq!(
+            witch_potion(2.0, 4.0, false, false, false, 0.9),
+            (6.0, None)
+        );
+        assert_eq!(
+            ranged_signature_effect("minecraft:shulker"),
+            Some(("minecraft:levitation", 200, 0))
+        );
+        assert_eq!(
+            definition("minecraft:shulker").unwrap().projectile,
+            "minecraft:shulker_bullet"
         );
     }
 

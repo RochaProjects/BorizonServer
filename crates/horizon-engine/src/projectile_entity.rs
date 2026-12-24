@@ -132,6 +132,14 @@ impl ProjectileEntityStore {
         result
     }
 
+    /// Set velocity directly (shulker bullet homing).
+    pub(crate) fn steer(&self, id: i32, velocity: [f64; 3]) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(projectile) = store.projectiles.get_mut(&id) {
+            projectile.velocity = velocity;
+        }
+    }
+
     pub(crate) fn remove(&self, id: i32) -> bool {
         self.store
             .lock()
@@ -184,7 +192,7 @@ impl ProjectileEntityStore {
             // Fireballs fly straight; arrows and thrown potions arc.
             if !matches!(
                 snapshot.kind.as_str(),
-                "minecraft:small_fireball" | "minecraft:fireball"
+                "minecraft:small_fireball" | "minecraft:fireball" | "minecraft:shulker_bullet"
             ) {
                 velocity[1] -= 0.05;
             }

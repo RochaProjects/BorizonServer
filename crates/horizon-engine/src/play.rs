@@ -2970,20 +2970,51 @@ impl PlayServer {
             ];
             let definition =
                 crate::mob_entity::definition(&mob.kind).expect("ranged mob has a definition");
-            let damage = match definition.projectile {
-                // Blaze fireball and witch harming potion are flat.
-                "minecraft:small_fireball" => 5.0,
-                "minecraft:fireball" => 6.0,
-                "minecraft:potion" => 6.0,
-                _ => [0.0, 3.0, 4.0, 5.0][world.difficulty().clamp(0, 3) as usize],
+            let (damage, effect) = if mob.kind == "minecraft:witch" {
+                let has = |name: &str| {
+                    target
+                        .effects
+                        .iter()
+                        .any(|effect| effect.name == name && effect.duration > 0)
+                };
+                let roll = ((mob.uuid >> 16) % 100) as f64 / 100.0;
+                crate::mob_entity::witch_potion(
+                    horizontal,
+                    20.0,
+                    has("minecraft:slowness"),
+                    has("minecraft:poison"),
+                    has("minecraft:weakness"),
+                    roll,
+                )
+            } else {
+                let damage = match definition.projectile {
+                    // Blaze fireball and witch harming potion are flat.
+                    "minecraft:small_fireball" => 5.0,
+                    "minecraft:fireball" => 6.0,
+                    "minecraft:potion" => 6.0,
+                    "minecraft:shulker_bullet" => 4.0,
+                    _ => [0.0, 3.0, 4.0, 5.0][world.difficulty().clamp(0, 3) as usize],
+                };
+                (
+                    damage,
+                    crate::mob_entity::ranged_signature_effect(&mob.kind),
+                )
             };
+            if mob.kind == "minecraft:witch" {
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.witch.throw",
+                    1.0,
+                    1.0,
+                )?;
+            }
             let _ = world.projectile_entities.spawn(
                 definition.projectile,
                 eye,
                 velocity,
                 damage,
                 mob.id,
-                crate::mob_entity::ranged_signature_effect(&mob.kind),
+                effect,
             );
         }
         // Evoker spells: summon 3 vexes (30-120s lifetime) when few are
@@ -3169,6 +3200,36 @@ impl PlayServer {
                     }
                 }
                 crate::mob_entity::BeamOutcome::Idle => {}
+            }
+        }
+        // Shulker bullets home toward the nearest target.
+        for projectile in world.projectile_entities.all() {
+            if projectile.kind != "minecraft:shulker_bullet" {
+                continue;
+            }
+            if let Some(target) = nearest_target(projectile.position, 32.0) {
+                let aim = [
+                    target.position[0],
+                    target.position[1] + 0.9,
+                    target.position[2],
+                ];
+                let delta = [
+                    aim[0] - projectile.position[0],
+                    aim[1] - projectile.position[1],
+                    aim[2] - projectile.position[2],
+                ];
+                let length = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
+                    .sqrt()
+                    .max(0.001);
+                let speed = 0.2;
+                world.projectile_entities.steer(
+                    projectile.id,
+                    [
+                        delta[0] / length * speed,
+                        delta[1] / length * speed,
+                        delta[2] / length * speed,
+                    ],
+                );
             }
         }
         // Projectiles: arrow physics on the shared tick, then player hits.
@@ -7909,6 +7970,10 @@ fn apply_pending_player_attacks(
             if let Some(attacker_name) = attack.attacker_name {
                 player.last_player_attacker = Some((attacker_name, player.server_tick));
             }
+        }
+        // Effect-only hits (witch slowness/poison/weakness potions)
+        // deal no instant damage but still apply.
+        if player.health < health_before || attack.damage <= 0.0 {
             if let Some((name, duration, amplifier)) = attack.effect
                 && let Some(id) = world.resources.mob_effect_ids.id(name)
             {

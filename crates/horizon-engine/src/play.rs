@@ -5246,6 +5246,26 @@ impl PlayServer {
                 world.mob_entities.heal(mob.id, 1.0);
             }
         }
+        // Warden darkness aura already pulses; add heartbeat ambience
+        // when a player is close.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:warden" && mob.age_ticks % 40 == 0 {
+                let near = mob_targets.iter().any(|player| {
+                    (0..3)
+                        .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>()
+                        <= 400.0
+                });
+                if near {
+                    world.publish_named_sound(
+                        mob.position,
+                        "minecraft:entity.warden.heartbeat",
+                        2.0,
+                        1.0,
+                    )?;
+                }
+            }
+        }
         world.mob_entities.regrow_wool();
         world.mob_entities.expire_lifetimes();
         // Ambient mob sounds, roughly vanilla cadence.

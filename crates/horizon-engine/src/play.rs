@@ -2860,6 +2860,63 @@ impl PlayServer {
             .unwrap_or_default();
             world.mob_entities.set_path(mob.id, path);
         }
+        // Villager job sites: an untraded villager claims the profession
+        // of a workstation block nearby (vanilla POI claim, radius here
+        // 4); trading locks the profession through villager_xp.
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:villager" || mob.villager_xp > 0 || mob.age_ticks % 100 != 0 {
+                continue;
+            }
+            let feet = [
+                mob.position[0].floor() as i32,
+                mob.position[1].floor() as i32,
+                mob.position[2].floor() as i32,
+            ];
+            let mut claimed = None;
+            'scan: for dx in -4..=4 {
+                for dy in -2..=2 {
+                    for dz in -4..=4 {
+                        let pos = BlockPos::new(feet[0] + dx, feet[1] + dy, feet[2] + dz);
+                        if !resident.level().is_loaded(pos) {
+                            continue;
+                        }
+                        let state = resident.level().block_state(pos);
+                        let name = world
+                            .resources
+                            .registry
+                            .state(state)
+                            .map(|state| state.name.as_ref())
+                            .unwrap_or("");
+                        claimed = match name {
+                            "minecraft:composter" => Some("minecraft:farmer"),
+                            "minecraft:lectern" => Some("minecraft:librarian"),
+                            "minecraft:brewing_stand" => Some("minecraft:cleric"),
+                            "minecraft:blast_furnace" => Some("minecraft:armorer"),
+                            "minecraft:smoker" => Some("minecraft:butcher"),
+                            "minecraft:barrel" => Some("minecraft:fisherman"),
+                            "minecraft:fletching_table" => Some("minecraft:fletcher"),
+                            "minecraft:cauldron" => Some("minecraft:leatherworker"),
+                            "minecraft:stonecutter" => Some("minecraft:mason"),
+                            "minecraft:loom" => Some("minecraft:shepherd"),
+                            "minecraft:smithing_table" => Some("minecraft:toolsmith"),
+                            "minecraft:grindstone" => Some("minecraft:weaponsmith"),
+                            "minecraft:cartography_table" => Some("minecraft:cartographer"),
+                            _ => None,
+                        };
+                        if claimed.is_some() {
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            if let Some(profession) = claimed
+                && mob.villager_profession.as_deref() != Some(profession)
+            {
+                world
+                    .mob_entities
+                    .set_villager_profession(mob.id, profession);
+            }
+        }
         // Water occupancy for buoyancy (feet block fluid).
         for mob in world.mob_entities.all() {
             let pos = BlockPos::new(
@@ -12044,30 +12101,61 @@ fn handle_chat_command(
             }
         }
         "locate" => {
-            // Vanilla /locate biome|structure <id>; this slice reports
-            // the biome under the player for biome queries matching it,
-            // full search is a later slice.
+            // Vanilla /locate biome|structure <id>: real search through
+            // the seeded generator (findClosestBiome3d radius 6400 step
+            // 32/64; structure starts within 100 chunks).
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
-            } else if args.get(1).copied() == Some("biome") {
-                match args.get(2) {
-                    Some(biome) => {
-                        let biome = if biome.contains(':') {
-                            biome.to_string()
+            } else {
+                match (args.get(1).copied(), args.get(2), world) {
+                    (Some(kind @ ("biome" | "structure")), Some(id), Some(world)) => {
+                        let id = if id.contains(':') {
+                            id.to_string()
                         } else {
-                            format!("minecraft:{biome}")
+                            format!("minecraft:{id}")
                         };
-                        format!(
-                            "The nearest {biome} is at {} {} {} (search not yet modelled; player position reported)",
+                        let origin = [
                             player.position[0].floor() as i32,
                             player.position[1].floor() as i32,
-                            player.position[2].floor() as i32
+                            player.position[2].floor() as i32,
+                        ];
+                        let found = OverworldGenerator::new(
+                            world.resources.worldgen.clone(),
+                            world.world_seed,
                         )
+                        .ok()
+                        .and_then(|generator| {
+                            let mut worker = generator.worker();
+                            if kind == "biome" {
+                                worker.find_closest_biome(
+                                    &horizon_world::worldgen::generator::BiomeSearch {
+                                        allowed: &|name| name == id,
+                                        origin,
+                                        radius: 6400,
+                                        horizontal: 32,
+                                        vertical: 64,
+                                        min_y: -64,
+                                        max_y: 320,
+                                    },
+                                )
+                            } else {
+                                worker.locate(std::slice::from_ref(&id), origin, 100)
+                            }
+                        });
+                        match found {
+                            Some((_, [x, y, z])) => {
+                                let distance = ((x - origin[0]) as f64)
+                                    .hypot((z - origin[2]) as f64)
+                                    .floor() as i64;
+                                format!(
+                                    "The nearest {id} is at [{x}, {y}, {z}] ({distance} blocks away)"
+                                )
+                            }
+                            None => format!("Could not find {kind} {id}"),
+                        }
                     }
-                    None => "Unknown or incomplete command: /locate".to_string(),
+                    _ => "Unknown or incomplete command: /locate".to_string(),
                 }
-            } else {
-                "Unknown or incomplete command: /locate".to_string()
             }
         }
         "enchant" => {

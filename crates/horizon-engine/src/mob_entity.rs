@@ -1973,6 +1973,16 @@ impl MobEntityStore {
         }
     }
 
+    /// Claim a job-site profession (only before any trade locks it).
+    pub(crate) fn set_villager_profession(&self, id: i32, profession: &str) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id)
+            && mob.villager_xp == 0
+        {
+            mob.villager_profession = Some(profession.to_owned());
+        }
+    }
+
     /// Add trade XP; returns true when the villager levelled up.
     pub(crate) fn add_villager_xp(&self, id: i32, amount: i32) -> bool {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());

@@ -118,6 +118,7 @@ pub(crate) struct PreparedPlayWorld {
     ops: Mutex<Vec<(u128, String, i32)>>,
     /// Overworld weather state (`weather.dat`), ticked on the shared tick.
     weather: Mutex<horizon_world::weather::Weather>,
+    whitelist_enabled: AtomicBool,
 }
 
 struct PlayEntityChunkStores<'a> {
@@ -3896,6 +3897,7 @@ impl PreparedPlayWorld {
                     .load_weather()
                     .unwrap_or_default(),
             ),
+            whitelist_enabled: AtomicBool::new(whitelist_enabled_in_properties(world_root)),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -3939,6 +3941,37 @@ impl PreparedPlayWorld {
                         .send(&play::Clientbound::Disconnect(Disconnect { reason }).encode());
                     return Err(format!("banned player {} refused", configured.profile.name));
                 }
+            }
+        }
+        if self.whitelist_enabled.load(Ordering::Relaxed)
+            && self.permission_level(configured.profile.uuid, &configured.profile.name) == 0
+            && let Some(server_root) = self.world_root.parent()
+        {
+            let mut list = horizon_server_files::user_lists::WhiteList::new(
+                server_root.join("whitelist.json"),
+            );
+            let allowed = list.load().is_ok()
+                && list.entries().into_iter().any(|entry| {
+                    (configured.profile.uuid != 0 && entry.user.id == configured.profile.uuid)
+                        || entry
+                            .user
+                            .name
+                            .eq_ignore_ascii_case(&configured.profile.name)
+                });
+            if !allowed {
+                let reason = horizon_world::nbt::Tag::compound([(
+                    "text",
+                    horizon_world::nbt::Tag::String(
+                        "You are not white-listed on this server".into(),
+                    ),
+                )]);
+                let _ = configured
+                    .connection
+                    .send(&play::Clientbound::Disconnect(Disconnect { reason }).encode());
+                return Err(format!(
+                    "non-whitelisted player {} refused",
+                    configured.profile.name
+                ));
             }
         }
         let saved_player = crate::player_data::load(
@@ -7534,6 +7567,21 @@ fn apply_pending_player_attacks(
 /// Operator list from `ops.json` in the server directory (the world
 /// directory's parent, where vanilla keeps it). A missing or unreadable
 /// file means no operators, never a startup failure.
+fn whitelist_enabled_in_properties(world_root: &Path) -> bool {
+    let Some(server_root) = world_root.parent() else {
+        return false;
+    };
+    std::fs::read_to_string(server_root.join("server.properties"))
+        .map(|text| {
+            text.lines().any(|line| {
+                line.trim()
+                    .strip_prefix("white-list=")
+                    .is_some_and(|value| value.trim() == "true")
+            })
+        })
+        .unwrap_or(false)
+}
+
 fn load_ops(world_root: &Path) -> Vec<(u128, String, i32)> {
     let Some(server_root) = world_root.parent() else {
         return Vec::new();
@@ -8408,6 +8456,91 @@ fn handle_chat_command(
                         }
                     }
                     _ => format!("Unknown or incomplete command: /{name}"),
+                }
+            }
+        }
+        "whitelist" => {
+            // Vanilla /whitelist <on|off|list|add|remove>, op level 3.
+            if permission < 3 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), world) {
+                    (Some("on"), Some(world)) => {
+                        world.whitelist_enabled.store(true, Ordering::Relaxed);
+                        "Whitelist is now turned on".to_string()
+                    }
+                    (Some("off"), Some(world)) => {
+                        world.whitelist_enabled.store(false, Ordering::Relaxed);
+                        "Whitelist is now turned off".to_string()
+                    }
+                    (Some("list"), Some(world)) => {
+                        let names = world
+                            .world_root
+                            .parent()
+                            .map(|server_root| {
+                                let mut list =
+                                    horizon_server_files::user_lists::WhiteList::new(
+                                        server_root.join("whitelist.json"),
+                                    );
+                                let _ = list.load();
+                                list.entries()
+                                    .into_iter()
+                                    .map(|entry| entry.user.name.clone())
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        format!(
+                            "There are {} whitelisted players: {}",
+                            names.len(),
+                            names.join(", ")
+                        )
+                    }
+                    (Some(action @ ("add" | "remove")), Some(world)) => {
+                        match args.get(2).copied() {
+                            Some(target_name) => {
+                                let target = world
+                                    .player_broadcast
+                                    .all()
+                                    .into_iter()
+                                    .find(|player| {
+                                        player.name.eq_ignore_ascii_case(target_name)
+                                    });
+                                let (uuid, display_name) = match &target {
+                                    Some(target) => (target.uuid, target.name.clone()),
+                                    None => (0, target_name.to_string()),
+                                };
+                                if let Some(server_root) = world.world_root.parent() {
+                                    let mut list =
+                                        horizon_server_files::user_lists::WhiteList::new(
+                                            server_root.join("whitelist.json"),
+                                        );
+                                    let _ = list.load();
+                                    let user =
+                                        horizon_server_files::user_lists::NameAndId {
+                                            id: uuid,
+                                            name: display_name.clone(),
+                                        };
+                                    if action == "add" {
+                                        list.add(
+                                            horizon_server_files::user_lists::WhiteEntry {
+                                                user,
+                                            },
+                                        );
+                                    } else {
+                                        list.remove(&user);
+                                    }
+                                    let _ = list.save();
+                                }
+                                if action == "add" {
+                                    format!("Added {display_name} to the whitelist")
+                                } else {
+                                    format!("Removed {display_name} from the whitelist")
+                                }
+                            }
+                            None => "Unknown or incomplete command: /whitelist".to_string(),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /whitelist".to_string(),
                 }
             }
         }
@@ -15470,6 +15603,7 @@ mod tests {
             player_broadcast: PlayerBroadcast::default(),
             ops: Mutex::new(Vec::new()),
             weather: Mutex::new(horizon_world::weather::Weather::default()),
+            whitelist_enabled: AtomicBool::new(false),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

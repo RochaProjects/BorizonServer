@@ -2349,6 +2349,41 @@ impl PlayServer {
                     mob.position[1].floor() as i32,
                     mob.position[2].floor() as i32,
                 );
+                if mob.kind == "minecraft:snow_golem" && mob.age_ticks % 5 == 0 {
+                    // Snow trail on solid ground.
+                    let below = BlockPos::new(feet.x, feet.y - 1, feet.z);
+                    let resident = runtime
+                        .dimension("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered")
+                        .resident();
+                    if resident.level().is_loaded(feet) {
+                        let feet_name = world
+                            .resources
+                            .registry
+                            .state(resident.level().block_state(feet))
+                            .map(|state| state.name.as_ref())
+                            .unwrap_or("");
+                        let below_solid = world
+                            .resources
+                            .behaviours
+                            .facts(resident.level().block_state(below))
+                            .flags
+                            & state_flags::FULL_COLLISION
+                            != 0;
+                        if feet_name == "minecraft:air"
+                            && below_solid
+                            && let Some(snow) =
+                                world.resources.registry.default_state("minecraft:snow")
+                        {
+                            runtime
+                                .dimension_mut("minecraft:overworld")
+                                .expect("the PLAY Overworld is registered")
+                                .resident_mut()
+                                .set_block(&world.resources.behaviours, feet, snow, 3);
+                            changes_made = true;
+                        }
+                    }
+                }
                 if mob.kind == "minecraft:enderman" && mob.age_ticks % 200 == 0 {
                     let resident = runtime
                         .dimension("minecraft:overworld")

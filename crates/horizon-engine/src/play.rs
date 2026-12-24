@@ -5236,6 +5236,16 @@ impl PlayServer {
                 }
             }
         }
+        // Ender dragon regenerates slowly while alive (crystal healing
+        // simplified to a flat regen).
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:ender_dragon"
+                && mob.health < mob.max_health
+                && mob.age_ticks % 20 == 0
+            {
+                world.mob_entities.heal(mob.id, 1.0);
+            }
+        }
         world.mob_entities.regrow_wool();
         world.mob_entities.expire_lifetimes();
         // Ambient mob sounds, roughly vanilla cadence.

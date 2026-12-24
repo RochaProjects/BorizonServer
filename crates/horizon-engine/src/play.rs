@@ -8044,6 +8044,7 @@ struct PlayerSession {
     known_passengers: HashMap<i32, Vec<i32>>,
     known_bossbars: HashMap<String, BossBarState>,
     sleeping: bool,
+    sent_sleeping_pose: bool,
     last_sent_clock: Option<(i64, u64)>,
 }
 
@@ -8159,12 +8160,14 @@ enum PlayerPose {
     Standing,
     Crouching,
     Swimming,
+    Sleeping,
 }
 
 impl PlayerPose {
     fn network_id(self) -> i32 {
         match self {
             Self::Standing => 0,
+            Self::Sleeping => 2,
             Self::Swimming => 3,
             Self::Crouching => 5,
         }
@@ -8174,7 +8177,7 @@ impl PlayerPose {
         match self {
             Self::Standing => 1.8,
             Self::Crouching => 1.5,
-            Self::Swimming => 0.6,
+            Self::Swimming | Self::Sleeping => 0.6,
         }
     }
 }
@@ -8184,7 +8187,7 @@ impl PlayerSession {
         f64::from(match self.pose {
             PlayerPose::Standing => 1.62_f32,
             PlayerPose::Crouching => 1.27_f32,
-            PlayerPose::Swimming => 0.4_f32,
+            PlayerPose::Swimming | PlayerPose::Sleeping => 0.4_f32,
         })
     }
     fn collision_height(&self) -> f64 {
@@ -8324,6 +8327,7 @@ impl PlayerSession {
             known_passengers: HashMap::new(),
             known_bossbars: HashMap::new(),
             sleeping: false,
+            sent_sleeping_pose: false,
             last_sent_clock: None,
         };
         // The spawn batch is sent first, but the rest of the announced view
@@ -18436,7 +18440,11 @@ fn publish_player_state(player: &PlayerSession, world: &PreparedPlayWorld) {
         entry.game_mode = player.game_mode;
         entry.shared_flags = player.shared_entity_flags();
         entry.frozen_ticks = player.frozen_ticks;
-        entry.pose = player.pose;
+        entry.pose = if player.sleeping {
+            PlayerPose::Sleeping
+        } else {
+            player.pose
+        };
         entry.effects = player.active_effects.values().cloned().collect();
         entry.equipment = player.inventory.equipment_snapshot(player.selected_slot);
         entry.using_hand = player.item_use.as_ref().map(|use_state| use_state.hand);
@@ -19234,6 +19242,18 @@ fn sync_time(
     // Morning wakes sleepers (sleep skip or /time set day).
     if player.sleeping && !(12_542..23_460).contains(&day_time.rem_euclid(24_000)) {
         player.sleeping = false;
+    }
+    if player.sleeping != player.sent_sleeping_pose {
+        player.sent_sleeping_pose = player.sleeping;
+        send_player_pose(
+            writer,
+            player.entity_id,
+            if player.sleeping {
+                PlayerPose::Sleeping
+            } else {
+                PlayerPose::Standing
+            },
+        )?;
     }
     let jumped = match player.last_sent_clock {
         None => true,

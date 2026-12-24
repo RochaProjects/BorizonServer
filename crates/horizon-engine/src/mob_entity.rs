@@ -473,6 +473,121 @@ flyer!(BEE, "minecraft:bee", 0.7, 0.6, 10.0, false, (1, 3));
 flyer!(PARROT, "minecraft:parrot", 0.5, 0.9, 6.0, false, (1, 3));
 flyer!(ALLAY, "minecraft:allay", 0.35, 0.6, 20.0, false, (0, 0));
 
+// Illager/raid and monument families on the same owner behaviour;
+// signature systems (evoker fangs/vex summoning, guardian beam, shulker
+// homing bullet and shell, ravager charge) are later slices.
+variant!(
+    PILLAGER,
+    "minecraft:pillager",
+    0.6,
+    1.95,
+    24.0,
+    true,
+    false,
+    true,
+    (5, 5)
+);
+variant!(
+    VINDICATOR,
+    "minecraft:vindicator",
+    0.6,
+    1.95,
+    24.0,
+    true,
+    false,
+    false,
+    (5, 5)
+);
+variant!(
+    EVOKER,
+    "minecraft:evoker",
+    0.6,
+    1.95,
+    24.0,
+    true,
+    false,
+    false,
+    (10, 10)
+);
+variant!(
+    RAVAGER,
+    "minecraft:ravager",
+    1.95,
+    2.2,
+    100.0,
+    true,
+    false,
+    false,
+    (20, 20)
+);
+variant!(
+    GUARDIAN,
+    "minecraft:guardian",
+    0.85,
+    0.85,
+    30.0,
+    true,
+    false,
+    false,
+    (10, 10)
+);
+variant!(
+    ELDER_GUARDIAN,
+    "minecraft:elder_guardian",
+    1.9975,
+    1.9975,
+    80.0,
+    true,
+    false,
+    false,
+    (10, 10)
+);
+variant!(
+    SHULKER,
+    "minecraft:shulker",
+    1.0,
+    1.0,
+    30.0,
+    true,
+    false,
+    true,
+    (5, 5)
+);
+flyer!(VEX, "minecraft:vex", 0.4, 0.8, 14.0, true, (5, 5));
+variant!(
+    SILVERFISH,
+    "minecraft:silverfish",
+    0.4,
+    0.3,
+    8.0,
+    true,
+    false,
+    false,
+    (5, 5)
+);
+variant!(
+    ENDERMITE,
+    "minecraft:endermite",
+    0.4,
+    0.3,
+    8.0,
+    true,
+    false,
+    false,
+    (3, 3)
+);
+variant!(
+    WARDEN,
+    "minecraft:warden",
+    0.9,
+    2.9,
+    500.0,
+    true,
+    false,
+    false,
+    (5, 5)
+);
+
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
     match kind {
         "minecraft:zombie" => Some(ZOMBIE),
@@ -504,6 +619,17 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:bee" => Some(BEE),
         "minecraft:parrot" => Some(PARROT),
         "minecraft:allay" => Some(ALLAY),
+        "minecraft:pillager" => Some(PILLAGER),
+        "minecraft:vindicator" => Some(VINDICATOR),
+        "minecraft:evoker" => Some(EVOKER),
+        "minecraft:ravager" => Some(RAVAGER),
+        "minecraft:guardian" => Some(GUARDIAN),
+        "minecraft:elder_guardian" => Some(ELDER_GUARDIAN),
+        "minecraft:shulker" => Some(SHULKER),
+        "minecraft:vex" => Some(VEX),
+        "minecraft:silverfish" => Some(SILVERFISH),
+        "minecraft:endermite" => Some(ENDERMITE),
+        "minecraft:warden" => Some(WARDEN),
         _ => None,
     }
 }

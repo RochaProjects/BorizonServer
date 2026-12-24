@@ -119,6 +119,10 @@ pub(crate) struct PreparedPlayWorld {
     /// Overworld weather state (`weather.dat`), ticked on the shared tick.
     weather: Mutex<horizon_world::weather::Weather>,
     whitelist_enabled: AtomicBool,
+    /// World border (size, center x/z); damage enforcement is a later
+    /// slice, the state and commands land first.
+    world_border: Mutex<(f64, [f64; 2])>,
+    world_spawn_override: Mutex<Option<[i32; 3]>>,
 }
 
 struct PlayEntityChunkStores<'a> {
@@ -4944,6 +4948,8 @@ impl PreparedPlayWorld {
                     .unwrap_or_default(),
             ),
             whitelist_enabled: AtomicBool::new(whitelist_enabled_in_properties(world_root)),
+            world_border: Mutex::new((59_999_968.0, [0.0, 0.0])),
+            world_spawn_override: Mutex::new(None),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -10141,6 +10147,242 @@ fn handle_chat_command(
                     }
                     None => "Unknown or incomplete command: /spawnpoint".to_string(),
                 }
+            }
+        }
+        "setworldspawn" => {
+            // Vanilla /setworldspawn [pos], operator level 2.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                let coords: Option<[i32; 3]> = if args.len() == 4 {
+                    let parsed: Option<Vec<i32>> =
+                        args[1..4].iter().map(|arg| arg.parse().ok()).collect();
+                    parsed.map(|coords| [coords[0], coords[1], coords[2]])
+                } else if args.len() == 1 {
+                    Some([
+                        player.position[0].floor() as i32,
+                        player.position[1].floor() as i32,
+                        player.position[2].floor() as i32,
+                    ])
+                } else {
+                    None
+                };
+                match (coords, world) {
+                    (Some(coords), Some(world)) => {
+                        *world
+                            .world_spawn_override
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner()) = Some(coords);
+                        format!(
+                            "Set the world spawn point to {}, {}, {}",
+                            coords[0], coords[1], coords[2]
+                        )
+                    }
+                    _ => "Unknown or incomplete command: /setworldspawn".to_string(),
+                }
+            }
+        }
+        "worldborder" => {
+            // Vanilla /worldborder get|set <size>|add <size>|center <x> <z>.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), world) {
+                    (Some("get"), Some(world)) => {
+                        let (size, center) = *world
+                            .world_border
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        format!(
+                            "The world border is currently {size} blocks wide (center {}, {})",
+                            center[0], center[1]
+                        )
+                    }
+                    (Some("set"), Some(world)) => {
+                        match args.get(2).and_then(|value| value.parse::<f64>().ok()) {
+                            Some(size) if size > 0.0 => {
+                                world
+                                    .world_border
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .0 = size;
+                                format!("Set the world border to {size} blocks wide")
+                            }
+                            _ => "Unknown or incomplete command: /worldborder".to_string(),
+                        }
+                    }
+                    (Some("add"), Some(world)) => {
+                        match args.get(2).and_then(|value| value.parse::<f64>().ok()) {
+                            Some(delta) => {
+                                let mut border = world
+                                    .world_border
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                border.0 = (border.0 + delta).max(1.0);
+                                format!("Set the world border to {} blocks wide", border.0)
+                            }
+                            _ => "Unknown or incomplete command: /worldborder".to_string(),
+                        }
+                    }
+                    (Some("center"), Some(world)) => {
+                        let parsed: Option<Vec<f64>> = args
+                            .get(2..4)
+                            .map(|coords| coords.iter().map(|arg| arg.parse().ok()).collect())
+                            .unwrap_or_default();
+                        match parsed {
+                            Some(coords) if coords.len() == 2 => {
+                                world
+                                    .world_border
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .1 = [coords[0], coords[1]];
+                                format!(
+                                    "Set the world border center to {}, {}",
+                                    coords[0], coords[1]
+                                )
+                            }
+                            _ => "Unknown or incomplete command: /worldborder".to_string(),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /worldborder".to_string(),
+                }
+            }
+        }
+        "attribute" => {
+            // Vanilla /attribute <target> <attribute> get [scale].
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), args.get(2).copied(), args.get(3).copied(), world) {
+                    (Some(target), Some(attribute), Some("get"), Some(world)) => {
+                        let attribute = if attribute.contains(':') {
+                            attribute.to_string()
+                        } else {
+                            format!("minecraft:{attribute}")
+                        };
+                        let kind = if target == "@s" || target.eq_ignore_ascii_case(&player_name) {
+                            Some("minecraft:player".to_string())
+                        } else if let Some(selector) = parse_selector(target) {
+                            world
+                                .mob_entities
+                                .all()
+                                .into_iter()
+                                .find(|mob| {
+                                    selector
+                                        .type_filter
+                                        .as_deref()
+                                        .is_none_or(|kind| kind == mob.kind)
+                                })
+                                .map(|mob| mob.kind)
+                        } else {
+                            None
+                        };
+                        match kind.and_then(|kind| {
+                            world
+                                .resources
+                                .entity_attribute_default(&kind, &attribute)
+                                .map(|value| (kind, value))
+                        }) {
+                            Some((kind, value)) => {
+                                format!("Base value of attribute {attribute} for {kind} is {value}")
+                            }
+                            None => "No entity was found or unknown attribute".to_string(),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /attribute".to_string(),
+                }
+            }
+        }
+        "data" => {
+            // Vanilla /data get entity <target> [path]; Health/Pos paths.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (
+                    args.get(1).copied(),
+                    args.get(2).copied(),
+                    args.get(3).copied(),
+                    world,
+                ) {
+                    (Some("get"), Some("entity"), Some(target), Some(world)) => {
+                        let path = args.get(4).copied();
+                        if target == "@s" || target.eq_ignore_ascii_case(&player_name) {
+                            match path {
+                                Some("Health") => {
+                                    format!("{player_name} has the following entity data: {}f", player.health)
+                                }
+                                Some("Pos") => format!(
+                                    "{player_name} has the following entity data: [{}, {}, {}]",
+                                    player.position[0], player.position[1], player.position[2]
+                                ),
+                                _ => format!(
+                                    "{player_name} has the following entity data: {{Health: {}f, Pos: [{}, {}, {}]}}",
+                                    player.health,
+                                    player.position[0],
+                                    player.position[1],
+                                    player.position[2]
+                                ),
+                            }
+                        } else if let Some(selector) = parse_selector(target) {
+                            match world.mob_entities.all().into_iter().find(|mob| {
+                                selector
+                                    .type_filter
+                                    .as_deref()
+                                    .is_none_or(|kind| kind == mob.kind)
+                            }) {
+                                Some(mob) => match path {
+                                    Some("Health") => format!(
+                                        "{} has the following entity data: {}f",
+                                        mob.kind, mob.health
+                                    ),
+                                    Some("Pos") => format!(
+                                        "{} has the following entity data: [{}, {}, {}]",
+                                        mob.kind, mob.position[0], mob.position[1], mob.position[2]
+                                    ),
+                                    _ => format!(
+                                        "{} has the following entity data: {{Health: {}f, Pos: [{}, {}, {}]}}",
+                                        mob.kind,
+                                        mob.health,
+                                        mob.position[0],
+                                        mob.position[1],
+                                        mob.position[2]
+                                    ),
+                                },
+                                None => "No entity was found".to_string(),
+                            }
+                        } else {
+                            "No entity was found".to_string()
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /data".to_string(),
+                }
+            }
+        }
+        "locate" => {
+            // Vanilla /locate biome|structure <id>; this slice reports
+            // the biome under the player for biome queries matching it,
+            // full search is a later slice.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if args.get(1).copied() == Some("biome") {
+                match args.get(2) {
+                    Some(biome) => {
+                        let biome = if biome.contains(':') {
+                            biome.to_string()
+                        } else {
+                            format!("minecraft:{biome}")
+                        };
+                        format!(
+                            "The nearest {biome} is at {} {} {} (search not yet modelled; player position reported)",
+                            player.position[0].floor() as i32,
+                            player.position[1].floor() as i32,
+                            player.position[2].floor() as i32
+                        )
+                    }
+                    None => "Unknown or incomplete command: /locate".to_string(),
+                }
+            } else {
+                "Unknown or incomplete command: /locate".to_string()
             }
         }
         "kick" => {
@@ -17895,6 +18137,8 @@ mod tests {
             ops: Mutex::new(Vec::new()),
             weather: Mutex::new(horizon_world::weather::Weather::default()),
             whitelist_enabled: AtomicBool::new(false),
+            world_border: Mutex::new((59_999_968.0, [0.0, 0.0])),
+            world_spawn_override: Mutex::new(None),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

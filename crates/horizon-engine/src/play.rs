@@ -115,7 +115,7 @@ pub(crate) struct PreparedPlayWorld {
     player_broadcast: PlayerBroadcast,
     /// Operator entries from `ops.json` beside the world directory:
     /// (uuid, name, permission level).
-    ops: Vec<(u128, String, i32)>,
+    ops: Mutex<Vec<(u128, String, i32)>>,
     /// Overworld weather state (`weather.dat`), ticked on the shared tick.
     weather: Mutex<horizon_world::weather::Weather>,
 }
@@ -3890,7 +3890,7 @@ impl PreparedPlayWorld {
             loot_random: Mutex::new(LegacyRandom::new(seed)),
             random_sequences: Mutex::new(random_sequences),
             player_broadcast: PlayerBroadcast::default(),
-            ops: load_ops(world_root),
+            ops: Mutex::new(load_ops(world_root)),
             weather: Mutex::new(
                 horizon_world::world_saved_data::WorldSavedData::new(world_root)
                     .load_weather()
@@ -7527,6 +7527,8 @@ impl PreparedPlayWorld {
 
     fn permission_level(&self, uuid: u128, name: &str) -> i32 {
         self.ops
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
             .iter()
             .filter(|(op_uuid, op_name, _)| {
                 (uuid != 0 && *op_uuid == uuid) || op_name.eq_ignore_ascii_case(name)
@@ -8249,6 +8251,66 @@ fn handle_chat_command(
                         format!("Set the weather to {kind}")
                     }
                     _ => "Unknown or incomplete command: /weather".to_string(),
+                }
+            }
+        }
+        "op" | "deop" => {
+            // Vanilla /op and /deop <player>, operator level 3; persists
+            // to ops.json beside the world directory.
+            if permission < 3 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), world) {
+                    (Some(target_name), Some(world)) => {
+                        let target = world
+                            .player_broadcast
+                            .all()
+                            .into_iter()
+                            .find(|player| player.name.eq_ignore_ascii_case(target_name));
+                        let (uuid, display_name) = match &target {
+                            Some(target) => (target.uuid, target.name.clone()),
+                            None => (0, target_name.to_string()),
+                        };
+                        let granting = name == "op";
+                        {
+                            let mut ops = world
+                                .ops
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            ops.retain(|(_, op_name, _)| {
+                                !op_name.eq_ignore_ascii_case(&display_name)
+                            });
+                            if granting {
+                                ops.push((uuid, display_name.clone(), 4));
+                            }
+                        }
+                        if let Some(server_root) = world.world_root.parent() {
+                            let mut list = horizon_server_files::user_lists::OpList::new(
+                                server_root.join("ops.json"),
+                            );
+                            let _ = list.load();
+                            let user = horizon_server_files::user_lists::NameAndId {
+                                id: uuid,
+                                name: display_name.clone(),
+                            };
+                            if granting {
+                                list.add(horizon_server_files::user_lists::OpEntry {
+                                    user,
+                                    level: 4,
+                                    bypasses_player_limit: false,
+                                });
+                            } else {
+                                list.remove(&user);
+                            }
+                            let _ = list.save();
+                        }
+                        if granting {
+                            format!("Made {display_name} a server operator")
+                        } else {
+                            format!("Made {display_name} no longer a server operator")
+                        }
+                    }
+                    _ => format!("Unknown or incomplete command: /{name}"),
                 }
             }
         }
@@ -15309,7 +15371,7 @@ mod tests {
                 horizon_world::random_sequences::RandomSequences::default(),
             ),
             player_broadcast: PlayerBroadcast::default(),
-            ops: Vec::new(),
+            ops: Mutex::new(Vec::new()),
             weather: Mutex::new(horizon_world::weather::Weather::default()),
         };
         PlayServer::tick_shared_world(&world, false)
@@ -16578,7 +16640,7 @@ mod tests {
             .expect("release the viewer chunk ticket after the skeleton");
 
         // Operator commands: an ops.json entry unlocks /summon.
-        world.ops.push((0, "viewer".into(), 4));
+        world.ops.lock().unwrap().push((0, "viewer".into(), 4));
         drop_viewer.name = "viewer".into();
         handle_chat_command(
             &mut drop_writer,
@@ -16651,7 +16713,7 @@ mod tests {
             play::Clientbound::SystemChat(_)
         ));
         world.set_difficulty(1);
-        world.ops.clear();
+        world.ops.lock().unwrap().clear();
 
         // The fixture used several independent PlayerSession owners. Release
         // their ticket sources before the lifecycle assertions below.

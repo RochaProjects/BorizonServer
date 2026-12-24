@@ -7885,7 +7885,7 @@ fn handle_chat_command(
                 match args.get(1).copied() {
                     Some("clear") => {
                         writer
-                            .send(&play::Clientbound::ClearTitles(play::Bool(true)).encode())
+                            .send(&play::Clientbound::ClearTitles(play::Bool1 { value: true }).encode())
                             .map_err(|error| format!("clear titles: {error}"))?;
                         "Cleared titles".to_string()
                     }

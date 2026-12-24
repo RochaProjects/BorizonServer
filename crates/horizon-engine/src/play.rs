@@ -1897,6 +1897,8 @@ struct PlayerBroadcast {
     pending_attacks: Mutex<HashMap<i32, VecDeque<PendingPlayerAttack>>>,
     /// Private messages (`/msg`) delivered by the target's session.
     pending_messages: Mutex<HashMap<i32, VecDeque<String>>>,
+    /// Kick reasons delivered by the target's own session thread.
+    pending_kicks: Mutex<HashMap<i32, String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1990,6 +1992,29 @@ impl PlayerBroadcast {
             .remove(&entity_id)
             .map(VecDeque::into)
             .unwrap_or_default()
+    }
+
+    fn queue_kick(&self, entity_id: i32, reason: String) -> bool {
+        if !self
+            .players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&entity_id)
+        {
+            return false;
+        }
+        self.pending_kicks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(entity_id, reason);
+        true
+    }
+
+    fn take_kick(&self, entity_id: i32) -> Option<String> {
+        self.pending_kicks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&entity_id)
     }
 
     fn take_attacks(&self, entity_id: i32) -> Vec<PendingPlayerAttack> {
@@ -5956,6 +5981,18 @@ fn run_play_session(
                         .map_err(|error| format!("deliver private message: {error}"))?;
                 }
             }
+            if let Some(world) = world
+                && let Some(reason) = world.player_broadcast.take_kick(player.entity_id)
+            {
+                let reason = horizon_world::nbt::Tag::compound([(
+                    "text",
+                    horizon_world::nbt::Tag::String(reason.as_str().into()),
+                )]);
+                writer
+                    .send(&play::Clientbound::Disconnect(Disconnect { reason }).encode())
+                    .map_err(|error| format!("kick player: {error}"))?;
+                return Err("kicked by operator".to_string());
+            }
             advance_player_survival(writer, player, world)?;
             if player.tick_floating() {
                 let reason = Tag::compound([(
@@ -7740,6 +7777,38 @@ fn handle_chat_command(
                         )
                     }
                     None => "Unknown or incomplete command: /spawnpoint".to_string(),
+                }
+            }
+        }
+        "kick" => {
+            // Vanilla /kick <player> [reason], operator level 3.
+            if permission < 3 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), world) {
+                    (Some(target_name), Some(world)) => {
+                        let target = world
+                            .player_broadcast
+                            .all()
+                            .into_iter()
+                            .find(|player| player.name.eq_ignore_ascii_case(target_name));
+                        match target {
+                            Some(target) => {
+                                let reason = if args.len() >= 3 {
+                                    args[2..].join(" ")
+                                } else {
+                                    "Kicked by an operator".to_string()
+                                };
+                                if world.player_broadcast.queue_kick(target.entity_id, reason) {
+                                    format!("Kicked {}", target.name)
+                                } else {
+                                    "Could not kick that player".to_string()
+                                }
+                            }
+                            None => "No player was found".to_string(),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /kick".to_string(),
                 }
             }
         }

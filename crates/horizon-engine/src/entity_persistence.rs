@@ -41,6 +41,9 @@ pub(crate) enum RestoredEntity {
         on_ground: bool,
         persistent: bool,
         sheared: bool,
+        owner: Option<String>,
+        sitting: bool,
+        wool_color: u8,
     },
 }
 
@@ -280,6 +283,14 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 on_ground,
                 persistent: number(tag.get("PersistenceRequired")).is_some_and(|value| value != 0),
                 sheared: number(tag.get("Sheared")).is_some_and(|value| value != 0),
+                owner: match tag.get("OwnerName") {
+                    Some(Tag::String(name)) => name.to_string().ok(),
+                    _ => None,
+                },
+                sitting: number(tag.get("Sitting")).is_some_and(|value| value != 0),
+                wool_color: number(tag.get("Color"))
+                    .map(|value| value.clamp(0, 15) as u8)
+                    .unwrap_or(0),
             })
         }
     }
@@ -375,6 +386,11 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
     }
     if mob.kind == "minecraft:sheep" {
         put(&mut tag, "Sheared", Tag::Byte(i8::from(mob.sheared)));
+        put(&mut tag, "Color", Tag::Byte(mob.wool_color as i8));
+    }
+    if let Some(owner) = &mob.owner {
+        put(&mut tag, "OwnerName", Tag::String(owner.as_str().into()));
+        put(&mut tag, "Sitting", Tag::Byte(i8::from(mob.sitting)));
     }
     tag
 }
@@ -696,6 +712,9 @@ mod tests {
             attack_timer: 0,
             aggressive: false,
             powered: false,
+            owner: None,
+            sitting: false,
+            wool_color: 0,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

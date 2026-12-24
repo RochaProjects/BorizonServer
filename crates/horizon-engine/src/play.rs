@@ -1650,6 +1650,9 @@ fn load_runtime_entity_chunk(
                 on_ground,
                 persistent,
                 sheared,
+                owner,
+                sitting,
+                wool_color,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
                     .ok_or_else(|| format!("mob kind {kind} lost its definition during restore"));
@@ -1662,6 +1665,15 @@ fn load_runtime_entity_chunk(
                     Ok(id) => {
                         if sheared {
                             stores.mob_entities.set_sheared(id, true);
+                        }
+                        if wool_color != 0 {
+                            stores.mob_entities.set_wool_color(id, wool_color);
+                        }
+                        if let Some(owner) = owner {
+                            stores.mob_entities.set_owner(id, owner);
+                            if sitting {
+                                stores.mob_entities.toggle_sitting(id);
+                            }
                         }
                         stores
                             .raw_entity_tags
@@ -2577,9 +2589,49 @@ impl PlayServer {
             })
             .map(|mob| mob.position)
             .collect();
+        let all_players = world.player_broadcast.all();
         let fall_events = world.mob_entities.tick(
             |mob| {
                 let definition = crate::mob_entity::definition(&mob.kind)?;
+                // Tamed pet: sit still when told, else follow the owner
+                // (teleport catch-up beyond 12 blocks is a later slice).
+                if let Some(owner) = &mob.owner {
+                    if mob.sitting {
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            jump_velocity: None,
+                            yaw: mob.yaw,
+                            vertical_velocity: None,
+                        });
+                    }
+                    if let Some(player) = all_players
+                        .iter()
+                        .find(|player| player.name.eq_ignore_ascii_case(owner))
+                    {
+                        let dx = player.position[0] - mob.position[0];
+                        let dz = player.position[2] - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        if horizontal > 2.0 {
+                            let speed = world
+                                .resources
+                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                                .unwrap_or(0.3)
+                                / 1.5;
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                                jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                vertical_velocity: mob.in_water.then_some(0.04),
+                            });
+                        }
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            jump_velocity: None,
+                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            vertical_velocity: None,
+                        });
+                    }
+                }
                 // Spiders are neutral while the sky is bright: they wander
                 // like passives and only hunt in darkness.
                 let spider_neutral = definition.neutral_in_daylight
@@ -3173,6 +3225,22 @@ impl PlayServer {
                     }
                     crate::mob_entity::GhastAction::Idle => continue,
                 }
+            } else if mob.kind == "minecraft:witch"
+                && mob.health < mob.max_health - 4.0
+                && mob.attack_cooldown == 0
+                && world.mob_entities.try_shoot(mob.id)
+            {
+                // Witch drinks a healing potion instead of throwing
+                // when hurt (vanilla also drinks fire resistance /
+                // speed / water breathing by situation).
+                world.mob_entities.heal(mob.id, 8.0);
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.witch.drink",
+                    1.0,
+                    1.0,
+                )?;
+                continue;
             } else if mob.attack_cooldown > 0 || !world.mob_entities.try_shoot(mob.id) {
                 continue;
             }
@@ -3316,7 +3384,29 @@ impl PlayServer {
                         1.0,
                         1.0,
                     )?;
-                    if spell == 1 {
+                    if spell == 3 {
+                        // Wololo: nearest blue sheep turns red.
+                        if let Some(sheep) = world
+                            .mob_entities
+                            .all()
+                            .into_iter()
+                            .filter(|other| {
+                                other.kind == "minecraft:sheep" && other.wool_color == 11
+                            })
+                            .min_by(|a, b| {
+                                let dist = |other: &MobEntity| {
+                                    (0..3)
+                                        .map(|axis| {
+                                            (other.position[axis] - mob.position[axis]).powi(2)
+                                        })
+                                        .sum::<f64>()
+                                };
+                                dist(a).total_cmp(&dist(b))
+                            })
+                        {
+                            world.mob_entities.set_wool_color(sheep.id, 14);
+                        }
+                    } else if spell == 1 {
                         if let Some(definition) = crate::mob_entity::definition("minecraft:vex") {
                             for index in 0..3 {
                                 let offset = [
@@ -3397,6 +3487,27 @@ impl PlayServer {
                 continue;
             }
             if mob.age_ticks < mob.spell_next_at {
+                continue;
+            }
+            // Wololo takes priority when a blue sheep is near.
+            let blue_sheep_near = world.mob_entities.all().iter().any(|other| {
+                other.kind == "minecraft:sheep"
+                    && other.wool_color == 11
+                    && (0..3)
+                        .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>()
+                        <= 256.0
+            });
+            if blue_sheep_near {
+                world
+                    .mob_entities
+                    .begin_cast(mob.id, 3, 40, mob.age_ticks + 340);
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.evoker.prepare_wololo",
+                    1.0,
+                    1.0,
+                )?;
                 continue;
             }
             let Some(cast_target) = nearest_target(mob.position, 16.0) else {
@@ -8000,6 +8111,17 @@ fn process_player_attack(
         "minecraft:bee" | "minecraft:wolf" | "minecraft:piglin" | "minecraft:zombified_piglin"
     ) {
         world.mob_entities.set_aggro(target_id);
+    } else if mob.kind == "minecraft:shulker" && mob.age_ticks % 4 == 0 {
+        // Shulker teleports away when hurt (vanilla chance-based).
+        if let Some(destination) = enderman_teleport_destination(world, outcome.position) {
+            world.mob_entities.teleport(target_id, destination);
+            world.publish_named_sound(
+                destination,
+                "minecraft:entity.shulker.teleport",
+                1.0,
+                1.0,
+            )?;
+        }
     } else if crate::mob_entity::definition(&mob.kind)
         .is_some_and(|definition| definition.neutral_until_provoked)
     {
@@ -8099,6 +8221,14 @@ fn process_mob_interact(
         .hotbar(player.selected_slot)
         .and_then(|stack| world.resources.item_ids.name(stack.item))
         .map(str::to_owned);
+    // Tamed pet: owner right-click with empty hand toggles sitting.
+    if held.is_none()
+        && mob.owner.as_deref() == Some(player.name.as_str())
+        && matches!(mob.kind.as_str(), "minecraft:wolf" | "minecraft:cat")
+    {
+        world.mob_entities.toggle_sitting(target_id);
+        return Ok(());
+    }
     let Some(held) = held else {
         return Ok(());
     };
@@ -8203,6 +8333,30 @@ fn process_mob_interact(
                 )?;
             }
             world.publish_named_sound(mob.position, "minecraft:entity.villager.trade", 1.0, 1.0)?;
+        }
+        ("minecraft:wolf", "minecraft:bone")
+        | ("minecraft:cat", "minecraft:cod" | "minecraft:salmon")
+            if mob.owner.is_none() =>
+        {
+            // Taming: one-in-three per treat (vanilla odds).
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            let roll = {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                random.next_double()
+            };
+            if roll < 1.0 / 3.0 {
+                world.mob_entities.set_owner(target_id, player.name.clone());
+                world.mob_entities.heal(target_id, mob.max_health);
+                world.publish_entity_status(target_id, mob.position, 7)?;
+            } else {
+                world.publish_entity_status(target_id, mob.position, 6)?;
+            }
         }
         ("minecraft:sheep", "minecraft:shears") if world.mob_entities.try_shear(target_id) => {
             let wool_count = {
@@ -15082,14 +15236,40 @@ fn send_mob_metadata(
         ));
     }
     if mob.kind == "minecraft:sheep"
-        && previous.map_or(mob.sheared, |prev| prev.sheared != mob.sheared)
+        && previous.map_or(mob.sheared || mob.wool_color != 0, |prev| {
+            prev.sheared != mob.sheared || prev.wool_color != mob.wool_color
+        })
     {
         // Sheep.DATA_WOOL_ID: colour low nibble (white = 0), 16 sheared.
         values.push((
             18,
             entity_data::serializer::BYTE,
-            EntityDataValue::Byte(if mob.sheared { 16 } else { 0 }),
+            EntityDataValue::Byte(if mob.sheared {
+                16
+            } else {
+                mob.wool_color as i8
+            }),
         ));
+    }
+    if matches!(mob.kind.as_str(), "minecraft:wolf" | "minecraft:cat") {
+        // TamableAnimal.DATA_FLAGS_ID: sitting 0x01, tamed 0x04.
+        let flags = |m: &MobEntity| {
+            (if m.sitting { 1 } else { 0 }) | (if m.owner.is_some() { 4 } else { 0 })
+        };
+        if previous.map_or(flags(mob) != 0, |prev| flags(prev) != flags(mob)) {
+            values.push((
+                18,
+                entity_data::serializer::BYTE,
+                EntityDataValue::Byte(flags(mob)),
+            ));
+        }
+        if mob.kind == "minecraft:wolf"
+            && previous.map_or(mob.owner.is_some(), |prev| prev.owner != mob.owner)
+            && mob.owner.is_some()
+        {
+            // Wolf.DATA_COLLAR_COLOR: red (14) by default once tamed.
+            values.push((20, entity_data::serializer::INT, EntityDataValue::Int(14)));
+        }
     }
     if values.is_empty() {
         return Ok(());

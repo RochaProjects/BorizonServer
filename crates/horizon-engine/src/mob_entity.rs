@@ -1366,6 +1366,11 @@ pub(crate) struct MobEntity {
     pub(crate) aggressive: bool,
     /// Creeper charged by lightning (powered, double explosion).
     pub(crate) powered: bool,
+    /// Tamed owner player name (wolf/cat), sitting toggle.
+    pub(crate) owner: Option<String>,
+    pub(crate) sitting: bool,
+    /// Sheep wool colour nibble (0 white, 14 red after wololo).
+    pub(crate) wool_color: u8,
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -1505,6 +1510,9 @@ impl MobEntityStore {
                 air: 300,
                 fall_distance: 0.0,
                 sheared: false,
+                owner: None,
+                sitting: false,
+                wool_color: 0,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -1576,6 +1584,9 @@ impl MobEntityStore {
                 air: 300,
                 fall_distance: 0.0,
                 sheared: false,
+                owner: None,
+                sitting: false,
+                wool_color: 0,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -1821,6 +1832,30 @@ impl MobEntityStore {
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(crate) fn set_owner(&self, id: i32, owner: String) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.owner = Some(owner);
+            mob.aggro = false;
+            mob.sitting = false;
+        }
+    }
+
+    pub(crate) fn toggle_sitting(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.sitting = !mob.sitting;
+        }
+    }
+
+    pub(crate) fn set_wool_color(&self, id: i32, color: u8) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.wool_color = color;
+            mob.sheared = false;
         }
     }
 

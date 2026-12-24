@@ -1911,6 +1911,10 @@ struct PlayerBroadcast {
     pending_messages: Mutex<HashMap<i32, VecDeque<String>>>,
     /// Kick reasons delivered by the target's own session thread.
     pending_kicks: Mutex<HashMap<i32, String>>,
+    /// Aura effects (elder curse, warden darkness) applied by the
+    /// target's own session: (effect name, duration, amplifier,
+    /// game-event ID to send alongside, 0 = none).
+    pending_effects: Mutex<HashMap<i32, VecDeque<(&'static str, i32, i32, u8)>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -2031,6 +2035,41 @@ impl PlayerBroadcast {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&entity_id)
+    }
+
+    fn queue_effect(
+        &self,
+        entity_id: i32,
+        effect: &'static str,
+        duration: i32,
+        amplifier: i32,
+        game_event: u8,
+    ) {
+        if !self
+            .players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&entity_id)
+        {
+            return;
+        }
+        let mut pending = self
+            .pending_effects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let effects = pending.entry(entity_id).or_default();
+        if effects.len() < 16 {
+            effects.push_back((effect, duration, amplifier, game_event));
+        }
+    }
+
+    fn take_effects(&self, entity_id: i32) -> Vec<(&'static str, i32, i32, u8)> {
+        self.pending_effects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&entity_id)
+            .map(VecDeque::into)
+            .unwrap_or_default()
     }
 
     fn take_attacks(&self, entity_id: i32) -> Vec<PendingPlayerAttack> {
@@ -3190,6 +3229,104 @@ impl PlayServer {
                 .mob_entities
                 .begin_cast(mob.id, spell, 20, mob.age_ticks + interval);
             world.publish_named_sound(mob.position, sound, 1.0, 1.0)?;
+        }
+        // Elder guardian curse: every minute, survival players within
+        // 50 blocks get Mining Fatigue III for 5 minutes plus the
+        // guardian-elder game event (vanilla curse cadence).
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:elder_guardian" || mob.age_ticks % 1200 != 0 {
+                continue;
+            }
+            for player in &mob_targets {
+                let distance_squared = (0..3)
+                    .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                    .sum::<f64>();
+                if distance_squared <= 2500.0 {
+                    world.player_broadcast.queue_effect(
+                        player.entity_id,
+                        "minecraft:mining_fatigue",
+                        6000,
+                        2,
+                        10,
+                    );
+                }
+            }
+        }
+        // Warden: darkness aura nearby and sonic boom at range
+        // (charge sound, 34-tick delay, 10 sonic_boom damage).
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:warden" {
+                continue;
+            }
+            if mob.age_ticks % 120 == 0 {
+                for player in &mob_targets {
+                    let distance_squared = (0..3)
+                        .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>();
+                    if distance_squared <= 400.0 {
+                        world.player_broadcast.queue_effect(
+                            player.entity_id,
+                            "minecraft:darkness",
+                            260,
+                            0,
+                            0,
+                        );
+                    }
+                }
+            }
+            let Some(target) = nearest_target(mob.position, 15.0) else {
+                if mob.attack_step != 0 || mob.attack_timer != 0 {
+                    world.mob_entities.reset_attack_state(mob.id);
+                }
+                continue;
+            };
+            let distance_squared = (0..3)
+                .map(|axis| (target.position[axis] - mob.position[axis]).powi(2))
+                .sum::<f64>();
+            if distance_squared < 16.0 {
+                continue;
+            }
+            // attack_step 1 = charging (timer counts down), then boom
+            // and a 60-tick cooldown in attack_timer with step 0.
+            if mob.attack_step == 1 {
+                if mob.attack_timer <= 1 {
+                    world.mob_entities.reset_attack_state(mob.id);
+                    world.publish_named_sound(
+                        mob.position,
+                        "minecraft:entity.warden.sonic_boom",
+                        3.0,
+                        1.0,
+                    )?;
+                    let dx = target.position[0] - mob.position[0];
+                    let dz = target.position[2] - mob.position[2];
+                    world.player_broadcast.queue_attack(
+                        target.entity_id,
+                        PendingPlayerAttack {
+                            damage: 10.0,
+                            source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
+                            damage_name: "minecraft:sonic_boom",
+                            attacker_name: None,
+                            effect: None,
+                        },
+                    );
+                    // Cooldown via spell_next_at age gate below.
+                    world
+                        .mob_entities
+                        .begin_cast(mob.id, 0, 0, mob.age_ticks + 60);
+                } else {
+                    world
+                        .mob_entities
+                        .set_attack_timer(mob.id, mob.attack_timer - 1);
+                }
+            } else if mob.age_ticks >= mob.spell_next_at {
+                world.mob_entities.set_attack_state(mob.id, 1, 34);
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.warden.sonic_charge",
+                    3.0,
+                    1.0,
+                )?;
+            }
         }
         // Guardian beam: charge 80 ticks (60 elder) at a target beyond
         // 3 blocks, then indirect-magic plus attack damage, per the
@@ -8027,6 +8164,37 @@ fn apply_pending_player_attacks(
     let Some(world) = world else {
         return Ok(());
     };
+    for (name, duration, amplifier, game_event) in
+        world.player_broadcast.take_effects(player.entity_id)
+    {
+        if player.game_mode == 3 || player.health <= 0.0 {
+            continue;
+        }
+        if let Some(id) = world.resources.mob_effect_ids.id(name) {
+            let spec = crate::resources::StatusEffectSpec {
+                id,
+                name: name.to_owned(),
+                duration,
+                amplifier,
+                ambient: false,
+                show_particles: true,
+                show_icon: true,
+                hidden: None,
+            };
+            add_status_effect(writer, player, world, &spec)?;
+        }
+        if game_event != 0 {
+            writer
+                .send(
+                    &play::Clientbound::GameEvent(play::GameEvent {
+                        event: game_event,
+                        param: 1.0,
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("send aura game event: {error}"))?;
+        }
+    }
     for attack in world.player_broadcast.take_attacks(player.entity_id) {
         if player.game_mode == 3 || player.health <= 0.0 {
             continue;

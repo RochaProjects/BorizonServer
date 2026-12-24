@@ -1994,6 +1994,21 @@ impl MobEntityStore {
         }
     }
 
+    pub(crate) fn set_attack_state(&self, id: i32, step: i32, timer: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.attack_step = step;
+            mob.attack_timer = timer;
+        }
+    }
+
+    pub(crate) fn set_attack_timer(&self, id: i32, timer: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.attack_timer = timer;
+        }
+    }
+
     /// Advance loaded mobs once on the shared server tick. Returning `None`
     /// from `move_mob` means the mob's collision chunks are not resident or
     /// not entity-ticking; vanilla freezes entities there, so age and the

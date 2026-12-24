@@ -34,6 +34,7 @@ pub(crate) struct SavedPlayer {
     pub(crate) recipe_book_settings: [(bool, bool); 4],
     pub(crate) known_recipes: BTreeSet<String>,
     pub(crate) recipes_to_display: BTreeSet<String>,
+    pub(crate) advancements_done: std::collections::HashMap<String, Vec<String>>,
 }
 
 const RECIPE_BOOK_SETTING_KEYS: [(&str, &str); 4] = [
@@ -193,6 +194,7 @@ pub(crate) fn load(
         recipe_book_settings: load_recipe_book_settings(&root),
         known_recipes: load_known_recipes(&root),
         recipes_to_display: load_recipe_list(&root, "toBeDisplayed"),
+        advancements_done: load_advancements(&root),
     }))
 }
 
@@ -204,6 +206,28 @@ fn load_recipe_book_settings(root: &Tag) -> [(bool, bool); 4] {
         let read = |key: &str| matches!(book.get(key), Some(Tag::Byte(value)) if *value != 0);
         (read(open), read(filtering))
     })
+}
+
+fn load_advancements(root: &Tag) -> std::collections::HashMap<String, Vec<String>> {
+    let Some(Tag::Compound(entries)) = root.get("borizon_advancements") else {
+        return Default::default();
+    };
+    entries
+        .iter()
+        .map(|(id, criteria)| {
+            let criteria = match criteria {
+                Tag::List(list) => list
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Tag::String(name) => Some(name.to_string_lossy()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            (id.to_string_lossy(), criteria)
+        })
+        .collect()
 }
 
 fn load_known_recipes(root: &Tag) -> BTreeSet<String> {
@@ -452,6 +476,7 @@ pub(crate) fn save(
     recipe_book_settings: [(bool, bool); 4],
     known_recipes: &BTreeSet<String>,
     recipes_to_display: &BTreeSet<String>,
+    advancements_done: &std::collections::HashMap<String, Vec<String>>,
 ) -> Result<(), String> {
     if position.iter().any(|value| !value.is_finite())
         || !fall_distance.is_finite()
@@ -567,6 +592,29 @@ pub(crate) fn save(
             });
     }
     fields.insert("recipeBook".into(), recipe_book);
+    if advancements_done.is_empty() {
+        fields.remove(&JavaString::from("borizon_advancements"));
+    } else {
+        fields.insert(
+            "borizon_advancements".into(),
+            Tag::Compound(
+                advancements_done
+                    .iter()
+                    .map(|(id, criteria)| {
+                        (
+                            JavaString::from(id.as_str()),
+                            Tag::List(
+                                criteria
+                                    .iter()
+                                    .map(|name| Tag::String(name.as_str().into()))
+                                    .collect(),
+                            ),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+    }
     if active_effects.is_empty() {
         fields.remove(&JavaString::from("active_effects"));
     } else {
@@ -748,6 +796,7 @@ mod tests {
             [(false, false); 4],
             &BTreeSet::new(),
             &BTreeSet::new(),
+            &Default::default(),
         )
         .unwrap();
 
@@ -799,6 +848,7 @@ mod tests {
             [(false, false); 4],
             &BTreeSet::new(),
             &BTreeSet::new(),
+            &Default::default(),
         )
         .unwrap();
 

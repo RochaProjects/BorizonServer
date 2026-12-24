@@ -6374,6 +6374,10 @@ impl PreparedPlayWorld {
         let recipes_to_display = saved_player
             .as_ref()
             .map_or_else(BTreeSet::new, |saved| saved.recipes_to_display.clone());
+        let advancements_done = saved_player
+            .as_ref()
+            .map(|saved| saved.advancements_done.clone())
+            .unwrap_or_default();
         let experience_progress = saved_player
             .as_ref()
             .map_or(0.0, |saved| saved.experience_progress);
@@ -6591,7 +6595,18 @@ impl PreparedPlayWorld {
                         reset: true,
                         added: advancement_definitions(self),
                         removed: Vec::new(),
-                        progress: Vec::new(),
+                        progress: advancements_done
+                            .iter()
+                            .map(|(id, criteria)| {
+                                (
+                                    id.clone(),
+                                    criteria
+                                        .iter()
+                                        .map(|name| (name.clone(), Some(0)))
+                                        .collect(),
+                                )
+                            })
+                            .collect(),
                         show: false,
                     },
                 )
@@ -6684,6 +6699,7 @@ impl PreparedPlayWorld {
             recipe_book_settings,
             known_recipes,
             recipes_to_display,
+            advancements_done,
             Some(shutdown),
             Some(self),
             view_distance,
@@ -6789,6 +6805,7 @@ impl PreparedPlayWorld {
             player.recipe_book_settings,
             &player.known_recipes,
             &player.recipes_to_display,
+            &player.advancements_done,
         )
     }
 
@@ -8472,6 +8489,7 @@ fn serve_until_disconnect(
         [(false, false); 4],
         BTreeSet::new(),
         BTreeSet::new(),
+        Default::default(),
         None,
         world,
         view_distance,
@@ -8503,6 +8521,7 @@ fn serve_until_disconnect_with_player_data(
     recipe_book_settings: [(bool, bool); 4],
     known_recipes: BTreeSet<String>,
     recipes_to_display: BTreeSet<String>,
+    advancements_done: std::collections::HashMap<String, Vec<String>>,
     shutdown: Option<Arc<AtomicBool>>,
     world: Option<&PreparedPlayWorld>,
     view_distance: i32,
@@ -8521,6 +8540,7 @@ fn serve_until_disconnect_with_player_data(
     player.recipe_book_settings = recipe_book_settings;
     player.known_recipes = known_recipes;
     player.recipes_to_display = recipes_to_display;
+    player.advancements_done = advancements_done;
     player.active_effects = active_effects
         .into_iter()
         .map(|effect| (effect.id, effect))

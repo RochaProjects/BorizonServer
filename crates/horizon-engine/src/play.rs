@@ -12737,6 +12737,35 @@ fn handle_chat_command(
                 "You do not have permission to use this command".to_string()
             } else {
                 match (args.get(1).copied(), world) {
+                    (Some("get"), Some(world)) => {
+                        let bars = world
+                            .bossbars
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        match (args.get(2), args.get(3).copied()) {
+                            (Some(id), Some(field)) => match bars.get(*id) {
+                                Some(bar) => match field {
+                                    "value" => {
+                                        format!("Custom bossbar [{id}] has value {}", bar.value)
+                                    }
+                                    "max" => {
+                                        format!("Custom bossbar [{id}] has max {}", bar.max)
+                                    }
+                                    "visible" => format!(
+                                        "Custom bossbar [{id}] is {}",
+                                        if bar.visible { "visible" } else { "hidden" }
+                                    ),
+                                    "players" => format!(
+                                        "Custom bossbar [{id}] has {} player(s)",
+                                        bar.players.as_ref().map_or(0, |set| set.len())
+                                    ),
+                                    _ => "Unknown or incomplete command: /bossbar".to_string(),
+                                },
+                                None => "Unknown bossbar".to_string(),
+                            },
+                            _ => "Unknown or incomplete command: /bossbar".to_string(),
+                        }
+                    }
                     (Some("add"), Some(world)) => match args.get(2) {
                         Some(name) => {
                             world

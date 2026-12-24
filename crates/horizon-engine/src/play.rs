@@ -9680,10 +9680,15 @@ impl PreparedPlayWorld {
 struct Selector {
     base: char,
     type_filter: Option<String>,
+    type_negated: bool,
     limit: Option<usize>,
     sort: &'static str,
+    distance_min: Option<f64>,
     distance_max: Option<f64>,
     name_filter: Option<String>,
+    gamemode_filter: Option<i32>,
+    team_filter: Option<String>,
+    center: [Option<f64>; 3],
 }
 
 fn parse_selector(arg: &str) -> Option<Selector> {
@@ -9697,14 +9702,19 @@ fn parse_selector(arg: &str) -> Option<Selector> {
     let mut selector = Selector {
         base,
         type_filter: None,
+        type_negated: false,
         limit: None,
         sort: match base {
             'p' => "nearest",
             'r' => "random",
             _ => "arbitrary",
         },
+        distance_min: None,
         distance_max: None,
         name_filter: None,
+        gamemode_filter: None,
+        team_filter: None,
+        center: [None; 3],
     };
     if tail.is_empty() {
         return Some(selector);
@@ -9717,12 +9727,30 @@ fn parse_selector(arg: &str) -> Option<Selector> {
         let (key, value) = pair.split_once('=')?;
         match key {
             "type" => {
+                let (negated, value) = match value.strip_prefix('!') {
+                    Some(rest) => (true, rest),
+                    None => (false, value),
+                };
+                selector.type_negated = negated;
                 selector.type_filter = Some(if value.contains(':') {
                     value.to_string()
                 } else {
                     format!("minecraft:{value}")
                 });
             }
+            "gamemode" => {
+                selector.gamemode_filter = Some(match value {
+                    "survival" | "0" => 0,
+                    "creative" | "1" => 1,
+                    "adventure" | "2" => 2,
+                    "spectator" | "3" => 3,
+                    _ => return None,
+                });
+            }
+            "team" => selector.team_filter = Some(value.to_string()),
+            "x" => selector.center[0] = value.parse().ok(),
+            "y" => selector.center[1] = value.parse().ok(),
+            "z" => selector.center[2] = value.parse().ok(),
             "limit" => selector.limit = value.parse().ok().filter(|limit| *limit > 0),
             "sort" => {
                 selector.sort = match value {
@@ -9734,13 +9762,23 @@ fn parse_selector(arg: &str) -> Option<Selector> {
                 };
             }
             "distance" => {
-                let max = value
-                    .strip_prefix("..")
-                    .unwrap_or(value)
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|distance| *distance >= 0.0)?;
-                selector.distance_max = Some(max);
+                if let Some((min, max)) = value.split_once("..") {
+                    if !min.is_empty() {
+                        selector.distance_min =
+                            Some(min.parse::<f64>().ok().filter(|d| *d >= 0.0)?);
+                    }
+                    if !max.is_empty() {
+                        selector.distance_max =
+                            Some(max.parse::<f64>().ok().filter(|d| *d >= 0.0)?);
+                    }
+                } else {
+                    let exact = value
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|distance| *distance >= 0.0)?;
+                    selector.distance_min = Some(exact);
+                    selector.distance_max = Some(exact);
+                }
             }
             "name" => selector.name_filter = Some(value.to_string()),
             _ => return None,
@@ -9766,11 +9804,13 @@ fn resolve_player_selector(
                 .collect(),
         );
     };
-    if selector
-        .type_filter
-        .as_deref()
-        .is_some_and(|kind| kind != "minecraft:player")
-    {
+    if selector.type_filter.as_deref().is_some_and(|kind| {
+        if selector.type_negated {
+            kind == "minecraft:player"
+        } else {
+            kind != "minecraft:player"
+        }
+    }) {
         return Some(Vec::new());
     }
     let mut candidates: Vec<BroadcastedPlayer> = match selector.base {
@@ -9783,17 +9823,37 @@ fn resolve_player_selector(
     if let Some(name) = &selector.name_filter {
         candidates.retain(|candidate| candidate.name.eq_ignore_ascii_case(name));
     }
-    if let Some(max) = selector.distance_max {
+    if let Some(gamemode) = selector.gamemode_filter {
+        candidates.retain(|candidate| candidate.game_mode == gamemode);
+    }
+    if let Some(team) = &selector.team_filter {
+        let members = world
+            .teams
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(team)
+            .cloned()
+            .unwrap_or_default();
+        candidates.retain(|candidate| members.contains(&candidate.name));
+    }
+    let center = [
+        selector.center[0].unwrap_or(player.position[0]),
+        selector.center[1].unwrap_or(player.position[1]),
+        selector.center[2].unwrap_or(player.position[2]),
+    ];
+    if selector.distance_min.is_some() || selector.distance_max.is_some() {
         candidates.retain(|candidate| {
-            (0..3)
-                .map(|axis| (candidate.position[axis] - player.position[axis]).powi(2))
+            let distance = (0..3)
+                .map(|axis| (candidate.position[axis] - center[axis]).powi(2))
                 .sum::<f64>()
-                <= max * max
+                .sqrt();
+            selector.distance_min.is_none_or(|min| distance >= min)
+                && selector.distance_max.is_none_or(|max| distance <= max)
         });
     }
     let distance = |candidate: &BroadcastedPlayer| {
         (0..3)
-            .map(|axis| (candidate.position[axis] - player.position[axis]).powi(2))
+            .map(|axis| (candidate.position[axis] - center[axis]).powi(2))
             .sum::<f64>()
     };
     match selector.sort {
@@ -9828,6 +9888,22 @@ fn handle_chat_command(
     player: &mut PlayerSession,
     world: Option<&PreparedPlayWorld>,
 ) -> Result<(), String> {
+    // /execute [as|at <selector>] run <command>: context modifiers
+    // other than self are not modelled yet; the inner command runs
+    // with the caller's identity and permission.
+    {
+        let trimmed = command.trim_start_matches('/');
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        if parts.next() == Some("execute")
+            && let Some(rest) = parts.next()
+            && let Some(index) = rest.split_whitespace().position(|word| word == "run")
+        {
+            let inner: Vec<&str> = rest.split_whitespace().skip(index + 1).collect();
+            if !inner.is_empty() {
+                return handle_chat_command(writer, &inner.join(" "), player, world);
+            }
+        }
+    }
     let player_name = player.name.clone();
     let player_name = player_name.as_str();
     let permission = world.map_or(0, |world| world.permission_level(player.uuid, player_name));

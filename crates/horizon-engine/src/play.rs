@@ -4578,6 +4578,20 @@ impl PlayServer {
                         10000.0,
                         1.0,
                     )?;
+                    // Skeleton trap: rare lightning spawns a skeleton
+                    // horse with a skeleton rider beside it.
+                    if roll < 0.0001 {
+                        for kind in ["minecraft:skeleton_horse", "minecraft:skeleton"] {
+                            if let Some(definition) = crate::mob_entity::definition(kind) {
+                                let _ = world.mob_entities.spawn(
+                                    definition,
+                                    strike,
+                                    player.yaw,
+                                    definition.max_health,
+                                );
+                            }
+                        }
+                    }
                     for mob in world.mob_entities.all() {
                         let distance = (0..3)
                             .map(|axis| (mob.position[axis] - strike[axis]).powi(2))
@@ -8857,6 +8871,32 @@ fn process_player_attack(
     }
     if outcome.died {
         spawn_mob_death_loot(world, &mob.kind, outcome.position, mob.width, true)?;
+        if mob.kind == "minecraft:ender_dragon"
+            && let Some(stack) = item_stack_by_name(world, "minecraft:dragon_egg", 1)
+        {
+            let _ = world.item_entities.spawn(
+                stack,
+                [
+                    outcome.position[0],
+                    outcome.position[1] + 1.0,
+                    outcome.position[2],
+                ],
+                [0.0, 0.2, 0.0],
+            );
+        }
+        if mob.kind == "minecraft:wither"
+            && let Some(stack) = item_stack_by_name(world, "minecraft:nether_star", 1)
+        {
+            let _ = world.item_entities.spawn(
+                stack,
+                [
+                    outcome.position[0],
+                    outcome.position[1] + 1.0,
+                    outcome.position[2],
+                ],
+                [0.0, 0.2, 0.0],
+            );
+        }
     } else if matches!(
         mob.kind.as_str(),
         "minecraft:bee"

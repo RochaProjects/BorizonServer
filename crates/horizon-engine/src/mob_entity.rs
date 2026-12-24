@@ -1334,6 +1334,14 @@ impl MobEntityStore {
         }
     }
 
+    /// Heal a mob up to its max (feeding); returns the new health.
+    pub(crate) fn heal(&self, id: i32, amount: f32) -> Option<f32> {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let mob = store.mobs.get_mut(&id)?;
+        mob.health = (mob.health + amount).min(mob.max_health);
+        Some(mob.health)
+    }
+
     pub(crate) fn set_aggro(&self, id: i32) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {

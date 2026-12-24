@@ -6567,6 +6567,145 @@ fn enderman_teleport_destination(world: &PreparedPlayWorld, from: [f64; 3]) -> O
     None
 }
 
+/// Right-click interaction with a server-owned mob: milking, shearing
+/// and feeding (heals; love mode/breeding is a later slice). Range and
+/// held item are checked server-side like melee.
+fn process_mob_interact(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    target_id: i32,
+    hand: i32,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    if !player.loaded || player.game_mode == 3 || player.health <= 0.0 {
+        return Ok(());
+    }
+    let Some(mob) = world.mob_entities.get(target_id) else {
+        return Ok(());
+    };
+    let Some((attack_range, _, _)) = attacker_melee_attributes(player, world)? else {
+        return Ok(());
+    };
+    if !melee_in_range(
+        player,
+        mob.position,
+        mob.width / 2.0,
+        mob.height,
+        attack_range,
+    ) {
+        return Ok(());
+    }
+    let held = player
+        .inventory
+        .hotbar(player.selected_slot)
+        .and_then(|stack| world.resources.item_ids.name(stack.item))
+        .map(str::to_owned);
+    let Some(held) = held else {
+        return Ok(());
+    };
+    let creative = player.game_mode == 1;
+    let mut sync_inventory = false;
+    match (mob.kind.as_str(), held.as_str()) {
+        ("minecraft:cow" | "minecraft:mooshroom", "minecraft:bucket") => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+            }
+            if let Some(milk) = item_stack_by_name(world, "minecraft:milk_bucket", 1) {
+                let max_stack = world.resources.loot.max_stack("minecraft:milk_bucket");
+                player.inventory.insert_stack(&milk, max_stack);
+            }
+            sync_inventory = true;
+            world.publish_mob_sound(&mob.kind, mob.position, "milk")?;
+        }
+        ("minecraft:sheep", "minecraft:shears") => {
+            let wool_count = {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                1 + (random.next_double() * 3.0) as i32
+            };
+            if let Some(wool) = item_stack_by_name(world, "minecraft:white_wool", wool_count) {
+                world.item_entities.spawn(
+                    wool,
+                    [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
+                    [0.0, 0.2, 0.0],
+                )?;
+            }
+            world.publish_mob_sound(&mob.kind, mob.position, "shear")?;
+        }
+        (kind, food)
+            if matches!(
+                (kind, food),
+                (
+                    "minecraft:cow" | "minecraft:sheep" | "minecraft:mooshroom",
+                    "minecraft:wheat"
+                ) | (
+                    "minecraft:pig",
+                    "minecraft:carrot" | "minecraft:potato" | "minecraft:beetroot"
+                ) | (
+                    "minecraft:chicken",
+                    "minecraft:wheat_seeds"
+                        | "minecraft:beetroot_seeds"
+                        | "minecraft:melon_seeds"
+                        | "minecraft:pumpkin_seeds"
+                ) | (
+                    "minecraft:horse" | "minecraft:donkey" | "minecraft:mule",
+                    "minecraft:apple" | "minecraft:golden_carrot"
+                ) | ("minecraft:wolf", "minecraft:bone")
+                    | (
+                        "minecraft:cat" | "minecraft:ocelot",
+                        "minecraft:cod" | "minecraft:salmon"
+                    )
+                    | (
+                        "minecraft:rabbit",
+                        "minecraft:carrot" | "minecraft:dandelion"
+                    )
+                    | ("minecraft:llama", "minecraft:hay_block")
+                    | ("minecraft:goat", "minecraft:wheat")
+                    | ("minecraft:panda", "minecraft:bamboo")
+                    | ("minecraft:fox", "minecraft:sweet_berries")
+                    | ("minecraft:turtle", "minecraft:seagrass")
+                    | ("minecraft:axolotl", "minecraft:tropical_fish_bucket")
+            ) =>
+        {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world.mob_entities.heal(target_id, 4.0);
+            world.publish_mob_sound(&mob.kind, mob.position, "ambient")?;
+        }
+        _ => return Ok(()),
+    }
+    if sync_inventory {
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after mob interact: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Build a plain stack by item name through the saved-item decoder, the
+/// same path loot and `/give` use.
+fn item_stack_by_name(world: &PreparedPlayWorld, item: &str, count: i32) -> Option<Stack> {
+    use horizon_world::nbt::{Compound, Tag};
+    if world.resources.item_ids.id(item).is_none() {
+        return None;
+    }
+    let saved = Tag::compound([
+        ("id", Tag::String(item.into())),
+        ("count", Tag::Int(count)),
+        ("components", Tag::Compound(Compound::new())),
+    ]);
+    world.resources.saved_item_nbt.read(&saved).ok()
+}
+
 /// Death drops for a mob: the entity loot table
 /// (`minecraft:entities/<kind>`, gated by the `mob_drops` gamerule), plus
 /// the kind's experience reward as orbs when a player landed the killing
@@ -7920,8 +8059,10 @@ fn process_play_packet(
         | play::Serverbound::ChatSessionUpdate(_)
         | play::Serverbound::SeenAdvancements(_)
         | play::Serverbound::ContainerClose(_)
-        | play::Serverbound::ContainerClick(_)
-        | play::Serverbound::Interact(_) => {}
+        | play::Serverbound::ContainerClick(_) => {}
+        play::Serverbound::Interact(packet) => {
+            process_mob_interact(writer, player, packet.id, packet.hand, world)?;
+        }
         play::Serverbound::MovePlayerPos(packet) => {
             update_player_movement(
                 writer,

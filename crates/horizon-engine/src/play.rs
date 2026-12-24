@@ -10478,6 +10478,27 @@ fn resolve_player_selector(
 /// error, and no command packet may end the PLAY session. Write commands
 /// (`/summon`, `/time set`, `/gamerule` setter) require operator level 2
 /// from `ops.json`, like vanilla.
+/// Block coordinates with vanilla `~` relative support.
+fn parse_block_coords(args: &[&str], origin: [f64; 3]) -> Option<Vec<i32>> {
+    args.iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            let axis = index % 3;
+            if let Some(rest) = arg.strip_prefix('~') {
+                if rest.is_empty() {
+                    Some(origin[axis].floor() as i32)
+                } else {
+                    rest.parse::<i32>()
+                        .ok()
+                        .map(|delta| origin[axis].floor() as i32 + delta)
+                }
+            } else {
+                arg.parse().ok()
+            }
+        })
+        .collect()
+}
+
 fn handle_chat_command(
     writer: &mut horizon_protocol::connection::ConnWriter,
     command: &str,
@@ -11211,7 +11232,7 @@ fn handle_chat_command(
         "setblock" => {
             // Vanilla /setblock <x> <y> <z> <block>, operator level 2.
             let coords: Option<Vec<i32>> = if args.len() == 5 {
-                args[1..4].iter().map(|arg| arg.parse().ok()).collect()
+                parse_block_coords(&args[1..4], player.position)
             } else {
                 None
             };
@@ -11262,7 +11283,7 @@ fn handle_chat_command(
             // Vanilla /fill <from> <to> <block>, operator level 2, with
             // the vanilla volume cap.
             let coords: Option<Vec<i32>> = if args.len() == 8 {
-                args[1..7].iter().map(|arg| arg.parse().ok()).collect()
+                parse_block_coords(&args[1..7], player.position)
             } else {
                 None
             };
@@ -11402,7 +11423,7 @@ fn handle_chat_command(
                 "You do not have permission to use this command".to_string()
             } else {
                 let coords: Option<Vec<i32>> = if args.len() == 4 {
-                    args[1..4].iter().map(|arg| arg.parse().ok()).collect()
+                    parse_block_coords(&args[1..4], player.position)
                 } else if args.len() == 1 {
                     Some(vec![
                         player.position[0].floor() as i32,
@@ -11437,7 +11458,7 @@ fn handle_chat_command(
             } else {
                 let coords: Option<[i32; 3]> = if args.len() == 4 {
                     let parsed: Option<Vec<i32>> =
-                        args[1..4].iter().map(|arg| arg.parse().ok()).collect();
+                        parse_block_coords(&args[1..4], player.position);
                     parsed.map(|coords| [coords[0], coords[1], coords[2]])
                 } else if args.len() == 1 {
                     Some([
@@ -12029,7 +12050,7 @@ fn handle_chat_command(
             // Vanilla /clone <begin> <end> <destination>, operator
             // level 2, volume cap like /fill.
             let coords: Option<Vec<i32>> = if args.len() == 10 {
-                args[1..10].iter().map(|arg| arg.parse().ok()).collect()
+                parse_block_coords(&args[1..10], player.position)
             } else {
                 None
             };

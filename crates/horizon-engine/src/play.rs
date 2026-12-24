@@ -6945,7 +6945,7 @@ fn handle_chat_command(
     let name = args.first().copied().unwrap_or_default();
     let content = match name {
         "help" | "?" => {
-            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp"
+            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect"
                 .to_string()
         }
         "summon" => {
@@ -7210,6 +7210,82 @@ fn handle_chat_command(
                     "You do not have permission to use this command".to_string()
                 }
                 _ => "Unknown or incomplete command: /xp".to_string(),
+            }
+        }
+        "effect" => {
+            // Vanilla /effect give <targets> <effect> [seconds] [amplifier]
+            // and /effect clear [targets] [effect]; self form, op level 2.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), args.get(2).copied(), world) {
+                    (Some("clear"), effect, Some(_world)) => {
+                        let effect_id = effect.and_then(|name| {
+                            let name = if name.contains(':') {
+                                name.to_string()
+                            } else {
+                                format!("minecraft:{name}")
+                            };
+                            _world.resources.mob_effect_ids.id(&name)
+                        });
+                        let removed: Vec<i32> = match (effect, effect_id) {
+                            (None, _) => player.active_effects.keys().copied().collect(),
+                            (Some(_), Some(id)) => {
+                                if player.active_effects.contains_key(&id) {
+                                    vec![id]
+                                } else {
+                                    Vec::new()
+                                }
+                            }
+                            (Some(_), None) => Vec::new(),
+                        };
+                        if effect.is_some() && effect_id.is_none() {
+                            "Unknown effect".to_string()
+                        } else if removed.is_empty() {
+                            format!("{player_name} has no effects to clear")
+                        } else {
+                            for id in &removed {
+                                player.active_effects.remove(id);
+                                remove_status_effect(writer, player.entity_id, *id)?;
+                            }
+                            format!("Removed every effect from {player_name}")
+                        }
+                    }
+                    (Some("give"), Some(effect), Some(world)) => {
+                        let name = if effect.contains(':') {
+                            effect.to_string()
+                        } else {
+                            format!("minecraft:{effect}")
+                        };
+                        let seconds = args
+                            .get(3)
+                            .and_then(|value| value.parse::<i32>().ok())
+                            .unwrap_or(30);
+                        let amplifier = args
+                            .get(4)
+                            .and_then(|value| value.parse::<i32>().ok())
+                            .unwrap_or(0)
+                            .clamp(0, 255);
+                        match world.resources.mob_effect_ids.id(&name) {
+                            Some(id) if seconds > 0 => {
+                                let spec = crate::resources::StatusEffectSpec {
+                                    id,
+                                    name: name.clone(),
+                                    duration: seconds.saturating_mul(20),
+                                    amplifier,
+                                    ambient: false,
+                                    show_particles: true,
+                                    show_icon: true,
+                                    hidden: None,
+                                };
+                                add_status_effect(writer, player, world, &spec)?;
+                                format!("Applied effect {name} to {player_name}")
+                            }
+                            _ => "Unknown or incomplete command: /effect".to_string(),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /effect".to_string(),
+                }
             }
         }
         "tp" | "teleport" => {
@@ -13434,7 +13510,7 @@ mod tests {
         for (command, expected) in [
             (
                 "help",
-                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp",
+                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect",
             ),
             (
                 "gamerule advance_time",

@@ -1362,6 +1362,41 @@ impl PlayerInventory {
         removed
     }
 
+    /// `/clear <item>`: remove stacks of one item, up to `max_count`
+    /// (0 = all). Returns how many items were removed.
+    pub(crate) fn clear_item(&mut self, item: i32, max_count: i32) -> i32 {
+        let mut removed = 0;
+        let mut budget = if max_count <= 0 { i32::MAX } else { max_count };
+        if let Some(stack) = self.carried.as_mut()
+            && stack.item == item
+        {
+            let taken = stack.count.min(budget);
+            stack.count -= taken;
+            removed += taken;
+            budget -= taken;
+            if stack.count <= 0 {
+                self.carried = None;
+            }
+        }
+        for slot in &mut self.slots {
+            if budget <= 0 {
+                break;
+            }
+            if let Some(stack) = slot.as_mut()
+                && stack.item == item
+            {
+                let taken = stack.count.min(budget);
+                stack.count -= taken;
+                removed += taken;
+                budget -= taken;
+                if stack.count <= 0 {
+                    *slot = None;
+                }
+            }
+        }
+        removed
+    }
+
     pub(crate) fn insert_stack(&mut self, stack: &Stack, max_stack: i32) -> i32 {
         let limit = max_stack.max(1);
         let mut remaining = stack.count.max(0);

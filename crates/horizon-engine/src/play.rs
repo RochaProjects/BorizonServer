@@ -1924,6 +1924,9 @@ enum PendingPlayerAction {
     Gamemode(i32),
     Teleport([f64; 3]),
     ClearEffects(Option<i32>),
+    GiveItem(String, i32),
+    ClearInventory(Option<String>, i32),
+    Experience(i32, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -8649,6 +8652,62 @@ fn apply_pending_player_attacks(
             PendingPlayerAction::Teleport(position) => {
                 player.send_correction(writer, position)?;
             }
+            PendingPlayerAction::GiveItem(item, count) => {
+                if let Some(stack) = item_stack_by_name(world, &item, count) {
+                    let max_stack = world.resources.loot.max_stack(&item);
+                    player.inventory.insert_stack(&stack, max_stack);
+                    writer
+                        .send(
+                            &play::Clientbound::ContainerSetContent(
+                                player.inventory.content_packet(),
+                            )
+                            .encode(),
+                        )
+                        .map_err(|error| format!("sync inventory after /give: {error}"))?;
+                }
+            }
+            PendingPlayerAction::ClearInventory(item, max_count) => {
+                match &item {
+                    Some(item) => {
+                        if let Some(id) = world.resources.item_ids.id(item) {
+                            player.inventory.clear_item(id, max_count);
+                        }
+                    }
+                    None => {
+                        player.inventory.clear_all();
+                    }
+                }
+                writer
+                    .send(
+                        &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                            .encode(),
+                    )
+                    .map_err(|error| format!("sync inventory after /clear: {error}"))?;
+            }
+            PendingPlayerAction::Experience(amount, levels) => {
+                if levels {
+                    player.experience_level = (player.experience_level + amount).max(0);
+                } else if amount > 0 {
+                    crate::experience::give_points(
+                        &mut player.experience_level,
+                        &mut player.experience_progress,
+                        &mut player.experience_total,
+                        amount as u32,
+                    );
+                } else {
+                    player.experience_total = (player.experience_total + amount).max(0);
+                }
+                writer
+                    .send(
+                        &play::Clientbound::SetExperience(play::SetExperience {
+                            progress: player.experience_progress,
+                            level: player.experience_level,
+                            total: player.experience_total,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("sync experience after /xp: {error}"))?;
+            }
             PendingPlayerAction::ClearEffects(effect_id) => {
                 let removed: Vec<i32> = match effect_id {
                     Some(id) => {
@@ -9126,9 +9185,64 @@ fn handle_chat_command(
                 }
             }
         }
+        "give" if args.get(1).is_some_and(|arg| parse_selector(arg).is_some()) => {
+            // Vanilla /give <targets> <item> [count], operator level 2.
+            let item = args.get(2).map(|item| {
+                if item.contains(':') {
+                    item.to_string()
+                } else {
+                    format!("minecraft:{item}")
+                }
+            });
+            let count = match args.get(3) {
+                None => Some(1),
+                Some(value) => value.parse::<i32>().ok().filter(|count| *count > 0),
+            };
+            match (permission >= 2, item, count, world) {
+                (true, Some(item), Some(count), Some(world)) => {
+                    if world.resources.item_ids.id(&item).is_none() {
+                        format!("Unknown item: {item}")
+                    } else {
+                        let targets =
+                            resolve_player_selector(world, player, args[1]).unwrap_or_default();
+                        if targets.is_empty() {
+                            "No entity was found".to_string()
+                        } else {
+                            for target in &targets {
+                                if target.entity_id == player.entity_id {
+                                    if let Some(stack) =
+                                        item_stack_by_name(world, &item, count)
+                                    {
+                                        let max_stack = world.resources.loot.max_stack(&item);
+                                        player.inventory.insert_stack(&stack, max_stack);
+                                        writer
+                                            .send(
+                                                &play::Clientbound::ContainerSetContent(
+                                                    player.inventory.content_packet(),
+                                                )
+                                                .encode(),
+                                            )
+                                            .map_err(|error| {
+                                                format!("sync inventory after /give: {error}")
+                                            })?;
+                                    }
+                                } else {
+                                    world.player_broadcast.queue_action(
+                                        target.entity_id,
+                                        PendingPlayerAction::GiveItem(item.clone(), count),
+                                    );
+                                }
+                            }
+                            format!("Gave {count} [{item}] to {} players", targets.len())
+                        }
+                    }
+                }
+                (false, _, _, _) => "You do not have permission to use this command".to_string(),
+                _ => "Unknown or incomplete command: /give".to_string(),
+            }
+        }
         "give" => {
-            // Vanilla /give <targets> <item> [count], operator level 2;
-            // self form here: /give <item> [count].
+            // Self form: /give <item> [count].
             let item = args.get(1).map(|item| {
                 if item.contains(':') {
                     item.to_string()
@@ -9183,8 +9297,8 @@ fn handle_chat_command(
             }
         }
         "clear" => {
-            // Vanilla /clear [targets] [item] [maxCount], operator level
-            // 2; self, everything form here.
+            // Vanilla /clear [targets] [item] [maxCount], operator
+            // level 2; bare form clears self, item form filters.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
             } else if args.len() == 1 {
@@ -9198,6 +9312,91 @@ fn handle_chat_command(
                     )
                     .map_err(|error| format!("sync inventory after /clear: {error}"))?;
                 format!("Removed {removed} items from player {player_name}")
+            } else if args.get(1).is_some_and(|arg| parse_selector(arg).is_some())
+                && world.is_some()
+            {
+                let world = world.expect("checked above");
+                let targets =
+                    resolve_player_selector(world, player, args[1]).unwrap_or_default();
+                let item = args.get(2).map(|item| {
+                    if item.contains(':') {
+                        item.to_string()
+                    } else {
+                        format!("minecraft:{item}")
+                    }
+                });
+                let max_count = args
+                    .get(3)
+                    .and_then(|value| value.parse::<i32>().ok())
+                    .unwrap_or(0);
+                if targets.is_empty() {
+                    "No entity was found".to_string()
+                } else if item
+                    .as_deref()
+                    .is_some_and(|item| world.resources.item_ids.id(item).is_none())
+                {
+                    format!("Unknown item: {}", item.unwrap_or_default())
+                } else {
+                    for target in &targets {
+                        if target.entity_id == player.entity_id {
+                            match &item {
+                                Some(item) => {
+                                    if let Some(id) = world.resources.item_ids.id(item) {
+                                        player.inventory.clear_item(id, max_count);
+                                    }
+                                }
+                                None => {
+                                    player.inventory.clear_all();
+                                }
+                            }
+                            writer
+                                .send(
+                                    &play::Clientbound::ContainerSetContent(
+                                        player.inventory.content_packet(),
+                                    )
+                                    .encode(),
+                                )
+                                .map_err(|error| {
+                                    format!("sync inventory after /clear: {error}")
+                                })?;
+                        } else {
+                            world.player_broadcast.queue_action(
+                                target.entity_id,
+                                PendingPlayerAction::ClearInventory(item.clone(), max_count),
+                            );
+                        }
+                    }
+                    format!("Cleared inventory of {} players", targets.len())
+                }
+            } else if args.len() <= 3 && world.is_some() {
+                // /clear <item> [maxCount] on self.
+                let world = world.expect("checked above");
+                let item = if args[1].contains(':') {
+                    args[1].to_string()
+                } else {
+                    format!("minecraft:{}", args[1])
+                };
+                let max_count = args
+                    .get(2)
+                    .and_then(|value| value.parse::<i32>().ok())
+                    .unwrap_or(0);
+                match world.resources.item_ids.id(&item) {
+                    Some(id) => {
+                        let removed = player.inventory.clear_item(id, max_count);
+                        writer
+                            .send(
+                                &play::Clientbound::ContainerSetContent(
+                                    player.inventory.content_packet(),
+                                )
+                                .encode(),
+                            )
+                            .map_err(|error| {
+                                format!("sync inventory after /clear: {error}")
+                            })?;
+                        format!("Removed {removed} [{item}] from player {player_name}")
+                    }
+                    None => format!("Unknown item: {item}"),
+                }
             } else {
                 "Unknown or incomplete command: /clear".to_string()
             }
@@ -9205,6 +9404,65 @@ fn handle_chat_command(
         "xp" | "experience" => {
             // Vanilla /xp add <amount> [points|levels], /xp query
             // <points|levels>; self form, add requires operator level 2.
+            if args.get(1).copied() == Some("add")
+                && args.get(2).is_some_and(|arg| parse_selector(arg).is_some())
+                && permission >= 2
+                && world.is_some()
+            {
+                let world = world.expect("checked above");
+                let targets =
+                    resolve_player_selector(world, player, args[2]).unwrap_or_default();
+                let amount = args.get(3).and_then(|value| value.parse::<i32>().ok());
+                let levels = args.get(4).copied() == Some("levels");
+                match (targets.is_empty(), amount) {
+                    (false, Some(amount)) if amount != 0 => {
+                        for target in &targets {
+                            if target.entity_id == player.entity_id {
+                                if levels {
+                                    player.experience_level =
+                                        (player.experience_level + amount).max(0);
+                                } else if amount > 0 {
+                                    crate::experience::give_points(
+                                        &mut player.experience_level,
+                                        &mut player.experience_progress,
+                                        &mut player.experience_total,
+                                        amount as u32,
+                                    );
+                                } else {
+                                    player.experience_total =
+                                        (player.experience_total + amount).max(0);
+                                }
+                                writer
+                                    .send(
+                                        &play::Clientbound::SetExperience(
+                                            play::SetExperience {
+                                                progress: player.experience_progress,
+                                                level: player.experience_level,
+                                                total: player.experience_total,
+                                            },
+                                        )
+                                        .encode(),
+                                    )
+                                    .map_err(|error| {
+                                        format!("sync experience after /xp: {error}")
+                                    })?;
+                            } else {
+                                world.player_broadcast.queue_action(
+                                    target.entity_id,
+                                    PendingPlayerAction::Experience(amount, levels),
+                                );
+                            }
+                        }
+                        format!(
+                            "Gave {} experience {} to {} players",
+                            amount,
+                            if levels { "levels" } else { "points" },
+                            targets.len()
+                        )
+                    }
+                    _ => "Unknown or incomplete command: /xp".to_string(),
+                }
+            } else {
             match (args.get(1).copied(), args.get(2).copied(), args.get(3).copied()) {
                 (Some("query"), Some("levels"), None) => {
                     format!("{player_name} has {} experience levels", player.experience_level)
@@ -9252,6 +9510,7 @@ fn handle_chat_command(
                     "You do not have permission to use this command".to_string()
                 }
                 _ => "Unknown or incomplete command: /xp".to_string(),
+            }
             }
         }
         "effect" => {
@@ -10023,12 +10282,26 @@ fn handle_chat_command(
             // Vanilla /tp <x> <y> <z>, /tp <destination>,
             // /tp <targets> <x> <y> <z>, /tp <targets> <destination>;
             // operator level 2. Relative (~) coords are a later slice.
+            let origin = player.position;
             let parse_coords = |args: &[&str]| -> Option<[f64; 3]> {
                 if args.len() != 3 {
                     return None;
                 }
-                let parsed: Option<Vec<f64>> =
-                    args.iter().map(|arg| arg.parse().ok()).collect();
+                let parsed: Option<Vec<f64>> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(axis, arg)| {
+                        if let Some(rest) = arg.strip_prefix('~') {
+                            if rest.is_empty() {
+                                Some(origin[axis])
+                            } else {
+                                rest.parse::<f64>().ok().map(|delta| origin[axis] + delta)
+                            }
+                        } else {
+                            arg.parse().ok()
+                        }
+                    })
+                    .collect();
                 parsed
                     .filter(|coords| coords.iter().all(|value| value.is_finite()))
                     .map(|coords| [coords[0], coords[1], coords[2]])

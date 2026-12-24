@@ -5140,6 +5140,48 @@ impl PlayServer {
                 }
             }
         }
+        // Rain hurts endermen, blazes and snow golems caught in it.
+        {
+            let raining = world
+                .weather
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .raining;
+            if raining {
+                for mob in world.mob_entities.all() {
+                    if !matches!(
+                        mob.kind.as_str(),
+                        "minecraft:enderman" | "minecraft:blaze" | "minecraft:snow_golem"
+                    ) || mob.age_ticks % 20 != 0
+                    {
+                        continue;
+                    }
+                    let head = BlockPos::new(
+                        mob.position[0].floor() as i32,
+                        (mob.position[1] + mob.height).floor() as i32,
+                        mob.position[2].floor() as i32,
+                    );
+                    if resident.level().is_loaded(head)
+                        && resident.level().sky_light(head) >= 15
+                        && let Some(outcome) = world.mob_entities.hurt(mob.id, 1.0, [0.0; 3])
+                    {
+                        world.publish_entity_status(
+                            mob.id,
+                            outcome.position,
+                            if outcome.died { 3 } else { 2 },
+                        )?;
+                        if outcome.died {
+                            deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                        } else if mob.kind == "minecraft:enderman"
+                            && let Some(destination) =
+                                enderman_teleport_destination(world, outcome.position)
+                        {
+                            world.mob_entities.teleport(mob.id, destination);
+                        }
+                    }
+                }
+            }
+        }
         world.mob_entities.regrow_wool();
         world.mob_entities.expire_lifetimes();
         // Ambient mob sounds, roughly vanilla cadence.

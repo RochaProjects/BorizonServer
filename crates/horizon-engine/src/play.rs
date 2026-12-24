@@ -4788,6 +4788,29 @@ impl PlayServer {
                 }
             }
         }
+        // Sniffer digs up ancient seeds periodically.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:sniffer" && mob.age_ticks % 6000 == 3000 {
+                let seed = if mob.uuid % 2 == 0 {
+                    "minecraft:torchflower_seeds"
+                } else {
+                    "minecraft:pitcher_pod"
+                };
+                if let Some(stack) = item_stack_by_name(world, seed, 1) {
+                    let _ = world.item_entities.spawn(
+                        stack,
+                        [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
+                        [0.0, 0.2, 0.0],
+                    );
+                }
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.sniffer.digging",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        }
         world.mob_entities.regrow_wool();
         world.mob_entities.expire_lifetimes();
         // Ambient mob sounds, roughly vanilla cadence.
@@ -9067,6 +9090,63 @@ fn process_mob_interact(
             sync_inventory = true;
             world.mob_entities.remove(target_id);
             world.publish_named_sound(mob.position, "minecraft:item.bucket.fill_fish", 1.0, 1.0)?;
+        }
+        ("minecraft:armadillo", "minecraft:brush") => {
+            if let Some(stack) = item_stack_by_name(world, "minecraft:armadillo_scute", 1) {
+                let max_stack = world.resources.loot.max_stack("minecraft:armadillo_scute");
+                player.inventory.insert_stack(&stack, max_stack);
+            }
+            sync_inventory = true;
+            world.publish_named_sound(
+                mob.position,
+                "minecraft:entity.armadillo.brush",
+                1.0,
+                1.0,
+            )?;
+        }
+        ("minecraft:parrot", "minecraft:cookie") => {
+            // Cookies are poisonous to parrots.
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            if let Some(outcome) = world.mob_entities.hurt(target_id, 1000.0, [0.0; 3]) {
+                world.publish_entity_status(
+                    target_id,
+                    outcome.position,
+                    if outcome.died { 3 } else { 2 },
+                )?;
+            }
+        }
+        ("minecraft:ocelot", "minecraft:cod" | "minecraft:salmon") if mob.owner.is_none() => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            let roll = {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                random.next_double()
+            };
+            if roll < 1.0 / 3.0 {
+                world.mob_entities.set_owner(target_id, player.name.clone());
+                world.publish_entity_status(target_id, mob.position, 7)?;
+            } else {
+                world.publish_entity_status(target_id, mob.position, 6)?;
+            }
+        }
+        (
+            "minecraft:horse" | "minecraft:donkey" | "minecraft:mule" | "minecraft:camel",
+            "minecraft:apple" | "minecraft:golden_carrot" | "minecraft:hay_block",
+        ) => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world.mob_entities.heal(target_id, 10.0);
+            world.publish_entity_status(target_id, mob.position, 7)?;
         }
         ("minecraft:allay", "minecraft:amethyst_shard") if mob.owner.is_none() => {
             if !creative {

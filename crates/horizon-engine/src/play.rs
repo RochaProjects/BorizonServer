@@ -116,6 +116,8 @@ pub(crate) struct PreparedPlayWorld {
     /// Operator entries from `ops.json` beside the world directory:
     /// (uuid, name, permission level).
     ops: Vec<(u128, String, i32)>,
+    /// Overworld weather state (`weather.dat`), ticked on the shared tick.
+    weather: Mutex<horizon_world::weather::Weather>,
 }
 
 struct PlayEntityChunkStores<'a> {
@@ -1164,6 +1166,11 @@ enum PublishedLevelEvent {
     /// An item entity or experience orb was collected; observers who know
     /// the entity play the take animation toward the collector. The
     /// collector already received it directly and skips this event.
+    /// Global game event (weather levels); no distance filter.
+    GameEvent {
+        event: u8,
+        param: f32,
+    },
     TakeItem {
         item_id: i32,
         collector_id: i32,
@@ -2176,6 +2183,43 @@ impl PlayServer {
         runtime
             .advance_dimension_day_time("minecraft:overworld", daylight)
             .ok_or_else(|| "PLAY Overworld disappeared from the shared world runtime".to_owned())?;
+        // Weather cycle: timers under the advance_weather gamerule,
+        // levels always interpolate; changes broadcast as game events
+        // 7 (rain) and 8 (thunder) like vanilla.
+        {
+            let advance = runtime.game_rules().bool("advance_weather");
+            let (rain, thunder, changed) = {
+                let mut weather = world
+                    .weather
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let before = (weather.rain_level.1, weather.thunder_level.1);
+                if advance {
+                    let mut random = world
+                        .loot_random
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    weather.tick_timers(&mut random);
+                }
+                weather.tick_levels();
+                let after = (weather.rain_level.1, weather.thunder_level.1);
+                (after.0, after.1, before != after)
+            };
+            if changed {
+                // publish after runtime lock? level_events is its own
+                // lock and sessions never hold it while taking runtime.
+                world.publish_game_event(7, rain)?;
+                world.publish_game_event(8, thunder)?;
+            }
+            if autosave {
+                let weather = *world
+                    .weather
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let _ = horizon_world::world_saved_data::WorldSavedData::new(&world.world_root)
+                    .save_weather(&weather);
+            }
+        }
         runtime.tick_scheduled(&world.resources.behaviours);
         runtime.tick_random_chunks(&world.resources.behaviours);
         runtime.run_block_events(&world.resources.behaviours);
@@ -3630,6 +3674,11 @@ impl PreparedPlayWorld {
             random_sequences: Mutex::new(random_sequences),
             player_broadcast: PlayerBroadcast::default(),
             ops: load_ops(world_root),
+            weather: Mutex::new(
+                horizon_world::world_saved_data::WorldSavedData::new(world_root)
+                    .load_weather()
+                    .unwrap_or_default(),
+            ),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -4880,6 +4929,16 @@ impl PreparedPlayWorld {
             pitch,
             4,
         )
+    }
+
+    fn publish_game_event(&self, event: u8, param: f32) -> Result<(), String> {
+        self.level_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append(
+                "minecraft:overworld".into(),
+                PublishedLevelEvent::GameEvent { event, param },
+            )
     }
 
     fn publish_take_item(
@@ -7932,6 +7991,47 @@ fn handle_chat_command(
                         }
                     }
                     _ => "Unknown or incomplete command: /playsound".to_string(),
+                }
+            }
+        }
+        "weather" => {
+            // Vanilla /weather <clear|rain|thunder> [duration], op level 2.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), world) {
+                    (Some(kind @ ("clear" | "rain" | "thunder")), Some(world)) => {
+                        let duration = args
+                            .get(2)
+                            .and_then(|value| value.parse::<i32>().ok())
+                            .map(|seconds| seconds.saturating_mul(20));
+                        let mut weather = world
+                            .weather
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        match kind {
+                            "clear" => weather.set_parameters(
+                                duration.unwrap_or(12_000),
+                                0,
+                                false,
+                                false,
+                            ),
+                            "rain" => weather.set_parameters(
+                                0,
+                                duration.unwrap_or(12_000),
+                                true,
+                                false,
+                            ),
+                            _ => weather.set_parameters(
+                                0,
+                                duration.unwrap_or(6_000),
+                                true,
+                                true,
+                            ),
+                        }
+                        format!("Set the weather to {kind}")
+                    }
+                    _ => "Unknown or incomplete command: /weather".to_string(),
                 }
             }
         }
@@ -11805,6 +11905,11 @@ fn send_pending_level_events(
                     )
                     .map_err(|error| format!("send PLAY consumable particle: {error}"))?;
             }
+            PublishedLevelEvent::GameEvent { event, param } => {
+                writer
+                    .send(&play::Clientbound::GameEvent(play::GameEvent { event, param }).encode())
+                    .map_err(|error| format!("send PLAY game event: {error}"))?;
+            }
             PublishedLevelEvent::TakeItem {
                 item_id,
                 collector_id,
@@ -12196,6 +12301,7 @@ fn event_pos(event: &PublishedLevelEvent) -> [i32; 3] {
         | PublishedLevelEvent::TakeItem { position, .. } => {
             position.map(|value| value.floor() as i32)
         }
+        PublishedLevelEvent::GameEvent { .. } => [0, 0, 0],
     }
 }
 
@@ -12209,6 +12315,7 @@ fn event_location(event: &PublishedLevelEvent) -> [f64; 3] {
         | PublishedLevelEvent::ItemParticle { position, .. }
         | PublishedLevelEvent::EntityStatus { position, .. }
         | PublishedLevelEvent::TakeItem { position, .. } => *position,
+        PublishedLevelEvent::GameEvent { .. } => [0.0, 0.0, 0.0],
     }
 }
 
@@ -14986,6 +15093,7 @@ mod tests {
             ),
             player_broadcast: PlayerBroadcast::default(),
             ops: Vec::new(),
+            weather: Mutex::new(horizon_world::weather::Weather::default()),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

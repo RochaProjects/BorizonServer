@@ -11825,6 +11825,140 @@ fn handle_chat_command(
                 "Forceload state is not modelled yet".to_string()
             }
         }
+        "damage" => {
+            // Vanilla /damage <target> <amount> [damageType]; self form.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), args.get(2).and_then(|v| v.parse::<f32>().ok()), world) {
+                    (Some(target), Some(amount), Some(world))
+                        if target == "@s" || target.eq_ignore_ascii_case(player_name) =>
+                    {
+                        world.player_broadcast.queue_attack(
+                            player.entity_id,
+                            PendingPlayerAttack {
+                                damage: amount,
+                                source_yaw: player.yaw,
+                                damage_name: "minecraft:generic",
+                                attacker_name: None,
+                                effect: None,
+                                knockback: [0.0; 3],
+                            },
+                        );
+                        format!("Applied {amount} damage to {player_name}")
+                    }
+                    _ => "Unknown or incomplete command: /damage".to_string(),
+                }
+            }
+        }
+        "spreadplayers" => {
+            // Vanilla /spreadplayers <x> <z> <spread> <maxRange> <targets>;
+            // self form teleports to a random spot in range.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                let parsed: Option<Vec<f64>> = args
+                    .get(1..5)
+                    .map(|coords| coords.iter().map(|arg| arg.parse().ok()).collect())
+                    .unwrap_or_default();
+                match (parsed, world) {
+                    (Some(coords), Some(world)) if coords.len() == 4 => {
+                        let (roll_x, roll_z) = {
+                            let mut random = world
+                                .loot_random
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            (random.next_double(), random.next_double())
+                        };
+                        let range = coords[3].max(1.0);
+                        let position = [
+                            coords[0] + (roll_x * 2.0 - 1.0) * range,
+                            player.position[1] + 16.0,
+                            coords[1] + (roll_z * 2.0 - 1.0) * range,
+                        ];
+                        player.send_correction(writer, position)?;
+                        format!(
+                            "Spread {player_name} to {}, {}",
+                            position[0].floor() as i32,
+                            position[2].floor() as i32
+                        )
+                    }
+                    _ => "Unknown or incomplete command: /spreadplayers".to_string(),
+                }
+            }
+        }
+        "rotate" => {
+            // Vanilla /rotate <target> <yaw> <pitch>; self form.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (
+                    args.get(1).copied(),
+                    args.get(2).and_then(|v| v.parse::<f32>().ok()),
+                    args.get(3).and_then(|v| v.parse::<f32>().ok()),
+                ) {
+                    (Some(target), Some(yaw), Some(pitch))
+                        if target == "@s" || target.eq_ignore_ascii_case(player_name) =>
+                    {
+                        player.yaw = yaw;
+                        player.pitch = pitch.clamp(-90.0, 90.0);
+                        let position = player.position;
+                        player.send_correction(writer, position)?;
+                        format!("Rotated {player_name} to {yaw}, {pitch}")
+                    }
+                    _ => "Unknown or incomplete command: /rotate".to_string(),
+                }
+            }
+        }
+        "trigger" => {
+            // Vanilla /trigger <objective> [add|set <value>].
+            match (args.get(1), world) {
+                (Some(objective), Some(world)) => {
+                    let value = args
+                        .get(3)
+                        .and_then(|value| value.parse::<i32>().ok())
+                        .unwrap_or(1);
+                    let key = (player_name.to_string(), objective.to_string());
+                    let mut scores = world
+                        .scoreboard_scores
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let entry = scores.entry(key).or_insert(0);
+                    if args.get(2).copied() == Some("set") {
+                        *entry = value;
+                    } else {
+                        *entry += value;
+                    }
+                    format!("Triggered [{objective}] for {player_name}: {entry}")
+                }
+                _ => "Unknown or incomplete command: /trigger".to_string(),
+            }
+        }
+        "random" => {
+            // Vanilla /random value <range>|roll <range>.
+            match (args.get(1).copied(), args.get(2), world) {
+                (Some("value" | "roll"), Some(range), Some(world)) => {
+                    let bounds: Option<(i64, i64)> = range
+                        .split_once("..")
+                        .and_then(|(min, max)| Some((min.parse().ok()?, max.parse().ok()?)));
+                    match bounds {
+                        Some((min, max)) if max >= min => {
+                            let roll = {
+                                let mut random = world
+                                    .loot_random
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                random.next_double()
+                            };
+                            let value = min + (roll * ((max - min + 1) as f64)) as i64;
+                            format!("Random value: {}", value.min(max))
+                        }
+                        _ => "Unknown or incomplete command: /random".to_string(),
+                    }
+                }
+                _ => "Unknown or incomplete command: /random".to_string(),
+            }
+        }
         "kick" => {
             // Vanilla /kick <player> [reason], operator level 3.
             if permission < 3 {

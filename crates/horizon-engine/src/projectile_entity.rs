@@ -139,7 +139,10 @@ impl ProjectileEntityStore {
             }
             let mut velocity = snapshot.velocity;
             // Fireballs fly straight; arrows and thrown potions arc.
-            if snapshot.kind != "minecraft:small_fireball" {
+            if !matches!(
+                snapshot.kind.as_str(),
+                "minecraft:small_fireball" | "minecraft:fireball"
+            ) {
                 velocity[1] -= 0.05;
             }
             let wanted = std::array::from_fn(|axis| snapshot.position[axis] + velocity[axis]);

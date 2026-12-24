@@ -933,6 +933,37 @@ variant!(
     (1, 3)
 );
 
+pub(crate) const GHAST: MobDefinition = MobDefinition {
+    kind: "minecraft:ghast",
+    width: 4.0,
+    height: 4.0,
+    step_height: 0.6,
+    max_health: 10.0,
+    xp_reward: (5, 5),
+    hostile: true,
+    burns_in_daylight: false,
+    ranged: true,
+    explodes: false,
+    neutral_in_daylight: false,
+    neutral_until_provoked: false,
+    hops_and_splits: false,
+    attacks_hostiles: false,
+    projectile: "minecraft:fireball",
+    flies: true,
+};
+
+variant!(
+    ZOMBIFIED_PIGLIN,
+    "minecraft:zombified_piglin",
+    0.6,
+    1.95,
+    20.0,
+    true,
+    false,
+    false,
+    (5, 5)
+);
+
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
     match kind {
         "minecraft:zombie" => Some(ZOMBIE),
@@ -1006,6 +1037,8 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:bogged" => Some(BOGGED),
         "minecraft:creaking" => Some(CREAKING),
         "minecraft:happy_ghast" => Some(HAPPY_GHAST),
+        "minecraft:ghast" => Some(GHAST),
+        "minecraft:zombified_piglin" => Some(ZOMBIFIED_PIGLIN),
         _ => None,
     }
 }

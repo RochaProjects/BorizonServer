@@ -2853,6 +2853,7 @@ impl PlayServer {
             let damage = match definition.projectile {
                 // Blaze fireball and witch harming potion are flat.
                 "minecraft:small_fireball" => 5.0,
+                "minecraft:fireball" => 6.0,
                 "minecraft:potion" => 6.0,
                 _ => [0.0, 3.0, 4.0, 5.0][world.difficulty().clamp(0, 3) as usize],
             };
@@ -2913,7 +2914,9 @@ impl PlayServer {
                             damage: projectile.damage,
                             source_yaw: projectile.yaw,
                             damage_name: match projectile.kind.as_str() {
-                                "minecraft:small_fireball" => "minecraft:fireball",
+                                "minecraft:small_fireball" | "minecraft:fireball" => {
+                                    "minecraft:fireball"
+                                }
                                 "minecraft:potion" => "minecraft:magic",
                                 _ => "minecraft:arrow",
                             },

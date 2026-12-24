@@ -1707,6 +1707,7 @@ fn load_runtime_entity_chunk(
                 villager_profession,
                 villager_level,
                 villager_xp,
+                saddled,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
                     .ok_or_else(|| format!("mob kind {kind} lost its definition during restore"));
@@ -1725,6 +1726,9 @@ fn load_runtime_entity_chunk(
                         }
                         if let Some(name) = custom_name {
                             stores.mob_entities.set_custom_name(id, name);
+                        }
+                        if saddled {
+                            stores.mob_entities.set_saddled(id, true);
                         }
                         stores.mob_entities.set_villager_data(
                             id,
@@ -2912,9 +2916,24 @@ impl PlayServer {
         let fall_events = world.mob_entities.tick(
             |mob| {
                 let definition = crate::mob_entity::definition(&mob.kind)?;
+                // Ridden mount: the rider's MoveVehicle drives it.
+                if mob.rider.is_some() {
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity: [0.0, 0.0],
+                        jump_velocity: None,
+                        yaw: mob.yaw,
+                        vertical_velocity: None,
+                    });
+                }
                 // Tamed pet: sit still when told, else follow the owner
                 // (teleport catch-up beyond 12 blocks is a later slice).
-                if let Some(owner) = &mob.owner {
+                // Mounts keep an owner too but do not follow.
+                if let Some(owner) = &mob.owner
+                    && matches!(
+                        mob.kind.as_str(),
+                        "minecraft:wolf" | "minecraft:cat" | "minecraft:allay" | "minecraft:parrot"
+                    )
+                {
                     if mob.sitting {
                         return Some(crate::mob_entity::MobSteer {
                             velocity: [0.0, 0.0],
@@ -6475,6 +6494,7 @@ impl PreparedPlayWorld {
     }
 
     fn finish_player_session(&self, player_id: i32) -> Result<(), String> {
+        self.mob_entities.clear_rider(player_id);
         self.experience_orb_targets
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -7797,6 +7817,9 @@ struct PlayerSession {
     known_display: HashMap<i32, String>,
     known_teams: HashMap<String, Vec<String>>,
     known_border: Option<WorldBorderState>,
+    /// Mob entity ID this player is riding, if any.
+    riding: Option<i32>,
+    known_passengers: HashMap<i32, Vec<i32>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -8071,6 +8094,8 @@ impl PlayerSession {
             known_display: HashMap::new(),
             known_teams: HashMap::new(),
             known_border: None,
+            riding: None,
+            known_passengers: HashMap::new(),
         };
         // The spawn batch is sent first, but the rest of the announced view
         // must already be queued even if the player remains in this chunk.
@@ -9473,6 +9498,21 @@ fn enderman_teleport_destination(world: &PreparedPlayWorld, from: [f64; 3]) -> O
 /// Right-click interaction with a server-owned mob: milking, shearing
 /// and feeding (heals; love mode/breeding is a later slice). Range and
 /// held item are checked server-side like melee.
+/// Families a saddle mounts in this slice.
+fn is_mountable(kind: &str) -> bool {
+    matches!(
+        kind,
+        "minecraft:horse"
+            | "minecraft:donkey"
+            | "minecraft:mule"
+            | "minecraft:camel"
+            | "minecraft:skeleton_horse"
+            | "minecraft:zombie_horse"
+            | "minecraft:pig"
+            | "minecraft:strider"
+    )
+}
+
 fn process_mob_interact(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -9506,6 +9546,60 @@ fn process_mob_interact(
         .hotbar(player.selected_slot)
         .and_then(|stack| world.resources.item_ids.name(stack.item))
         .map(str::to_owned);
+    // Mount: empty hand on a saddled mount with a free seat. An untamed
+    // equine may buck the rider off instead (vanilla taming by riding);
+    // success tames it to the rider.
+    if held.is_none()
+        && is_mountable(&mob.kind)
+        && mob.saddled
+        && mob.rider.is_none()
+        && player.riding.is_none()
+        && !mob.baby
+    {
+        let equine = matches!(
+            mob.kind.as_str(),
+            "minecraft:horse" | "minecraft:donkey" | "minecraft:mule" | "minecraft:camel"
+        );
+        if equine && mob.owner.is_none() {
+            let roll = {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                random.next_double()
+            };
+            if roll >= 1.0 / 3.0 {
+                world.publish_entity_status(target_id, mob.position, 6)?;
+                return Ok(());
+            }
+            world.mob_entities.set_owner(target_id, player.name.clone());
+            world.publish_entity_status(target_id, mob.position, 7)?;
+        }
+        if world
+            .mob_entities
+            .set_rider(target_id, Some(player.entity_id))
+        {
+            player.riding = Some(target_id);
+            player.position = [
+                mob.position[0],
+                mob.position[1] + mob.height * 0.75,
+                mob.position[2],
+            ];
+            writer
+                .send(
+                    &play::Clientbound::SetPassengers(play::SetPassengers {
+                        vehicle: target_id,
+                        passengers: vec![player.entity_id],
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("send mount passengers: {error}"))?;
+            player
+                .known_passengers
+                .insert(target_id, vec![player.entity_id]);
+        }
+        return Ok(());
+    }
     // Tamed pet: owner right-click with empty hand toggles sitting.
     if held.is_none()
         && mob.owner.as_deref() == Some(player.name.as_str())
@@ -9520,6 +9614,14 @@ fn process_mob_interact(
     let creative = player.game_mode == 1;
     let mut sync_inventory = false;
     match (mob.kind.as_str(), held.as_str()) {
+        (kind, "minecraft:saddle") if is_mountable(kind) && !mob.saddled && !mob.baby => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world.mob_entities.set_saddled(target_id, true);
+            world.publish_named_sound(mob.position, "minecraft:entity.horse.saddle", 1.0, 1.0)?;
+        }
         ("minecraft:cow" | "minecraft:mooshroom", "minecraft:bucket") => {
             if !creative {
                 player.inventory.consume_hand(hand, player.selected_slot);
@@ -13384,8 +13486,65 @@ fn process_play_packet(
         play::Serverbound::ClientTickEnd(_) => player.end_tick(),
         play::Serverbound::PlayerInput(packet) => {
             player.input_flags = packet.flags;
+            // Shift while riding dismounts (vanilla stop-riding input).
+            if packet.flags & 32 != 0
+                && let Some(vehicle) = player.riding.take()
+                && let Some(world) = world
+            {
+                world.mob_entities.set_rider(vehicle, None);
+                if let Some(mob) = world.mob_entities.get(vehicle) {
+                    player.position = [
+                        mob.position[0] + mob.width,
+                        mob.position[1],
+                        mob.position[2],
+                    ];
+                }
+                writer
+                    .send(
+                        &play::Clientbound::SetPassengers(play::SetPassengers {
+                            vehicle,
+                            passengers: Vec::new(),
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send dismount passengers: {error}"))?;
+                player.known_passengers.insert(vehicle, Vec::new());
+            }
             if let Some(world) = world {
                 player.update_pose_after_movement(world);
+            }
+        }
+        play::Serverbound::MoveVehicle(packet) => {
+            // The rider drives its mount; accept sane steps only.
+            if let (Some(vehicle), Some(world)) = (player.riding, world)
+                && let Some(mob) = world.mob_entities.get(vehicle)
+                && mob.rider == Some(player.entity_id)
+            {
+                let step = (0..3)
+                    .map(|axis| (packet.position[axis] - mob.position[axis]).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                if step <= 32.0 && packet.position.iter().all(|value| value.is_finite()) {
+                    world.mob_entities.move_vehicle(
+                        vehicle,
+                        packet.position,
+                        packet.yaw,
+                        packet.on_ground,
+                    );
+                    player.position = [
+                        packet.position[0],
+                        packet.position[1] + mob.height * 0.75,
+                        packet.position[2],
+                    ];
+                    player.yaw = packet.yaw;
+                    player.pitch = packet.pitch;
+                    player.on_ground = packet.on_ground;
+                    world
+                        .entity_chunks_to_save
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(entity_chunk(packet.position));
+                }
             }
         }
         play::Serverbound::SetCarriedItem(packet) => {
@@ -17481,6 +17640,34 @@ fn sync_mob_entities(
             if previous.health != mob.health {
                 send_mob_health(writer, world, &mob)?;
             }
+            if previous.saddled != mob.saddled {
+                let stack = mob
+                    .saddled
+                    .then(|| item_stack_by_name(world, "minecraft:saddle", 1))
+                    .flatten();
+                writer
+                    .send(
+                        &play::Clientbound::SetEquipment(play::SetEquipment {
+                            id: mob.id,
+                            slots: vec![(7, stack)],
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send mob saddle: {error}"))?;
+            }
+            let passengers: Vec<i32> = mob.rider.into_iter().collect();
+            if player.known_passengers.get(&mob.id) != Some(&passengers) {
+                writer
+                    .send(
+                        &play::Clientbound::SetPassengers(play::SetPassengers {
+                            vehicle: mob.id,
+                            passengers: passengers.clone(),
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send mob passengers: {error}"))?;
+                player.known_passengers.insert(mob.id, passengers);
+            }
             send_mob_metadata(writer, world, Some(previous), &mob)?;
             player.known_mob_entities.insert(mob.id, mob);
             continue;
@@ -17531,6 +17718,12 @@ fn sync_mob_entities(
         {
             slots.push((5, Some(stack)));
         }
+        if mob.saddled
+            && let Some(stack) = item_stack_by_name(world, "minecraft:saddle", 1)
+        {
+            // EquipmentSlot.SADDLE ordinal.
+            slots.push((7, Some(stack)));
+        }
         if !slots.is_empty() {
             writer
                 .send(
@@ -17538,6 +17731,18 @@ fn sync_mob_entities(
                         .encode(),
                 )
                 .map_err(|error| format!("send mob equipment: {error}"))?;
+        }
+        if let Some(rider) = mob.rider {
+            writer
+                .send(
+                    &play::Clientbound::SetPassengers(play::SetPassengers {
+                        vehicle: mob.id,
+                        passengers: vec![rider],
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("send mob passengers: {error}"))?;
+            player.known_passengers.insert(mob.id, vec![rider]);
         }
         player.known_mob_entities.insert(mob.id, mob);
     }
@@ -17556,6 +17761,10 @@ fn sync_mob_entities(
             .map_err(|error| format!("remove stale mob entities: {error}"))?;
         for id in stale {
             player.known_mob_entities.remove(&id);
+            player.known_passengers.remove(&id);
+            if player.riding == Some(id) {
+                player.riding = None;
+            }
         }
     }
     Ok(())
@@ -17976,6 +18185,27 @@ fn send_mob_metadata(
         {
             // Wolf.DATA_COLLAR_COLOR: red (14) by default once tamed.
             values.push((20, entity_data::serializer::INT, EntityDataValue::Int(14)));
+        }
+    }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:horse"
+            | "minecraft:donkey"
+            | "minecraft:mule"
+            | "minecraft:llama"
+            | "minecraft:trader_llama"
+            | "minecraft:skeleton_horse"
+            | "minecraft:zombie_horse"
+            | "minecraft:camel"
+    ) {
+        // AbstractHorse.DATA_ID_FLAGS: tame bit 2.
+        let flags = |m: &MobEntity| if m.owner.is_some() { 2 } else { 0 };
+        if previous.map_or(flags(mob) != 0, |prev| flags(prev) != flags(mob)) {
+            values.push((
+                18,
+                entity_data::serializer::BYTE,
+                EntityDataValue::Byte(flags(mob)),
+            ));
         }
     }
     if matches!(

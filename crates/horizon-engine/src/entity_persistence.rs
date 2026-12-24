@@ -48,6 +48,7 @@ pub(crate) enum RestoredEntity {
         villager_profession: Option<String>,
         villager_level: u8,
         villager_xp: i32,
+        saddled: bool,
     },
 }
 
@@ -314,6 +315,7 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 villager_xp: number(tag.get("Xp"))
                     .map(|value| value.clamp(0, 250) as i32)
                     .unwrap_or(0),
+                saddled: number(tag.get("Saddled")).is_some_and(|value| value != 0),
             })
         }
     }
@@ -433,6 +435,9 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
             ]),
         );
         put(&mut tag, "Xp", Tag::Int(mob.villager_xp.clamp(0, 250)));
+    }
+    if mob.saddled {
+        put(&mut tag, "Saddled", Tag::Byte(1));
     }
     if let Some(owner) = &mob.owner {
         put(&mut tag, "OwnerName", Tag::String(owner.as_str().into()));
@@ -768,6 +773,8 @@ mod tests {
             villager_profession: None,
             villager_level: 1,
             villager_xp: 0,
+            saddled: false,
+            rider: None,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

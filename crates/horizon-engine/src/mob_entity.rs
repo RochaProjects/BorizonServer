@@ -1430,6 +1430,10 @@ pub(crate) struct MobEntity {
     pub(crate) villager_profession: Option<String>,
     pub(crate) villager_level: u8,
     pub(crate) villager_xp: i32,
+    /// Saddle equipped (mountable families); persisted.
+    pub(crate) saddled: bool,
+    /// Player entity ID riding this mob, if any (runtime only).
+    pub(crate) rider: Option<i32>,
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -1583,6 +1587,8 @@ impl MobEntityStore {
                 .then(|| villager_profession_for(uuid).to_owned()),
                 villager_level: 1,
                 villager_xp: 0,
+                saddled: false,
+                rider: None,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -1668,6 +1674,8 @@ impl MobEntityStore {
                 .then(|| villager_profession_for(uuid).to_owned()),
                 villager_level: 1,
                 villager_xp: 0,
+                saddled: false,
+                rider: None,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -1981,6 +1989,52 @@ impl MobEntityStore {
         let levelled = level > mob.villager_level;
         mob.villager_level = mob.villager_level.max(level);
         levelled
+    }
+
+    pub(crate) fn set_saddled(&self, id: i32, saddled: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.saddled = saddled;
+            mob.persistent = true;
+        }
+    }
+
+    /// Claim the rider seat; fails when another player already rides.
+    pub(crate) fn set_rider(&self, id: i32, rider: Option<i32>) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        match store.mobs.get_mut(&id) {
+            Some(mob) if rider.is_none() || mob.rider.is_none() || mob.rider == rider => {
+                mob.rider = rider;
+                if rider.is_some() {
+                    mob.velocity = [0.0; 3];
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drop a disconnecting/dead rider from whatever it was riding.
+    pub(crate) fn clear_rider(&self, rider: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        for mob in store.mobs.values_mut() {
+            if mob.rider == Some(rider) {
+                mob.rider = None;
+            }
+        }
+    }
+
+    /// Rider-driven vehicle movement (MoveVehicle): position/yaw come
+    /// from the controlling client, sanity-checked by the caller.
+    pub(crate) fn move_vehicle(&self, id: i32, position: [f64; 3], yaw: f32, on_ground: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.position = position;
+            mob.yaw = yaw;
+            mob.on_ground = on_ground;
+            mob.velocity = [0.0; 3];
+            mob.fall_distance = 0.0;
+        }
     }
 
     pub(crate) fn tick_water(&self, id: i32, in_water: bool) -> u64 {
@@ -2691,5 +2745,21 @@ mod tests {
         // Non-villagers carry no profession.
         let (store, zombie) = store_with_zombie();
         assert_eq!(store.get(zombie).unwrap().villager_profession, None);
+    }
+
+    #[test]
+    fn rider_seat_is_single_and_clears_on_disconnect() {
+        let store = MobEntityStore::default();
+        let horse = definition("minecraft:horse").expect("horse definition");
+        let id = store.spawn(horse, [0.5, 64.0, 0.5], 0.0, 20.0).unwrap();
+        assert!(store.set_rider(id, Some(7)));
+        assert!(!store.set_rider(id, Some(8)));
+        store.move_vehicle(id, [3.5, 64.0, 0.5], 90.0, true);
+        let mob = store.get(id).unwrap();
+        assert_eq!(mob.position, [3.5, 64.0, 0.5]);
+        assert_eq!(mob.rider, Some(7));
+        store.clear_rider(7);
+        assert_eq!(store.get(id).unwrap().rider, None);
+        assert!(store.set_rider(id, Some(8)));
     }
 }

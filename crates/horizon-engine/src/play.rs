@@ -10643,30 +10643,36 @@ fn handle_chat_command(
                         // Mobs: only @e (optionally type-filtered).
                         if let Some(selector) = &selector
                             && selector.base == 'e'
-                            && selector
-                                .type_filter
-                                .as_deref()
-                                .is_none_or(|kind| kind != "minecraft:player")
+                            && selector.type_filter.as_deref().is_none_or(|kind| {
+                                selector.type_negated || kind != "minecraft:player"
+                            })
                         {
                             let mut mobs: Vec<_> = world
                                 .mob_entities
                                 .all()
                                 .into_iter()
                                 .filter(|mob| {
-                                    selector
-                                        .type_filter
-                                        .as_deref()
-                                        .is_none_or(|kind| kind == mob.kind)
-                                        && selector.distance_max.is_none_or(|max| {
-                                            (0..3)
-                                                .map(|axis| {
-                                                    (mob.position[axis]
-                                                        - player.position[axis])
-                                                        .powi(2)
-                                                })
-                                                .sum::<f64>()
-                                                <= max * max
-                                        })
+                                    selector.type_filter.as_deref().is_none_or(|kind| {
+                                        if selector.type_negated {
+                                            kind != mob.kind
+                                        } else {
+                                            kind == mob.kind
+                                        }
+                                    }) && {
+                                        let distance = (0..3)
+                                            .map(|axis| {
+                                                (mob.position[axis] - player.position[axis])
+                                                    .powi(2)
+                                            })
+                                            .sum::<f64>()
+                                            .sqrt();
+                                        selector
+                                            .distance_min
+                                            .is_none_or(|min| distance >= min)
+                                            && selector
+                                                .distance_max
+                                                .is_none_or(|max| distance <= max)
+                                    }
                                 })
                                 .collect();
                             if selector.sort == "nearest" {

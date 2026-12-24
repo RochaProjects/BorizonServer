@@ -9089,6 +9089,25 @@ fn process_player_attack(
                     .insert(entity_chunk(position));
             }
         }
+    } else if matches!(
+        mob.kind.as_str(),
+        "minecraft:llama" | "minecraft:trader_llama"
+    ) {
+        // Llama spit at the attacker.
+        let eye = [mob.position[0], mob.position[1] + 1.6, mob.position[2]];
+        let dx = attacker.position[0] - eye[0];
+        let dy = attacker.position[1] + 1.4 - eye[1];
+        let dz = attacker.position[2] - eye[2];
+        let length = (dx * dx + dy * dy + dz * dz).sqrt().max(0.001);
+        let _ = world.projectile_entities.spawn(
+            "minecraft:llama_spit",
+            eye,
+            [dx / length * 0.6, dy / length * 0.6, dz / length * 0.6],
+            1.0,
+            target_id,
+            None,
+        );
+        world.publish_named_sound(mob.position, "minecraft:entity.llama.spit", 1.0, 1.0)?;
     } else if mob.kind == "minecraft:shulker" && mob.age_ticks % 4 == 0 {
         // Shulker teleports away when hurt (vanilla chance-based).
         if let Some(destination) = enderman_teleport_destination(world, outcome.position) {

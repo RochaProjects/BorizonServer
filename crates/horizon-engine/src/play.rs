@@ -7708,6 +7708,41 @@ fn handle_chat_command(
                 "Unknown or incomplete command: /me".to_string()
             }
         }
+        "spawnpoint" => {
+            // Vanilla /spawnpoint [targets] [pos], operator level 2;
+            // self form here.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                let coords: Option<Vec<i32>> = if args.len() == 4 {
+                    args[1..4].iter().map(|arg| arg.parse().ok()).collect()
+                } else if args.len() == 1 {
+                    Some(vec![
+                        player.position[0].floor() as i32,
+                        player.position[1].floor() as i32,
+                        player.position[2].floor() as i32,
+                    ])
+                } else {
+                    None
+                };
+                match coords {
+                    Some(coords) => {
+                        player.respawn_point = Some(crate::player_data::RespawnPoint {
+                            dimension: "minecraft:overworld".into(),
+                            pos: [coords[0], coords[1], coords[2]],
+                            yaw: player.yaw,
+                            pitch: 0.0,
+                            forced: true,
+                        });
+                        format!(
+                            "Set {player_name}'s spawn point to {}, {}, {}",
+                            coords[0], coords[1], coords[2]
+                        )
+                    }
+                    None => "Unknown or incomplete command: /spawnpoint".to_string(),
+                }
+            }
+        }
         "tp" | "teleport" => {
             // Vanilla /tp <x> <y> <z> for self, operator level 2.
             let position = if args.len() == 4 {

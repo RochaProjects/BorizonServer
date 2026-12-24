@@ -2919,10 +2919,16 @@ impl PlayServer {
                         / 4.0;
                     return Some(crate::mob_entity::MobSteer {
                         velocity: [angle.sin() * speed, angle.cos() * speed],
-                        vertical_velocity: definition.flies.then(|| {
-                            ((mob.age_ticks % 40) as f64 / 40.0 * std::f64::consts::TAU).sin()
-                                * 0.05
-                        }),
+                        vertical_velocity: if definition.flies
+                            || (mob.in_water && crate::mob_entity::is_aquatic(&mob.kind))
+                        {
+                            Some(
+                                ((mob.age_ticks % 40) as f64 / 40.0 * std::f64::consts::TAU).sin()
+                                    * 0.05,
+                            )
+                        } else {
+                            None
+                        },
                         jump_velocity: mob.blocked_horizontal.then(|| {
                             world
                                 .resources
@@ -3111,6 +3117,9 @@ impl PlayServer {
                     {
                         // Spider climbing: steady rise against the wall.
                         Some(0.2)
+                    } else if mob.in_water && crate::mob_entity::is_aquatic(&mob.kind) {
+                        // Swim toward the target's depth.
+                        Some(((target.position[1] - mob.position[1]) * 0.1).clamp(-0.2, 0.2))
                     } else if mob.in_water {
                         Some(0.04)
                     } else {

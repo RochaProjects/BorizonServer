@@ -55,6 +55,26 @@ pub(crate) struct MobDefinition {
     pub(crate) beam: bool,
 }
 
+/// Kinds that swim instead of walking when in water.
+pub(crate) fn is_aquatic(kind: &str) -> bool {
+    matches!(
+        kind,
+        "minecraft:cod"
+            | "minecraft:salmon"
+            | "minecraft:tropical_fish"
+            | "minecraft:pufferfish"
+            | "minecraft:squid"
+            | "minecraft:glow_squid"
+            | "minecraft:dolphin"
+            | "minecraft:turtle"
+            | "minecraft:axolotl"
+            | "minecraft:tadpole"
+            | "minecraft:guardian"
+            | "minecraft:elder_guardian"
+            | "minecraft:drowned"
+    )
+}
+
 /// First vertical slice (E4 order): zombie, 0.6 × 1.95 as in the reference.
 pub(crate) const ZOMBIE: MobDefinition = MobDefinition {
     kind: "minecraft:zombie",
@@ -2148,9 +2168,12 @@ impl MobEntityStore {
             // value; the owner applies the shared 0.08 until attributes
             // are wired per mob) and vanilla air drag. Flyers hold
             // altitude instead; their steering sets vertical velocity.
-            if !definition(&snapshot.kind).is_some_and(|definition| definition.flies) {
+            if !definition(&snapshot.kind).is_some_and(|definition| definition.flies)
+                && !(snapshot.in_water && is_aquatic(&snapshot.kind))
+            {
                 // Water: slow sink instead of full gravity; steering
                 // buoyancy (land mobs) layers on top via vertical velocity.
+                // Aquatic kinds are neutrally buoyant; steering owns depth.
                 velocity[1] -= if snapshot.in_water { 0.01 } else { 0.08 };
             }
             let wanted = std::array::from_fn(|axis| snapshot.position[axis] + velocity[axis]);

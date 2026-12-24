@@ -1397,6 +1397,7 @@ pub(crate) struct MobEntity {
     pub(crate) carried_block: Option<String>,
     /// Consecutive ticks in water (zombie/husk conversion timer).
     pub(crate) water_ticks: u64,
+    pub(crate) custom_name: Option<String>,
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -1542,6 +1543,7 @@ impl MobEntityStore {
                 ignited: false,
                 carried_block: None,
                 water_ticks: 0,
+                custom_name: None,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -1619,6 +1621,7 @@ impl MobEntityStore {
                 ignited: false,
                 carried_block: None,
                 water_ticks: 0,
+                custom_name: None,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -1887,6 +1890,14 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.ignited = true;
+        }
+    }
+
+    pub(crate) fn set_custom_name(&self, id: i32, name: String) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.custom_name = Some(name);
+            mob.persistent = true;
         }
     }
 

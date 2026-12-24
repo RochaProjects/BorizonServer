@@ -1662,6 +1662,7 @@ fn load_runtime_entity_chunk(
                 owner,
                 sitting,
                 wool_color,
+                custom_name,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
                     .ok_or_else(|| format!("mob kind {kind} lost its definition during restore"));
@@ -1677,6 +1678,9 @@ fn load_runtime_entity_chunk(
                         }
                         if wool_color != 0 {
                             stores.mob_entities.set_wool_color(id, wool_color);
+                        }
+                        if let Some(name) = custom_name {
+                            stores.mob_entities.set_custom_name(id, name);
                         }
                         if let Some(owner) = owner {
                             stores.mob_entities.set_owner(id, owner);
@@ -9012,6 +9016,15 @@ fn process_mob_interact(
                 )?;
             }
             world.publish_named_sound(mob.position, "minecraft:entity.villager.trade", 1.0, 1.0)?;
+        }
+        (_, "minecraft:name_tag") => {
+            if let Some(name) = player.inventory.held_custom_name(player.selected_slot) {
+                if !creative {
+                    player.inventory.consume_hand(hand, player.selected_slot);
+                    sync_inventory = true;
+                }
+                world.mob_entities.set_custom_name(target_id, name);
+            }
         }
         ("minecraft:creeper", "minecraft:flint_and_steel" | "minecraft:fire_charge") => {
             if held == "minecraft:fire_charge" && !creative {
@@ -16593,6 +16606,25 @@ fn send_mob_metadata(
             17,
             entity_data::serializer::BOOLEAN,
             EntityDataValue::Bool(mob.powered),
+        ));
+    }
+    if previous.map_or(mob.custom_name.is_some(), |prev| {
+        prev.custom_name != mob.custom_name
+    }) && let Some(name) = &mob.custom_name
+    {
+        // Entity.DATA_CUSTOM_NAME (optional component) + visible flag.
+        values.push((
+            2,
+            entity_data::serializer::OPTIONAL_COMPONENT,
+            EntityDataValue::OptText(Some(horizon_world::nbt::Tag::compound([(
+                "text",
+                horizon_world::nbt::Tag::String(name.as_str().into()),
+            )]))),
+        ));
+        values.push((
+            3,
+            entity_data::serializer::BOOLEAN,
+            EntityDataValue::Bool(true),
         ));
     }
     if mob.kind == "minecraft:sheep"

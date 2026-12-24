@@ -970,6 +970,22 @@ impl PlayerInventory {
         self.enchantment_level_in_slot(8, enchantment_id)
     }
 
+    /// Custom name text of the held stack (name tags), if any.
+    pub(crate) fn held_custom_name(&self, selected: i16) -> Option<String> {
+        let stack = self.hotbar(selected)?;
+        match stack.component(component::CUSTOM_NAME) {
+            Some(Component::Text(tag)) => match tag {
+                Tag::String(text) => text.to_string().ok(),
+                Tag::Compound(_) => match tag.get("text") {
+                    Some(Tag::String(text)) => text.to_string().ok(),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// `/enchant`: set one enchantment on the held stack.
     pub(crate) fn enchant_held(&mut self, selected: i16, enchantment_id: i32, level: i32) -> bool {
         let Ok(selected) = usize::try_from(selected) else {

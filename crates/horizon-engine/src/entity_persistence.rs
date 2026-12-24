@@ -44,6 +44,7 @@ pub(crate) enum RestoredEntity {
         owner: Option<String>,
         sitting: bool,
         wool_color: u8,
+        custom_name: Option<String>,
     },
 }
 
@@ -291,6 +292,10 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 wool_color: number(tag.get("Color"))
                     .map(|value| value.clamp(0, 15) as u8)
                     .unwrap_or(0),
+                custom_name: match tag.get("CustomName") {
+                    Some(Tag::String(name)) => name.to_string().ok(),
+                    _ => None,
+                },
             })
         }
     }
@@ -387,6 +392,9 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
     if mob.kind == "minecraft:sheep" {
         put(&mut tag, "Sheared", Tag::Byte(i8::from(mob.sheared)));
         put(&mut tag, "Color", Tag::Byte(mob.wool_color as i8));
+    }
+    if let Some(name) = &mob.custom_name {
+        put(&mut tag, "CustomName", Tag::String(name.as_str().into()));
     }
     if let Some(owner) = &mob.owner {
         put(&mut tag, "OwnerName", Tag::String(owner.as_str().into()));
@@ -718,6 +726,7 @@ mod tests {
             ignited: false,
             carried_block: None,
             water_ticks: 0,
+            custom_name: None,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

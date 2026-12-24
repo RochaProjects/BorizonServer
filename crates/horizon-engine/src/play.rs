@@ -10523,8 +10523,22 @@ fn handle_chat_command(
             let position = match args.len() {
                 2 => Some(player.position),
                 5 => {
-                    let parsed: Option<Vec<f64>> =
-                        args[2..5].iter().map(|arg| arg.parse().ok()).collect();
+                    let origin = player.position;
+                    let parsed: Option<Vec<f64>> = args[2..5]
+                        .iter()
+                        .enumerate()
+                        .map(|(axis, arg)| {
+                            if let Some(rest) = arg.strip_prefix('~') {
+                                if rest.is_empty() {
+                                    Some(origin[axis])
+                                } else {
+                                    rest.parse::<f64>().ok().map(|delta| origin[axis] + delta)
+                                }
+                            } else {
+                                arg.parse().ok()
+                            }
+                        })
+                        .collect();
                     parsed
                         .filter(|coords| coords.iter().all(|value| value.is_finite()))
                         .map(|coords| [coords[0], coords[1], coords[2]])

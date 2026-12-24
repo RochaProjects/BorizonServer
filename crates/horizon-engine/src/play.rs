@@ -3663,7 +3663,7 @@ impl PlayServer {
                         let distance_squared = (0..3)
                             .map(|axis| (target.position[axis] - mob.position[axis]).powi(2))
                             .sum::<f64>();
-                        let mut place = |x: f64, z: f64, delay: u64| {
+                        let place = |x: f64, z: f64, delay: u64| {
                             let _ = world.projectile_entities.spawn_delayed(
                                 "minecraft:evoker_fangs",
                                 [x, mob.position[1], z],
@@ -4714,6 +4714,77 @@ impl PlayServer {
                             victim.width,
                         ));
                     }
+                }
+            }
+        }
+        // Dolphin's grace for nearby swimming players, frog eating
+        // small slimes for froglight, iron golem poppy offerings.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:dolphin" && mob.age_ticks % 20 == 0 {
+                for player in &mob_targets {
+                    let distance_squared = (0..3)
+                        .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>();
+                    if distance_squared <= 81.0 {
+                        world.player_broadcast.queue_effect(
+                            player.entity_id,
+                            "minecraft:dolphins_grace",
+                            100,
+                            0,
+                            0,
+                        );
+                    }
+                }
+            }
+            if mob.kind == "minecraft:frog" && mob.age_ticks % 20 == 0 {
+                let prey = world.mob_entities.all().into_iter().find(|other| {
+                    matches!(
+                        other.kind.as_str(),
+                        "minecraft:slime" | "minecraft:magma_cube"
+                    ) && other.width < 0.6
+                        && (0..3)
+                            .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
+                            .sum::<f64>()
+                            <= 9.0
+                });
+                if let Some(prey) = prey {
+                    let froglight = if prey.kind == "minecraft:magma_cube" {
+                        "minecraft:ochre_froglight"
+                    } else {
+                        "minecraft:pearlescent_froglight"
+                    };
+                    world.mob_entities.remove(prey.id);
+                    if let Some(stack) = item_stack_by_name(world, froglight, 1) {
+                        let _ = world.item_entities.spawn(
+                            stack,
+                            [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
+                            [0.0, 0.2, 0.0],
+                        );
+                    }
+                    world.publish_named_sound(
+                        mob.position,
+                        "minecraft:entity.frog.eat",
+                        1.0,
+                        1.0,
+                    )?;
+                }
+            }
+            if mob.kind == "minecraft:iron_golem" && mob.age_ticks % 6000 == 3000 {
+                let villager_near = world.mob_entities.all().iter().any(|other| {
+                    other.kind == "minecraft:villager"
+                        && (0..3)
+                            .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
+                            .sum::<f64>()
+                            <= 64.0
+                });
+                if villager_near
+                    && let Some(stack) = item_stack_by_name(world, "minecraft:poppy", 1)
+                {
+                    let _ = world.item_entities.spawn(
+                        stack,
+                        [mob.position[0], mob.position[1] + 1.0, mob.position[2]],
+                        [0.0, 0.2, 0.0],
+                    );
                 }
             }
         }

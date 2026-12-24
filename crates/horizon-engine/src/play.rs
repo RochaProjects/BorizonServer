@@ -1914,7 +1914,16 @@ struct PlayerBroadcast {
     /// Aura effects (elder curse, warden darkness) applied by the
     /// target's own session: (effect name, duration, amplifier,
     /// game-event ID to send alongside, 0 = none).
-    pending_effects: Mutex<HashMap<i32, VecDeque<(&'static str, i32, i32, u8)>>>,
+    pending_effects: Mutex<HashMap<i32, VecDeque<(String, i32, i32, u8)>>>,
+    /// Selector-command actions applied by the target's own session.
+    pending_actions: Mutex<HashMap<i32, VecDeque<PendingPlayerAction>>>,
+}
+
+#[derive(Clone, Debug)]
+enum PendingPlayerAction {
+    Gamemode(i32),
+    Teleport([f64; 3]),
+    ClearEffects(Option<i32>),
 }
 
 #[derive(Clone, Debug)]
@@ -2040,7 +2049,7 @@ impl PlayerBroadcast {
     fn queue_effect(
         &self,
         entity_id: i32,
-        effect: &'static str,
+        effect: &str,
         duration: i32,
         amplifier: i32,
         game_event: u8,
@@ -2059,12 +2068,40 @@ impl PlayerBroadcast {
             .unwrap_or_else(|e| e.into_inner());
         let effects = pending.entry(entity_id).or_default();
         if effects.len() < 16 {
-            effects.push_back((effect, duration, amplifier, game_event));
+            effects.push_back((effect.to_owned(), duration, amplifier, game_event));
         }
     }
 
-    fn take_effects(&self, entity_id: i32) -> Vec<(&'static str, i32, i32, u8)> {
+    fn take_effects(&self, entity_id: i32) -> Vec<(String, i32, i32, u8)> {
         self.pending_effects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&entity_id)
+            .map(VecDeque::into)
+            .unwrap_or_default()
+    }
+
+    fn queue_action(&self, entity_id: i32, action: PendingPlayerAction) {
+        if !self
+            .players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&entity_id)
+        {
+            return;
+        }
+        let mut pending = self
+            .pending_actions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let actions = pending.entry(entity_id).or_default();
+        if actions.len() < 16 {
+            actions.push_back(action);
+        }
+    }
+
+    fn take_actions(&self, entity_id: i32) -> Vec<PendingPlayerAction> {
+        self.pending_actions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&entity_id)
@@ -8170,10 +8207,10 @@ fn apply_pending_player_attacks(
         if player.game_mode == 3 || player.health <= 0.0 {
             continue;
         }
-        if let Some(id) = world.resources.mob_effect_ids.id(name) {
+        if let Some(id) = world.resources.mob_effect_ids.id(&name) {
             let spec = crate::resources::StatusEffectSpec {
                 id,
-                name: name.to_owned(),
+                name: name.clone(),
                 duration,
                 amplifier,
                 ambient: false,
@@ -8193,6 +8230,41 @@ fn apply_pending_player_attacks(
                     .encode(),
                 )
                 .map_err(|error| format!("send aura game event: {error}"))?;
+        }
+    }
+    for action in world.player_broadcast.take_actions(player.entity_id) {
+        match action {
+            PendingPlayerAction::Gamemode(mode) => {
+                player.game_mode = mode;
+                writer
+                    .send(
+                        &play::Clientbound::GameEvent(play::GameEvent {
+                            event: 3,
+                            param: mode as f32,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send gamemode change: {error}"))?;
+            }
+            PendingPlayerAction::Teleport(position) => {
+                player.send_correction(writer, position)?;
+            }
+            PendingPlayerAction::ClearEffects(effect_id) => {
+                let removed: Vec<i32> = match effect_id {
+                    Some(id) => {
+                        if player.active_effects.contains_key(&id) {
+                            vec![id]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    None => player.active_effects.keys().copied().collect(),
+                };
+                for id in removed {
+                    player.active_effects.remove(&id);
+                    remove_status_effect(writer, player.entity_id, id)?;
+                }
+            }
         }
     }
     for attack in world.player_broadcast.take_attacks(player.entity_id) {
@@ -8306,6 +8378,150 @@ impl PreparedPlayWorld {
     }
 }
 
+/// Target selector (`@a/@p/@r/@s/@e` with `type=`, `limit=`, `sort=`,
+/// `distance=`, `name=` arguments, or a plain player name). First
+/// selector slice; the full grammar arrives with the command tree.
+#[derive(Clone, Debug, PartialEq)]
+struct Selector {
+    base: char,
+    type_filter: Option<String>,
+    limit: Option<usize>,
+    sort: &'static str,
+    distance_max: Option<f64>,
+    name_filter: Option<String>,
+}
+
+fn parse_selector(arg: &str) -> Option<Selector> {
+    let rest = arg.strip_prefix('@')?;
+    let mut chars = rest.chars();
+    let base = chars.next()?;
+    if !matches!(base, 'a' | 'p' | 'r' | 's' | 'e') {
+        return None;
+    }
+    let tail = chars.as_str();
+    let mut selector = Selector {
+        base,
+        type_filter: None,
+        limit: None,
+        sort: match base {
+            'p' => "nearest",
+            'r' => "random",
+            _ => "arbitrary",
+        },
+        distance_max: None,
+        name_filter: None,
+    };
+    if tail.is_empty() {
+        return Some(selector);
+    }
+    let inner = tail.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.is_empty() {
+        return Some(selector);
+    }
+    for pair in inner.split(',') {
+        let (key, value) = pair.split_once('=')?;
+        match key {
+            "type" => {
+                selector.type_filter = Some(if value.contains(':') {
+                    value.to_string()
+                } else {
+                    format!("minecraft:{value}")
+                });
+            }
+            "limit" => selector.limit = value.parse().ok().filter(|limit| *limit > 0),
+            "sort" => {
+                selector.sort = match value {
+                    "nearest" => "nearest",
+                    "furthest" => "furthest",
+                    "random" => "random",
+                    "arbitrary" => "arbitrary",
+                    _ => return None,
+                };
+            }
+            "distance" => {
+                let max = value
+                    .strip_prefix("..")
+                    .unwrap_or(value)
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|distance| *distance >= 0.0)?;
+                selector.distance_max = Some(max);
+            }
+            "name" => selector.name_filter = Some(value.to_string()),
+            _ => return None,
+        }
+    }
+    Some(selector)
+}
+
+/// Resolve a selector (or player name) to connected players, sorted
+/// and limited per the selector. `@e` resolves to players here; mob
+/// handling for `@e` lives in `/kill`.
+fn resolve_player_selector(
+    world: &PreparedPlayWorld,
+    player: &PlayerSession,
+    arg: &str,
+) -> Option<Vec<BroadcastedPlayer>> {
+    let all = world.player_broadcast.all();
+    let Some(selector) = parse_selector(arg) else {
+        // Plain player name.
+        return Some(
+            all.into_iter()
+                .filter(|candidate| candidate.name.eq_ignore_ascii_case(arg))
+                .collect(),
+        );
+    };
+    if selector
+        .type_filter
+        .as_deref()
+        .is_some_and(|kind| kind != "minecraft:player")
+    {
+        return Some(Vec::new());
+    }
+    let mut candidates: Vec<BroadcastedPlayer> = match selector.base {
+        's' => all
+            .into_iter()
+            .filter(|candidate| candidate.entity_id == player.entity_id)
+            .collect(),
+        _ => all,
+    };
+    if let Some(name) = &selector.name_filter {
+        candidates.retain(|candidate| candidate.name.eq_ignore_ascii_case(name));
+    }
+    if let Some(max) = selector.distance_max {
+        candidates.retain(|candidate| {
+            (0..3)
+                .map(|axis| (candidate.position[axis] - player.position[axis]).powi(2))
+                .sum::<f64>()
+                <= max * max
+        });
+    }
+    let distance = |candidate: &BroadcastedPlayer| {
+        (0..3)
+            .map(|axis| (candidate.position[axis] - player.position[axis]).powi(2))
+            .sum::<f64>()
+    };
+    match selector.sort {
+        "nearest" => candidates.sort_by(|a, b| distance(a).total_cmp(&distance(b))),
+        "furthest" => candidates.sort_by(|a, b| distance(b).total_cmp(&distance(a))),
+        "random" => candidates.sort_by_key(|candidate| {
+            candidate
+                .uuid
+                .wrapping_mul(0x9e3779b97f4a7c15)
+                .rotate_left(31)
+        }),
+        _ => candidates.sort_by_key(|candidate| candidate.entity_id),
+    }
+    let limit = selector.limit.or(match selector.base {
+        'p' | 'r' | 's' => Some(1),
+        _ => None,
+    });
+    if let Some(limit) = limit {
+        candidates.truncate(limit);
+    }
+    Some(candidates)
+}
+
 /// Minimal unsigned command surface until the vanilla command tree is
 /// ported: known commands answer, unknown ones get the vanilla-style
 /// error, and no command packet may end the PLAY session. Write commands
@@ -8383,53 +8599,90 @@ fn handle_chat_command(
             }
         }
         "kill" => {
-            // Vanilla /kill [targets], operator level 2. Targets here:
-            // self (bare or @s) and mobs via @e / @e[type=<kind>]; the
-            // full selector grammar arrives with the command tree.
-            let target = args.get(1).copied();
+            // Vanilla /kill [targets], operator level 2. Selectors:
+            // @s/@a/@p/@r/@e with type/limit/sort/distance, or a name.
+            let target = args.get(1).copied().unwrap_or("@s");
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
-            } else if target.is_none() || target == Some("@s") {
+            } else if args.len() > 2 {
+                "Unknown or incomplete command: /kill".to_string()
+            } else {
                 match world {
                     Some(world) => {
-                        world.player_broadcast.queue_attack(
-                            player.entity_id,
-                            PendingPlayerAttack {
-                                damage: f32::MAX / 4.0,
-                                source_yaw: player.yaw,
-                                damage_name: "minecraft:generic_kill",
-                                attacker_name: None,
-                            effect: None,
-                            },
-                        );
-                        format!("Killed {player_name}")
-                    }
-                    None => "Unknown or incomplete command: /kill".to_string(),
-                }
-            } else if let Some(selector) = target.filter(|t| t.starts_with("@e")) {
-                let kind_filter = selector
-                    .strip_prefix("@e[type=")
-                    .and_then(|rest| rest.strip_suffix(']'))
-                    .map(|kind| {
-                        if kind.contains(':') {
-                            kind.to_string()
-                        } else {
-                            format!("minecraft:{kind}")
+                        let selector = parse_selector(target);
+                        let mut killed = 0;
+                        // Players: every selector except @e[type=<mob>].
+                        let kill_players = match &selector {
+                            Some(selector) => selector
+                                .type_filter
+                                .as_deref()
+                                .is_none_or(|kind| kind == "minecraft:player"),
+                            None => true,
+                        };
+                        if kill_players
+                            && let Some(players) =
+                                resolve_player_selector(world, player, target)
+                        {
+                            for victim in players {
+                                world.player_broadcast.queue_attack(
+                                    victim.entity_id,
+                                    PendingPlayerAttack {
+                                        damage: f32::MAX / 4.0,
+                                        source_yaw: player.yaw,
+                                        damage_name: "minecraft:generic_kill",
+                                        attacker_name: None,
+                                        effect: None,
+                                    },
+                                );
+                                killed += 1;
+                            }
                         }
-                    });
-                if selector != "@e" && kind_filter.is_none() {
-                    "Unknown or incomplete command: /kill".to_string()
-                } else {
-                    match world {
-                        Some(world) => {
-                            let mut killed = 0;
-                            for mob in world.mob_entities.all() {
-                                if kind_filter
-                                    .as_deref()
-                                    .is_some_and(|kind| kind != mob.kind)
-                                {
-                                    continue;
-                                }
+                        // Mobs: only @e (optionally type-filtered).
+                        if let Some(selector) = &selector
+                            && selector.base == 'e'
+                            && selector
+                                .type_filter
+                                .as_deref()
+                                .is_none_or(|kind| kind != "minecraft:player")
+                        {
+                            let mut mobs: Vec<_> = world
+                                .mob_entities
+                                .all()
+                                .into_iter()
+                                .filter(|mob| {
+                                    selector
+                                        .type_filter
+                                        .as_deref()
+                                        .is_none_or(|kind| kind == mob.kind)
+                                        && selector.distance_max.is_none_or(|max| {
+                                            (0..3)
+                                                .map(|axis| {
+                                                    (mob.position[axis]
+                                                        - player.position[axis])
+                                                        .powi(2)
+                                                })
+                                                .sum::<f64>()
+                                                <= max * max
+                                        })
+                                })
+                                .collect();
+                            if selector.sort == "nearest" {
+                                mobs.sort_by(|a, b| {
+                                    let dist = |mob: &MobEntity| {
+                                        (0..3)
+                                            .map(|axis| {
+                                                (mob.position[axis] - player.position[axis])
+                                                    .powi(2)
+                                            })
+                                            .sum::<f64>()
+                                    };
+                                    dist(a).total_cmp(&dist(b))
+                                });
+                            }
+                            if let Some(limit) = selector.limit {
+                                mobs.truncate(limit);
+                            }
+                            for mob in mobs {
                                 if world.mob_entities.remove(mob.id) {
                                     killed += 1;
                                     world
@@ -8437,11 +8690,8 @@ fn handle_chat_command(
                                         .lock()
                                         .unwrap_or_else(|error| error.into_inner())
                                         .insert(entity_chunk(mob.position));
-                                    let _ = world.publish_entity_status(
-                                        mob.id,
-                                        mob.position,
-                                        3,
-                                    );
+                                    let _ =
+                                        world.publish_entity_status(mob.id, mob.position, 3);
                                     let _ = spawn_mob_death_loot(
                                         world,
                                         &mob.kind,
@@ -8451,17 +8701,17 @@ fn handle_chat_command(
                                     );
                                 }
                             }
-                            if killed == 0 {
-                                "No entity was found".to_string()
-                            } else {
-                                format!("Killed {killed} entities")
-                            }
                         }
-                        None => "Unknown or incomplete command: /kill".to_string(),
+                        if killed == 0 {
+                            "No entity was found".to_string()
+                        } else if killed == 1 {
+                            "Killed 1 entity".to_string()
+                        } else {
+                            format!("Killed {killed} entities")
+                        }
                     }
+                    None => "Unknown or incomplete command: /kill".to_string(),
                 }
-            } else {
-                "Unknown or incomplete command: /kill".to_string()
             }
         }
         "give" => {
@@ -8597,6 +8847,114 @@ fn handle_chat_command(
             // and /effect clear [targets] [effect]; self form, op level 2.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
+            } else if matches!(args.get(1).copied(), Some("give" | "clear"))
+                && args
+                    .get(2)
+                    .is_some_and(|arg| parse_selector(arg).is_some())
+                && world.is_some()
+            {
+                // Selector form: /effect give <targets> <effect>
+                // [seconds] [amplifier], /effect clear <targets> [effect].
+                let world = world.expect("checked above");
+                let targets =
+                    resolve_player_selector(world, player, args[2]).unwrap_or_default();
+                if targets.is_empty() {
+                    "No entity was found".to_string()
+                } else if args[1] == "clear" {
+                    let effect_id = match args.get(3) {
+                        None => Some(None),
+                        Some(name) => {
+                            let name = if name.contains(':') {
+                                name.to_string()
+                            } else {
+                                format!("minecraft:{name}")
+                            };
+                            world.resources.mob_effect_ids.id(&name).map(Some)
+                        }
+                    };
+                    match effect_id {
+                        Some(effect_id) => {
+                            for target in &targets {
+                                if target.entity_id == player.entity_id {
+                                    let removed: Vec<i32> = match effect_id {
+                                        Some(id) => vec![id],
+                                        None => player.active_effects.keys().copied().collect(),
+                                    };
+                                    for id in removed {
+                                        if player.active_effects.remove(&id).is_some() {
+                                            remove_status_effect(
+                                                writer,
+                                                player.entity_id,
+                                                id,
+                                            )?;
+                                        }
+                                    }
+                                } else {
+                                    world.player_broadcast.queue_action(
+                                        target.entity_id,
+                                        PendingPlayerAction::ClearEffects(effect_id),
+                                    );
+                                }
+                            }
+                            format!("Removed effects from {} players", targets.len())
+                        }
+                        None => "Unknown effect".to_string(),
+                    }
+                } else {
+                    match args.get(3) {
+                        Some(effect) => {
+                            let name = if effect.contains(':') {
+                                effect.to_string()
+                            } else {
+                                format!("minecraft:{effect}")
+                            };
+                            let seconds = args
+                                .get(4)
+                                .and_then(|value| value.parse::<i32>().ok())
+                                .unwrap_or(30);
+                            let amplifier = args
+                                .get(5)
+                                .and_then(|value| value.parse::<i32>().ok())
+                                .unwrap_or(0)
+                                .clamp(0, 255);
+                            match world.resources.mob_effect_ids.id(&name) {
+                                Some(id) if seconds > 0 => {
+                                    for target in &targets {
+                                        if target.entity_id == player.entity_id {
+                                            let spec = crate::resources::StatusEffectSpec {
+                                                id,
+                                                name: name.clone(),
+                                                duration: seconds.saturating_mul(20),
+                                                amplifier,
+                                                ambient: false,
+                                                show_particles: true,
+                                                show_icon: true,
+                                                hidden: None,
+                                            };
+                                            add_status_effect(
+                                                writer, player, world, &spec,
+                                            )?;
+                                        } else {
+                                            world.player_broadcast.queue_effect(
+                                                target.entity_id,
+                                                &name,
+                                                seconds.saturating_mul(20),
+                                                amplifier,
+                                                0,
+                                            );
+                                        }
+                                    }
+                                    format!(
+                                        "Applied effect {name} to {} players",
+                                        targets.len()
+                                    )
+                                }
+                                _ => "Unknown or incomplete command: /effect".to_string(),
+                            }
+                        }
+                        None => "Unknown or incomplete command: /effect".to_string(),
+                    }
+                }
             } else {
                 match (args.get(1).copied(), args.get(2).copied(), world) {
                     (Some("clear"), effect, Some(_world)) => {
@@ -9250,30 +9608,84 @@ fn handle_chat_command(
             }
         }
         "tp" | "teleport" => {
-            // Vanilla /tp <x> <y> <z> for self, operator level 2.
-            let position = if args.len() == 4 {
+            // Vanilla /tp <x> <y> <z>, /tp <destination>,
+            // /tp <targets> <x> <y> <z>, /tp <targets> <destination>;
+            // operator level 2. Relative (~) coords are a later slice.
+            let parse_coords = |args: &[&str]| -> Option<[f64; 3]> {
+                if args.len() != 3 {
+                    return None;
+                }
                 let parsed: Option<Vec<f64>> =
-                    args[1..4].iter().map(|arg| arg.parse().ok()).collect();
+                    args.iter().map(|arg| arg.parse().ok()).collect();
                 parsed
                     .filter(|coords| coords.iter().all(|value| value.is_finite()))
                     .map(|coords| [coords[0], coords[1], coords[2]])
-            } else {
-                None
             };
-            match (permission >= 2, position) {
-                (true, Some(position)) => {
-                    player.send_correction(writer, position)?;
-                    format!(
-                        "Teleported {} to {}, {}, {}",
-                        player_name, position[0], position[1], position[2]
-                    )
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if let Some(position) = parse_coords(&args[1..]) {
+                player.send_correction(writer, position)?;
+                format!(
+                    "Teleported {player_name} to {}, {}, {}",
+                    position[0], position[1], position[2]
+                )
+            } else {
+                match world {
+                    Some(world) if args.len() == 2 => {
+                        // /tp <destination>: self to that player.
+                        match resolve_player_selector(world, player, args[1])
+                            .and_then(|targets| targets.into_iter().next())
+                        {
+                            Some(destination) => {
+                                player.send_correction(writer, destination.position)?;
+                                format!(
+                                    "Teleported {player_name} to {}",
+                                    destination.name
+                                )
+                            }
+                            None => "No entity was found".to_string(),
+                        }
+                    }
+                    Some(world) if args.len() == 5 || args.len() == 3 => {
+                        let targets =
+                            resolve_player_selector(world, player, args[1])
+                                .unwrap_or_default();
+                        let destination = if args.len() == 5 {
+                            parse_coords(&args[2..])
+                        } else {
+                            resolve_player_selector(world, player, args[2])
+                                .and_then(|found| found.into_iter().next())
+                                .map(|found| found.position)
+                        };
+                        match (targets.is_empty(), destination) {
+                            (false, Some(position)) => {
+                                for target in &targets {
+                                    if target.entity_id == player.entity_id {
+                                        player.send_correction(writer, position)?;
+                                    } else {
+                                        world.player_broadcast.queue_action(
+                                            target.entity_id,
+                                            PendingPlayerAction::Teleport(position),
+                                        );
+                                    }
+                                }
+                                format!(
+                                    "Teleported {} players to {}, {}, {}",
+                                    targets.len(),
+                                    position[0],
+                                    position[1],
+                                    position[2]
+                                )
+                            }
+                            _ => "No entity was found".to_string(),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /tp".to_string(),
                 }
-                (false, _) => "You do not have permission to use this command".to_string(),
-                _ => "Unknown or incomplete command: /tp".to_string(),
             }
         }
         "gamemode" => {
-            // Vanilla /gamemode <mode> for self, operator level 2.
+            // Vanilla /gamemode <mode> [targets], operator level 2.
             let mode = match args.get(1).copied() {
                 Some("survival" | "0") => Some(0),
                 Some("creative" | "1") => Some(1),
@@ -9283,18 +9695,61 @@ fn handle_chat_command(
             };
             match (permission >= 2, mode) {
                 (true, Some(mode)) => {
-                    player.game_mode = mode;
-                    writer
-                        .send(
-                            &play::Clientbound::GameEvent(play::GameEvent {
-                                event: 3,
-                                param: mode as f32,
-                            })
-                            .encode(),
-                        )
-                        .map_err(|error| format!("send gamemode change: {error}"))?;
                     let name = ["Survival", "Creative", "Adventure", "Spectator"][mode as usize];
-                    format!("Set own game mode to {name} Mode")
+                    match (args.get(2).copied(), world) {
+                        (None, _) => {
+                            player.game_mode = mode;
+                            writer
+                                .send(
+                                    &play::Clientbound::GameEvent(play::GameEvent {
+                                        event: 3,
+                                        param: mode as f32,
+                                    })
+                                    .encode(),
+                                )
+                                .map_err(|error| {
+                                    format!("send gamemode change: {error}")
+                                })?;
+                            format!("Set own game mode to {name} Mode")
+                        }
+                        (Some(selector), Some(world)) => {
+                            let targets =
+                                resolve_player_selector(world, player, selector)
+                                    .unwrap_or_default();
+                            if targets.is_empty() {
+                                "No entity was found".to_string()
+                            } else {
+                                for target in &targets {
+                                    if target.entity_id == player.entity_id {
+                                        player.game_mode = mode;
+                                        writer
+                                            .send(
+                                                &play::Clientbound::GameEvent(
+                                                    play::GameEvent {
+                                                        event: 3,
+                                                        param: mode as f32,
+                                                    },
+                                                )
+                                                .encode(),
+                                            )
+                                            .map_err(|error| {
+                                                format!("send gamemode change: {error}")
+                                            })?;
+                                    } else {
+                                        world.player_broadcast.queue_action(
+                                            target.entity_id,
+                                            PendingPlayerAction::Gamemode(mode),
+                                        );
+                                    }
+                                }
+                                format!(
+                                    "Set game mode of {} players to {name} Mode",
+                                    targets.len()
+                                )
+                            }
+                        }
+                        _ => "Unknown or incomplete command: /gamemode".to_string(),
+                    }
                 }
                 (false, _) => "You do not have permission to use this command".to_string(),
                 _ => "Unknown or incomplete command: /gamemode".to_string(),
@@ -15560,6 +16015,21 @@ mod tests {
         let step = |cell: [i32; 3]| cell[1] == 63 || (cell[0] >= 2 && cell[1] == 64);
         let path = find_mob_path([0, 64, 0], [3, 65, 0], step).expect("step up path");
         assert_eq!(path.last(), Some(&[3, 65, 0]));
+    }
+
+    #[test]
+    fn selector_parser_reads_base_and_arguments() {
+        let selector = parse_selector("@e[type=zombie,limit=3,sort=nearest,distance=..16]")
+            .expect("parse selector");
+        assert_eq!(selector.base, 'e');
+        assert_eq!(selector.type_filter.as_deref(), Some("minecraft:zombie"));
+        assert_eq!(selector.limit, Some(3));
+        assert_eq!(selector.sort, "nearest");
+        assert_eq!(selector.distance_max, Some(16.0));
+        assert_eq!(parse_selector("@p").unwrap().sort, "nearest");
+        assert!(parse_selector("@x").is_none());
+        assert!(parse_selector("@a[foo=bar]").is_none());
+        assert!(parse_selector("Steve").is_none());
     }
 
     #[test]

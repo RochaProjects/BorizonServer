@@ -16817,6 +16817,42 @@ fn sync_mob_entities(
             .map_err(|error| format!("send mob entity spawn: {error}"))?;
         send_mob_health(writer, world, &mob)?;
         send_mob_metadata(writer, None, &mob)?;
+        // Signature held item (and occasional armor) so ranged and
+        // melee families read correctly on the client.
+        let mainhand = match mob.kind.as_str() {
+            "minecraft:skeleton" | "minecraft:stray" | "minecraft:bogged" => Some("minecraft:bow"),
+            "minecraft:pillager" => Some("minecraft:crossbow"),
+            "minecraft:vindicator" => Some("minecraft:iron_axe"),
+            "minecraft:evoker" | "minecraft:illusioner" => None,
+            "minecraft:piglin" | "minecraft:zombified_piglin" => Some("minecraft:golden_sword"),
+            "minecraft:piglin_brute" => Some("minecraft:golden_axe"),
+            "minecraft:drowned" if mob.uuid % 2 == 0 => Some("minecraft:trident"),
+            "minecraft:wither_skeleton" => Some("minecraft:stone_sword"),
+            "minecraft:witch" => Some("minecraft:potion"),
+            _ => None,
+        };
+        let mut slots: Vec<(u8, Option<horizon_protocol::item::Stack>)> = Vec::new();
+        if let Some(item) = mainhand
+            && let Some(stack) = item_stack_by_name(world, item, 1)
+        {
+            slots.push((0, Some(stack)));
+        }
+        if matches!(
+            mob.kind.as_str(),
+            "minecraft:zombie" | "minecraft:skeleton" | "minecraft:husk" | "minecraft:stray"
+        ) && mob.uuid % 4 == 0
+            && let Some(stack) = item_stack_by_name(world, "minecraft:iron_helmet", 1)
+        {
+            slots.push((5, Some(stack)));
+        }
+        if !slots.is_empty() {
+            writer
+                .send(
+                    &play::Clientbound::SetEquipment(play::SetEquipment { id: mob.id, slots })
+                        .encode(),
+                )
+                .map_err(|error| format!("send mob equipment: {error}"))?;
+        }
         player.known_mob_entities.insert(mob.id, mob);
     }
     let stale: Vec<i32> = player

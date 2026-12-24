@@ -970,6 +970,37 @@ impl PlayerInventory {
         self.enchantment_level_in_slot(8, enchantment_id)
     }
 
+    /// `/enchant`: set one enchantment on the held stack.
+    pub(crate) fn enchant_held(&mut self, selected: i16, enchantment_id: i32, level: i32) -> bool {
+        let Ok(selected) = usize::try_from(selected) else {
+            return false;
+        };
+        if selected >= 9 {
+            return false;
+        }
+        let Some(stack) = self.slots[36 + selected].as_mut() else {
+            return false;
+        };
+        let mut enchantments = match stack.component(component::ENCHANTMENTS) {
+            Some(Component::Enchantments(existing)) => existing.clone(),
+            _ => Vec::new(),
+        };
+        enchantments.retain(|(id, _)| *id != enchantment_id);
+        enchantments.push((enchantment_id, level));
+        stack
+            .added
+            .retain(|(kind, _)| *kind != component::ENCHANTMENTS);
+        stack.added.push((
+            component::ENCHANTMENTS,
+            Component::Enchantments(enchantments),
+        ));
+        stack
+            .removed
+            .retain(|kind| *kind != component::ENCHANTMENTS);
+        stack.wire = Default::default();
+        true
+    }
+
     pub(crate) fn held_enchantment_level(&self, selected: i16, enchantment_id: Option<i32>) -> i32 {
         let Ok(selected) = usize::try_from(selected) else {
             return 0;

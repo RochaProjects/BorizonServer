@@ -123,6 +123,11 @@ pub(crate) struct PreparedPlayWorld {
     /// slice, the state and commands land first.
     world_border: Mutex<(f64, [f64; 2])>,
     world_spawn_override: Mutex<Option<[i32; 3]>>,
+    /// Scoreboard objectives (name -> criterion) and teams
+    /// (name -> members); display packets are a later slice.
+    scoreboard_objectives: Mutex<std::collections::HashMap<String, String>>,
+    scoreboard_scores: Mutex<std::collections::HashMap<(String, String), i32>>,
+    teams: Mutex<std::collections::HashMap<String, Vec<String>>>,
 }
 
 struct PlayEntityChunkStores<'a> {
@@ -5213,6 +5218,9 @@ impl PreparedPlayWorld {
             whitelist_enabled: AtomicBool::new(whitelist_enabled_in_properties(world_root)),
             world_border: Mutex::new((59_999_968.0, [0.0, 0.0])),
             world_spawn_override: Mutex::new(None),
+            scoreboard_objectives: Mutex::new(std::collections::HashMap::new()),
+            scoreboard_scores: Mutex::new(std::collections::HashMap::new()),
+            teams: Mutex::new(std::collections::HashMap::new()),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -10726,6 +10734,232 @@ fn handle_chat_command(
                 }
             } else {
                 "Unknown or incomplete command: /locate".to_string()
+            }
+        }
+        "enchant" => {
+            // Vanilla /enchant <targets> <enchantment> [level]; self
+            // form applies to the held item.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), args.get(2).copied(), world) {
+                    (Some(target), Some(enchantment), Some(world))
+                        if target == "@s" || target.eq_ignore_ascii_case(&player_name) =>
+                    {
+                        let enchantment = if enchantment.contains(':') {
+                            enchantment.to_string()
+                        } else {
+                            format!("minecraft:{enchantment}")
+                        };
+                        let level = args
+                            .get(3)
+                            .and_then(|value| value.parse::<i32>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, 255);
+                        match world
+                            .resources
+                            .dynamic_registries
+                            .id("minecraft:enchantment", &enchantment)
+                        {
+                            Some(id)
+                                if player
+                                    .inventory
+                                    .enchant_held(player.selected_slot, id, level) =>
+                            {
+                                writer
+                                    .send(
+                                        &play::Clientbound::ContainerSetContent(
+                                            player.inventory.content_packet(),
+                                        )
+                                        .encode(),
+                                    )
+                                    .map_err(|error| {
+                                        format!("sync inventory after /enchant: {error}")
+                                    })?;
+                                format!("Applied enchantment {enchantment} {level} to {player_name}'s held item")
+                            }
+                            Some(_) => "The target is not holding an item".to_string(),
+                            None => format!("Unknown enchantment: {enchantment}"),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /enchant".to_string(),
+                }
+            }
+        }
+        "scoreboard" => {
+            // Vanilla /scoreboard objectives add|list|remove,
+            // players set|get|add <player> <objective> <score>.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), args.get(2).copied(), world) {
+                    (Some("objectives"), Some("add"), Some(world)) => {
+                        match (args.get(3), args.get(4)) {
+                            (Some(name), Some(criterion)) => {
+                                world
+                                    .scoreboard_objectives
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .insert(name.to_string(), criterion.to_string());
+                                format!("Created new objective [{name}]")
+                            }
+                            _ => "Unknown or incomplete command: /scoreboard".to_string(),
+                        }
+                    }
+                    (Some("objectives"), Some("list"), Some(world)) => {
+                        let objectives = world
+                            .scoreboard_objectives
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if objectives.is_empty() {
+                            "There are no objectives".to_string()
+                        } else {
+                            let mut names: Vec<_> = objectives.keys().cloned().collect();
+                            names.sort();
+                            format!("There are {} objectives: {}", names.len(), names.join(", "))
+                        }
+                    }
+                    (Some("objectives"), Some("remove"), Some(world)) => match args.get(3) {
+                        Some(name)
+                            if world
+                                .scoreboard_objectives
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .remove(*name)
+                                .is_some() =>
+                        {
+                            format!("Removed objective [{name}]")
+                        }
+                        _ => "Unknown objective".to_string(),
+                    },
+                    (Some("players"), Some(action @ ("set" | "add" | "get")), Some(world)) => {
+                        match (args.get(3), args.get(4)) {
+                            (Some(player_name_arg), Some(objective)) => {
+                                let key = (player_name_arg.to_string(), objective.to_string());
+                                let mut scores = world
+                                    .scoreboard_scores
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                if action == "get" {
+                                    format!(
+                                        "{} has {} [{}]",
+                                        player_name_arg,
+                                        scores.get(&key).copied().unwrap_or(0),
+                                        objective
+                                    )
+                                } else {
+                                    let value = args
+                                        .get(5)
+                                        .and_then(|value| value.parse::<i32>().ok())
+                                        .unwrap_or(0);
+                                    let entry = scores.entry(key).or_insert(0);
+                                    if action == "set" {
+                                        *entry = value;
+                                    } else {
+                                        *entry += value;
+                                    }
+                                    format!(
+                                        "Set [{objective}] for {player_name_arg} to {entry}"
+                                    )
+                                }
+                            }
+                            _ => "Unknown or incomplete command: /scoreboard".to_string(),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /scoreboard".to_string(),
+                }
+            }
+        }
+        "team" => {
+            // Vanilla /team add|list|remove|join|leave (state only;
+            // display packets are a later slice).
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), world) {
+                    (Some("add"), Some(world)) => match args.get(2) {
+                        Some(name) => {
+                            world
+                                .teams
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .entry(name.to_string())
+                                .or_default();
+                            format!("Created new team [{name}]")
+                        }
+                        None => "Unknown or incomplete command: /team".to_string(),
+                    },
+                    (Some("list"), Some(world)) => {
+                        let teams = world
+                            .teams
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if teams.is_empty() {
+                            "There are no teams".to_string()
+                        } else {
+                            let mut names: Vec<_> = teams.keys().cloned().collect();
+                            names.sort();
+                            format!("There are {} teams: {}", names.len(), names.join(", "))
+                        }
+                    }
+                    (Some("remove"), Some(world)) => match args.get(2) {
+                        Some(name)
+                            if world
+                                .teams
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .remove(*name)
+                                .is_some() =>
+                        {
+                            format!("Removed team [{name}]")
+                        }
+                        _ => "Unknown team".to_string(),
+                    },
+                    (Some("join"), Some(world)) => match args.get(2) {
+                        Some(name) => {
+                            let member = args
+                                .get(3)
+                                .map(|member| member.to_string())
+                                .unwrap_or_else(|| player_name.to_string());
+                            let mut teams = world
+                                .teams
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            match teams.get_mut(*name) {
+                                Some(members) => {
+                                    if !members.contains(&member) {
+                                        members.push(member.clone());
+                                    }
+                                    format!("Added {member} to team [{name}]")
+                                }
+                                None => "Unknown team".to_string(),
+                            }
+                        }
+                        None => "Unknown or incomplete command: /team".to_string(),
+                    },
+                    (Some("leave"), Some(world)) => {
+                        let member = args
+                            .get(2)
+                            .map(|member| member.to_string())
+                            .unwrap_or_else(|| player_name.to_string());
+                        let mut teams = world
+                            .teams
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let mut left = None;
+                        for (name, members) in teams.iter_mut() {
+                            if let Some(index) = members.iter().position(|m| m == &member) {
+                                members.remove(index);
+                                left = Some(name.clone());
+                            }
+                        }
+                        match left {
+                            Some(name) => format!("Removed {member} from team [{name}]"),
+                            None => format!("{member} is not on a team"),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /team".to_string(),
+                }
             }
         }
         "kick" => {
@@ -18482,6 +18716,9 @@ mod tests {
             whitelist_enabled: AtomicBool::new(false),
             world_border: Mutex::new((59_999_968.0, [0.0, 0.0])),
             world_spawn_override: Mutex::new(None),
+            scoreboard_objectives: Mutex::new(std::collections::HashMap::new()),
+            scoreboard_scores: Mutex::new(std::collections::HashMap::new()),
+            teams: Mutex::new(std::collections::HashMap::new()),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

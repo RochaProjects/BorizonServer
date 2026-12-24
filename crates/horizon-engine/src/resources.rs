@@ -94,6 +94,7 @@ pub(crate) struct ServerResources {
     /// vanilla item registry. PLAY uses these for equipped attribute modifiers.
     pub(crate) item_defaults: serde_json::Value,
     pub(crate) mob_effect_ids: Ids,
+    pub(crate) dynamic_registries: horizon_protocol::registry::Dynamic,
     pub(crate) consumable_items: HashMap<i32, ConsumableItem>,
     pub(crate) mending_enchantment_id: Option<i32>,
     pub(crate) unbreaking_enchantment_id: Option<i32>,
@@ -414,6 +415,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         item_ids,
         item_defaults,
         mob_effect_ids,
+        dynamic_registries,
         consumable_items,
         mending_enchantment_id,
         unbreaking_enchantment_id,

@@ -4378,7 +4378,16 @@ impl PlayServer {
                     mob.position[2].floor() as i32,
                 );
                 let sky = resident.level().sky_light(block) - resident.level().sky_darken();
-                if sky >= 12 {
+                // Helmeted undead (the equipment slice's iron helmet)
+                // do not ignite in daylight.
+                let helmeted = matches!(
+                    mob.kind.as_str(),
+                    "minecraft:zombie"
+                        | "minecraft:skeleton"
+                        | "minecraft:husk"
+                        | "minecraft:stray"
+                ) && mob.uuid % 4 == 0;
+                if sky >= 12 && !helmeted {
                     world.mob_entities.ignite(mob.id, 160);
                 }
             }

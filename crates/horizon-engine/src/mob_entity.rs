@@ -1284,6 +1284,14 @@ pub(crate) struct MobEntity {
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
     pub(crate) beam_charge: i32,
+    /// Evoker casting: spell ID (1 vexes, 2 fangs, 0 none), warmup
+    /// ticks remaining, and the age tick the next spell may start.
+    pub(crate) spell_id: u8,
+    pub(crate) spell_warmup: i32,
+    pub(crate) spell_next_at: u64,
+    /// Age tick at which a summoned mob despawns (vex lifetime);
+    /// 0 means no lifetime limit.
+    pub(crate) despawn_at_age: u64,
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -1410,6 +1418,10 @@ impl MobEntityStore {
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
+                spell_id: 0,
+                spell_warmup: 0,
+                spell_next_at: 0,
+                despawn_at_age: 0,
             },
         );
         Ok(id)
@@ -1473,6 +1485,10 @@ impl MobEntityStore {
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
+                spell_id: 0,
+                spell_warmup: 0,
+                spell_next_at: 0,
+                despawn_at_age: 0,
             },
         );
         Ok(id)
@@ -1808,6 +1824,47 @@ impl MobEntityStore {
         BeamOutcome::Idle
     }
 
+    /// Begin an evoker cast: warmup ticks, then the spell performs.
+    pub(crate) fn begin_cast(&self, id: i32, spell_id: u8, warmup: i32, next_at: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.spell_id = spell_id;
+            mob.spell_warmup = warmup;
+            mob.spell_next_at = next_at;
+        }
+    }
+
+    /// Tick a cast down; returns the spell ID on the performing tick.
+    pub(crate) fn tick_cast(&self, id: i32) -> Option<u8> {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let mob = store.mobs.get_mut(&id)?;
+        if mob.spell_id == 0 {
+            return None;
+        }
+        mob.spell_warmup -= 1;
+        if mob.spell_warmup <= 0 {
+            let spell = mob.spell_id;
+            mob.spell_id = 0;
+            return Some(spell);
+        }
+        None
+    }
+
+    pub(crate) fn set_lifetime(&self, id: i32, ticks: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.despawn_at_age = mob.age_ticks + ticks;
+        }
+    }
+
+    /// Remove summoned mobs whose lifetime elapsed (vexes).
+    pub(crate) fn expire_lifetimes(&self) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        store
+            .mobs
+            .retain(|_, mob| mob.despawn_at_age == 0 || mob.age_ticks < mob.despawn_at_age);
+    }
+
     /// Advance loaded mobs once on the shared server tick. Returning `None`
     /// from `move_mob` means the mob's collision chunks are not resident or
     /// not entity-ticking; vanilla freezes entities there, so age and the
@@ -2113,6 +2170,27 @@ mod tests {
         assert_eq!(store.advance_beam(id, 0), BeamOutcome::Idle);
         assert_eq!(store.get(id).unwrap().beam_target, 0);
         assert!(definition("minecraft:elder_guardian").unwrap().beam);
+    }
+
+    #[test]
+    fn evoker_cast_performs_after_warmup_and_vex_lifetime_expires() {
+        let store = MobEntityStore::default();
+        let id = store.spawn(EVOKER, [0.5, 64.0, 0.5], 0.0, 24.0).unwrap();
+        store.begin_cast(id, 2, 3, 100);
+        assert_eq!(store.tick_cast(id), None);
+        assert_eq!(store.tick_cast(id), None);
+        assert_eq!(store.tick_cast(id), Some(2));
+        assert_eq!(store.get(id).unwrap().spell_id, 0);
+        let vex = store.spawn(VEX, [0.5, 66.0, 0.5], 0.0, 14.0).unwrap();
+        store.set_lifetime(vex, 1);
+        store.expire_lifetimes();
+        assert!(store.get(vex).is_some(), "lifetime not elapsed yet");
+        store
+            .tick(|_| None, |_, wanted| Ok(Some((wanted, false))))
+            .unwrap();
+        store.expire_lifetimes();
+        assert!(store.get(vex).is_none());
+        assert!(store.get(id).is_some());
     }
 
     #[test]

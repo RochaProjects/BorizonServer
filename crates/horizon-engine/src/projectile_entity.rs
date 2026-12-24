@@ -28,6 +28,10 @@ pub(crate) struct ProjectileEntity {
     pub(crate) owner_id: i32,
     pub(crate) age_ticks: u64,
     pub(crate) in_ground: bool,
+    /// Evoker fangs: age tick the bite lands (delay + 8) and the age
+    /// tick the entity is discarded. Ordinary projectiles: 0 / long.
+    pub(crate) activate_at_age: u64,
+    pub(crate) life_ticks: u64,
 }
 
 /// Vanilla arrows despawn after a minute stuck in the ground; flying ones
@@ -67,6 +71,21 @@ impl ProjectileEntityStore {
         owner_id: i32,
         effect: Option<(&'static str, i32, i32)>,
     ) -> Result<i32, String> {
+        self.spawn_delayed(kind, position, velocity, damage, owner_id, effect, 0)
+    }
+
+    /// Spawn with an activation delay (evoker fangs warmup).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_delayed(
+        &self,
+        kind: &str,
+        position: [f64; 3],
+        velocity: [f64; 3],
+        damage: f32,
+        owner_id: i32,
+        effect: Option<(&'static str, i32, i32)>,
+        delay_ticks: u64,
+    ) -> Result<i32, String> {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         let id = self.entity_ids.allocate()?;
         let time = SystemTime::now()
@@ -91,6 +110,16 @@ impl ProjectileEntityStore {
                 owner_id,
                 age_ticks: 0,
                 in_ground: false,
+                activate_at_age: if delay_ticks > 0 || kind == "minecraft:evoker_fangs" {
+                    delay_ticks + 8
+                } else {
+                    0
+                },
+                life_ticks: if kind == "minecraft:evoker_fangs" {
+                    delay_ticks + 30
+                } else {
+                    MAX_AGE_TICKS
+                },
             },
         );
         Ok(id)
@@ -130,11 +159,20 @@ impl ProjectileEntityStore {
             let Some(snapshot) = store.projectiles.get(&id).cloned() else {
                 continue;
             };
-            if snapshot.age_ticks >= MAX_AGE_TICKS {
+            if snapshot.age_ticks >= snapshot.life_ticks {
                 store.projectiles.remove(&id);
                 continue;
             }
             if snapshot.in_ground {
+                let projectile = store
+                    .projectiles
+                    .get_mut(&id)
+                    .expect("projectile snapshot remains present");
+                projectile.age_ticks = projectile.age_ticks.saturating_add(1);
+                continue;
+            }
+            if snapshot.kind == "minecraft:evoker_fangs" {
+                // Fangs rise in place: no motion, only the clock.
                 let projectile = store
                     .projectiles
                     .get_mut(&id)

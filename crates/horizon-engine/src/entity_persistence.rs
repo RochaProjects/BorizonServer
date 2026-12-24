@@ -688,6 +688,10 @@ mod tests {
             wool_regrow_at: 0,
             beam_target: 0,
             beam_charge: 0,
+            spell_id: 0,
+            spell_warmup: 0,
+            spell_next_at: 0,
+            despawn_at_age: 0,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

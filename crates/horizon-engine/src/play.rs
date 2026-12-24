@@ -2581,6 +2581,33 @@ impl PlayServer {
                 let dz = target.position[2] - mob.position[2];
                 let horizontal = (dx * dx + dz * dz).sqrt();
                 let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                if mob.kind == "minecraft:evoker" {
+                    // CastingSpell stands still; AvoidEntity backs away
+                    // inside 8 blocks; otherwise hold casting range.
+                    let speed = world
+                        .resources
+                        .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                        .unwrap_or(0.5)
+                        / 2.0;
+                    let velocity = if mob.spell_id != 0 || horizontal >= 8.0 {
+                        [0.0, 0.0]
+                    } else if horizontal > 0.001 {
+                        [-dx / horizontal * speed, -dz / horizontal * speed]
+                    } else {
+                        [0.0, 0.0]
+                    };
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity,
+                        jump_velocity: mob.blocked_horizontal.then(|| {
+                            world
+                                .resources
+                                .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
+                                .unwrap_or(0.42)
+                        }),
+                        yaw,
+                        vertical_velocity: None,
+                    });
+                }
                 if definition.beam && mob.beam_target != 0 {
                     // GuardianAttackGoal stops navigation while charging.
                     return Some(crate::mob_entity::MobSteer {
@@ -2891,6 +2918,131 @@ impl PlayServer {
                 crate::mob_entity::ranged_signature_effect(&mob.kind),
             );
         }
+        // Evoker spells: summon 3 vexes (30-120s lifetime) when few are
+        // near, else fangs (ring close, line of 16 far), 20-tick warmup,
+        // per the reference spell goals. Wololo is a later slice.
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:evoker" {
+                continue;
+            }
+            if mob.spell_id != 0 {
+                if let Some(spell) = world.mob_entities.tick_cast(mob.id) {
+                    world.publish_named_sound(
+                        mob.position,
+                        "minecraft:entity.evoker.cast_spell",
+                        1.0,
+                        1.0,
+                    )?;
+                    if spell == 1 {
+                        if let Some(definition) = crate::mob_entity::definition("minecraft:vex") {
+                            for index in 0..3 {
+                                let offset = [
+                                    (index as f64 - 1.0) * 1.5,
+                                    1.0,
+                                    ((index * 7) % 3) as f64 - 1.0,
+                                ];
+                                let position = [
+                                    mob.position[0] + offset[0],
+                                    mob.position[1] + offset[1],
+                                    mob.position[2] + offset[2],
+                                ];
+                                if let Ok(vex_id) = world.mob_entities.spawn(
+                                    definition,
+                                    position,
+                                    mob.yaw,
+                                    definition.max_health,
+                                ) {
+                                    // 30-120 seconds, deterministic spread.
+                                    let life = 600 + ((mob.uuid >> (index * 8)) % 1800) as u64;
+                                    world.mob_entities.set_lifetime(vex_id, life);
+                                    world
+                                        .entity_chunks_to_save
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner())
+                                        .insert(entity_chunk(position));
+                                }
+                            }
+                        }
+                    } else if let Some(target) = nearest_target(mob.position, 16.0) {
+                        let angle = (target.position[2] - mob.position[2])
+                            .atan2(target.position[0] - mob.position[0]);
+                        let distance_squared = (0..3)
+                            .map(|axis| (target.position[axis] - mob.position[axis]).powi(2))
+                            .sum::<f64>();
+                        let mut place = |x: f64, z: f64, delay: u64| {
+                            let _ = world.projectile_entities.spawn_delayed(
+                                "minecraft:evoker_fangs",
+                                [x, mob.position[1], z],
+                                [0.0; 3],
+                                6.0,
+                                mob.id,
+                                None,
+                                delay,
+                            );
+                        };
+                        if distance_squared < 9.0 {
+                            for i in 0..5 {
+                                let a = angle + f64::from(i) * std::f64::consts::PI * 0.4;
+                                place(
+                                    mob.position[0] + a.cos() * 1.5,
+                                    mob.position[2] + a.sin() * 1.5,
+                                    0,
+                                );
+                            }
+                            for i in 0..8 {
+                                let a = angle
+                                    + f64::from(i) * std::f64::consts::PI * 2.0 / 8.0
+                                    + std::f64::consts::PI * 2.0 / 5.0;
+                                place(
+                                    mob.position[0] + a.cos() * 2.5,
+                                    mob.position[2] + a.sin() * 2.5,
+                                    3,
+                                );
+                            }
+                        } else {
+                            for i in 0..16 {
+                                let reach = 1.25 * f64::from(i + 1);
+                                place(
+                                    mob.position[0] + angle.cos() * reach,
+                                    mob.position[2] + angle.sin() * reach,
+                                    i as u64,
+                                );
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if mob.age_ticks < mob.spell_next_at {
+                continue;
+            }
+            if nearest_target(mob.position, 16.0).is_none() {
+                continue;
+            }
+            let vexes_near = world
+                .mob_entities
+                .all()
+                .iter()
+                .filter(|other| {
+                    other.kind == "minecraft:vex"
+                        && (0..3)
+                            .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
+                            .sum::<f64>()
+                            <= 256.0
+                })
+                .count();
+            // Reference rolls 1..8 against the nearby vex count; the
+            // deterministic stand-in summons only when none are near.
+            let (spell, interval, sound) = if vexes_near == 0 {
+                (1, 340, "minecraft:entity.evoker.prepare_summon")
+            } else {
+                (2, 100, "minecraft:entity.evoker.prepare_attack")
+            };
+            world
+                .mob_entities
+                .begin_cast(mob.id, spell, 20, mob.age_ticks + interval);
+            world.publish_named_sound(mob.position, sound, 1.0, 1.0)?;
+        }
         // Guardian beam: charge 80 ticks (60 elder) at a target beyond
         // 3 blocks, then indirect-magic plus attack damage, per the
         // reference GuardianAttackGoal. Line-of-sight is not modelled
@@ -2981,6 +3133,38 @@ impl PlayServer {
             }
         })?;
         for projectile in world.projectile_entities.all() {
+            if projectile.kind == "minecraft:evoker_fangs" {
+                // Bite once, 8 ticks after the warmup delay, in the
+                // 0.5x0.8 box inflated 0.2 sideways (reference).
+                if projectile.age_ticks == projectile.activate_at_age {
+                    world.publish_entity_status(projectile.id, projectile.position, 4)?;
+                    world.publish_named_sound(
+                        projectile.position,
+                        "minecraft:entity.evoker_fangs.attack",
+                        1.0,
+                        1.0,
+                    )?;
+                    for player in &mob_targets {
+                        let inside = (player.position[0] - projectile.position[0]).abs() <= 0.75
+                            && (player.position[2] - projectile.position[2]).abs() <= 0.75
+                            && player.position[1] < projectile.position[1] + 0.8
+                            && player.position[1] + 1.8 > projectile.position[1];
+                        if inside {
+                            world.player_broadcast.queue_attack(
+                                player.entity_id,
+                                PendingPlayerAttack {
+                                    damage: projectile.damage,
+                                    source_yaw: player.yaw,
+                                    damage_name: "minecraft:indirect_magic",
+                                    attacker_name: None,
+                                    effect: None,
+                                },
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
             if projectile.in_ground {
                 continue;
             }
@@ -3305,6 +3489,7 @@ impl PlayServer {
             }
         }
         world.mob_entities.regrow_wool();
+        world.mob_entities.expire_lifetimes();
         // Ambient mob sounds, roughly vanilla cadence.
         for mob in world.mob_entities.all() {
             if mob.age_ticks > 0 && (mob.uuid as u64 ^ mob.age_ticks).is_multiple_of(997) {
@@ -13276,6 +13461,18 @@ fn send_mob_metadata(
             17,
             entity_data::serializer::INT,
             EntityDataValue::Int(mob.beam_target),
+        ));
+    }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:evoker" | "minecraft:illusioner"
+    ) && previous.map_or(mob.spell_id != 0, |prev| prev.spell_id != mob.spell_id)
+    {
+        // SpellcasterIllager.DATA_SPELL_CASTING_ID: the casting pose.
+        values.push((
+            17,
+            entity_data::serializer::BYTE,
+            EntityDataValue::Byte(mob.spell_id as i8),
         ));
     }
     if mob.kind == "minecraft:sheep"

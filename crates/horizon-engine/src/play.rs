@@ -2937,10 +2937,15 @@ impl PlayServer {
                         });
                     }
                 }
+                let piglin_calm = mob.kind == "minecraft:piglin"
+                    && !mob.aggro
+                    && nearest_target(mob.position, 16.0)
+                        .is_none_or(|player| wearing_gold_armor(world, player));
                 if (!definition.hostile
                     && !(mob.aggro
                         && matches!(mob.kind.as_str(), "minecraft:bee" | "minecraft:wolf")))
                     || spider_neutral
+                    || piglin_calm
                     || (definition.neutral_until_provoked && !mob.aggro)
                 {
                     // Villagers flee zombies they can see nearby.
@@ -3342,6 +3347,9 @@ impl PlayServer {
             let Some(target) = nearest_target(mob.position, 2.2) else {
                 continue;
             };
+            if mob.kind == "minecraft:piglin" && !mob.aggro && wearing_gold_armor(world, target) {
+                continue;
+            }
             if !world.mob_entities.try_attack(mob.id) {
                 continue;
             }
@@ -17123,6 +17131,19 @@ fn explode_at(
         }
     }
     Ok(())
+}
+
+fn wearing_gold_armor(world: &PreparedPlayWorld, player: &BroadcastedPlayer) -> bool {
+    player.equipment.iter().any(|(slot, stack)| {
+        (2..=5).contains(slot)
+            && stack.as_ref().is_some_and(|stack| {
+                world
+                    .resources
+                    .item_ids
+                    .name(stack.item)
+                    .is_some_and(|name| name.contains("golden_"))
+            })
+    })
 }
 
 fn explosive_radius(kind: &str) -> Option<f64> {

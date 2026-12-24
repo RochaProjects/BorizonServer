@@ -2033,6 +2033,7 @@ struct BroadcastedPlayer {
     effects: Vec<ActiveStatusEffect>,
     equipment: Vec<(u8, Option<Stack>)>,
     using_hand: Option<i32>,
+    sleeping: bool,
 }
 
 #[derive(Default)]
@@ -2443,6 +2444,27 @@ impl PlayServer {
                     .unwrap_or_else(|error| error.into_inner());
                 let _ = horizon_world::world_saved_data::WorldSavedData::new(&world.world_root)
                     .save_weather(&weather);
+            }
+        }
+        // Sleep: when every survival/adventure player sleeps through
+        // the night, jump to morning (vanilla ServerLevel sleep skip;
+        // players_sleeping_percentage gamerule is a later slice).
+        {
+            let players = world.player_broadcast.all();
+            let eligible: Vec<_> = players
+                .iter()
+                .filter(|player| matches!(player.game_mode, 0 | 2))
+                .collect();
+            if !eligible.is_empty() && eligible.iter().all(|player| player.sleeping) {
+                let day_time = runtime
+                    .dimension("minecraft:overworld")
+                    .map_or(0, |dimension| dimension.day_time());
+                let daytime = day_time.rem_euclid(24_000);
+                if (12_542..23_460).contains(&daytime)
+                    && let Some(dimension) = runtime.dimension_mut("minecraft:overworld")
+                {
+                    dimension.set_day_time(day_time - daytime + 24_000);
+                }
             }
         }
         runtime.tick_scheduled(&world.resources.behaviours);
@@ -6601,6 +6623,7 @@ impl PreparedPlayWorld {
             effects: active_effects.values().cloned().collect(),
             equipment: inventory.equipment_snapshot(selected_slot),
             using_hand: None,
+            sleeping: false,
         });
         let player_name = configured.profile.name.clone();
         let player_uuid = configured.profile.uuid;
@@ -7970,6 +7993,8 @@ struct PlayerSession {
     riding: Option<i32>,
     known_passengers: HashMap<i32, Vec<i32>>,
     known_bossbars: HashMap<String, BossBarState>,
+    sleeping: bool,
+    last_sent_clock: Option<(i64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -8247,6 +8272,8 @@ impl PlayerSession {
             riding: None,
             known_passengers: HashMap::new(),
             known_bossbars: HashMap::new(),
+            sleeping: false,
+            last_sent_clock: None,
         };
         // The spawn batch is sent first, but the rest of the announced view
         // must already be queued even if the player remains in this chunk.
@@ -8780,6 +8807,7 @@ fn run_play_session(
                 sync_scoreboard(writer, player, world)?;
                 sync_world_border(writer, player, world)?;
                 sync_bossbars(writer, player, world)?;
+                sync_time(writer, player, world)?;
                 publish_player_state(player, world);
             }
             next_tick += SERVER_TICK;
@@ -13975,6 +14003,7 @@ fn process_play_packet(
         }
         play::Serverbound::PlayerCommand(packet) if packet.id == player.entity_id => {
             match packet.action {
+                0 => player.sleeping = false,
                 1 => player.sprinting = true,
                 2 => player.sprinting = false,
                 _ => {}
@@ -15624,6 +15653,33 @@ fn process_use_item_on(
                     pitch: 0.0,
                     forced: true,
                 });
+                // Sleep only at night (vanilla canSleep window); the
+                // shared tick skips to morning once everyone sleeps.
+                let daytime = {
+                    let runtime = world
+                        .runtime
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    runtime
+                        .dimension("minecraft:overworld")
+                        .map_or(0, |dimension| dimension.day_time().rem_euclid(24_000))
+                };
+                if (12_542..23_460).contains(&daytime) {
+                    player.sleeping = true;
+                } else {
+                    writer
+                        .send(
+                            &play::Clientbound::SystemChat(play::SystemChat {
+                                content: Tag::compound([(
+                                    "translate",
+                                    Tag::String("block.minecraft.bed.no_sleep".into()),
+                                )]),
+                                overlay: false,
+                            })
+                            .encode(),
+                        )
+                        .map_err(|error| format!("send bed no-sleep message: {error}"))?;
+                }
             }
         }
     }
@@ -17983,6 +18039,7 @@ fn publish_player_state(player: &PlayerSession, world: &PreparedPlayWorld) {
         entry.effects = player.active_effects.values().cloned().collect();
         entry.equipment = player.inventory.equipment_snapshot(player.selected_slot);
         entry.using_hand = player.item_use.as_ref().map(|use_state| use_state.hand);
+        entry.sleeping = player.sleeping;
     }
     // If the entry was removed by finish_player_session racing with a final
     // tick, do not re-insert a stale snapshot.
@@ -18750,6 +18807,75 @@ fn sync_world_border(
 }
 
 /// Diff custom boss bars into this session (add/remove/update packets).
+
+/// World clock sync: full clock on join and on jumps (`/time set`,
+/// sleep skip), game time alone every second like vanilla.
+fn sync_time(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    if !player.loaded {
+        return Ok(());
+    }
+    let (day_time, game_time) = {
+        let runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (
+            runtime
+                .dimension("minecraft:overworld")
+                .map_or(0, |dimension| dimension.day_time()),
+            runtime.game_time(),
+        )
+    };
+    // Morning wakes sleepers (sleep skip or /time set day).
+    if player.sleeping && !(12_542..23_460).contains(&day_time.rem_euclid(24_000)) {
+        player.sleeping = false;
+    }
+    let jumped = match player.last_sent_clock {
+        None => true,
+        Some((last_day, last_tick)) => {
+            day_time != last_day + (player.server_tick - last_tick) as i64 && day_time != last_day
+        }
+    };
+    if jumped {
+        let clock = world
+            .resources
+            .dynamic_registries
+            .id("minecraft:world_clock", "minecraft:overworld")
+            .unwrap_or(0);
+        writer
+            .send(
+                &play::Clientbound::SetTime(play::SetTime {
+                    game_time,
+                    clocks: vec![play::ClockState {
+                        clock,
+                        total_ticks: day_time,
+                        partial_tick: 0.0,
+                        rate: 1.0,
+                    }],
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("sync world clock: {error}"))?;
+        player.last_sent_clock = Some((day_time, player.server_tick));
+    } else if player.server_tick.is_multiple_of(20) {
+        writer
+            .send(
+                &play::Clientbound::SetTime(play::SetTime {
+                    game_time,
+                    clocks: Vec::new(),
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("sync game time: {error}"))?;
+        player.last_sent_clock = Some((day_time, player.server_tick));
+    }
+    Ok(())
+}
+
 fn sync_bossbars(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -22750,6 +22876,7 @@ mod tests {
             effects: Vec::new(),
             equipment: Vec::new(),
             using_hand: None,
+            sleeping: false,
         });
         world
             .set_player_chunk(drop_viewer.entity_id, ChunkPos::new(0, 0))
@@ -22833,6 +22960,7 @@ mod tests {
             effects: Vec::new(),
             equipment: Vec::new(),
             using_hand: None,
+            sleeping: false,
         });
         let far_id = world
             .mob_entities
@@ -22883,6 +23011,7 @@ mod tests {
             effects: Vec::new(),
             equipment: Vec::new(),
             using_hand: None,
+            sleeping: false,
         });
         world
             .set_player_chunk(drop_viewer.entity_id, ChunkPos::new(0, 0))

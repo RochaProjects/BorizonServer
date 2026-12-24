@@ -2195,7 +2195,7 @@ impl PlayServer {
         // Mob deaths inside this tick defer their loot until the runtime
         // lock drops: `spawn_mob_death_loot` reads game rules through the
         // same lock, so calling it here would deadlock the tick.
-        let mut deferred_mob_loot: Vec<(String, [f64; 3])> = Vec::new();
+        let mut deferred_mob_loot: Vec<(String, [f64; 3], f64)> = Vec::new();
         let day_time = runtime
             .dimension("minecraft:overworld")
             .map_or(0, |dimension| dimension.day_time())
@@ -2389,6 +2389,23 @@ impl PlayServer {
                     return Some(crate::mob_entity::MobSteer {
                         velocity: [0.0, 0.0],
                         jump_velocity: None,
+                        yaw,
+                    });
+                }
+                if definition.hops_and_splits {
+                    // Slimes hop: sit half the cycle, then leap toward
+                    // the target. Airborne steering stays straight.
+                    if mob.age_ticks % 20 < 10 && mob.on_ground {
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            jump_velocity: None,
+                            yaw,
+                        });
+                    }
+                    let hop_speed = 0.22;
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity: [dx / horizontal * hop_speed, dz / horizontal * hop_speed],
+                        jump_velocity: mob.on_ground.then_some(0.42),
                         yaw,
                     });
                 }
@@ -2626,7 +2643,7 @@ impl PlayServer {
                         if outcome.died { "death" } else { "hurt" },
                     )?;
                     if outcome.died {
-                        deferred_mob_loot.push((mob.kind.clone(), outcome.position));
+                        deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
                     }
                 }
             }
@@ -2846,7 +2863,11 @@ impl PlayServer {
                                 if outcome.died { 3 } else { 2 },
                             )?;
                             if outcome.died {
-                                deferred_mob_loot.push((other.kind.clone(), outcome.position));
+                                deferred_mob_loot.push((
+                                    other.kind.clone(),
+                                    outcome.position,
+                                    other.width,
+                                ));
                             }
                         }
                     }
@@ -2922,8 +2943,8 @@ impl PlayServer {
         drop(runtime);
         world.publish_block_changes(changes)?;
         world.publish_level_events(events)?;
-        for (kind, position) in deferred_mob_loot {
-            spawn_mob_death_loot(world, &kind, position, false)?;
+        for (kind, position, width) in deferred_mob_loot {
+            spawn_mob_death_loot(world, &kind, position, width, false)?;
         }
         save_result?;
         Ok(())
@@ -6252,7 +6273,7 @@ fn process_player_attack(
         if outcome.died { "death" } else { "hurt" },
     )?;
     if outcome.died {
-        spawn_mob_death_loot(world, &mob.kind, outcome.position, true)?;
+        spawn_mob_death_loot(world, &mob.kind, outcome.position, mob.width, true)?;
     } else if crate::mob_entity::definition(&mob.kind)
         .is_some_and(|definition| definition.neutral_until_provoked)
     {
@@ -6325,8 +6346,45 @@ fn spawn_mob_death_loot(
     world: &PreparedPlayWorld,
     kind: &str,
     position: [f64; 3],
+    mob_width: f64,
     killed_by_player: bool,
 ) -> Result<(), String> {
+    // Slime family splits on death into 2-4 small children (size 1,
+    // harmless in vanilla: they still hop but deal no melee damage —
+    // attack_damage attribute of the kind applies here until per-size
+    // attributes land).
+    if let Some(definition) = crate::mob_entity::definition(kind)
+        && definition.hops_and_splits
+        && mob_width > 0.6
+    {
+        let children = {
+            let mut random = world
+                .loot_random
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            2 + (random.next_double() * 3.0) as usize
+        };
+        for index in 0..children {
+            let offset = [
+                position[0] + (index as f64 - 1.0) * 0.4,
+                position[1],
+                position[2] + ((index % 2) as f64 - 0.5) * 0.4,
+            ];
+            if let Ok(id) = world
+                .mob_entities
+                .spawn(definition, offset, (index as f32) * 90.0, 1.0)
+            {
+                world
+                    .mob_entities
+                    .set_geometry_and_health(id, 0.52, 0.52, 1.0);
+            }
+        }
+        world
+            .entity_chunks_to_save
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(entity_chunk(position));
+    }
     let mob_drops = world
         .runtime
         .lock()
@@ -6748,6 +6806,7 @@ fn handle_chat_command(
                                         world,
                                         &mob.kind,
                                         mob.position,
+                                        mob.width,
                                         false,
                                     );
                                 }

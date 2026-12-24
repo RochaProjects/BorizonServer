@@ -42,6 +42,8 @@ pub(crate) struct MobDefinition {
     /// Enderman family: neutral until provoked (hurt or stared at),
     /// teleports when hurt.
     pub(crate) neutral_until_provoked: bool,
+    /// Slime family: hops instead of walking, splits on death.
+    pub(crate) hops_and_splits: bool,
 }
 
 /// First vertical slice (E4 order): zombie, 0.6 × 1.95 as in the reference.
@@ -58,6 +60,7 @@ pub(crate) const ZOMBIE: MobDefinition = MobDefinition {
     explodes: false,
     neutral_in_daylight: false,
     neutral_until_provoked: false,
+    hops_and_splits: false,
 };
 
 /// Second family, proving the owner is not zombie-shaped: passive, wider,
@@ -75,6 +78,7 @@ pub(crate) const COW: MobDefinition = MobDefinition {
     explodes: false,
     neutral_in_daylight: false,
     neutral_until_provoked: false,
+    hops_and_splits: false,
 };
 
 pub(crate) const PIG: MobDefinition = MobDefinition {
@@ -90,6 +94,7 @@ pub(crate) const PIG: MobDefinition = MobDefinition {
     explodes: false,
     neutral_in_daylight: false,
     neutral_until_provoked: false,
+    hops_and_splits: false,
 };
 
 pub(crate) const SHEEP: MobDefinition = MobDefinition {
@@ -105,6 +110,7 @@ pub(crate) const SHEEP: MobDefinition = MobDefinition {
     explodes: false,
     neutral_in_daylight: false,
     neutral_until_provoked: false,
+    hops_and_splits: false,
 };
 
 pub(crate) const CHICKEN: MobDefinition = MobDefinition {
@@ -120,6 +126,7 @@ pub(crate) const CHICKEN: MobDefinition = MobDefinition {
     explodes: false,
     neutral_in_daylight: false,
     neutral_until_provoked: false,
+    hops_and_splits: false,
 };
 
 pub(crate) const SKELETON: MobDefinition = MobDefinition {
@@ -135,6 +142,7 @@ pub(crate) const SKELETON: MobDefinition = MobDefinition {
     explodes: false,
     neutral_in_daylight: false,
     neutral_until_provoked: false,
+    hops_and_splits: false,
 };
 
 pub(crate) const CREEPER: MobDefinition = MobDefinition {
@@ -150,6 +158,7 @@ pub(crate) const CREEPER: MobDefinition = MobDefinition {
     explodes: true,
     neutral_in_daylight: false,
     neutral_until_provoked: false,
+    hops_and_splits: false,
 };
 
 pub(crate) const SPIDER: MobDefinition = MobDefinition {
@@ -165,6 +174,7 @@ pub(crate) const SPIDER: MobDefinition = MobDefinition {
     explodes: false,
     neutral_in_daylight: true,
     neutral_until_provoked: false,
+    hops_and_splits: false,
 };
 
 macro_rules! variant {
@@ -182,6 +192,7 @@ macro_rules! variant {
             explodes: false,
             neutral_in_daylight: false,
             neutral_until_provoked: false,
+            hops_and_splits: false,
         };
     };
 }
@@ -236,6 +247,42 @@ pub(crate) const ENDERMAN: MobDefinition = MobDefinition {
     explodes: false,
     neutral_in_daylight: false,
     neutral_until_provoked: true,
+    hops_and_splits: false,
+};
+
+/// Medium slime (size 2): 1.04 × 1.04, health size². Death splits into
+/// small (size 1) slimes; large (size 4) arrives with natural spawning
+/// size rolls.
+pub(crate) const SLIME: MobDefinition = MobDefinition {
+    kind: "minecraft:slime",
+    width: 1.04,
+    height: 1.04,
+    step_height: 0.6,
+    max_health: 4.0,
+    xp_reward: (2, 2),
+    hostile: true,
+    burns_in_daylight: false,
+    ranged: false,
+    explodes: false,
+    neutral_in_daylight: false,
+    neutral_until_provoked: false,
+    hops_and_splits: true,
+};
+
+pub(crate) const MAGMA_CUBE: MobDefinition = MobDefinition {
+    kind: "minecraft:magma_cube",
+    width: 1.04,
+    height: 1.04,
+    step_height: 0.6,
+    max_health: 4.0,
+    xp_reward: (2, 2),
+    hostile: true,
+    burns_in_daylight: false,
+    ranged: false,
+    explodes: false,
+    neutral_in_daylight: false,
+    neutral_until_provoked: false,
+    hops_and_splits: true,
 };
 
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
@@ -254,6 +301,8 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:cave_spider" => Some(CAVE_SPIDER),
         "minecraft:wither_skeleton" => Some(WITHER_SKELETON),
         "minecraft:enderman" => Some(ENDERMAN),
+        "minecraft:slime" => Some(SLIME),
+        "minecraft:magma_cube" => Some(MAGMA_CUBE),
         _ => None,
     }
 }
@@ -566,6 +615,17 @@ impl MobEntityStore {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Resize a mob (slime split children) and reset its health pool.
+    pub(crate) fn set_geometry_and_health(&self, id: i32, width: f64, height: f64, health: f32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.width = width;
+            mob.height = height;
+            mob.max_health = health;
+            mob.health = health;
         }
     }
 

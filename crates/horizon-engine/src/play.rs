@@ -2928,6 +2928,98 @@ impl PlayServer {
                 }
             }
         }
+        // Natural passive spawning: every 20 seconds, farm animals on
+        // bright solid ground 24-32 blocks out, under the vanilla
+        // passive cap (10 per player). Biome lists/packs are E6.
+        if runtime.game_time().rem_euclid(400) == 0 && runtime.game_rules().bool("spawn_mobs") {
+            let players: Vec<_> = world
+                .player_broadcast
+                .all()
+                .into_iter()
+                .filter(|player| matches!(player.game_mode, 0 | 2))
+                .collect();
+            let passive_count = world
+                .mob_entities
+                .all()
+                .iter()
+                .filter(|mob| {
+                    crate::mob_entity::definition(&mob.kind)
+                        .is_some_and(|definition| !definition.hostile)
+                })
+                .count();
+            if !players.is_empty() && passive_count < 10 * players.len() {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                for player in &players {
+                    for _ in 0..4 {
+                        let angle = random.next_double() * std::f64::consts::TAU;
+                        let distance = 24.0 + random.next_double() * 8.0;
+                        let x = (player.position[0] + angle.sin() * distance).floor() as i32;
+                        let z = (player.position[2] + angle.cos() * distance).floor() as i32;
+                        let top = player.position[1].floor() as i32 + 8;
+                        let bottom = player.position[1].floor() as i32 - 16;
+                        let level = resident.level();
+                        let Some(ground_y) = passive_spawn_ground_y(
+                            x,
+                            z,
+                            top,
+                            bottom,
+                            |pos| {
+                                level.is_loaded(pos)
+                                    && world
+                                        .resources
+                                        .behaviours
+                                        .facts(level.block_state(pos))
+                                        .flags
+                                        & state_flags::FULL_COLLISION
+                                        != 0
+                            },
+                            |pos| {
+                                level.is_loaded(pos)
+                                    && world
+                                        .resources
+                                        .behaviours
+                                        .facts(level.block_state(pos))
+                                        .flags
+                                        & state_flags::COLLISION_EMPTY
+                                        != 0
+                            },
+                            |pos| {
+                                (level.sky_light(pos) - level.sky_darken())
+                                    .max(level.block_light(pos))
+                            },
+                        ) else {
+                            continue;
+                        };
+                        let definition = [
+                            crate::mob_entity::COW,
+                            crate::mob_entity::PIG,
+                            crate::mob_entity::SHEEP,
+                            crate::mob_entity::CHICKEN,
+                        ][(random.next_double() * 4.0) as usize % 4];
+                        let max_health = world
+                            .resources
+                            .entity_attribute_default(definition.kind, "minecraft:max_health")
+                            .map(|value| value as f32)
+                            .filter(|value| value.is_finite() && *value > 0.0)
+                            .unwrap_or(definition.max_health);
+                        world.mob_entities.spawn(
+                            definition,
+                            [
+                                f64::from(x) + 0.5,
+                                f64::from(ground_y + 1),
+                                f64::from(z) + 0.5,
+                            ],
+                            (random.next_double() * 360.0) as f32,
+                            max_health,
+                        )?;
+                        break;
+                    }
+                }
+            }
+        }
         // Creeper fuse and explosion: swell while a target is inside 3
         // blocks, wind down when it leaves, explode at max swell. Block
         // destruction honours `mob_griefing`; damage falls off with
@@ -6710,15 +6802,45 @@ fn monster_spawn_ground_y(
     z: i32,
     top: i32,
     bottom: i32,
+    is_solid: impl FnMut(BlockPos) -> bool,
+    is_open: impl FnMut(BlockPos) -> bool,
+    brightness: impl FnMut(BlockPos) -> i32,
+) -> Option<i32> {
+    spawn_ground_y(x, z, top, bottom, is_solid, is_open, brightness, |light| {
+        light <= 7
+    })
+}
+
+/// Passive counterpart: bright ground (vanilla animals need light >= 9).
+fn passive_spawn_ground_y(
+    x: i32,
+    z: i32,
+    top: i32,
+    bottom: i32,
+    is_solid: impl FnMut(BlockPos) -> bool,
+    is_open: impl FnMut(BlockPos) -> bool,
+    brightness: impl FnMut(BlockPos) -> i32,
+) -> Option<i32> {
+    spawn_ground_y(x, z, top, bottom, is_solid, is_open, brightness, |light| {
+        light >= 9
+    })
+}
+
+fn spawn_ground_y(
+    x: i32,
+    z: i32,
+    top: i32,
+    bottom: i32,
     mut is_solid: impl FnMut(BlockPos) -> bool,
     mut is_open: impl FnMut(BlockPos) -> bool,
     mut brightness: impl FnMut(BlockPos) -> i32,
+    light_ok: impl Fn(i32) -> bool,
 ) -> Option<i32> {
     (bottom..=top).rev().find(|y| {
         is_solid(BlockPos::new(x, *y, z))
             && is_open(BlockPos::new(x, y + 1, z))
             && is_open(BlockPos::new(x, y + 2, z))
-            && brightness(BlockPos::new(x, y + 1, z)) <= 7
+            && light_ok(brightness(BlockPos::new(x, y + 1, z)))
     })
 }
 

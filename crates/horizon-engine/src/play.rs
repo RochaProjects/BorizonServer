@@ -2439,6 +2439,36 @@ impl PlayServer {
                         }
                     }
                 }
+                if mob.kind == "minecraft:sheep" && mob.sheared && mob.age_ticks % 200 == 0 {
+                    // Grazing: sheared sheep eats grass, regrows wool,
+                    // grass block becomes dirt.
+                    let below = BlockPos::new(feet.x, feet.y - 1, feet.z);
+                    let resident = runtime
+                        .dimension("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered")
+                        .resident();
+                    if resident.level().is_loaded(below) {
+                        let state = resident.level().block_state(below);
+                        let name = world
+                            .resources
+                            .registry
+                            .state(state)
+                            .map(|state| state.name.as_ref())
+                            .unwrap_or("");
+                        if name == "minecraft:grass_block"
+                            && let Some(dirt) =
+                                world.resources.registry.default_state("minecraft:dirt")
+                        {
+                            runtime
+                                .dimension_mut("minecraft:overworld")
+                                .expect("the PLAY Overworld is registered")
+                                .resident_mut()
+                                .set_block(&world.resources.behaviours, below, dirt, 3);
+                            world.mob_entities.set_wool_color(mob.id, mob.wool_color);
+                            changes_made = true;
+                        }
+                    }
+                }
                 if mob.kind == "minecraft:zombie"
                     && world.difficulty() == 3
                     && mob.blocked_horizontal

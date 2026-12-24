@@ -4276,6 +4276,15 @@ impl PlayServer {
                         },
                     );
                     world.projectile_entities.remove(projectile.id);
+                    if let Some(radius) = explosive_radius(&projectile.kind) {
+                        explode_at(
+                            world,
+                            &mob_targets,
+                            projectile.position,
+                            radius,
+                            &mut deferred_mob_loot,
+                        )?;
+                    }
                     break;
                 }
             }
@@ -4308,6 +4317,15 @@ impl PlayServer {
                     projectile.damage
                 };
                 world.projectile_entities.remove(projectile.id);
+                if let Some(radius) = explosive_radius(&projectile.kind) {
+                    explode_at(
+                        world,
+                        &mob_targets,
+                        projectile.position,
+                        radius,
+                        &mut deferred_mob_loot,
+                    )?;
+                }
                 if damage > 0.0
                     && let Some(outcome) = world.mob_entities.hurt(mob.id, damage, [0.0; 3])
                 {
@@ -16959,6 +16977,72 @@ fn sync_mob_entities(
         }
     }
     Ok(())
+}
+
+/// Explosive projectile detonation: area damage with falloff plus
+/// the generic explosion sound. Block destruction stays with the
+/// creeper/TNT extraction.
+fn explode_at(
+    world: &PreparedPlayWorld,
+    targets: &[BroadcastedPlayer],
+    position: [f64; 3],
+    radius: f64,
+    deferred_mob_loot: &mut Vec<(String, [f64; 3], f64)>,
+) -> Result<(), String> {
+    world.publish_named_sound(position, "minecraft:entity.generic.explode", 4.0, 0.7)?;
+    for player in targets {
+        let distance = (0..3)
+            .map(|axis| (player.position[axis] - position[axis]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let damage = explosion_damage(radius, distance);
+        if damage > 0.0 {
+            let dx = player.position[0] - position[0];
+            let dz = player.position[2] - position[2];
+            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+            world.player_broadcast.queue_attack(
+                player.entity_id,
+                PendingPlayerAttack {
+                    damage,
+                    source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
+                    damage_name: "minecraft:explosion",
+                    attacker_name: None,
+                    effect: None,
+                    knockback: [dx / horizontal * 0.8, 0.4, dz / horizontal * 0.8],
+                },
+            );
+        }
+    }
+    for mob in world.mob_entities.all() {
+        let distance = (0..3)
+            .map(|axis| (mob.position[axis] - position[axis]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let damage = explosion_damage(radius, distance);
+        if damage > 0.0
+            && let Some(outcome) = world.mob_entities.hurt(mob.id, damage, [0.0; 3])
+        {
+            world.publish_entity_status(
+                mob.id,
+                outcome.position,
+                if outcome.died { 3 } else { 2 },
+            )?;
+            if outcome.died {
+                deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn explosive_radius(kind: &str) -> Option<f64> {
+    match kind {
+        "minecraft:fireball" => Some(1.0),
+        "minecraft:wither_skull" => Some(1.0),
+        "minecraft:dragon_fireball" => Some(1.0),
+        "minecraft:wind_charge" => Some(1.2),
+        _ => None,
+    }
 }
 
 /// Swept segment vs the player box expanded by the vanilla projectile

@@ -8978,6 +8978,79 @@ fn advancement_definitions(
         .collect()
 }
 
+/// Grant `inventory_changed` advancement criteria whose item condition
+/// the inventory now satisfies (plain item ids and id lists; tag and
+/// predicate conditions are a later slice).
+fn refresh_advancement_triggers(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    inventory: &std::collections::HashMap<String, i32>,
+) -> Result<(), String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+    let mut progress = Vec::new();
+    for (id, definition) in world.resources.loot.advancements() {
+        let Some(criteria) = definition["criteria"].as_object() else {
+            continue;
+        };
+        let done = player.advancements_done.entry(id.clone()).or_default();
+        let mut granted = Vec::new();
+        for (name, criterion) in criteria {
+            if done.contains(name)
+                || criterion["trigger"].as_str() != Some("minecraft:inventory_changed")
+            {
+                continue;
+            }
+            let Some(items) = criterion["conditions"]["items"].as_array() else {
+                continue;
+            };
+            let satisfied = items.iter().all(|condition| {
+                let wanted: Vec<&str> = match &condition["items"] {
+                    serde_json::Value::String(single) => vec![single.as_str()],
+                    serde_json::Value::Array(list) => {
+                        list.iter().filter_map(|v| v.as_str()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                !wanted.is_empty()
+                    && wanted
+                        .iter()
+                        .any(|item| inventory.get(*item).copied().unwrap_or(0) > 0)
+            });
+            if satisfied && !items.is_empty() {
+                done.push(name.clone());
+                granted.push((name.clone(), Some(now)));
+            }
+        }
+        if done.is_empty() {
+            player.advancements_done.remove(id);
+        }
+        if !granted.is_empty() {
+            progress.push((id.clone(), granted));
+        }
+    }
+    if progress.is_empty() {
+        return Ok(());
+    }
+    writer
+        .send(
+            &play::Clientbound::UpdateAdvancements(
+                horizon_protocol::packets::play::UpdateAdvancements {
+                    reset: false,
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    progress,
+                    show: true,
+                },
+            )
+            .encode(),
+        )
+        .map_err(|error| format!("send advancement progress: {error}"))
+}
+
 fn refresh_recipe_unlocks(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -8985,6 +9058,7 @@ fn refresh_recipe_unlocks(
     entered_water: bool,
 ) -> Result<(), String> {
     let inventory = player.inventory.item_counts(&world.resources.item_ids);
+    refresh_advancement_triggers(writer, player, world, &inventory)?;
     let unlocked = crate::crafting::unlock_recipes_from_inventory(
         world.resources.loot.advancements(),
         &inventory,

@@ -695,6 +695,7 @@ mod tests {
             attack_step: 0,
             attack_timer: 0,
             aggressive: false,
+            powered: false,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

@@ -2776,17 +2776,39 @@ impl PlayServer {
                         / 2.0;
                     let velocity = if horizontal < 8.0 && horizontal > 0.001 {
                         [-dx / horizontal * speed, -dz / horizontal * speed]
+                    } else if matches!(
+                        mob.kind.as_str(),
+                        "minecraft:skeleton" | "minecraft:stray" | "minecraft:bogged"
+                    ) && horizontal > 0.001
+                    {
+                        // Skeleton strafe: sidestep, flipping direction
+                        // every second while shooting.
+                        let sign = if (mob.age_ticks / 20) % 2 == 0 {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        [
+                            -dz / horizontal * speed * 0.6 * sign,
+                            dx / horizontal * speed * 0.6 * sign,
+                        ]
                     } else {
                         [0.0, 0.0]
                     };
                     return Some(crate::mob_entity::MobSteer {
                         velocity,
-                        jump_velocity: mob.blocked_horizontal.then(|| {
-                            world
-                                .resources
-                                .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
-                                .unwrap_or(0.42)
-                        }),
+                        jump_velocity: if mob.kind == "minecraft:breeze" && mob.age_ticks % 40 == 0
+                        {
+                            // Breeze leap between wind-charge shots.
+                            Some(0.6)
+                        } else {
+                            mob.blocked_horizontal.then(|| {
+                                world
+                                    .resources
+                                    .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
+                                    .unwrap_or(0.42)
+                            })
+                        },
                         yaw,
                         vertical_velocity: None,
                     });
@@ -3049,7 +3071,10 @@ impl PlayServer {
         // Blaze volleys and ghast charging run their own state machines;
         // the rest shoot on the shared 40-tick cooldown.
         for mob in world.mob_entities.all() {
-            if !crate::mob_entity::definition(&mob.kind).is_some_and(|definition| definition.ranged)
+            let trident_drowned = mob.kind == "minecraft:drowned" && mob.uuid % 2 == 0;
+            if !trident_drowned
+                && !crate::mob_entity::definition(&mob.kind)
+                    .is_some_and(|definition| definition.ranged)
             {
                 continue;
             }
@@ -3166,13 +3191,18 @@ impl PlayServer {
                     roll,
                 )
             } else {
-                let damage = match definition.projectile {
-                    // Blaze fireball and witch harming potion are flat.
-                    "minecraft:small_fireball" => 5.0,
-                    "minecraft:fireball" => 6.0,
-                    "minecraft:potion" => 6.0,
-                    "minecraft:shulker_bullet" => 4.0,
-                    _ => [0.0, 3.0, 4.0, 5.0][world.difficulty().clamp(0, 3) as usize],
+                let damage = if trident_drowned {
+                    8.0
+                } else {
+                    match definition.projectile {
+                        // Blaze fireball and witch harming potion are flat.
+                        "minecraft:small_fireball" => 5.0,
+                        "minecraft:fireball" => 6.0,
+                        "minecraft:potion" => 6.0,
+                        "minecraft:shulker_bullet" => 4.0,
+                        "minecraft:wind_charge" => 1.0,
+                        _ => [0.0, 3.0, 4.0, 5.0][world.difficulty().clamp(0, 3) as usize],
+                    }
                 };
                 (
                     damage,
@@ -3188,7 +3218,11 @@ impl PlayServer {
                 )?;
             }
             let _ = world.projectile_entities.spawn(
-                definition.projectile,
+                if trident_drowned {
+                    "minecraft:trident"
+                } else {
+                    definition.projectile
+                },
                 eye,
                 velocity,
                 damage,
@@ -3279,7 +3313,7 @@ impl PlayServer {
                             }
                         } else {
                             for i in 0..16 {
-                                let reach = 1.25 * f64::from(i + 1);
+                                let reach = 1.25 * (i as f64 + 1.0);
                                 place(
                                     mob.position[0] + angle.cos() * reach,
                                     mob.position[2] + angle.sin() * reach,
@@ -3323,6 +3357,83 @@ impl PlayServer {
                 .mob_entities
                 .begin_cast(mob.id, spell, 20, mob.age_ticks + interval);
             world.publish_named_sound(mob.position, sound, 1.0, 1.0)?;
+        }
+        // Illusioner blindness cast (spell 5, 20-tick warmup) and
+        // zombie-villager cure conversion finishing.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:illusioner" {
+                if mob.spell_id != 0 {
+                    if world.mob_entities.tick_cast(mob.id).is_some()
+                        && let Some(target) = nearest_target(mob.position, 16.0)
+                    {
+                        world.player_broadcast.queue_effect(
+                            target.entity_id,
+                            "minecraft:blindness",
+                            400,
+                            0,
+                            0,
+                        );
+                    }
+                } else if mob.age_ticks >= mob.spell_next_at
+                    && nearest_target(mob.position, 16.0)
+                        .is_some_and(|target| mob_sees_player(&mob, target))
+                {
+                    world
+                        .mob_entities
+                        .begin_cast(mob.id, 5, 20, mob.age_ticks + 340);
+                    world.publish_named_sound(
+                        mob.position,
+                        "minecraft:entity.illusioner.prepare_blindness",
+                        1.0,
+                        1.0,
+                    )?;
+                }
+            }
+            if mob.kind == "minecraft:zombie_villager"
+                && mob.spell_id == 9
+                && mob.age_ticks >= mob.spell_next_at
+            {
+                // Cure finished: replace with a villager in place.
+                world.mob_entities.remove(mob.id);
+                if let Some(definition) = crate::mob_entity::definition("minecraft:villager")
+                    && let Ok(villager_id) = world.mob_entities.spawn(
+                        definition,
+                        mob.position,
+                        mob.yaw,
+                        definition.max_health,
+                    )
+                {
+                    world.mob_entities.set_persistent(villager_id);
+                    world
+                        .entity_chunks_to_save
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(entity_chunk(mob.position));
+                    world.publish_named_sound(
+                        mob.position,
+                        "minecraft:entity.zombie_villager.cure",
+                        1.0,
+                        1.0,
+                    )?;
+                }
+            }
+            if mob.kind == "minecraft:enderman" && mob.in_water && mob.age_ticks % 20 == 0 {
+                // Endermen take water damage and teleport away.
+                if let Some(outcome) = world.mob_entities.hurt(mob.id, 1.0, [0.0; 3]) {
+                    world.publish_entity_status(
+                        mob.id,
+                        outcome.position,
+                        if outcome.died { 3 } else { 2 },
+                    )?;
+                    if outcome.died {
+                        deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                    } else if let Some(destination) =
+                        enderman_teleport_destination(world, outcome.position)
+                    {
+                        world.mob_entities.teleport(mob.id, destination);
+                    }
+                }
+            }
         }
         // Elder guardian curse: every minute, survival players within
         // 50 blocks get Mining Fatigue III for 5 minutes plus the
@@ -3598,6 +3709,8 @@ impl PlayServer {
                                     "minecraft:fireball"
                                 }
                                 "minecraft:potion" => "minecraft:magic",
+                                "minecraft:wind_charge" => "minecraft:wind_charge",
+                                "minecraft:trident" => "minecraft:trident",
                                 _ => "minecraft:arrow",
                             },
                             attacker_name: None,
@@ -3860,6 +3973,9 @@ impl PlayServer {
                             .sum::<f64>()
                             .sqrt();
                         if distance <= 3.0 {
+                            if mob.kind == "minecraft:creeper" {
+                                world.mob_entities.set_powered(mob.id);
+                            }
                             world.mob_entities.ignite(mob.id, 160);
                             if let Some(outcome) = world.mob_entities.hurt(mob.id, 5.0, [0.0; 3]) {
                                 world.publish_entity_status(
@@ -4165,7 +4281,8 @@ impl PlayServer {
                         4.0,
                         0.7,
                     )?;
-                    let radius = crate::mob_entity::CREEPER_EXPLOSION_RADIUS;
+                    let radius = crate::mob_entity::CREEPER_EXPLOSION_RADIUS
+                        * if mob.powered { 2.0 } else { 1.0 };
                     for player in &mob_targets {
                         let distance = (0..3)
                             .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
@@ -7862,6 +7979,37 @@ fn process_mob_interact(
             }
             sync_inventory = true;
             world.publish_mob_sound(&mob.kind, mob.position, "milk")?;
+        }
+        ("minecraft:iron_golem", "minecraft:iron_ingot") if mob.health < mob.max_health => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world.mob_entities.heal(target_id, 25.0);
+            world.publish_named_sound(
+                mob.position,
+                "minecraft:entity.iron_golem.repair",
+                1.0,
+                1.0,
+            )?;
+        }
+        ("minecraft:zombie_villager", "minecraft:golden_apple") if mob.spell_id == 0 => {
+            // Cure: golden apple starts the conversion (weakness
+            // splash is not modelled on mobs yet); 3-5 minutes in
+            // vanilla, 3 here.
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world
+                .mob_entities
+                .begin_cast(target_id, 9, 0, mob.age_ticks + 3600);
+            world.publish_named_sound(
+                mob.position,
+                "minecraft:entity.zombie_villager.cure",
+                1.0,
+                1.0,
+            )?;
         }
         ("minecraft:sheep", "minecraft:shears") if world.mob_entities.try_shear(target_id) => {
             let wool_count = {
@@ -14447,6 +14595,16 @@ fn send_mob_metadata(
                 EntityDataValue::Int(size(mob)),
             ));
         }
+    }
+    if mob.kind == "minecraft:creeper"
+        && previous.map_or(mob.powered, |prev| prev.powered != mob.powered)
+    {
+        // Creeper.DATA_IS_POWERED: the charged aura.
+        values.push((
+            17,
+            entity_data::serializer::BOOLEAN,
+            EntityDataValue::Bool(mob.powered),
+        ));
     }
     if mob.kind == "minecraft:sheep"
         && previous.map_or(mob.sheared, |prev| prev.sheared != mob.sheared)

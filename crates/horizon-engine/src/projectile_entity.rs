@@ -192,7 +192,10 @@ impl ProjectileEntityStore {
             // Fireballs fly straight; arrows and thrown potions arc.
             if !matches!(
                 snapshot.kind.as_str(),
-                "minecraft:small_fireball" | "minecraft:fireball" | "minecraft:shulker_bullet"
+                "minecraft:small_fireball"
+                    | "minecraft:fireball"
+                    | "minecraft:shulker_bullet"
+                    | "minecraft:wind_charge"
             ) {
                 velocity[1] -= 0.05;
             }

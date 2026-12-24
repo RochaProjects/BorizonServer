@@ -932,17 +932,25 @@ variant!(
     false,
     (5, 5)
 );
-variant!(
-    BREEZE,
-    "minecraft:breeze",
-    0.6,
-    1.77,
-    30.0,
-    true,
-    false,
-    false,
-    (5, 5)
-);
+pub(crate) const BREEZE: MobDefinition = MobDefinition {
+    kind: "minecraft:breeze",
+    width: 0.6,
+    height: 1.77,
+    step_height: 0.6,
+    max_health: 30.0,
+    xp_reward: (5, 5),
+    hostile: true,
+    burns_in_daylight: false,
+    ranged: true,
+    explodes: false,
+    neutral_in_daylight: false,
+    neutral_until_provoked: false,
+    hops_and_splits: false,
+    attacks_hostiles: false,
+    projectile: "minecraft:wind_charge",
+    flies: false,
+    beam: false,
+};
 variant!(
     BOGGED,
     "minecraft:bogged",
@@ -1335,6 +1343,8 @@ pub(crate) struct MobEntity {
     pub(crate) attack_timer: i32,
     /// Has a target in follow range (Mob aggressive flag, metadata 15).
     pub(crate) aggressive: bool,
+    /// Creeper charged by lightning (powered, double explosion).
+    pub(crate) powered: bool,
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -1484,6 +1494,7 @@ impl MobEntityStore {
                 attack_step: 0,
                 attack_timer: 0,
                 aggressive: false,
+                powered: false,
             },
         );
         Ok(id)
@@ -1554,6 +1565,7 @@ impl MobEntityStore {
                 attack_step: 0,
                 attack_timer: 0,
                 aggressive: false,
+                powered: false,
             },
         );
         Ok(id)
@@ -2012,6 +2024,13 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.attack_timer = timer;
+        }
+    }
+
+    pub(crate) fn set_powered(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.powered = true;
         }
     }
 

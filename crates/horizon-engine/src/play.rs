@@ -2444,7 +2444,7 @@ impl PlayServer {
             })
             .map(|mob| mob.position)
             .collect();
-        world.mob_entities.tick(
+        let fall_events = world.mob_entities.tick(
             |mob| {
                 let definition = crate::mob_entity::definition(&mob.kind)?;
                 // Spiders are neutral while the sky is bright: they wander
@@ -2694,6 +2694,26 @@ impl PlayServer {
                 }
             },
         )?;
+        for event in fall_events {
+            world
+                .entity_chunks_to_save
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(entity_chunk(event.position));
+            world.publish_entity_status(
+                event.id,
+                event.position,
+                if event.died { 3 } else { 2 },
+            )?;
+            world.publish_mob_sound(
+                &event.kind,
+                event.position,
+                if event.died { "death" } else { "hurt" },
+            )?;
+            if event.died {
+                deferred_mob_loot.push((event.kind, event.position, event.width));
+            }
+        }
         for mob in world.mob_entities.all() {
             if mob.attack_cooldown > 0
                 || !crate::mob_entity::definition(&mob.kind).is_some_and(|definition| {

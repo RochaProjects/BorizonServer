@@ -1054,6 +1054,17 @@ pub(crate) struct MobEntity {
     pub(crate) in_water: bool,
     /// Remaining air ticks before drowning damage (vanilla 300).
     pub(crate) air: i32,
+    pub(crate) fall_distance: f64,
+}
+
+/// A mob took fall damage this tick (caller publishes status/loot).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MobFallEvent {
+    pub(crate) id: i32,
+    pub(crate) kind: String,
+    pub(crate) position: [f64; 3],
+    pub(crate) width: f64,
+    pub(crate) died: bool,
 }
 
 /// Vanilla creeper fuse length (`maxSwell`, 1.5 seconds).
@@ -1156,6 +1167,7 @@ impl MobEntityStore {
                 baby: false,
                 in_water: false,
                 air: 300,
+                fall_distance: 0.0,
             },
         );
         Ok(id)
@@ -1214,6 +1226,7 @@ impl MobEntityStore {
                 baby: false,
                 in_water: false,
                 air: 300,
+                fall_distance: 0.0,
             },
         );
         Ok(id)
@@ -1490,8 +1503,9 @@ impl MobEntityStore {
         &self,
         mut steer: impl FnMut(&MobEntity) -> Option<MobSteer>,
         mut move_mob: impl FnMut(&MobEntity, [f64; 3]) -> Result<Option<([f64; 3], bool)>, String>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<MobFallEvent>, String> {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let mut fall_events = Vec::new();
         let mut ids: Vec<_> = store.mobs.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
@@ -1548,6 +1562,33 @@ impl MobEntityStore {
             mob.blocked_horizontal = [0, 2]
                 .iter()
                 .any(|axis| (position[*axis] - wanted[*axis]).abs() > 1.0e-7);
+            // Fall damage: accumulate descent while airborne (not in
+            // water, not flying), apply vanilla (distance - 3) on landing.
+            let flies = definition(&snapshot.kind).is_some_and(|definition| definition.flies);
+            if on_ground {
+                if !snapshot.on_ground && !snapshot.in_water && !flies && mob.fall_distance > 3.0 {
+                    let damage = (mob.fall_distance - 3.0).floor() as f32;
+                    if damage > 0.0 && mob.health > 0.0 {
+                        mob.health = (mob.health - damage).max(0.0);
+                        mob.frightened_until = mob.age_ticks + 100;
+                        fall_events.push(MobFallEvent {
+                            id,
+                            kind: mob.kind.clone(),
+                            position,
+                            width: mob.width,
+                            died: mob.health <= 0.0,
+                        });
+                    }
+                }
+                mob.fall_distance = 0.0;
+            } else if position[1] < snapshot.position[1] {
+                mob.fall_distance += snapshot.position[1] - position[1];
+            } else if position[1] > snapshot.position[1] {
+                mob.fall_distance = 0.0;
+            }
+            if snapshot.in_water {
+                mob.fall_distance = 0.0;
+            }
             mob.position = position;
             mob.velocity = velocity;
             mob.yaw = yaw;
@@ -1563,7 +1604,12 @@ impl MobEntityStore {
                 mob.fire_ticks -= 1;
             }
         }
-        Ok(())
+        for event in &fall_events {
+            if event.died {
+                store.mobs.remove(&event.id);
+            }
+        }
+        Ok(fall_events)
     }
 }
 

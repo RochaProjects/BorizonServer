@@ -1053,6 +1053,25 @@ variant!(
     (1, 3)
 );
 
+pub(crate) const COPPER_GOLEM: MobDefinition = MobDefinition {
+    kind: "minecraft:copper_golem",
+    width: 0.49,
+    height: 0.98,
+    step_height: 0.6,
+    max_health: 12.0,
+    xp_reward: (1, 3),
+    hostile: false,
+    burns_in_daylight: false,
+    ranged: false,
+    explodes: false,
+    neutral_in_daylight: false,
+    neutral_until_provoked: false,
+    hops_and_splits: false,
+    attacks_hostiles: true,
+    projectile: "minecraft:arrow",
+    flies: false,
+};
+
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
     match kind {
         "minecraft:zombie" => Some(ZOMBIE),
@@ -1137,6 +1156,7 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:trader_llama" => Some(TRADER_LLAMA),
         "minecraft:skeleton_horse" => Some(SKELETON_HORSE),
         "minecraft:zombie_horse" => Some(ZOMBIE_HORSE),
+        "minecraft:copper_golem" => Some(COPPER_GOLEM),
         _ => None,
     }
 }

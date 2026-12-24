@@ -2869,18 +2869,86 @@ impl PlayServer {
                 }
             }
         }
-        // Ranged hostiles shoot arrows at targets inside 16 blocks.
+        // Ranged hostiles shoot at targets inside 16 blocks (ghast 64).
+        // Blaze volleys and ghast charging run their own state machines;
+        // the rest shoot on the shared 40-tick cooldown.
         for mob in world.mob_entities.all() {
-            if mob.attack_cooldown > 0
-                || !crate::mob_entity::definition(&mob.kind)
-                    .is_some_and(|definition| definition.ranged)
+            if !crate::mob_entity::definition(&mob.kind).is_some_and(|definition| definition.ranged)
             {
                 continue;
             }
-            let Some(target) = nearest_target(mob.position, 16.0) else {
+            let range = if mob.kind == "minecraft:ghast" {
+                64.0
+            } else {
+                16.0
+            };
+            let Some(target) = nearest_target(mob.position, range) else {
+                if matches!(mob.kind.as_str(), "minecraft:blaze" | "minecraft:ghast")
+                    && (mob.attack_step != 0 || mob.attack_timer != 0)
+                {
+                    world.mob_entities.reset_attack_state(mob.id);
+                }
                 continue;
             };
-            if !world.mob_entities.try_shoot(mob.id) {
+            if mob.kind == "minecraft:blaze" {
+                let distance_squared = (0..3)
+                    .map(|axis| (target.position[axis] - mob.position[axis]).powi(2))
+                    .sum::<f64>();
+                match world
+                    .mob_entities
+                    .blaze_attack_tick(mob.id, distance_squared)
+                {
+                    crate::mob_entity::BlazeAction::Melee => {
+                        let damage = world
+                            .resources
+                            .entity_attribute_default(&mob.kind, "minecraft:attack_damage")
+                            .unwrap_or(6.0) as f32;
+                        let dx = target.position[0] - mob.position[0];
+                        let dz = target.position[2] - mob.position[2];
+                        world.player_broadcast.queue_attack(
+                            target.entity_id,
+                            PendingPlayerAttack {
+                                damage,
+                                source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
+                                damage_name: "minecraft:mob_attack",
+                                attacker_name: None,
+                                effect: None,
+                            },
+                        );
+                        continue;
+                    }
+                    crate::mob_entity::BlazeAction::Shoot => {
+                        world.publish_named_sound(
+                            mob.position,
+                            "minecraft:entity.blaze.shoot",
+                            2.0,
+                            1.0,
+                        )?;
+                    }
+                    _ => continue,
+                }
+            } else if mob.kind == "minecraft:ghast" {
+                match world.mob_entities.ghast_attack_tick(mob.id) {
+                    crate::mob_entity::GhastAction::Warn => {
+                        world.publish_named_sound(
+                            mob.position,
+                            "minecraft:entity.ghast.warn",
+                            10.0,
+                            1.0,
+                        )?;
+                        continue;
+                    }
+                    crate::mob_entity::GhastAction::Shoot => {
+                        world.publish_named_sound(
+                            mob.position,
+                            "minecraft:entity.ghast.shoot",
+                            10.0,
+                            1.0,
+                        )?;
+                    }
+                    crate::mob_entity::GhastAction::Idle => continue,
+                }
+            } else if mob.attack_cooldown > 0 || !world.mob_entities.try_shoot(mob.id) {
                 continue;
             }
             let eye = [mob.position[0], mob.position[1] + 1.6, mob.position[2]];
@@ -13474,6 +13542,28 @@ fn send_mob_metadata(
             entity_data::serializer::BYTE,
             EntityDataValue::Byte(mob.spell_id as i8),
         ));
+    }
+    if mob.kind == "minecraft:blaze" {
+        // Blaze.DATA_FLAGS_ID: charged bit while the volley runs.
+        let charged = |m: &MobEntity| (1..=4).contains(&m.attack_step);
+        if previous.map_or(charged(mob), |prev| charged(prev) != charged(mob)) {
+            values.push((
+                16,
+                entity_data::serializer::BYTE,
+                EntityDataValue::Byte(i8::from(charged(mob))),
+            ));
+        }
+    }
+    if mob.kind == "minecraft:ghast" {
+        // Ghast.DATA_IS_CHARGING: the shooting texture.
+        let charging = |m: &MobEntity| m.attack_timer > 0;
+        if previous.map_or(charging(mob), |prev| charging(prev) != charging(mob)) {
+            values.push((
+                16,
+                entity_data::serializer::BOOLEAN,
+                EntityDataValue::Bool(charging(mob)),
+            ));
+        }
     }
     if mob.kind == "minecraft:sheep"
         && previous.map_or(mob.sheared, |prev| prev.sheared != mob.sheared)

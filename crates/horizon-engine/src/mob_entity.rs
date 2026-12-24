@@ -437,7 +437,7 @@ pub(crate) const BLAZE: MobDefinition = MobDefinition {
     hops_and_splits: false,
     attacks_hostiles: false,
     projectile: "minecraft:small_fireball",
-    flies: false,
+    flies: true,
     beam: false,
 };
 
@@ -1292,6 +1292,9 @@ pub(crate) struct MobEntity {
     /// Age tick at which a summoned mob despawns (vex lifetime);
     /// 0 means no lifetime limit.
     pub(crate) despawn_at_age: u64,
+    /// Blaze volley / ghast charge state machine (step + timer).
+    pub(crate) attack_step: i32,
+    pub(crate) attack_timer: i32,
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -1316,6 +1319,22 @@ pub(crate) enum BeamOutcome {
     Charging,
     /// Beam strikes this tick; target cleared.
     Strike,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlazeAction {
+    Idle,
+    Melee,
+    Charging,
+    Shoot,
+    Rest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GhastAction {
+    Idle,
+    Warn,
+    Shoot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1422,6 +1441,8 @@ impl MobEntityStore {
                 spell_warmup: 0,
                 spell_next_at: 0,
                 despawn_at_age: 0,
+                attack_step: 0,
+                attack_timer: 0,
             },
         );
         Ok(id)
@@ -1489,6 +1510,8 @@ impl MobEntityStore {
                 spell_warmup: 0,
                 spell_next_at: 0,
                 despawn_at_age: 0,
+                attack_step: 0,
+                attack_timer: 0,
             },
         );
         Ok(id)
@@ -1865,6 +1888,69 @@ impl MobEntityStore {
             .retain(|_, mob| mob.despawn_at_age == 0 || mob.age_ticks < mob.despawn_at_age);
     }
 
+    /// One tick of the blaze attack goal: melee inside 2 blocks, else
+    /// a 60-tick charge, three fireballs 6 ticks apart, 100-tick rest.
+    pub(crate) fn blaze_attack_tick(&self, id: i32, distance_squared: f64) -> BlazeAction {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return BlazeAction::Idle;
+        };
+        mob.attack_timer -= 1;
+        if distance_squared < 4.0 {
+            if mob.attack_timer <= 0 {
+                mob.attack_timer = 20;
+                return BlazeAction::Melee;
+            }
+            return BlazeAction::Idle;
+        }
+        if mob.attack_timer > 0 {
+            return BlazeAction::Idle;
+        }
+        mob.attack_step += 1;
+        match mob.attack_step {
+            1 => {
+                mob.attack_timer = 60;
+                BlazeAction::Charging
+            }
+            2..=4 => {
+                mob.attack_timer = 6;
+                BlazeAction::Shoot
+            }
+            _ => {
+                mob.attack_timer = 100;
+                mob.attack_step = 0;
+                BlazeAction::Rest
+            }
+        }
+    }
+
+    /// One tick of the ghast shoot goal: warn at 10, fire at 20, then
+    /// the goal restarts (charge resets after the shot).
+    pub(crate) fn ghast_attack_tick(&self, id: i32) -> GhastAction {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return GhastAction::Idle;
+        };
+        mob.attack_timer += 1;
+        match mob.attack_timer {
+            10 => GhastAction::Warn,
+            20 => {
+                mob.attack_timer = -40;
+                GhastAction::Shoot
+            }
+            _ => GhastAction::Idle,
+        }
+    }
+
+    /// Reset blaze/ghast attack state when the target is lost.
+    pub(crate) fn reset_attack_state(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.attack_step = 0;
+            mob.attack_timer = 0;
+        }
+    }
+
     /// Advance loaded mobs once on the shared server tick. Returning `None`
     /// from `move_mob` means the mob's collision chunks are not resident or
     /// not entity-ticking; vanilla freezes entities there, so age and the
@@ -2191,6 +2277,52 @@ mod tests {
         store.expire_lifetimes();
         assert!(store.get(vex).is_none());
         assert!(store.get(id).is_some());
+    }
+
+    #[test]
+    fn blaze_volley_charges_shoots_three_then_rests() {
+        let store = MobEntityStore::default();
+        let id = store.spawn(BLAZE, [0.5, 64.0, 0.5], 0.0, 20.0).unwrap();
+        assert!(definition("minecraft:blaze").unwrap().flies);
+        let mut actions = Vec::new();
+        for tick in 0..200 {
+            let action = store.blaze_attack_tick(id, 100.0);
+            if action != BlazeAction::Idle {
+                actions.push((tick, action));
+            }
+        }
+        assert_eq!(
+            actions,
+            vec![
+                (0, BlazeAction::Charging),
+                (60, BlazeAction::Shoot),
+                (66, BlazeAction::Shoot),
+                (72, BlazeAction::Shoot),
+                (78, BlazeAction::Rest),
+                (178, BlazeAction::Charging),
+            ]
+        );
+        // Melee up close on a 20-tick cadence.
+        store.reset_attack_state(id);
+        assert_eq!(store.blaze_attack_tick(id, 1.0), BlazeAction::Melee);
+        assert_eq!(store.blaze_attack_tick(id, 1.0), BlazeAction::Idle);
+    }
+
+    #[test]
+    fn ghast_warns_then_shoots() {
+        let store = MobEntityStore::default();
+        let id = store.spawn(GHAST, [0.5, 64.0, 0.5], 0.0, 10.0).unwrap();
+        let mut actions = Vec::new();
+        for tick in 0..25 {
+            let action = store.ghast_attack_tick(id);
+            if action != GhastAction::Idle {
+                actions.push((tick, action));
+            }
+        }
+        assert_eq!(
+            actions,
+            vec![(9, GhastAction::Warn), (19, GhastAction::Shoot)]
+        );
     }
 
     #[test]

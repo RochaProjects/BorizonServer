@@ -692,6 +692,8 @@ mod tests {
             spell_warmup: 0,
             spell_next_at: 0,
             despawn_at_age: 0,
+            attack_step: 0,
+            attack_timer: 0,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

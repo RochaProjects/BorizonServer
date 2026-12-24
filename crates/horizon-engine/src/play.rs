@@ -2339,6 +2339,49 @@ impl PlayServer {
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, player)| player)
         };
+        let mob_sees_player = |mob: &MobEntity, player: &BroadcastedPlayer| {
+            let level = resident.level();
+            has_line_of_sight(
+                [
+                    mob.position[0],
+                    mob.position[1] + mob.height * 0.85,
+                    mob.position[2],
+                ],
+                [
+                    player.position[0],
+                    player.position[1] + 1.62,
+                    player.position[2],
+                ],
+                |cell| {
+                    let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                    level.is_loaded(pos)
+                        && world
+                            .resources
+                            .behaviours
+                            .facts(level.block_state(pos))
+                            .flags
+                            & state_flags::FULL_COLLISION
+                            != 0
+                },
+            )
+        };
+        // Aggressive flag for metadata (drawn weapons/poses): hostile
+        // with a target inside follow range.
+        for mob in world.mob_entities.all() {
+            let aggressive = crate::mob_entity::definition(&mob.kind)
+                .is_some_and(|definition| definition.hostile)
+                && nearest_target(
+                    mob.position,
+                    world
+                        .resources
+                        .entity_attribute_default(&mob.kind, "minecraft:follow_range")
+                        .unwrap_or(16.0),
+                )
+                .is_some();
+            if aggressive != mob.aggressive {
+                world.mob_entities.set_aggressive(mob.id, aggressive);
+            }
+        }
         // Enderman stare aggro: a survival player looking straight at its
         // head inside 64 blocks provokes it (vanilla Enderman.isLookingAtMe
         // without the pumpkin/line-of-sight refinements yet).
@@ -2890,6 +2933,9 @@ impl PlayServer {
                 }
                 continue;
             };
+            if !mob_sees_player(&mob, target) {
+                continue;
+            }
             if mob.kind == "minecraft:blaze" {
                 let distance_squared = (0..3)
                     .map(|axis| (target.position[axis] - mob.position[axis]).powi(2))
@@ -3115,7 +3161,10 @@ impl PlayServer {
             if mob.age_ticks < mob.spell_next_at {
                 continue;
             }
-            if nearest_target(mob.position, 16.0).is_none() {
+            let Some(cast_target) = nearest_target(mob.position, 16.0) else {
+                continue;
+            };
+            if !mob_sees_player(&mob, cast_target) {
                 continue;
             }
             let vexes_near = world
@@ -3158,6 +3207,7 @@ impl PlayServer {
                         .sum::<f64>()
                         > 9.0
             });
+            let target = target.filter(|player| mob_sees_player(&mob, player));
             let outcome = world
                 .mob_entities
                 .advance_beam(mob.id, target.map_or(0, |player| player.entity_id));
@@ -7805,6 +7855,34 @@ fn explosion_damage(radius: f64, distance: f64) -> f32 {
         return 0.0;
     }
     (((impact * impact + impact) / 2.0) * 7.0 * 2.0 * radius + 1.0) as f32
+}
+
+/// Line of sight between two eye points: sampled every quarter block,
+/// blocked by any full-collision cell strictly between the endpoints.
+/// First senses slice; partial shapes (slabs, fences) do not block yet.
+fn has_line_of_sight(
+    from: [f64; 3],
+    to: [f64; 3],
+    mut is_solid: impl FnMut([i32; 3]) -> bool,
+) -> bool {
+    let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let distance = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+    if distance < 0.001 {
+        return true;
+    }
+    let steps = (distance / 0.25).ceil() as i32;
+    for step in 1..steps {
+        let t = f64::from(step) / f64::from(steps);
+        let cell = [
+            (from[0] + delta[0] * t).floor() as i32,
+            (from[1] + delta[1] * t).floor() as i32,
+            (from[2] + delta[2] * t).floor() as i32,
+        ];
+        if is_solid(cell) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Grid A* for mob pathfinding (first E3 slice): 4-directional moves with
@@ -13630,6 +13708,25 @@ fn send_mob_metadata(
             ));
         }
     }
+    if previous.map_or(mob.aggressive, |prev| prev.aggressive != mob.aggressive) {
+        // Mob.DATA_MOB_FLAGS_ID: aggressive bit 4 (drawn axe/bow poses).
+        values.push((
+            15,
+            entity_data::serializer::BYTE,
+            EntityDataValue::Byte(if mob.aggressive { 4 } else { 0 }),
+        ));
+    }
+    if mob.kind == "minecraft:pillager" {
+        // Pillager.IS_CHARGING_CROSSBOW while the shot cooldown runs.
+        let charging = |m: &MobEntity| m.aggressive && m.attack_cooldown > 20;
+        if previous.map_or(charging(mob), |prev| charging(prev) != charging(mob)) {
+            values.push((
+                17,
+                entity_data::serializer::BOOLEAN,
+                EntityDataValue::Bool(charging(mob)),
+            ));
+        }
+    }
     if mob.kind == "minecraft:sheep"
         && previous.map_or(mob.sheared, |prev| prev.sheared != mob.sheared)
     {
@@ -15295,6 +15392,19 @@ mod tests {
         let step = |cell: [i32; 3]| cell[1] == 63 || (cell[0] >= 2 && cell[1] == 64);
         let path = find_mob_path([0, 64, 0], [3, 65, 0], step).expect("step up path");
         assert_eq!(path.last(), Some(&[3, 65, 0]));
+    }
+
+    #[test]
+    fn line_of_sight_blocked_by_wall_not_by_floor() {
+        let wall = |cell: [i32; 3]| cell[1] == 63 || (cell[0] == 2 && cell[1] <= 66);
+        assert!(!has_line_of_sight([0.5, 65.6, 0.5], [4.5, 65.6, 0.5], wall));
+        assert!(has_line_of_sight([0.5, 65.6, 0.5], [1.5, 65.6, 0.5], wall));
+        let floor_only = |cell: [i32; 3]| cell[1] == 63;
+        assert!(has_line_of_sight(
+            [0.5, 65.6, 0.5],
+            [4.5, 65.6, 0.5],
+            floor_only
+        ));
     }
 
     #[test]

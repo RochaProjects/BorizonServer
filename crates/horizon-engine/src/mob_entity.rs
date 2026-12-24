@@ -1327,6 +1327,8 @@ pub(crate) struct MobEntity {
     /// Blaze volley / ghast charge state machine (step + timer).
     pub(crate) attack_step: i32,
     pub(crate) attack_timer: i32,
+    /// Has a target in follow range (Mob aggressive flag, metadata 15).
+    pub(crate) aggressive: bool,
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -1475,6 +1477,7 @@ impl MobEntityStore {
                 despawn_at_age: 0,
                 attack_step: 0,
                 attack_timer: 0,
+                aggressive: false,
             },
         );
         Ok(id)
@@ -1544,6 +1547,7 @@ impl MobEntityStore {
                 despawn_at_age: 0,
                 attack_step: 0,
                 attack_timer: 0,
+                aggressive: false,
             },
         );
         Ok(id)
@@ -1980,6 +1984,13 @@ impl MobEntityStore {
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.attack_step = 0;
             mob.attack_timer = 0;
+        }
+    }
+
+    pub(crate) fn set_aggressive(&self, id: i32, aggressive: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.aggressive = aggressive;
         }
     }
 

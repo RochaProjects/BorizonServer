@@ -2411,6 +2411,37 @@ impl PlayServer {
                     || spider_neutral
                     || (definition.neutral_until_provoked && !mob.aggro)
                 {
+                    // Panic: a recently hurt passive flees the nearest
+                    // player at chase speed.
+                    if mob.age_ticks < mob.frightened_until
+                        && let Some(player) = mob_targets.iter().min_by(|a, b| {
+                            let da = (a.position[0] - mob.position[0]).powi(2)
+                                + (a.position[2] - mob.position[2]).powi(2);
+                            let db = (b.position[0] - mob.position[0]).powi(2)
+                                + (b.position[2] - mob.position[2]).powi(2);
+                            da.total_cmp(&db)
+                        })
+                    {
+                        let dx = mob.position[0] - player.position[0];
+                        let dz = mob.position[2] - player.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                        let speed = world
+                            .resources
+                            .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                            .unwrap_or(0.25)
+                            / 2.0;
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                            vertical_velocity: definition.flies.then_some(0.1),
+                            jump_velocity: mob.blocked_horizontal.then(|| {
+                                world
+                                    .resources
+                                    .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
+                                    .unwrap_or(0.42)
+                            }),
+                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                        });
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. Goals and
                     // pathfinding replace this in the E3 extraction.

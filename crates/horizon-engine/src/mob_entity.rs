@@ -1045,6 +1045,8 @@ pub(crate) struct MobEntity {
     pub(crate) path: Vec<[i32; 3]>,
     /// Provoked neutral (enderman): hunts until death or despawn.
     pub(crate) aggro: bool,
+    /// Age tick until which a hurt passive flees (panic goal).
+    pub(crate) frightened_until: u64,
 }
 
 /// Vanilla creeper fuse length (`maxSwell`, 1.5 seconds).
@@ -1142,6 +1144,7 @@ impl MobEntityStore {
                 swell: 0,
                 path: Vec::new(),
                 aggro: false,
+                frightened_until: 0,
             },
         );
         Ok(id)
@@ -1195,6 +1198,7 @@ impl MobEntityStore {
                 swell: 0,
                 path: Vec::new(),
                 aggro: false,
+                frightened_until: 0,
             },
         );
         Ok(id)
@@ -1268,6 +1272,7 @@ impl MobEntityStore {
             damage
         };
         mob.health = (mob.health - applied).max(0.0);
+        mob.frightened_until = mob.age_ticks + 100;
         for axis in 0..3 {
             mob.velocity[axis] += knockback[axis];
         }

@@ -92,7 +92,7 @@ pub(crate) struct PreparedPlayWorld {
     chunk_generation: Option<ChunkGeneration>,
     view_distance: i32,
     simulation_distance: i32,
-    game_mode: i32,
+    game_mode: AtomicI32,
     difficulty: AtomicI32,
     max_players: usize,
     hardcore: bool,
@@ -3870,7 +3870,7 @@ impl PreparedPlayWorld {
             chunk_generation: Some(chunk_generation),
             view_distance: view_distance.clamp(2, 32),
             simulation_distance: simulation_distance.clamp(2, 32),
-            game_mode: game_mode.clamp(0, 3),
+            game_mode: AtomicI32::new(game_mode.clamp(0, 3)),
             difficulty: AtomicI32::new(difficulty.clamp(0, 3)),
             max_players: max_players.max(1),
             hardcore,
@@ -4105,7 +4105,7 @@ impl PreparedPlayWorld {
                     dimension_type: self.dimension_type,
                     dimension: dimension.clone(),
                     seed: 0,
-                    game_type: self.game_mode,
+                    game_type: self.game_mode.load(Ordering::Relaxed),
                     previous_game_type: None,
                     debug: false,
                     flat: false,
@@ -4121,7 +4121,7 @@ impl PreparedPlayWorld {
                 locked: false,
             }),
             play::Clientbound::PlayerAbilities(play::PlayerAbilities {
-                flags: match self.game_mode {
+                flags: match self.game_mode.load(Ordering::Relaxed) {
                     1 => 0b1101, // invulnerable, may fly, instant build
                     3 => 0b0111, // invulnerable, flying, may fly
                     _ => 0,
@@ -4267,7 +4267,7 @@ impl PreparedPlayWorld {
             yaw: player_yaw,
             pitch: player_pitch,
             on_ground: false,
-            game_mode: self.game_mode,
+            game_mode: self.game_mode.load(Ordering::Relaxed),
             shared_flags: 0,
             frozen_ticks,
             pose: PlayerPose::Standing,
@@ -6144,7 +6144,7 @@ fn serve_until_disconnect_with_player_data(
     player.experience_progress = experience_progress;
     player.experience_level = experience_level;
     player.experience_total = experience_total;
-    player.game_mode = world.map_or(0, |world| world.game_mode);
+    player.game_mode = world.map_or(0, |world| world.game_mode.load(Ordering::Relaxed));
     player.view_distance = view_distance;
     player.chunk_center = spawn_center;
     requeue_chunks(&mut player, spawn_center);
@@ -8542,6 +8542,25 @@ fn handle_chat_command(
                     }
                     _ => "Unknown or incomplete command: /whitelist".to_string(),
                 }
+            }
+        }
+        "defaultgamemode" => {
+            // Vanilla /defaultgamemode <mode>, operator level 2.
+            let mode = match args.get(1).copied() {
+                Some("survival" | "0") => Some(0),
+                Some("creative" | "1") => Some(1),
+                Some("adventure" | "2") => Some(2),
+                Some("spectator" | "3") => Some(3),
+                _ => None,
+            };
+            match (permission >= 2, mode, world) {
+                (true, Some(mode), Some(world)) => {
+                    world.game_mode.store(mode, Ordering::Relaxed);
+                    let name = ["Survival", "Creative", "Adventure", "Spectator"][mode as usize];
+                    format!("The default game mode is now {name} Mode")
+                }
+                (false, _, _) => "You do not have permission to use this command".to_string(),
+                _ => "Unknown or incomplete command: /defaultgamemode".to_string(),
             }
         }
         "tp" | "teleport" => {
@@ -15578,7 +15597,7 @@ mod tests {
             chunk_generation: None,
             view_distance: DEFAULT_VIEW_DISTANCE,
             simulation_distance: DEFAULT_SIMULATION_DISTANCE,
-            game_mode: 0,
+            game_mode: AtomicI32::new(0),
             difficulty: AtomicI32::new(1),
             max_players: 20,
             hardcore: false,

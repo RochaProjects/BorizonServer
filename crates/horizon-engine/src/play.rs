@@ -131,6 +131,7 @@ pub(crate) struct PreparedPlayWorld {
     scoreboard_display: Mutex<std::collections::HashMap<i32, String>>,
     teams: Mutex<std::collections::HashMap<String, TeamState>>,
     bossbars: Mutex<std::collections::HashMap<String, BossBarState>>,
+    forced_chunks: Mutex<HashSet<ChunkPos>>,
 }
 
 /// Custom boss bar (`/bossbar`); shown to every session while visible
@@ -2399,6 +2400,21 @@ impl PlayServer {
     }
 
     fn tick_shared_world(world: &PreparedPlayWorld, autosave: bool) -> Result<(), String> {
+        // Force-loaded chunks stay generated and entity-loaded even
+        // with no player near (vanilla forceload ticket, simplified).
+        {
+            let forced: Vec<ChunkPos> = world
+                .forced_chunks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .copied()
+                .collect();
+            for position in forced {
+                let _ = world.request_chunk(position);
+                let _ = world.ensure_entity_chunk_loaded(position);
+            }
+        }
         let orb_targets = world.experience_orb_targets();
         let mut runtime = world
             .runtime
@@ -6247,6 +6263,7 @@ impl PreparedPlayWorld {
             scoreboard_display: Mutex::new(std::collections::HashMap::new()),
             teams: Mutex::new(std::collections::HashMap::new()),
             bossbars: Mutex::new(std::collections::HashMap::new()),
+            forced_chunks: Mutex::new(HashSet::new()),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -13121,12 +13138,98 @@ fn handle_chat_command(
             }
         }
         "forceload" => {
+            // Vanilla /forceload add|remove <x> <z> [to <x> <z>],
+            // remove all, query [x z]. Coordinates are block coords.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
-            } else if args.get(1).copied() == Some("query") {
-                "No chunks are force loaded".to_string()
             } else {
-                "Forceload state is not modelled yet".to_string()
+                match (args.get(1).copied(), world) {
+                    (Some("query"), Some(world)) => {
+                        let forced = world
+                            .forced_chunks
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        match (
+                            args.get(2).and_then(|v| v.parse::<i32>().ok()),
+                            args.get(3).and_then(|v| v.parse::<i32>().ok()),
+                        ) {
+                            (Some(x), Some(z)) => {
+                                let chunk = ChunkPos::new(x.div_euclid(16), z.div_euclid(16));
+                                if forced.contains(&chunk) {
+                                    format!("Chunk [{}, {}] is force loaded", chunk.x, chunk.z)
+                                } else {
+                                    format!(
+                                        "Chunk [{}, {}] is not force loaded",
+                                        chunk.x, chunk.z
+                                    )
+                                }
+                            }
+                            _ if forced.is_empty() => {
+                                "No chunks are force loaded".to_string()
+                            }
+                            _ => {
+                                let mut list: Vec<_> = forced
+                                    .iter()
+                                    .map(|chunk| format!("[{}, {}]", chunk.x, chunk.z))
+                                    .collect();
+                                list.sort();
+                                format!(
+                                    "There are {} force loaded chunks: {}",
+                                    list.len(),
+                                    list.join(", ")
+                                )
+                            }
+                        }
+                    }
+                    (Some(action @ ("add" | "remove")), Some(world)) => {
+                        if action == "remove" && args.get(2).copied() == Some("all") {
+                            world
+                                .forced_chunks
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .clear();
+                            "Removed all force loaded chunks".to_string()
+                        } else {
+                            let coords: Vec<i32> = [2, 3, 5, 6]
+                                .iter()
+                                .filter_map(|index| {
+                                    args.get(*index).and_then(|v| v.parse::<i32>().ok())
+                                })
+                                .collect();
+                            if coords.len() < 2 {
+                                "Unknown or incomplete command: /forceload".to_string()
+                            } else {
+                                let (x1, z1) = (coords[0].div_euclid(16), coords[1].div_euclid(16));
+                                let (x2, z2) = if coords.len() >= 4 {
+                                    (coords[2].div_euclid(16), coords[3].div_euclid(16))
+                                } else {
+                                    (x1, z1)
+                                };
+                                let mut forced = world
+                                    .forced_chunks
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let mut count = 0;
+                                for x in x1.min(x2)..=x1.max(x2) {
+                                    for z in z1.min(z2)..=z1.max(z2) {
+                                        if action == "add" {
+                                            forced.insert(ChunkPos::new(x, z));
+                                        } else {
+                                            forced.remove(&ChunkPos::new(x, z));
+                                        }
+                                        count += 1;
+                                    }
+                                }
+                                if action == "add" {
+                                    format!("Force loaded {count} chunk(s)")
+                                } else {
+                                    format!("Removed force load from {count} chunk(s)")
+                                }
+                            }
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /forceload".to_string(),
+                }
             }
         }
         "damage" => {
@@ -21868,6 +21971,7 @@ mod tests {
             scoreboard_display: Mutex::new(std::collections::HashMap::new()),
             teams: Mutex::new(std::collections::HashMap::new()),
             bossbars: Mutex::new(std::collections::HashMap::new()),
+            forced_chunks: Mutex::new(HashSet::new()),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

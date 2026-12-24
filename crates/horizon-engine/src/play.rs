@@ -5098,6 +5098,18 @@ impl PlayServer {
                 }
             }
         }
+        // Nether mobs zombify in the overworld: piglin -> zombified
+        // piglin, hoglin -> zoglin (age timer stand-in for the
+        // dimension timer).
+        for mob in world.mob_entities.all() {
+            if mob.age_ticks == 300 {
+                match mob.kind.as_str() {
+                    "minecraft:piglin" => convert_mob(world, &mob, "minecraft:zombified_piglin"),
+                    "minecraft:hoglin" => convert_mob(world, &mob, "minecraft:zoglin"),
+                    _ => {}
+                }
+            }
+        }
         world.mob_entities.regrow_wool();
         world.mob_entities.expire_lifetimes();
         // Ambient mob sounds, roughly vanilla cadence.

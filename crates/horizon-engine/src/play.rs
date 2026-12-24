@@ -10215,7 +10215,7 @@ fn handle_chat_command(
     let name = args.first().copied().unwrap_or_default();
     let content = match name {
         "help" | "?" => {
-            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect, /setblock, /fill, /msg"
+            "Available commands: /help, /list, /time, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect, /enchant, /setblock, /fill, /clone, /msg, /say, /me, /spawnpoint, /setworldspawn, /worldborder, /attribute, /data, /locate, /scoreboard, /team, /item, /loot, /execute, /title, /kick"
                 .to_string()
         }
         "summon" => {
@@ -11717,6 +11717,112 @@ fn handle_chat_command(
                 "There is 1 data pack enabled: [vanilla]".to_string()
             } else {
                 "Unknown or incomplete command: /datapack".to_string()
+            }
+        }
+        "clone" => {
+            // Vanilla /clone <begin> <end> <destination>, operator
+            // level 2, volume cap like /fill.
+            let coords: Option<Vec<i32>> = if args.len() == 10 {
+                args[1..10].iter().map(|arg| arg.parse().ok()).collect()
+            } else {
+                None
+            };
+            match (permission >= 2, coords, world) {
+                (true, Some(coords), Some(world)) => {
+                    let size = [
+                        (coords[3] - coords[0]).abs() + 1,
+                        (coords[4] - coords[1]).abs() + 1,
+                        (coords[5] - coords[2]).abs() + 1,
+                    ];
+                    let volume = i64::from(size[0]) * i64::from(size[1]) * i64::from(size[2]);
+                    if volume > 32_768 {
+                        "Too many blocks in the specified area".to_string()
+                    } else {
+                        let origin = [
+                            coords[0].min(coords[3]),
+                            coords[1].min(coords[4]),
+                            coords[2].min(coords[5]),
+                        ];
+                        let (changed, changes, events) = {
+                            let mut runtime = world
+                                .runtime
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            let snapshot: Vec<_> = {
+                                let resident = runtime
+                                    .dimension("minecraft:overworld")
+                                    .expect("the PLAY Overworld is registered")
+                                    .resident();
+                                let mut blocks = Vec::new();
+                                for dx in 0..size[0] {
+                                    for dy in 0..size[1] {
+                                        for dz in 0..size[2] {
+                                            let pos = BlockPos::new(
+                                                origin[0] + dx,
+                                                origin[1] + dy,
+                                                origin[2] + dz,
+                                            );
+                                            blocks.push((
+                                                dx,
+                                                dy,
+                                                dz,
+                                                resident.level().block_state(pos),
+                                            ));
+                                        }
+                                    }
+                                }
+                                blocks
+                            };
+                            let resident = runtime
+                                .dimension_mut("minecraft:overworld")
+                                .expect("the PLAY Overworld is registered")
+                                .resident_mut();
+                            let mut changed = 0;
+                            for (dx, dy, dz, state) in snapshot {
+                                if resident.set_block(
+                                    &world.resources.behaviours,
+                                    BlockPos::new(
+                                        coords[6] + dx,
+                                        coords[7] + dy,
+                                        coords[8] + dz,
+                                    ),
+                                    state,
+                                    3,
+                                ) {
+                                    changed += 1;
+                                }
+                            }
+                            (
+                                changed,
+                                runtime.take_block_changes(),
+                                runtime.take_level_events(),
+                            )
+                        };
+                        world.publish_block_changes(changes)?;
+                        world.publish_level_events(events)?;
+                        format!("Successfully cloned {changed} blocks")
+                    }
+                }
+                (false, _, _) => "You do not have permission to use this command".to_string(),
+                _ => "Unknown or incomplete command: /clone".to_string(),
+            }
+        }
+        "bossbar" => {
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if args.get(1).copied() == Some("list") {
+                "There are no custom bossbars".to_string()
+            } else {
+                "Bossbar state is not modelled yet".to_string()
+            }
+        }
+        "forceload" => {
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if args.get(1).copied() == Some("query") {
+                "No chunks are force loaded".to_string()
+            } else {
+                "Forceload state is not modelled yet".to_string()
             }
         }
         "kick" => {
@@ -18661,7 +18767,7 @@ mod tests {
         for (command, expected) in [
             (
                 "help",
-                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect, /setblock, /fill, /msg",
+                "Available commands: /help, /list, /time, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect, /enchant, /setblock, /fill, /clone, /msg, /say, /me, /spawnpoint, /setworldspawn, /worldborder, /attribute, /data, /locate, /scoreboard, /team, /item, /loot, /execute, /title, /kick",
             ),
             (
                 "gamerule advance_time",

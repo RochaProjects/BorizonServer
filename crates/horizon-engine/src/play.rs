@@ -7639,6 +7639,44 @@ fn handle_chat_command(
                 _ => "Unknown or incomplete command: /msg".to_string(),
             }
         }
+        "say" => {
+            // Vanilla /say <message>, operator level 2: broadcast.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if args.len() >= 2 {
+                let message = format!("[{player_name}] {}", args[1..].join(" "));
+                if let Some(world) = world {
+                    for other in world.player_broadcast.all() {
+                        if other.entity_id != player.entity_id {
+                            world
+                                .player_broadcast
+                                .queue_message(other.entity_id, message.clone());
+                        }
+                    }
+                }
+                message
+            } else {
+                "Unknown or incomplete command: /say".to_string()
+            }
+        }
+        "me" => {
+            // Vanilla /me <action> for everyone.
+            if args.len() >= 2 {
+                let message = format!("* {player_name} {}", args[1..].join(" "));
+                if let Some(world) = world {
+                    for other in world.player_broadcast.all() {
+                        if other.entity_id != player.entity_id {
+                            world
+                                .player_broadcast
+                                .queue_message(other.entity_id, message.clone());
+                        }
+                    }
+                }
+                message
+            } else {
+                "Unknown or incomplete command: /me".to_string()
+            }
+        }
         "tp" | "teleport" => {
             // Vanilla /tp <x> <y> <z> for self, operator level 2.
             let position = if args.len() == 4 {

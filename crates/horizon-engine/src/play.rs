@@ -9037,14 +9037,24 @@ fn process_player_attack(
         world.mob_entities.set_aggro(target_id);
         if matches!(
             mob.kind.as_str(),
-            "minecraft:piglin" | "minecraft:zombified_piglin"
+            "minecraft:piglin" | "minecraft:zombified_piglin" | "minecraft:bee" | "minecraft:wolf"
         ) {
-            // Group anger: nearby piglins join the fight.
+            // Group anger: nearby kin join the fight.
             for other in world.mob_entities.all() {
-                if matches!(
-                    other.kind.as_str(),
-                    "minecraft:piglin" | "minecraft:zombified_piglin"
-                ) && (0..3)
+                if other.kind == mob.kind
+                    || (matches!(
+                        mob.kind.as_str(),
+                        "minecraft:piglin" | "minecraft:zombified_piglin"
+                    ) && matches!(
+                        other.kind.as_str(),
+                        "minecraft:piglin" | "minecraft:zombified_piglin"
+                    ))
+                {
+                    // fallthrough to distance check below
+                } else {
+                    continue;
+                }
+                if (0..3)
                     .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
                     .sum::<f64>()
                     <= 256.0

@@ -199,6 +199,13 @@ impl<'registry> ResidentDimension<'registry> {
         )
     }
 
+    /// Destroy one block through the paired level/tick owners
+    /// (`Level.destroyBlock(pos, dropResources)`), for explosions and
+    /// other non-player destruction.
+    pub fn destroy_block(&mut self, behaviours: &Behaviours, pos: BlockPos, drop: bool) -> bool {
+        behaviours.destroy_block(&mut self.level, &mut self.ticks, pos, drop)
+    }
+
     /// Run `TurtleEggBlock.playerDestroy` after the normal player-break drops.
     pub fn turtle_egg_destroyed_by_player(
         &mut self,

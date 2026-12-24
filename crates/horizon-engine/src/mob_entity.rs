@@ -35,6 +35,10 @@ pub(crate) struct MobDefinition {
     /// Ranged hostiles keep their distance and shoot projectiles instead
     /// of meleeing (skeleton family).
     pub(crate) ranged: bool,
+    /// Creeper family: swells near a target and explodes instead of melee.
+    pub(crate) explodes: bool,
+    /// Spider family: neutral while the sky is bright, hostile in darkness.
+    pub(crate) neutral_in_daylight: bool,
 }
 
 /// First vertical slice (E4 order): zombie, 0.6 × 1.95 as in the reference.
@@ -48,6 +52,8 @@ pub(crate) const ZOMBIE: MobDefinition = MobDefinition {
     hostile: true,
     burns_in_daylight: true,
     ranged: false,
+    explodes: false,
+    neutral_in_daylight: false,
 };
 
 /// Second family, proving the owner is not zombie-shaped: passive, wider,
@@ -62,6 +68,8 @@ pub(crate) const COW: MobDefinition = MobDefinition {
     hostile: false,
     burns_in_daylight: false,
     ranged: false,
+    explodes: false,
+    neutral_in_daylight: false,
 };
 
 pub(crate) const PIG: MobDefinition = MobDefinition {
@@ -74,6 +82,8 @@ pub(crate) const PIG: MobDefinition = MobDefinition {
     hostile: false,
     burns_in_daylight: false,
     ranged: false,
+    explodes: false,
+    neutral_in_daylight: false,
 };
 
 pub(crate) const SHEEP: MobDefinition = MobDefinition {
@@ -86,6 +96,8 @@ pub(crate) const SHEEP: MobDefinition = MobDefinition {
     hostile: false,
     burns_in_daylight: false,
     ranged: false,
+    explodes: false,
+    neutral_in_daylight: false,
 };
 
 pub(crate) const CHICKEN: MobDefinition = MobDefinition {
@@ -98,6 +110,8 @@ pub(crate) const CHICKEN: MobDefinition = MobDefinition {
     hostile: false,
     burns_in_daylight: false,
     ranged: false,
+    explodes: false,
+    neutral_in_daylight: false,
 };
 
 pub(crate) const SKELETON: MobDefinition = MobDefinition {
@@ -110,6 +124,36 @@ pub(crate) const SKELETON: MobDefinition = MobDefinition {
     hostile: true,
     burns_in_daylight: true,
     ranged: true,
+    explodes: false,
+    neutral_in_daylight: false,
+};
+
+pub(crate) const CREEPER: MobDefinition = MobDefinition {
+    kind: "minecraft:creeper",
+    width: 0.6,
+    height: 1.7,
+    step_height: 0.6,
+    max_health: 20.0,
+    xp_reward: (5, 5),
+    hostile: true,
+    burns_in_daylight: false,
+    ranged: false,
+    explodes: true,
+    neutral_in_daylight: false,
+};
+
+pub(crate) const SPIDER: MobDefinition = MobDefinition {
+    kind: "minecraft:spider",
+    width: 1.4,
+    height: 0.9,
+    step_height: 0.6,
+    max_health: 16.0,
+    xp_reward: (5, 5),
+    hostile: true,
+    burns_in_daylight: false,
+    ranged: false,
+    explodes: false,
+    neutral_in_daylight: true,
 };
 
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
@@ -120,6 +164,8 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:sheep" => Some(SHEEP),
         "minecraft:skeleton" => Some(SKELETON),
         "minecraft:chicken" => Some(CHICKEN),
+        "minecraft:creeper" => Some(CREEPER),
+        "minecraft:spider" => Some(SPIDER),
         _ => None,
     }
 }
@@ -152,6 +198,21 @@ pub(crate) struct MobEntity {
     pub(crate) fire_ticks: i32,
     /// `PersistenceRequired`: spawn-egg/named mobs never despawn.
     pub(crate) persistent: bool,
+    /// Creeper fuse progress (`swell`); explodes at `CREEPER_MAX_SWELL`.
+    pub(crate) swell: i32,
+}
+
+/// Vanilla creeper fuse length (`maxSwell`, 1.5 seconds).
+pub(crate) const CREEPER_MAX_SWELL: i32 = 30;
+/// Vanilla creeper explosion radius (uncharged).
+pub(crate) const CREEPER_EXPLOSION_RADIUS: f64 = 3.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FuseOutcome {
+    Idle,
+    /// Fuse just lit this tick (primed sound moment).
+    Primed,
+    Explode,
 }
 
 /// One tick of AI steering: desired horizontal velocity, optional jump
@@ -231,6 +292,7 @@ impl MobEntityStore {
                 blocked_horizontal: false,
                 fire_ticks: 0,
                 persistent: false,
+                swell: 0,
             },
         );
         Ok(id)
@@ -281,6 +343,7 @@ impl MobEntityStore {
                 blocked_horizontal: false,
                 fire_ticks: 0,
                 persistent,
+                swell: 0,
             },
         );
         Ok(id)
@@ -407,6 +470,29 @@ impl MobEntityStore {
             }
             _ => false,
         }
+    }
+
+    /// Advance a creeper fuse one tick. `target_close` is the swell-goal
+    /// condition (target inside 3 blocks); without it the fuse winds down
+    /// at the same rate, as in the reference.
+    pub(crate) fn advance_fuse(&self, id: i32, target_close: bool) -> FuseOutcome {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return FuseOutcome::Idle;
+        };
+        if target_close {
+            let primed = mob.swell == 0;
+            mob.swell += 1;
+            if mob.swell >= CREEPER_MAX_SWELL {
+                return FuseOutcome::Explode;
+            }
+            if primed {
+                return FuseOutcome::Primed;
+            }
+        } else if mob.swell > 0 {
+            mob.swell -= 1;
+        }
+        FuseOutcome::Idle
     }
 
     /// Advance loaded mobs once on the shared server tick. Returning `None`
@@ -572,6 +658,34 @@ mod tests {
         assert_eq!(outcome.health, 0.0);
         assert!(store.get(id).is_none());
         assert!(store.hurt(id, 1.0, [0.0; 3]).is_none());
+    }
+
+    #[test]
+    fn creeper_fuse_primes_winds_down_and_explodes_at_max_swell() {
+        let store = MobEntityStore::default();
+        let id = store.spawn(CREEPER, [0.5, 64.0, 0.5], 0.0, 20.0).unwrap();
+        assert_eq!(store.advance_fuse(id, true), FuseOutcome::Primed);
+        for _ in 0..10 {
+            assert_eq!(store.advance_fuse(id, true), FuseOutcome::Idle);
+        }
+        // Target left: fuse winds down instead of exploding.
+        for _ in 0..11 {
+            assert_eq!(store.advance_fuse(id, false), FuseOutcome::Idle);
+        }
+        assert_eq!(store.get(id).unwrap().swell, 0);
+        assert_eq!(store.advance_fuse(id, true), FuseOutcome::Primed);
+        let mut outcome = FuseOutcome::Idle;
+        for _ in 1..CREEPER_MAX_SWELL {
+            outcome = store.advance_fuse(id, true);
+        }
+        assert_eq!(outcome, FuseOutcome::Explode);
+    }
+
+    #[test]
+    fn spider_and_creeper_definitions_resolve() {
+        assert!(definition("minecraft:spider").unwrap().neutral_in_daylight);
+        assert!(definition("minecraft:creeper").unwrap().explodes);
+        assert_eq!(definition("minecraft:spider").unwrap().max_health, 16.0);
     }
 
     #[test]

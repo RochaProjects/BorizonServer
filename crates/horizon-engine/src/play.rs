@@ -2192,6 +2192,14 @@ impl PlayServer {
                 Err(error) => Err(format!("tick experience orb {}: {error}", orb.id)),
             }
         })?;
+        // Mob deaths inside this tick defer their loot until the runtime
+        // lock drops: `spawn_mob_death_loot` reads game rules through the
+        // same lock, so calling it here would deadlock the tick.
+        let mut deferred_mob_loot: Vec<(String, [f64; 3])> = Vec::new();
+        let day_time = runtime
+            .dimension("minecraft:overworld")
+            .map_or(0, |dimension| dimension.day_time())
+            .rem_euclid(24_000);
         // Mob AI (first slice): hostile mobs steer toward the nearest
         // survival/adventure player inside their follow range and melee
         // when close. Pathfinding, senses and goals are the E3 extraction;
@@ -2223,7 +2231,17 @@ impl PlayServer {
         world.mob_entities.tick(
             |mob| {
                 let definition = crate::mob_entity::definition(&mob.kind)?;
-                if !definition.hostile {
+                // Spiders are neutral while the sky is bright: they wander
+                // like passives and only hunt in darkness.
+                let spider_neutral = definition.neutral_in_daylight
+                    && day_time < 12_000
+                    && resident.level().sky_light(BlockPos::new(
+                        mob.position[0].floor() as i32,
+                        (mob.position[1] + mob.height).floor() as i32,
+                        mob.position[2].floor() as i32,
+                    )) - resident.level().sky_darken()
+                        >= 12;
+                if !definition.hostile || spider_neutral {
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. Goals and
                     // pathfinding replace this in the E3 extraction.
@@ -2342,8 +2360,18 @@ impl PlayServer {
         )?;
         for mob in world.mob_entities.all() {
             if mob.attack_cooldown > 0
-                || !crate::mob_entity::definition(&mob.kind)
-                    .is_some_and(|definition| definition.hostile && !definition.ranged)
+                || !crate::mob_entity::definition(&mob.kind).is_some_and(|definition| {
+                    definition.hostile && !definition.ranged && !definition.explodes
+                })
+                || (crate::mob_entity::definition(&mob.kind)
+                    .is_some_and(|definition| definition.neutral_in_daylight)
+                    && day_time < 12_000
+                    && resident.level().sky_light(BlockPos::new(
+                        mob.position[0].floor() as i32,
+                        (mob.position[1] + mob.height).floor() as i32,
+                        mob.position[2].floor() as i32,
+                    )) - resident.level().sky_darken()
+                        >= 12)
             {
                 continue;
             }
@@ -2465,10 +2493,6 @@ impl PlayServer {
         }
         // Daylight burning for undead: bright sky ignites, fire deals 1
         // damage every 20 ticks, and a fire death drops loot without XP.
-        let day_time = runtime
-            .dimension("minecraft:overworld")
-            .map_or(0, |dimension| dimension.day_time())
-            .rem_euclid(24_000);
         for mob in world.mob_entities.all() {
             let Some(definition) = crate::mob_entity::definition(&mob.kind) else {
                 continue;
@@ -2502,7 +2526,7 @@ impl PlayServer {
                         if outcome.died { "death" } else { "hurt" },
                     )?;
                     if outcome.died {
-                        spawn_mob_death_loot(world, &mob.kind, outcome.position, false)?;
+                        deferred_mob_loot.push((mob.kind.clone(), outcome.position));
                     }
                 }
             }
@@ -2551,8 +2575,7 @@ impl PlayServer {
         // Natural monster spawning (first slice): every second, each
         // survival player gets a few attempts at a dark, solid-ground spot
         // 24-32 blocks away, under the vanilla monster cap. Biome spawn
-        // lists, pack spawning and structure spawns are the E6 extraction;
-        // zombies are the only monster kind with a definition so far.
+        // lists, pack spawning and structure spawns are the E6 extraction.
         if runtime.game_time().rem_euclid(20) == 0
             && world.difficulty() > 0
             && runtime.game_rules().bool("spawn_mobs")
@@ -2624,19 +2647,156 @@ impl PlayServer {
                             f64::from(ground_y + 1),
                             f64::from(z) + 0.5,
                         ];
+                        // Monster pool: every hostile family with a
+                        // definition, equal weight until biome spawn
+                        // lists (E6) replace this.
+                        let definition = [
+                            crate::mob_entity::ZOMBIE,
+                            crate::mob_entity::SKELETON,
+                            crate::mob_entity::CREEPER,
+                            crate::mob_entity::SPIDER,
+                        ][(random.next_double() * 4.0) as usize % 4];
                         let max_health = world
                             .resources
-                            .entity_attribute_default("minecraft:zombie", "minecraft:max_health")
+                            .entity_attribute_default(definition.kind, "minecraft:max_health")
                             .map(|value| value as f32)
                             .filter(|value| value.is_finite() && *value > 0.0)
-                            .unwrap_or(crate::mob_entity::ZOMBIE.max_health);
+                            .unwrap_or(definition.max_health);
                         world.mob_entities.spawn(
-                            crate::mob_entity::ZOMBIE,
+                            definition,
                             position,
                             (random.next_double() * 360.0) as f32,
                             max_health,
                         )?;
                         break;
+                    }
+                }
+            }
+        }
+        // Creeper fuse and explosion: swell while a target is inside 3
+        // blocks, wind down when it leaves, explode at max swell. Block
+        // destruction honours `mob_griefing`; damage falls off with
+        // distance. Raycast exposure and per-block blast resistance are
+        // the full explosion extraction — this slice uses hardness as the
+        // resistance proxy and full exposure, and says so.
+        for mob in world.mob_entities.all() {
+            if !crate::mob_entity::definition(&mob.kind)
+                .is_some_and(|definition| definition.explodes)
+            {
+                continue;
+            }
+            let target_close = nearest_target(mob.position, 3.0).is_some();
+            match world.mob_entities.advance_fuse(mob.id, target_close) {
+                crate::mob_entity::FuseOutcome::Idle => {}
+                crate::mob_entity::FuseOutcome::Primed => {
+                    world.publish_mob_sound(&mob.kind, mob.position, "primed")?;
+                }
+                crate::mob_entity::FuseOutcome::Explode => {
+                    world.mob_entities.remove(mob.id);
+                    world
+                        .entity_chunks_to_save
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(entity_chunk(mob.position));
+                    world.publish_named_sound(
+                        mob.position,
+                        "minecraft:entity.generic.explode",
+                        4.0,
+                        0.7,
+                    )?;
+                    let radius = crate::mob_entity::CREEPER_EXPLOSION_RADIUS;
+                    for player in &mob_targets {
+                        let distance = (0..3)
+                            .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                            .sum::<f64>()
+                            .sqrt();
+                        let damage = explosion_damage(radius, distance);
+                        if damage > 0.0 {
+                            let dx = player.position[0] - mob.position[0];
+                            let dz = player.position[2] - mob.position[2];
+                            world.player_broadcast.queue_attack(
+                                player.entity_id,
+                                PendingPlayerAttack {
+                                    damage,
+                                    source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
+                                    damage_name: "minecraft:explosion",
+                                    attacker_name: None,
+                                },
+                            );
+                        }
+                    }
+                    for other in world.mob_entities.all() {
+                        let distance = (0..3)
+                            .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
+                            .sum::<f64>()
+                            .sqrt();
+                        let damage = explosion_damage(radius, distance);
+                        if damage > 0.0
+                            && let Some(outcome) =
+                                world.mob_entities.hurt(other.id, damage, [0.0; 3])
+                        {
+                            world
+                                .entity_chunks_to_save
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .insert(entity_chunk(outcome.position));
+                            world.publish_entity_status(
+                                other.id,
+                                outcome.position,
+                                if outcome.died { 3 } else { 2 },
+                            )?;
+                            if outcome.died {
+                                deferred_mob_loot.push((other.kind.clone(), outcome.position));
+                            }
+                        }
+                    }
+                    if runtime.game_rules().bool("mob_griefing") {
+                        let center = [
+                            mob.position[0].floor() as i32,
+                            mob.position[1].floor() as i32,
+                            mob.position[2].floor() as i32,
+                        ];
+                        let reach = radius.ceil() as i32;
+                        let mut doomed = Vec::new();
+                        {
+                            let level = runtime
+                                .dimension("minecraft:overworld")
+                                .expect("the PLAY Overworld is registered")
+                                .resident()
+                                .level();
+                            for dx in -reach..=reach {
+                                for dy in -reach..=reach {
+                                    for dz in -reach..=reach {
+                                        let pos = BlockPos::new(
+                                            center[0] + dx,
+                                            center[1] + dy,
+                                            center[2] + dz,
+                                        );
+                                        if !level.is_loaded(pos) {
+                                            continue;
+                                        }
+                                        let dist = ((dx * dx + dy * dy + dz * dz) as f64).sqrt();
+                                        let hardness = world
+                                            .resources
+                                            .behaviours
+                                            .facts(level.block_state(pos))
+                                            .hardness;
+                                        if hardness >= 0.0
+                                            && dist <= radius * (1.0 - f64::from(hardness) / 12.0)
+                                        {
+                                            doomed.push(pos);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let resident_mut = runtime
+                            .dimension_mut("minecraft:overworld")
+                            .expect("the PLAY Overworld is registered")
+                            .resident_mut();
+                        for pos in doomed {
+                            resident_mut.destroy_block(&world.resources.behaviours, pos, false);
+                        }
                     }
                 }
             }
@@ -2662,6 +2822,9 @@ impl PlayServer {
         drop(runtime);
         world.publish_block_changes(changes)?;
         world.publish_level_events(events)?;
+        for (kind, position) in deferred_mob_loot {
+            spawn_mob_death_loot(world, &kind, position, false)?;
+        }
         save_result?;
         Ok(())
     }
@@ -4170,6 +4333,32 @@ impl PreparedPlayWorld {
             1.0,
             1.0,
             if hostile { 5 } else { 6 },
+        )
+    }
+
+    /// One named sound event at a position (explosions and other
+    /// non-mob sources). Unknown sound names are skipped.
+    fn publish_named_sound(
+        &self,
+        position: [f64; 3],
+        sound: &str,
+        volume: f32,
+        pitch: f32,
+    ) -> Result<(), String> {
+        let Some(id) = self
+            .resources
+            .builtin_registries
+            .get("minecraft:sound_event")
+            .and_then(|ids| ids.id(sound))
+        else {
+            return Ok(());
+        };
+        self.publish_player_sound(
+            position,
+            crate::resources::SoundEventRef::Registry(id),
+            volume,
+            pitch,
+            4,
         )
     }
 
@@ -6064,6 +6253,16 @@ fn spawn_mob_death_loot(
 /// Ground search for a natural monster spawn: the highest solid block in
 /// the column window with two open blocks above it and raw brightness at
 /// most 7 at feet level (vanilla monster darkness, simplified).
+/// Vanilla explosion damage at `distance` from the centre, full exposure:
+/// impact falls linearly to zero at twice the radius.
+fn explosion_damage(radius: f64, distance: f64) -> f32 {
+    let impact = 1.0 - distance / (2.0 * radius);
+    if impact <= 0.0 {
+        return 0.0;
+    }
+    (((impact * impact + impact) / 2.0) * 7.0 * 2.0 * radius + 1.0) as f32
+}
+
 fn monster_spawn_ground_y(
     x: i32,
     z: i32,
@@ -12374,6 +12573,14 @@ mod tests {
                 overlay: false,
             })
         );
+    }
+
+    #[test]
+    fn explosion_damage_falls_to_zero_at_twice_the_radius() {
+        assert!(explosion_damage(3.0, 0.0) > 40.0);
+        assert!(explosion_damage(3.0, 3.0) < explosion_damage(3.0, 0.0));
+        assert_eq!(explosion_damage(3.0, 6.0), 0.0);
+        assert_eq!(explosion_damage(3.0, 9.0), 0.0);
     }
 
     #[test]

@@ -2720,7 +2720,7 @@ impl PlayServer {
                     yaw.cos() * pitch.cos(),
                 ];
                 let dot = (look[0] * delta[0] + look[1] * delta[1] + look[2] * delta[2]) / distance;
-                if dot > 0.995 {
+                if dot > 0.995 && mob_sees_player(&mob, player) {
                     world.mob_entities.set_aggro(mob.id);
                     break;
                 }
@@ -2793,6 +2793,18 @@ impl PlayServer {
                 world.mob_entities.set_in_water(mob.id, in_water);
             }
         }
+        let zombie_positions: Vec<[f64; 3]> = world
+            .mob_entities
+            .all()
+            .iter()
+            .filter(|mob| {
+                matches!(
+                    mob.kind.as_str(),
+                    "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned"
+                )
+            })
+            .map(|mob| mob.position)
+            .collect();
         let cat_positions: Vec<[f64; 3]> = world
             .mob_entities
             .all()
@@ -2931,6 +2943,28 @@ impl PlayServer {
                     || spider_neutral
                     || (definition.neutral_until_provoked && !mob.aggro)
                 {
+                    // Villagers flee zombies they can see nearby.
+                    if mob.kind == "minecraft:villager"
+                        && let Some(zombie) = zombie_positions.iter().min_by(|a, b| {
+                            let dist = |pos: &[f64; 3]| {
+                                (pos[0] - mob.position[0]).powi(2)
+                                    + (pos[2] - mob.position[2]).powi(2)
+                            };
+                            dist(a).total_cmp(&dist(b))
+                        })
+                    {
+                        let dx = mob.position[0] - zombie[0];
+                        let dz = mob.position[2] - zombie[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        if horizontal < 8.0 && horizontal > 0.001 {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * 0.25, dz / horizontal * 0.25],
+                                vertical_velocity: None,
+                                jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
+                    }
                     // Goat ram: a provoked goat charges the nearest
                     // player in bursts (knockback lands in melee).
                     if mob.kind == "minecraft:goat"

@@ -3045,6 +3045,52 @@ impl PlayServer {
                 }
             }
         }
+        // Lava: mobs standing in lava ignite and take damage (fire-immune
+        // nether families exempt).
+        for mob in world.mob_entities.all() {
+            if matches!(
+                mob.kind.as_str(),
+                "minecraft:blaze"
+                    | "minecraft:magma_cube"
+                    | "minecraft:strider"
+                    | "minecraft:ghast"
+                    | "minecraft:wither_skeleton"
+                    | "minecraft:zombified_piglin"
+            ) {
+                continue;
+            }
+            let pos = BlockPos::new(
+                mob.position[0].floor() as i32,
+                mob.position[1].floor() as i32,
+                mob.position[2].floor() as i32,
+            );
+            let in_lava = resident.level().is_loaded(pos)
+                && matches!(
+                    world
+                        .resources
+                        .behaviours
+                        .facts(resident.level().block_state(pos))
+                        .fluid
+                        .kind()
+                        .index(),
+                    3 | 4
+                );
+            if in_lava {
+                world.mob_entities.ignite(mob.id, 300);
+                if mob.age_ticks % 10 == 0
+                    && let Some(outcome) = world.mob_entities.hurt(mob.id, 4.0, [0.0; 3])
+                {
+                    world.publish_entity_status(
+                        mob.id,
+                        outcome.position,
+                        if outcome.died { 3 } else { 2 },
+                    )?;
+                    if outcome.died {
+                        deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                    }
+                }
+            }
+        }
         // Drowning: land mobs with head underwater lose air and take
         // damage; aquatic kinds are exempt.
         for mob in world.mob_entities.all() {

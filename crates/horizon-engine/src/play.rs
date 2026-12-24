@@ -5217,6 +5217,25 @@ impl PlayServer {
                 }
             }
         }
+        // Bats squeak when a player gets close.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:bat" && mob.age_ticks % 100 == 0 {
+                let near = mob_targets.iter().any(|player| {
+                    (0..3)
+                        .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>()
+                        <= 16.0
+                });
+                if near {
+                    world.publish_named_sound(
+                        mob.position,
+                        "minecraft:entity.bat.ambient",
+                        0.5,
+                        1.0,
+                    )?;
+                }
+            }
+        }
         world.mob_entities.regrow_wool();
         world.mob_entities.expire_lifetimes();
         // Ambient mob sounds, roughly vanilla cadence.

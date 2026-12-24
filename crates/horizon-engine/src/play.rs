@@ -145,6 +145,9 @@ struct BossBarState {
     color: i32,
     overlay: i32,
     visible: bool,
+    /// None shows to everyone (creation default here); Some restricts
+    /// to those player UUIDs (vanilla `set players`).
+    players: Option<HashSet<u128>>,
 }
 
 impl BossBarState {
@@ -13265,6 +13268,7 @@ fn handle_chat_command(
                                         color: 6,
                                         overlay: 0,
                                         visible: true,
+                                        players: None,
                                     },
                                 );
                             format!("Created custom bossbar [{title}]")
@@ -13340,6 +13344,34 @@ fn handle_chat_command(
                                             format!(
                                                 "Custom bossbar [{id}] visible: {}",
                                                 bar.visible
+                                            )
+                                        }
+                                        "players" => {
+                                            let targets: HashSet<u128> = match value {
+                                                Some("@a") => world
+                                                    .player_broadcast
+                                                    .all()
+                                                    .iter()
+                                                    .map(|other| other.uuid)
+                                                    .collect(),
+                                                Some("@s") => {
+                                                    HashSet::from([player.uuid])
+                                                }
+                                                Some(name) => world
+                                                    .player_broadcast
+                                                    .all()
+                                                    .iter()
+                                                    .filter(|other| {
+                                                        other.name.eq_ignore_ascii_case(name)
+                                                    })
+                                                    .map(|other| other.uuid)
+                                                    .collect(),
+                                                None => HashSet::new(),
+                                            };
+                                            let count = targets.len();
+                                            bar.players = Some(targets);
+                                            format!(
+                                                "Custom bossbar [{id}] has {count} player(s)"
                                             )
                                         }
                                         _ => "Unknown or incomplete command: /bossbar"
@@ -19310,7 +19342,13 @@ fn sync_bossbars(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .iter()
-        .filter(|(_, bar)| bar.visible)
+        .filter(|(_, bar)| {
+            bar.visible
+                && bar
+                    .players
+                    .as_ref()
+                    .is_none_or(|players| players.contains(&player.uuid))
+        })
         .map(|(id, bar)| (id.clone(), bar.clone()))
         .collect();
     if bars == player.known_bossbars {

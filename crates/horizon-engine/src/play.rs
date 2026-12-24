@@ -6586,6 +6586,21 @@ impl PreparedPlayWorld {
         configured
             .connection
             .send(
+                &play::Clientbound::UpdateAdvancements(
+                    horizon_protocol::packets::play::UpdateAdvancements {
+                        reset: true,
+                        added: advancement_definitions(self),
+                        removed: Vec::new(),
+                        progress: Vec::new(),
+                        show: false,
+                    },
+                )
+                .encode(),
+            )
+            .map_err(|error| format!("send advancement definitions: {error}"))?;
+        configured
+            .connection
+            .send(
                 &play::Clientbound::SetHealth(play::SetHealth {
                     health,
                     food: food.food,
@@ -7977,6 +7992,7 @@ struct PlayerSession {
     recipe_book_settings: [(bool, bool); 4],
     known_recipes: BTreeSet<String>,
     recipes_to_display: BTreeSet<String>,
+    advancements_done: std::collections::HashMap<String, Vec<String>>,
     experience_pickup_delay: u8,
     input_flags: u8,
     sprinting: bool,
@@ -8258,6 +8274,7 @@ impl PlayerSession {
             respawn_point: None,
             recipe_book_settings: [(false, false); 4],
             known_recipes: BTreeSet::new(),
+            advancements_done: std::collections::HashMap::new(),
             recipes_to_display: BTreeSet::new(),
             experience_pickup_delay: 0,
             input_flags: 0,
@@ -8830,6 +8847,95 @@ fn run_play_session(
             next_tick += SERVER_TICK;
         }
     }
+}
+
+/// Advancement definitions from the data bundle as clientbound entries.
+/// Layout is a simple depth/index placement, not vanilla's tree layout.
+fn advancement_definitions(
+    world: &PreparedPlayWorld,
+) -> Vec<horizon_protocol::packets::play::Advancement> {
+    let definitions = world.resources.loot.advancements();
+    let depth_of = |id: &str| -> usize {
+        let mut depth = 0;
+        let mut current = id.to_string();
+        for _ in 0..16 {
+            match definitions
+                .iter()
+                .find(|(candidate, _)| *candidate == current)
+                .and_then(|(_, value)| value["parent"].as_str())
+            {
+                Some(parent) => {
+                    depth += 1;
+                    current = parent.to_string();
+                }
+                None => break,
+            }
+        }
+        depth
+    };
+    definitions
+        .iter()
+        .enumerate()
+        .map(|(index, (id, value))| {
+            let display = value.get("display").map(|display| {
+                let text = |field: &str| {
+                    let node = &display[field];
+                    if let Some(key) = node["translate"].as_str() {
+                        Tag::compound([("translate", Tag::String(key.into()))])
+                    } else if let Some(plain) = node.as_str() {
+                        Tag::compound([("text", Tag::String(plain.into()))])
+                    } else {
+                        Tag::compound([("text", Tag::String("".into()))])
+                    }
+                };
+                let icon_id = display["icon"]["id"].as_str().unwrap_or("minecraft:stone");
+                horizon_protocol::packets::play::AdvancementDisplay {
+                    title: text("title"),
+                    description: text("description"),
+                    icon: horizon_protocol::item::Stack::new(
+                        world.resources.item_ids.id(icon_id).unwrap_or(1),
+                        1,
+                    ),
+                    frame: match display["frame"].as_str() {
+                        Some("challenge") => 1,
+                        Some("goal") => 2,
+                        _ => 0,
+                    },
+                    show_toast: display["show_toast"].as_bool().unwrap_or(true),
+                    hidden: display["hidden"].as_bool().unwrap_or(false),
+                    background: display["background"].as_str().map(str::to_string),
+                }
+            });
+            let requirements = value["requirements"]
+                .as_array()
+                .map(|groups| {
+                    groups
+                        .iter()
+                        .map(|group| {
+                            group
+                                .as_array()
+                                .map(|names| {
+                                    names
+                                        .iter()
+                                        .filter_map(|name| name.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            horizon_protocol::packets::play::Advancement {
+                id: id.clone(),
+                parent: value["parent"].as_str().map(str::to_string),
+                display,
+                requirements,
+                telemetry: value["sends_telemetry_event"].as_bool().unwrap_or(false),
+                x: depth_of(id) as f32,
+                y: index as f32,
+            }
+        })
+        .collect()
 }
 
 fn refresh_recipe_unlocks(
@@ -12887,16 +12993,104 @@ fn handle_chat_command(
             }
         }
         "advancement" => {
+            // Vanilla /advancement grant|revoke <targets> only <id> |
+            // everything; self form over session progress.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
-            } else if matches!(args.get(1).copied(), Some("grant" | "revoke")) {
-                format!(
-                    "Advancement state is not modelled yet ({} {})",
-                    args.get(1).copied().unwrap_or_default(),
-                    args.get(3).copied().unwrap_or_default()
-                )
             } else {
-                "Unknown or incomplete command: /advancement".to_string()
+                match (args.get(1).copied(), args.get(2).copied(), world) {
+                    (Some(action @ ("grant" | "revoke")), Some(target), Some(world))
+                        if target == "@s" || target.eq_ignore_ascii_case(player_name) =>
+                    {
+                        let definitions = world.resources.loot.advancements();
+                        let ids: Vec<String> = match args.get(3).copied() {
+                            Some("everything") => {
+                                definitions.iter().map(|(id, _)| id.clone()).collect()
+                            }
+                            Some("only") => match args.get(4) {
+                                Some(raw) => {
+                                    let id = if raw.contains(':') {
+                                        raw.to_string()
+                                    } else {
+                                        format!("minecraft:{raw}")
+                                    };
+                                    if definitions.iter().any(|(candidate, _)| *candidate == id) {
+                                        vec![id]
+                                    } else {
+                                        Vec::new()
+                                    }
+                                }
+                                None => Vec::new(),
+                            },
+                            _ => Vec::new(),
+                        };
+                        if ids.is_empty() {
+                            "Unknown advancement".to_string()
+                        } else {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|elapsed| elapsed.as_millis() as i64)
+                                .unwrap_or(0);
+                            let mut progress = Vec::new();
+                            for id in &ids {
+                                let criteria: Vec<String> = definitions
+                                    .iter()
+                                    .find(|(candidate, _)| candidate == id)
+                                    .and_then(|(_, value)| value["requirements"].as_array())
+                                    .map(|groups| {
+                                        groups
+                                            .iter()
+                                            .filter_map(|group| group.as_array())
+                                            .flatten()
+                                            .filter_map(|name| {
+                                                name.as_str().map(str::to_string)
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if action == "grant" {
+                                    player
+                                        .advancements_done
+                                        .insert(id.clone(), criteria.clone());
+                                    progress.push((
+                                        id.clone(),
+                                        criteria
+                                            .into_iter()
+                                            .map(|name| (name, Some(now)))
+                                            .collect(),
+                                    ));
+                                } else {
+                                    player.advancements_done.remove(id);
+                                    progress.push((
+                                        id.clone(),
+                                        criteria
+                                            .into_iter()
+                                            .map(|name| (name, None))
+                                            .collect(),
+                                    ));
+                                }
+                            }
+                            let _ = writer.send(
+                                &play::Clientbound::UpdateAdvancements(
+                                    horizon_protocol::packets::play::UpdateAdvancements {
+                                        reset: false,
+                                        added: Vec::new(),
+                                        removed: Vec::new(),
+                                        progress,
+                                        show: true,
+                                    },
+                                )
+                                .encode(),
+                            );
+                            format!(
+                                "{} {} advancement(s) for {player_name}",
+                                if action == "grant" { "Granted" } else { "Revoked" },
+                                ids.len()
+                            )
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /advancement".to_string(),
+                }
             }
         }
         "datapack" => {

@@ -16,6 +16,7 @@ DATA_KINDS = (
     "predicate",
     "enchantment",
     "recipe",
+    "advancement",
     "tags/item",
     "tags/block",
     "tags/enchantment",

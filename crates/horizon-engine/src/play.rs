@@ -6945,7 +6945,7 @@ fn handle_chat_command(
     let name = args.first().copied().unwrap_or_default();
     let content = match name {
         "help" | "?" => {
-            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect, /setblock"
+            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect, /setblock, /fill"
                 .to_string()
         }
         "summon" => {
@@ -7336,6 +7336,78 @@ fn handle_chat_command(
                 }
                 (false, _, _, _) => "You do not have permission to use this command".to_string(),
                 _ => "Unknown or incomplete command: /setblock".to_string(),
+            }
+        }
+        "fill" => {
+            // Vanilla /fill <from> <to> <block>, operator level 2, with
+            // the vanilla volume cap.
+            let coords: Option<Vec<i32>> = if args.len() == 8 {
+                args[1..7].iter().map(|arg| arg.parse().ok()).collect()
+            } else {
+                None
+            };
+            let block = args.get(7).map(|block| {
+                if block.contains(':') {
+                    block.to_string()
+                } else {
+                    format!("minecraft:{block}")
+                }
+            });
+            match (permission >= 2, coords, block, world) {
+                (true, Some(coords), Some(block), Some(world)) => {
+                    let volume = (0..3)
+                        .map(|axis| {
+                            (i64::from(coords[axis + 3]) - i64::from(coords[axis])).abs() + 1
+                        })
+                        .product::<i64>();
+                    if volume > 32_768 {
+                        "Too many blocks in the specified area".to_string()
+                    } else {
+                        match world.resources.registry.default_state(&block) {
+                            Some(state) => {
+                                let (changed, changes, events) = {
+                                    let mut runtime = world
+                                        .runtime
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    let resident = runtime
+                                        .dimension_mut("minecraft:overworld")
+                                        .expect("the PLAY Overworld is registered")
+                                        .resident_mut();
+                                    let mut changed = 0;
+                                    for x in coords[0].min(coords[3])..=coords[0].max(coords[3]) {
+                                        for y in coords[1].min(coords[4])..=coords[1].max(coords[4])
+                                        {
+                                            for z in
+                                                coords[2].min(coords[5])..=coords[2].max(coords[5])
+                                            {
+                                                if resident.set_block(
+                                                    &world.resources.behaviours,
+                                                    BlockPos::new(x, y, z),
+                                                    state,
+                                                    3,
+                                                ) {
+                                                    changed += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    (
+                                        changed,
+                                        runtime.take_block_changes(),
+                                        runtime.take_level_events(),
+                                    )
+                                };
+                                world.publish_block_changes(changes)?;
+                                world.publish_level_events(events)?;
+                                format!("Successfully filled {changed} blocks")
+                            }
+                            None => format!("Unknown block: {block}"),
+                        }
+                    }
+                }
+                (false, _, _, _) => "You do not have permission to use this command".to_string(),
+                _ => "Unknown or incomplete command: /fill".to_string(),
             }
         }
         "tp" | "teleport" => {
@@ -13560,7 +13632,7 @@ mod tests {
         for (command, expected) in [
             (
                 "help",
-                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect, /setblock",
+                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect, /setblock, /fill",
             ),
             (
                 "gamerule advance_time",

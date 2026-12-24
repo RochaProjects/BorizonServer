@@ -2330,6 +2330,167 @@ impl PlayServer {
         runtime.tick_random_chunks(&world.resources.behaviours);
         runtime.run_block_events(&world.resources.behaviours);
         runtime.tick_block_entities(&world.resources.behaviours);
+        // Enderman block pickup/place and zombie door breaking (hard):
+        // run before the resident borrow so blocks can change.
+        {
+            let mut changes_made = false;
+            for mob in world.mob_entities.all() {
+                let feet = BlockPos::new(
+                    mob.position[0].floor() as i32,
+                    mob.position[1].floor() as i32,
+                    mob.position[2].floor() as i32,
+                );
+                if mob.kind == "minecraft:enderman" && mob.age_ticks % 200 == 0 {
+                    let resident = runtime
+                        .dimension("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered")
+                        .resident();
+                    if mob.carried_block.is_none() {
+                        // Pick up a carryable block beside the feet.
+                        for offset in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                            let pos = BlockPos::new(feet.x + offset.0, feet.y, feet.z + offset.1);
+                            if !resident.level().is_loaded(pos) {
+                                continue;
+                            }
+                            let state = resident.level().block_state(pos);
+                            let name = world
+                                .resources
+                                .registry
+                                .state(state)
+                                .map(|state| state.name.to_string())
+                                .unwrap_or_default();
+                            if matches!(
+                                name.as_str(),
+                                "minecraft:dirt"
+                                    | "minecraft:grass_block"
+                                    | "minecraft:sand"
+                                    | "minecraft:gravel"
+                                    | "minecraft:clay"
+                                    | "minecraft:pumpkin"
+                                    | "minecraft:melon"
+                                    | "minecraft:tnt"
+                                    | "minecraft:podzol"
+                                    | "minecraft:mycelium"
+                            ) {
+                                if let Some(air) =
+                                    world.resources.registry.default_state("minecraft:air")
+                                {
+                                    runtime
+                                        .dimension_mut("minecraft:overworld")
+                                        .expect("the PLAY Overworld is registered")
+                                        .resident_mut()
+                                        .set_block(&world.resources.behaviours, pos, air, 3);
+                                    world.mob_entities.set_carried_block(mob.id, Some(name));
+                                    changes_made = true;
+                                }
+                                break;
+                            }
+                        }
+                    } else if let Some(carried) = &mob.carried_block {
+                        // Place it on solid ground beside the feet.
+                        for offset in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                            let pos = BlockPos::new(feet.x + offset.0, feet.y, feet.z + offset.1);
+                            let below = BlockPos::new(pos.x, pos.y - 1, pos.z);
+                            if !resident.level().is_loaded(pos) {
+                                continue;
+                            }
+                            let state = resident.level().block_state(pos);
+                            let name = world
+                                .resources
+                                .registry
+                                .state(state)
+                                .map(|state| state.name.as_ref())
+                                .unwrap_or("");
+                            let below_solid = world
+                                .resources
+                                .behaviours
+                                .facts(resident.level().block_state(below))
+                                .flags
+                                & state_flags::FULL_COLLISION
+                                != 0;
+                            if name == "minecraft:air" && below_solid {
+                                if let Some(block_state) =
+                                    world.resources.registry.default_state(carried)
+                                {
+                                    runtime
+                                        .dimension_mut("minecraft:overworld")
+                                        .expect("the PLAY Overworld is registered")
+                                        .resident_mut()
+                                        .set_block(
+                                            &world.resources.behaviours,
+                                            pos,
+                                            block_state,
+                                            3,
+                                        );
+                                    world.mob_entities.set_carried_block(mob.id, None);
+                                    changes_made = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                if mob.kind == "minecraft:zombie"
+                    && world.difficulty() == 3
+                    && mob.blocked_horizontal
+                    && mob.age_ticks % 60 == 0
+                {
+                    // Hard-mode zombies break wooden doors they push on.
+                    let resident = runtime
+                        .dimension("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered")
+                        .resident();
+                    for offset in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let pos = BlockPos::new(feet.x + offset.0, feet.y, feet.z + offset.1);
+                        if !resident.level().is_loaded(pos) {
+                            continue;
+                        }
+                        let state = resident.level().block_state(pos);
+                        let name = world
+                            .resources
+                            .registry
+                            .state(state)
+                            .map(|state| state.name.to_string())
+                            .unwrap_or_default();
+                        if name.ends_with("_door") && name != "minecraft:iron_door" {
+                            if let Some(air) =
+                                world.resources.registry.default_state("minecraft:air")
+                            {
+                                let dimension = runtime
+                                    .dimension_mut("minecraft:overworld")
+                                    .expect("the PLAY Overworld is registered");
+                                dimension.resident_mut().set_block(
+                                    &world.resources.behaviours,
+                                    pos,
+                                    air,
+                                    3,
+                                );
+                                dimension.resident_mut().set_block(
+                                    &world.resources.behaviours,
+                                    BlockPos::new(pos.x, pos.y + 1, pos.z),
+                                    air,
+                                    3,
+                                );
+                                changes_made = true;
+                                world.publish_named_sound(
+                                    mob.position,
+                                    "minecraft:entity.zombie.break_wooden_door",
+                                    2.0,
+                                    1.0,
+                                )?;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if changes_made {
+                let changes = runtime.take_block_changes();
+                let events = runtime.take_level_events();
+                world.publish_block_changes(changes)?;
+                world.publish_level_events(events)?;
+            }
+        }
         let resident = runtime
             .dimension("minecraft:overworld")
             .expect("the PLAY Overworld is registered")
@@ -8439,6 +8600,14 @@ fn process_mob_interact(
                 )?;
             }
             world.publish_named_sound(mob.position, "minecraft:entity.villager.trade", 1.0, 1.0)?;
+        }
+        ("minecraft:creeper", "minecraft:flint_and_steel" | "minecraft:fire_charge") => {
+            if held == "minecraft:fire_charge" && !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world.mob_entities.ignite_creeper(target_id);
+            world.publish_named_sound(mob.position, "minecraft:entity.creeper.primed", 1.0, 1.0)?;
         }
         ("minecraft:sheep", dye) if dye.ends_with("_dye") => {
             let color = match dye {

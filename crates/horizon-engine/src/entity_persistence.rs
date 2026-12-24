@@ -715,6 +715,8 @@ mod tests {
             owner: None,
             sitting: false,
             wool_color: 0,
+            ignited: false,
+            carried_block: None,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

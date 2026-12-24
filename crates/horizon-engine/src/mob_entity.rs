@@ -1371,6 +1371,10 @@ pub(crate) struct MobEntity {
     pub(crate) sitting: bool,
     /// Sheep wool colour nibble (0 white, 14 red after wololo).
     pub(crate) wool_color: u8,
+    /// Creeper lit by flint and steel: fuse runs regardless of target.
+    pub(crate) ignited: bool,
+    /// Block an enderman is carrying, by registry name.
+    pub(crate) carried_block: Option<String>,
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -1513,6 +1517,8 @@ impl MobEntityStore {
                 owner: None,
                 sitting: false,
                 wool_color: 0,
+                ignited: false,
+                carried_block: None,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -1587,6 +1593,8 @@ impl MobEntityStore {
                 owner: None,
                 sitting: false,
                 wool_color: 0,
+                ignited: false,
+                carried_block: None,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -1851,6 +1859,20 @@ impl MobEntityStore {
         }
     }
 
+    pub(crate) fn ignite_creeper(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.ignited = true;
+        }
+    }
+
+    pub(crate) fn set_carried_block(&self, id: i32, block: Option<String>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.carried_block = block;
+        }
+    }
+
     pub(crate) fn set_wool_color(&self, id: i32, color: u8) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
@@ -1907,7 +1929,7 @@ impl MobEntityStore {
         let Some(mob) = store.mobs.get_mut(&id) else {
             return FuseOutcome::Idle;
         };
-        if target_close {
+        if target_close || mob.ignited {
             let primed = mob.swell == 0;
             mob.swell += 1;
             if mob.swell >= CREEPER_MAX_SWELL {

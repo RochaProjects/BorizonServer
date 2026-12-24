@@ -8334,6 +8334,76 @@ fn process_mob_interact(
             }
             world.publish_named_sound(mob.position, "minecraft:entity.villager.trade", 1.0, 1.0)?;
         }
+        ("minecraft:sheep", dye) if dye.ends_with("_dye") => {
+            let color = match dye {
+                "minecraft:white_dye" => 0,
+                "minecraft:orange_dye" => 1,
+                "minecraft:magenta_dye" => 2,
+                "minecraft:light_blue_dye" => 3,
+                "minecraft:yellow_dye" => 4,
+                "minecraft:lime_dye" => 5,
+                "minecraft:pink_dye" => 6,
+                "minecraft:gray_dye" => 7,
+                "minecraft:light_gray_dye" => 8,
+                "minecraft:cyan_dye" => 9,
+                "minecraft:purple_dye" => 10,
+                "minecraft:blue_dye" => 11,
+                "minecraft:brown_dye" => 12,
+                "minecraft:green_dye" => 13,
+                "minecraft:red_dye" => 14,
+                "minecraft:black_dye" => 15,
+                _ => return Ok(()),
+            };
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world.mob_entities.set_wool_color(target_id, color);
+        }
+        ("minecraft:mooshroom", "minecraft:bowl") => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+            }
+            if let Some(stew) = item_stack_by_name(world, "minecraft:mushroom_stew", 1) {
+                let max_stack = world.resources.loot.max_stack("minecraft:mushroom_stew");
+                player.inventory.insert_stack(&stew, max_stack);
+            }
+            sync_inventory = true;
+            world.publish_mob_sound(&mob.kind, mob.position, "milk")?;
+        }
+        ("minecraft:goat", "minecraft:bucket") => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+            }
+            if let Some(milk) = item_stack_by_name(world, "minecraft:milk_bucket", 1) {
+                let max_stack = world.resources.loot.max_stack("minecraft:milk_bucket");
+                player.inventory.insert_stack(&milk, max_stack);
+            }
+            sync_inventory = true;
+            world.publish_mob_sound(&mob.kind, mob.position, "milk")?;
+        }
+        (
+            "minecraft:cod"
+            | "minecraft:salmon"
+            | "minecraft:tropical_fish"
+            | "minecraft:pufferfish"
+            | "minecraft:axolotl"
+            | "minecraft:tadpole",
+            "minecraft:water_bucket",
+        ) => {
+            // Bucketing a fish: mob leaves the world inside the bucket.
+            let bucket_item = format!("{}_bucket", mob.kind);
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+            }
+            if let Some(bucket) = item_stack_by_name(world, &bucket_item, 1) {
+                let max_stack = world.resources.loot.max_stack(&bucket_item);
+                player.inventory.insert_stack(&bucket, max_stack);
+            }
+            sync_inventory = true;
+            world.mob_entities.remove(target_id);
+            world.publish_named_sound(mob.position, "minecraft:item.bucket.fill_fish", 1.0, 1.0)?;
+        }
         ("minecraft:wolf", "minecraft:bone")
         | ("minecraft:cat", "minecraft:cod" | "minecraft:salmon")
             if mob.owner.is_none() =>

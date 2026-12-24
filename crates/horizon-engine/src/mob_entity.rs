@@ -588,6 +588,351 @@ variant!(
     (5, 5)
 );
 
+// Remaining vanilla families on the generic owner (wander/chase only;
+// signature behaviours are later slices). Aquatic kinds still use land
+// steering until swimming exists.
+variant!(
+    COD,
+    "minecraft:cod",
+    0.5,
+    0.3,
+    3.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    SALMON,
+    "minecraft:salmon",
+    0.7,
+    0.4,
+    3.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    PUFFERFISH,
+    "minecraft:pufferfish",
+    0.7,
+    0.7,
+    3.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    TROPICAL_FISH,
+    "minecraft:tropical_fish",
+    0.5,
+    0.4,
+    3.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    DOLPHIN,
+    "minecraft:dolphin",
+    0.9,
+    0.6,
+    10.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    TURTLE,
+    "minecraft:turtle",
+    1.2,
+    0.4,
+    30.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    AXOLOTL,
+    "minecraft:axolotl",
+    0.75,
+    0.42,
+    14.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    FROG,
+    "minecraft:frog",
+    0.5,
+    0.5,
+    10.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    GOAT,
+    "minecraft:goat",
+    0.9,
+    1.3,
+    10.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    LLAMA,
+    "minecraft:llama",
+    0.9,
+    1.87,
+    15.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    DONKEY,
+    "minecraft:donkey",
+    1.4,
+    1.5,
+    15.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    MULE,
+    "minecraft:mule",
+    1.4,
+    1.6,
+    15.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    CAMEL,
+    "minecraft:camel",
+    0.9,
+    2.375,
+    32.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    SNIFFER,
+    "minecraft:sniffer",
+    1.9,
+    1.75,
+    14.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    ARMADILLO,
+    "minecraft:armadillo",
+    0.7,
+    0.65,
+    12.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    OCELOT,
+    "minecraft:ocelot",
+    0.6,
+    0.7,
+    10.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    FOX,
+    "minecraft:fox",
+    0.6,
+    0.7,
+    10.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    PANDA,
+    "minecraft:panda",
+    1.3,
+    1.25,
+    20.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    POLAR_BEAR,
+    "minecraft:polar_bear",
+    1.4,
+    1.4,
+    30.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    RABBIT,
+    "minecraft:rabbit",
+    0.4,
+    0.5,
+    3.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    MOOSHROOM,
+    "minecraft:mooshroom",
+    0.9,
+    1.4,
+    10.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    GLOW_SQUID,
+    "minecraft:glow_squid",
+    0.8,
+    0.8,
+    10.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    STRIDER,
+    "minecraft:strider",
+    0.9,
+    1.7,
+    20.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    HOGLIN,
+    "minecraft:hoglin",
+    1.4,
+    1.4,
+    40.0,
+    true,
+    false,
+    false,
+    (5, 5)
+);
+variant!(
+    ZOGLIN,
+    "minecraft:zoglin",
+    1.4,
+    1.4,
+    40.0,
+    true,
+    false,
+    false,
+    (5, 5)
+);
+variant!(
+    PIGLIN,
+    "minecraft:piglin",
+    0.6,
+    1.95,
+    16.0,
+    true,
+    false,
+    false,
+    (5, 5)
+);
+variant!(
+    PIGLIN_BRUTE,
+    "minecraft:piglin_brute",
+    0.6,
+    1.95,
+    50.0,
+    true,
+    false,
+    false,
+    (5, 5)
+);
+variant!(
+    BREEZE,
+    "minecraft:breeze",
+    0.6,
+    1.77,
+    30.0,
+    true,
+    false,
+    false,
+    (5, 5)
+);
+variant!(
+    BOGGED,
+    "minecraft:bogged",
+    0.6,
+    1.99,
+    16.0,
+    true,
+    false,
+    false,
+    (5, 5)
+);
+variant!(
+    CREAKING,
+    "minecraft:creaking",
+    0.9,
+    2.7,
+    1.0,
+    true,
+    false,
+    false,
+    (5, 5)
+);
+variant!(
+    HAPPY_GHAST,
+    "minecraft:happy_ghast",
+    4.0,
+    4.0,
+    20.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
     match kind {
         "minecraft:zombie" => Some(ZOMBIE),
@@ -630,6 +975,37 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:silverfish" => Some(SILVERFISH),
         "minecraft:endermite" => Some(ENDERMITE),
         "minecraft:warden" => Some(WARDEN),
+        "minecraft:cod" => Some(COD),
+        "minecraft:salmon" => Some(SALMON),
+        "minecraft:pufferfish" => Some(PUFFERFISH),
+        "minecraft:tropical_fish" => Some(TROPICAL_FISH),
+        "minecraft:dolphin" => Some(DOLPHIN),
+        "minecraft:turtle" => Some(TURTLE),
+        "minecraft:axolotl" => Some(AXOLOTL),
+        "minecraft:frog" => Some(FROG),
+        "minecraft:goat" => Some(GOAT),
+        "minecraft:llama" => Some(LLAMA),
+        "minecraft:donkey" => Some(DONKEY),
+        "minecraft:mule" => Some(MULE),
+        "minecraft:camel" => Some(CAMEL),
+        "minecraft:sniffer" => Some(SNIFFER),
+        "minecraft:armadillo" => Some(ARMADILLO),
+        "minecraft:ocelot" => Some(OCELOT),
+        "minecraft:fox" => Some(FOX),
+        "minecraft:panda" => Some(PANDA),
+        "minecraft:polar_bear" => Some(POLAR_BEAR),
+        "minecraft:rabbit" => Some(RABBIT),
+        "minecraft:mooshroom" => Some(MOOSHROOM),
+        "minecraft:glow_squid" => Some(GLOW_SQUID),
+        "minecraft:strider" => Some(STRIDER),
+        "minecraft:hoglin" => Some(HOGLIN),
+        "minecraft:zoglin" => Some(ZOGLIN),
+        "minecraft:piglin" => Some(PIGLIN),
+        "minecraft:piglin_brute" => Some(PIGLIN_BRUTE),
+        "minecraft:breeze" => Some(BREEZE),
+        "minecraft:bogged" => Some(BOGGED),
+        "minecraft:creaking" => Some(CREAKING),
+        "minecraft:happy_ghast" => Some(HAPPY_GHAST),
         _ => None,
     }
 }

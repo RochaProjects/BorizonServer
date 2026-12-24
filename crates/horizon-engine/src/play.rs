@@ -3808,6 +3808,47 @@ impl PlayServer {
                 }
             }
         }
+        // Tamed cat morning gift and baby panda sneeze drops.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:cat"
+                && mob.owner.is_some()
+                && day_time == 100
+                && mob.age_ticks % 20 == 0
+            {
+                let gift = match mob.uuid % 6 {
+                    0 => "minecraft:string",
+                    1 => "minecraft:rabbit_foot",
+                    2 => "minecraft:rabbit_hide",
+                    3 => "minecraft:feather",
+                    4 => "minecraft:raw_chicken",
+                    _ => "minecraft:phantom_membrane",
+                };
+                if let Some(stack) = item_stack_by_name(world, gift, 1) {
+                    let _ = world.item_entities.spawn(
+                        stack,
+                        [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
+                        [0.0, 0.2, 0.0],
+                    );
+                }
+            }
+            if mob.kind == "minecraft:panda" && mob.baby && mob.age_ticks % 600 == 300 {
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.panda.sneeze",
+                    1.0,
+                    1.0,
+                )?;
+                if mob.uuid % 700 < 1
+                    && let Some(stack) = item_stack_by_name(world, "minecraft:slime_ball", 1)
+                {
+                    let _ = world.item_entities.spawn(
+                        stack,
+                        [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
+                        [0.0, 0.2, 0.0],
+                    );
+                }
+            }
+        }
         // Ravager roar: periodic knockback wave around a fighting
         // ravager (vanilla roars after being hurt; cadence simplified).
         for mob in world.mob_entities.all() {
@@ -8595,13 +8636,29 @@ fn process_mob_interact(
             )?;
         }
         ("minecraft:villager", "minecraft:emerald") => {
-            // First trade slice: emerald for bread (profession trades
-            // arrive with the trading owner).
+            // Trade slice: profession is deterministic per villager
+            // until job-site assignment lands; each sells a signature
+            // good for one emerald (full trade UI/levels later).
             if !creative {
                 player.inventory.consume_hand(hand, player.selected_slot);
                 sync_inventory = true;
             }
-            if let Some(stack) = item_stack_by_name(world, "minecraft:bread", 6) {
+            let (goods, count) = match mob.uuid % 13 {
+                0 => ("minecraft:bread", 6),            // farmer
+                1 => ("minecraft:bookshelf", 1),        // librarian
+                2 => ("minecraft:redstone", 2),         // cleric
+                3 => ("minecraft:iron_helmet", 1),      // armorer
+                4 => ("minecraft:cooked_porkchop", 5),  // butcher
+                5 => ("minecraft:cooked_cod", 6),       // fisherman
+                6 => ("minecraft:arrow", 16),           // fletcher
+                7 => ("minecraft:leather_leggings", 1), // leatherworker
+                8 => ("minecraft:brick", 10),           // mason
+                9 => ("minecraft:shears", 1),           // shepherd
+                10 => ("minecraft:iron_pickaxe", 1),    // toolsmith
+                11 => ("minecraft:iron_sword", 1),      // weaponsmith
+                _ => ("minecraft:map", 1),              // cartographer
+            };
+            if let Some(stack) = item_stack_by_name(world, goods, count) {
                 world.item_entities.spawn(
                     stack,
                     [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
@@ -8687,6 +8744,14 @@ fn process_mob_interact(
             sync_inventory = true;
             world.mob_entities.remove(target_id);
             world.publish_named_sound(mob.position, "minecraft:item.bucket.fill_fish", 1.0, 1.0)?;
+        }
+        ("minecraft:allay", "minecraft:amethyst_shard") if mob.owner.is_none() => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world.mob_entities.set_owner(target_id, player.name.clone());
+            world.publish_entity_status(target_id, mob.position, 7)?;
         }
         ("minecraft:wolf", "minecraft:bone")
         | ("minecraft:cat", "minecraft:cod" | "minecraft:salmon")

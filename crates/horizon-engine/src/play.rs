@@ -2661,6 +2661,17 @@ impl PlayServer {
             }
             let eye = [mob.position[0], mob.position[1] + 2.55, mob.position[2]];
             for player in &mob_targets {
+                // Carved pumpkin on the head blocks stare aggro.
+                let wearing_pumpkin = player.equipment.iter().any(|(slot, stack)| {
+                    *slot == 5
+                        && stack.as_ref().is_some_and(|stack| {
+                            world.resources.item_ids.name(stack.item)
+                                == Some("minecraft:carved_pumpkin")
+                        })
+                });
+                if wearing_pumpkin {
+                    continue;
+                }
                 let delta = [
                     eye[0] - player.position[0],
                     eye[1] - (player.position[1] + 1.62),
@@ -2752,6 +2763,13 @@ impl PlayServer {
                 world.mob_entities.set_in_water(mob.id, in_water);
             }
         }
+        let cat_positions: Vec<[f64; 3]> = world
+            .mob_entities
+            .all()
+            .iter()
+            .filter(|mob| matches!(mob.kind.as_str(), "minecraft:cat" | "minecraft:ocelot"))
+            .map(|mob| mob.position)
+            .collect();
         // Hostile mob positions for iron-golem defence steering.
         let hostile_positions: Vec<[f64; 3]> = world
             .mob_entities
@@ -2816,6 +2834,26 @@ impl PlayServer {
                         mob.position[2].floor() as i32,
                     )) - resident.level().sky_darken()
                         >= 12;
+                if mob.kind == "minecraft:creeper"
+                    && let Some(cat) = cat_positions.iter().min_by(|a, b| {
+                        let dist = |pos: &[f64; 3]| {
+                            (pos[0] - mob.position[0]).powi(2) + (pos[2] - mob.position[2]).powi(2)
+                        };
+                        dist(a).total_cmp(&dist(b))
+                    })
+                {
+                    let dx = mob.position[0] - cat[0];
+                    let dz = mob.position[2] - cat[2];
+                    let horizontal = (dx * dx + dz * dz).sqrt();
+                    if horizontal < 6.0 && horizontal > 0.001 {
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * 0.25, dz / horizontal * 0.25],
+                            vertical_velocity: None,
+                            jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                        });
+                    }
+                }
                 if definition.attacks_hostiles {
                     // Iron golem: chase the nearest hostile mob inside 16
                     // blocks, otherwise fall through to passive wander.
@@ -3101,7 +3139,12 @@ impl PlayServer {
                     .resources
                     .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
                     .unwrap_or(0.23)
-                    / 2.0;
+                    / 2.0
+                    * if mob.baby && mob.kind.contains("zombie") {
+                        1.5
+                    } else {
+                        1.0
+                    };
                 // Follow the A* path when one exists: aim at the first
                 // waypoint still ahead, else straight at the target.
                 let (aim_x, aim_z) = mob
@@ -4813,6 +4856,35 @@ impl PlayServer {
                     1.0,
                     1.0,
                 )?;
+            }
+        }
+        // Johnny vindicator attacks every mob it reaches.
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:vindicator"
+                || mob.custom_name.as_deref() != Some("Johnny")
+                || mob.attack_cooldown > 0
+            {
+                continue;
+            }
+            let victim = world.mob_entities.all().into_iter().find(|other| {
+                other.id != mob.id
+                    && (0..3)
+                        .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>()
+                        <= 4.0
+            });
+            if let Some(victim) = victim
+                && world.mob_entities.try_shoot(mob.id)
+                && let Some(outcome) = world.mob_entities.hurt(victim.id, 7.0, [0.0; 3])
+            {
+                world.publish_entity_status(
+                    victim.id,
+                    outcome.position,
+                    if outcome.died { 3 } else { 2 },
+                )?;
+                if outcome.died {
+                    deferred_mob_loot.push((victim.kind.clone(), outcome.position, victim.width));
+                }
             }
         }
         world.mob_entities.regrow_wool();

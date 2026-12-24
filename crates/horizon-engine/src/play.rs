@@ -2693,6 +2693,23 @@ impl PlayServer {
                     || spider_neutral
                     || (definition.neutral_until_provoked && !mob.aggro)
                 {
+                    // Goat ram: a provoked goat charges the nearest
+                    // player in bursts (knockback lands in melee).
+                    if mob.kind == "minecraft:goat"
+                        && mob.aggro
+                        && let Some(player) = nearest_target(mob.position, 16.0)
+                    {
+                        let dx = player.position[0] - mob.position[0];
+                        let dz = player.position[2] - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                        let speed = if mob.age_ticks % 100 < 30 { 0.45 } else { 0.15 };
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                            vertical_velocity: None,
+                            jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                        });
+                    }
                     // Panic: a recently hurt passive flees the nearest
                     // player at chase speed.
                     if mob.age_ticks < mob.frightened_until
@@ -3619,6 +3636,41 @@ impl PlayServer {
                         world.mob_entities.teleport(mob.id, destination);
                     }
                 }
+            }
+        }
+        // Ravager roar: periodic knockback wave around a fighting
+        // ravager (vanilla roars after being hurt; cadence simplified).
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:ravager" || mob.age_ticks % 200 != 100 {
+                continue;
+            }
+            let mut roared = false;
+            for player in &mob_targets {
+                let dx = player.position[0] - mob.position[0];
+                let dz = player.position[2] - mob.position[2];
+                let horizontal = (dx * dx + dz * dz).sqrt();
+                if horizontal <= 8.0 && horizontal > 0.001 {
+                    roared = true;
+                    world.player_broadcast.queue_attack(
+                        player.entity_id,
+                        PendingPlayerAttack {
+                            damage: 0.0,
+                            source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
+                            damage_name: "minecraft:mob_attack",
+                            attacker_name: None,
+                            effect: None,
+                            knockback: [dx / horizontal * 1.5, 0.5, dz / horizontal * 1.5],
+                        },
+                    );
+                }
+            }
+            if roared {
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.ravager.roar",
+                    2.0,
+                    1.0,
+                )?;
             }
         }
         // Elder guardian curse: every minute, survival players within
@@ -8114,9 +8166,57 @@ fn process_player_attack(
         spawn_mob_death_loot(world, &mob.kind, outcome.position, mob.width, true)?;
     } else if matches!(
         mob.kind.as_str(),
-        "minecraft:bee" | "minecraft:wolf" | "minecraft:piglin" | "minecraft:zombified_piglin"
+        "minecraft:bee"
+            | "minecraft:wolf"
+            | "minecraft:piglin"
+            | "minecraft:zombified_piglin"
+            | "minecraft:goat"
     ) {
         world.mob_entities.set_aggro(target_id);
+        if matches!(
+            mob.kind.as_str(),
+            "minecraft:piglin" | "minecraft:zombified_piglin"
+        ) {
+            // Group anger: nearby piglins join the fight.
+            for other in world.mob_entities.all() {
+                if matches!(
+                    other.kind.as_str(),
+                    "minecraft:piglin" | "minecraft:zombified_piglin"
+                ) && (0..3)
+                    .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
+                    .sum::<f64>()
+                    <= 256.0
+                {
+                    world.mob_entities.set_aggro(other.id);
+                }
+            }
+        }
+    } else if mob.kind == "minecraft:zombie" && {
+        let mut random = world
+            .loot_random
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        random.next_double() < 0.1
+    } {
+        // Zombie reinforcements: a hurt zombie may call another.
+        if let Some(definition) = crate::mob_entity::definition("minecraft:zombie") {
+            let position = [
+                outcome.position[0] + 4.0,
+                outcome.position[1],
+                outcome.position[2],
+            ];
+            if world
+                .mob_entities
+                .spawn(definition, position, mob.yaw, definition.max_health)
+                .is_ok()
+            {
+                world
+                    .entity_chunks_to_save
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(entity_chunk(position));
+            }
+        }
     } else if mob.kind == "minecraft:shulker" && mob.age_ticks % 4 == 0 {
         // Shulker teleports away when hurt (vanilla chance-based).
         if let Some(destination) = enderman_teleport_destination(world, outcome.position) {
@@ -9006,7 +9106,7 @@ fn apply_pending_player_attacks(
                 .encode(),
             )
             .map_err(|error| format!("send player melee hurt animation: {error}"))?;
-        if player.health < health_before && attack.knockback != [0.0; 3] {
+        if (player.health < health_before || attack.damage == 0.0) && attack.knockback != [0.0; 3] {
             writer
                 .send(
                     &play::Clientbound::SetEntityMotion(play::SetEntityMotion {

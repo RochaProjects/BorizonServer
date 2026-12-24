@@ -199,6 +199,18 @@ impl<'registry> ResidentDimension<'registry> {
         )
     }
 
+    /// Set one block through the paired level/tick owners
+    /// (`Level.setBlock(pos, state, flags)`).
+    pub fn set_block(
+        &mut self,
+        behaviours: &Behaviours,
+        pos: BlockPos,
+        state: BlockStateId,
+        flags: i32,
+    ) -> bool {
+        behaviours.set_block(&mut self.level, &mut self.ticks, pos, state, flags)
+    }
+
     /// Destroy one block through the paired level/tick owners
     /// (`Level.destroyBlock(pos, dropResources)`), for explosions and
     /// other non-player destruction.

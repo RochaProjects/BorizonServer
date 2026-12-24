@@ -4887,6 +4887,74 @@ impl PlayServer {
                 }
             }
         }
+        // Village life: iron golems and cats appear near villager
+        // clusters; axolotls regenerate after playing dead (simplified
+        // to a periodic heal when hurt and idle in water).
+        if runtime.game_time().rem_euclid(6000) == 3000 {
+            let villagers: Vec<_> = world
+                .mob_entities
+                .all()
+                .into_iter()
+                .filter(|mob| mob.kind == "minecraft:villager")
+                .collect();
+            if villagers.len() >= 3 {
+                let center = villagers[0].position;
+                let golems = world
+                    .mob_entities
+                    .all()
+                    .iter()
+                    .filter(|mob| mob.kind == "minecraft:iron_golem")
+                    .count();
+                if golems < villagers.len() / 10 + 1
+                    && let Some(definition) = crate::mob_entity::definition("minecraft:iron_golem")
+                    && let Ok(id) = world.mob_entities.spawn(
+                        definition,
+                        [center[0] + 4.0, center[1], center[2]],
+                        0.0,
+                        definition.max_health,
+                    )
+                {
+                    world.mob_entities.set_persistent(id);
+                }
+                let cats = world
+                    .mob_entities
+                    .all()
+                    .iter()
+                    .filter(|mob| mob.kind == "minecraft:cat")
+                    .count();
+                if cats < villagers.len() / 4 + 1
+                    && let Some(definition) = crate::mob_entity::definition("minecraft:cat")
+                    && let Ok(id) = world.mob_entities.spawn(
+                        definition,
+                        [center[0] - 4.0, center[1], center[2]],
+                        0.0,
+                        definition.max_health,
+                    )
+                {
+                    world.mob_entities.set_persistent(id);
+                }
+            }
+        }
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:axolotl"
+                && mob.in_water
+                && mob.health < mob.max_health
+                && mob.age_ticks % 20 == 0
+            {
+                world.mob_entities.heal(mob.id, 0.5);
+            }
+            if mob.kind == "minecraft:turtle" && mob.age_ticks % 12_000 == 6000 && !mob.baby {
+                // Turtle scute shedding is baby growth in vanilla; the
+                // adult timer here stands in until growth drops land.
+                if let Some(stack) = item_stack_by_name(world, "minecraft:turtle_scute", 1) {
+                    let _ = world.item_entities.spawn(
+                        stack,
+                        [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
+                        [0.0, 0.2, 0.0],
+                    );
+                }
+            }
+        }
         world.mob_entities.regrow_wool();
         world.mob_entities.expire_lifetimes();
         // Ambient mob sounds, roughly vanilla cadence.

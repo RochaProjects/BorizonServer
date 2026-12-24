@@ -1052,6 +1052,8 @@ pub(crate) struct MobEntity {
     pub(crate) baby: bool,
     /// Feet in water this tick (set by the shared tick pre-pass).
     pub(crate) in_water: bool,
+    /// Remaining air ticks before drowning damage (vanilla 300).
+    pub(crate) air: i32,
 }
 
 /// Vanilla creeper fuse length (`maxSwell`, 1.5 seconds).
@@ -1153,6 +1155,7 @@ impl MobEntityStore {
                 love_until: 0,
                 baby: false,
                 in_water: false,
+                air: 300,
             },
         );
         Ok(id)
@@ -1210,6 +1213,7 @@ impl MobEntityStore {
                 love_until: 0,
                 baby: false,
                 in_water: false,
+                air: 300,
             },
         );
         Ok(id)
@@ -1407,6 +1411,24 @@ impl MobEntityStore {
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.in_water = in_water;
         }
+    }
+
+    /// Tick air supply; returns true when drowning damage is due.
+    pub(crate) fn tick_air(&self, id: i32, head_in_water: bool) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return false;
+        };
+        if head_in_water {
+            mob.air -= 1;
+            if mob.air <= -20 {
+                mob.air = 0;
+                return true;
+            }
+        } else {
+            mob.air = 300;
+        }
+        false
     }
 
     pub(crate) fn set_aggro(&self, id: i32) {

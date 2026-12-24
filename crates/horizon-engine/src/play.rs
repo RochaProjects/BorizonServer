@@ -3025,6 +3025,55 @@ impl PlayServer {
                 }
             }
         }
+        // Drowning: land mobs with head underwater lose air and take
+        // damage; aquatic kinds are exempt.
+        for mob in world.mob_entities.all() {
+            if matches!(
+                mob.kind.as_str(),
+                "minecraft:cod"
+                    | "minecraft:salmon"
+                    | "minecraft:pufferfish"
+                    | "minecraft:tropical_fish"
+                    | "minecraft:dolphin"
+                    | "minecraft:squid"
+                    | "minecraft:glow_squid"
+                    | "minecraft:axolotl"
+                    | "minecraft:turtle"
+                    | "minecraft:guardian"
+                    | "minecraft:elder_guardian"
+                    | "minecraft:drowned"
+            ) {
+                continue;
+            }
+            let head = BlockPos::new(
+                mob.position[0].floor() as i32,
+                (mob.position[1] + mob.height).floor() as i32,
+                mob.position[2].floor() as i32,
+            );
+            let head_in_water = resident.level().is_loaded(head)
+                && matches!(
+                    world
+                        .resources
+                        .behaviours
+                        .facts(resident.level().block_state(head))
+                        .fluid
+                        .kind()
+                        .index(),
+                    1 | 2
+                );
+            if world.mob_entities.tick_air(mob.id, head_in_water)
+                && let Some(outcome) = world.mob_entities.hurt(mob.id, 2.0, [0.0; 3])
+            {
+                world.publish_entity_status(
+                    mob.id,
+                    outcome.position,
+                    if outcome.died { 3 } else { 2 },
+                )?;
+                if outcome.died {
+                    deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                }
+            }
+        }
         // Lightning during thunder: rare strikes near a survival player
         // damage and ignite nearby mobs, damage the player if close, and
         // play the thunder sound. The bolt entity visual is a later slice.

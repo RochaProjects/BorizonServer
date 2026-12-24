@@ -7905,6 +7905,36 @@ fn handle_chat_command(
                 }
             }
         }
+        "playsound" => {
+            // Vanilla /playsound <sound> <source> [targets] [pos] [volume]
+            // [pitch]; self form /playsound <sound>, operator level 2.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), world) {
+                    (Some(sound), Some(world)) => {
+                        let name = if sound.contains(':') {
+                            sound.to_string()
+                        } else {
+                            format!("minecraft:{sound}")
+                        };
+                        let known = world
+                            .resources
+                            .builtin_registries
+                            .get("minecraft:sound_event")
+                            .and_then(|ids| ids.id(&name))
+                            .is_some();
+                        if known {
+                            world.publish_named_sound(player.position, &name, 1.0, 1.0)?;
+                            format!("Played sound {name} to {player_name}")
+                        } else {
+                            format!("Unknown sound: {name}")
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /playsound".to_string(),
+                }
+            }
+        }
         "tp" | "teleport" => {
             // Vanilla /tp <x> <y> <z> for self, operator level 2.
             let position = if args.len() == 4 {

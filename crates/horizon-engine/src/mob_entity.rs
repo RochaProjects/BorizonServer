@@ -51,6 +51,8 @@ pub(crate) struct MobDefinition {
     /// Flying families: no gravity in the owner tick, steering holds
     /// altitude toward the target/wander heading.
     pub(crate) flies: bool,
+    /// Guardian family: charges a beam instead of meleeing.
+    pub(crate) beam: bool,
 }
 
 /// First vertical slice (E4 order): zombie, 0.6 × 1.95 as in the reference.
@@ -71,6 +73,7 @@ pub(crate) const ZOMBIE: MobDefinition = MobDefinition {
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
     flies: false,
+    beam: false,
 };
 
 /// Second family, proving the owner is not zombie-shaped: passive, wider,
@@ -92,6 +95,7 @@ pub(crate) const COW: MobDefinition = MobDefinition {
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
     flies: false,
+    beam: false,
 };
 
 pub(crate) const PIG: MobDefinition = MobDefinition {
@@ -111,6 +115,7 @@ pub(crate) const PIG: MobDefinition = MobDefinition {
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
     flies: false,
+    beam: false,
 };
 
 pub(crate) const SHEEP: MobDefinition = MobDefinition {
@@ -130,6 +135,7 @@ pub(crate) const SHEEP: MobDefinition = MobDefinition {
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
     flies: false,
+    beam: false,
 };
 
 pub(crate) const CHICKEN: MobDefinition = MobDefinition {
@@ -149,6 +155,7 @@ pub(crate) const CHICKEN: MobDefinition = MobDefinition {
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
     flies: false,
+    beam: false,
 };
 
 pub(crate) const SKELETON: MobDefinition = MobDefinition {
@@ -168,6 +175,7 @@ pub(crate) const SKELETON: MobDefinition = MobDefinition {
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
     flies: false,
+    beam: false,
 };
 
 pub(crate) const CREEPER: MobDefinition = MobDefinition {
@@ -187,6 +195,7 @@ pub(crate) const CREEPER: MobDefinition = MobDefinition {
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
     flies: false,
+    beam: false,
 };
 
 pub(crate) const SPIDER: MobDefinition = MobDefinition {
@@ -206,6 +215,7 @@ pub(crate) const SPIDER: MobDefinition = MobDefinition {
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
     flies: false,
+    beam: false,
 };
 
 macro_rules! variant {
@@ -230,6 +240,7 @@ macro_rules! variant {
             attacks_hostiles: false,
             projectile: "minecraft:arrow",
             flies: false,
+            beam: false,
         };
     };
 }
@@ -288,6 +299,7 @@ pub(crate) const ENDERMAN: MobDefinition = MobDefinition {
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
     flies: false,
+    beam: false,
 };
 
 /// Medium slime (size 2): 1.04 × 1.04, health size². Death splits into
@@ -310,6 +322,7 @@ pub(crate) const SLIME: MobDefinition = MobDefinition {
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
     flies: false,
+    beam: false,
 };
 
 pub(crate) const MAGMA_CUBE: MobDefinition = MobDefinition {
@@ -329,6 +342,7 @@ pub(crate) const MAGMA_CUBE: MobDefinition = MobDefinition {
     attacks_hostiles: false,
     projectile: "minecraft:arrow",
     flies: false,
+    beam: false,
 };
 
 pub(crate) const IRON_GOLEM: MobDefinition = MobDefinition {
@@ -348,6 +362,7 @@ pub(crate) const IRON_GOLEM: MobDefinition = MobDefinition {
     attacks_hostiles: true,
     projectile: "minecraft:arrow",
     flies: false,
+    beam: false,
 };
 
 variant!(
@@ -423,6 +438,7 @@ pub(crate) const BLAZE: MobDefinition = MobDefinition {
     attacks_hostiles: false,
     projectile: "minecraft:small_fireball",
     flies: false,
+    beam: false,
 };
 
 pub(crate) const WITCH: MobDefinition = MobDefinition {
@@ -442,6 +458,7 @@ pub(crate) const WITCH: MobDefinition = MobDefinition {
     attacks_hostiles: false,
     projectile: "minecraft:potion",
     flies: false,
+    beam: false,
 };
 
 macro_rules! flyer {
@@ -463,6 +480,7 @@ macro_rules! flyer {
             attacks_hostiles: false,
             projectile: "minecraft:arrow",
             flies: true,
+            beam: false,
         };
     };
 }
@@ -474,8 +492,9 @@ flyer!(PARROT, "minecraft:parrot", 0.5, 0.9, 6.0, false, (1, 3));
 flyer!(ALLAY, "minecraft:allay", 0.35, 0.6, 20.0, false, (0, 0));
 
 // Illager/raid and monument families on the same owner behaviour;
-// signature systems (evoker fangs/vex summoning, guardian beam, shulker
-// homing bullet and shell, ravager charge) are later slices.
+// signature systems (evoker fangs/vex summoning, shulker homing bullet
+// and shell, ravager charge) are later slices; the guardian beam is
+// modelled below.
 variant!(
     PILLAGER,
     "minecraft:pillager",
@@ -520,28 +539,45 @@ variant!(
     false,
     (20, 20)
 );
-variant!(
-    GUARDIAN,
-    "minecraft:guardian",
-    0.85,
-    0.85,
-    30.0,
-    true,
-    false,
-    false,
-    (10, 10)
-);
-variant!(
-    ELDER_GUARDIAN,
-    "minecraft:elder_guardian",
-    1.9975,
-    1.9975,
-    80.0,
-    true,
-    false,
-    false,
-    (10, 10)
-);
+pub(crate) const GUARDIAN: MobDefinition = MobDefinition {
+    kind: "minecraft:guardian",
+    width: 0.85,
+    height: 0.85,
+    step_height: 0.6,
+    max_health: 30.0,
+    xp_reward: (10, 10),
+    hostile: true,
+    burns_in_daylight: false,
+    ranged: false,
+    explodes: false,
+    neutral_in_daylight: false,
+    neutral_until_provoked: false,
+    hops_and_splits: false,
+    attacks_hostiles: false,
+    projectile: "minecraft:arrow",
+    flies: false,
+    beam: true,
+};
+
+pub(crate) const ELDER_GUARDIAN: MobDefinition = MobDefinition {
+    kind: "minecraft:elder_guardian",
+    width: 1.9975,
+    height: 1.9975,
+    step_height: 0.6,
+    max_health: 80.0,
+    xp_reward: (10, 10),
+    hostile: true,
+    burns_in_daylight: false,
+    ranged: false,
+    explodes: false,
+    neutral_in_daylight: false,
+    neutral_until_provoked: false,
+    hops_and_splits: false,
+    attacks_hostiles: false,
+    projectile: "minecraft:arrow",
+    flies: false,
+    beam: true,
+};
 variant!(
     SHULKER,
     "minecraft:shulker",
@@ -950,6 +986,7 @@ pub(crate) const GHAST: MobDefinition = MobDefinition {
     attacks_hostiles: false,
     projectile: "minecraft:fireball",
     flies: true,
+    beam: false,
 };
 
 variant!(
@@ -1070,6 +1107,7 @@ pub(crate) const COPPER_GOLEM: MobDefinition = MobDefinition {
     attacks_hostiles: true,
     projectile: "minecraft:arrow",
     flies: false,
+    beam: false,
 };
 
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
@@ -1242,6 +1280,10 @@ pub(crate) struct MobEntity {
     /// so shearing cannot be farmed without pause).
     pub(crate) sheared: bool,
     pub(crate) wool_regrow_at: u64,
+    /// Guardian beam: target entity ID (0 = none) and charge ticks,
+    /// starting at -10 (the reference goal's wind-up delay).
+    pub(crate) beam_target: i32,
+    pub(crate) beam_charge: i32,
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -1258,6 +1300,15 @@ pub(crate) struct MobFallEvent {
 pub(crate) const CREEPER_MAX_SWELL: i32 = 30;
 /// Vanilla creeper explosion radius (uncharged).
 pub(crate) const CREEPER_EXPLOSION_RADIUS: f64 = 3.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BeamOutcome {
+    Idle,
+    /// Charge just became visible (entity event 21, beam metadata).
+    Charging,
+    /// Beam strikes this tick; target cleared.
+    Strike,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FuseOutcome {
@@ -1357,6 +1408,8 @@ impl MobEntityStore {
                 fall_distance: 0.0,
                 sheared: false,
                 wool_regrow_at: 0,
+                beam_target: 0,
+                beam_charge: 0,
             },
         );
         Ok(id)
@@ -1418,6 +1471,8 @@ impl MobEntityStore {
                 fall_distance: 0.0,
                 sheared: false,
                 wool_regrow_at: 0,
+                beam_target: 0,
+                beam_charge: 0,
             },
         );
         Ok(id)
@@ -1718,6 +1773,41 @@ impl MobEntityStore {
         FuseOutcome::Idle
     }
 
+    /// Advance a guardian beam one tick toward `target` (entity ID,
+    /// 0 = no valid target). Charge runs -10..duration (80 guardian,
+    /// 60 elder) like the reference `GuardianAttackGoal`; losing the
+    /// target resets it.
+    pub(crate) fn advance_beam(&self, id: i32, target: i32) -> BeamOutcome {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return BeamOutcome::Idle;
+        };
+        if target == 0 {
+            mob.beam_target = 0;
+            mob.beam_charge = 0;
+            return BeamOutcome::Idle;
+        }
+        if mob.beam_target != target {
+            mob.beam_target = target;
+            mob.beam_charge = -10;
+        }
+        mob.beam_charge += 1;
+        let duration = if mob.kind == "minecraft:elder_guardian" {
+            60
+        } else {
+            80
+        };
+        if mob.beam_charge == 0 {
+            return BeamOutcome::Charging;
+        }
+        if mob.beam_charge >= duration {
+            mob.beam_target = 0;
+            mob.beam_charge = 0;
+            return BeamOutcome::Strike;
+        }
+        BeamOutcome::Idle
+    }
+
     /// Advance loaded mobs once on the shared server tick. Returning `None`
     /// from `move_mob` means the mob's collision chunks are not resident or
     /// not entity-ticking; vanilla freezes entities there, so age and the
@@ -1997,6 +2087,32 @@ mod tests {
         assert!(store.get(id).unwrap().sheared);
         store.regrow_wool();
         assert!(store.get(id).unwrap().sheared, "timer not elapsed yet");
+    }
+
+    #[test]
+    fn guardian_beam_charges_then_strikes_and_resets_without_target() {
+        let store = MobEntityStore::default();
+        let id = store.spawn(GUARDIAN, [0.5, 64.0, 0.5], 0.0, 30.0).unwrap();
+        let mut charging_at = None;
+        let mut strike_at = None;
+        for tick in 0..200 {
+            match store.advance_beam(id, 99) {
+                BeamOutcome::Charging => charging_at = Some(tick),
+                BeamOutcome::Strike => {
+                    strike_at = Some(tick);
+                    break;
+                }
+                BeamOutcome::Idle => {}
+            }
+        }
+        assert_eq!(charging_at, Some(9));
+        assert_eq!(strike_at, Some(89));
+        assert_eq!(store.get(id).unwrap().beam_target, 0);
+        // Losing the target mid-charge resets.
+        store.advance_beam(id, 99);
+        assert_eq!(store.advance_beam(id, 0), BeamOutcome::Idle);
+        assert_eq!(store.get(id).unwrap().beam_target, 0);
+        assert!(definition("minecraft:elder_guardian").unwrap().beam);
     }
 
     #[test]

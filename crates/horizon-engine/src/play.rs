@@ -2581,6 +2581,15 @@ impl PlayServer {
                 let dz = target.position[2] - mob.position[2];
                 let horizontal = (dx * dx + dz * dz).sqrt();
                 let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                if definition.beam && mob.beam_target != 0 {
+                    // GuardianAttackGoal stops navigation while charging.
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity: [0.0, 0.0],
+                        jump_velocity: None,
+                        yaw,
+                        vertical_velocity: None,
+                    });
+                }
                 if definition.ranged && horizontal <= 16.0 {
                     // Ranged hostiles hold a firing band: back away inside
                     // 8 blocks, stand and shoot out to 16.
@@ -2726,7 +2735,10 @@ impl PlayServer {
         for mob in world.mob_entities.all() {
             if mob.attack_cooldown > 0
                 || !crate::mob_entity::definition(&mob.kind).is_some_and(|definition| {
-                    definition.hostile && !definition.ranged && !definition.explodes
+                    definition.hostile
+                        && !definition.ranged
+                        && !definition.explodes
+                        && !definition.beam
                 })
                 || (crate::mob_entity::definition(&mob.kind)
                     .is_some_and(|definition| definition.neutral_until_provoked)
@@ -2878,6 +2890,66 @@ impl PlayServer {
                 mob.id,
                 crate::mob_entity::ranged_signature_effect(&mob.kind),
             );
+        }
+        // Guardian beam: charge 80 ticks (60 elder) at a target beyond
+        // 3 blocks, then indirect-magic plus attack damage, per the
+        // reference GuardianAttackGoal. Line-of-sight is not modelled
+        // yet (senses slice), so walls do not break the beam.
+        for mob in world.mob_entities.all() {
+            if !crate::mob_entity::definition(&mob.kind).is_some_and(|definition| definition.beam) {
+                continue;
+            }
+            let elder = mob.kind == "minecraft:elder_guardian";
+            let target = nearest_target(mob.position, 16.0).filter(|player| {
+                elder
+                    || (0..3)
+                        .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>()
+                        > 9.0
+            });
+            let outcome = world
+                .mob_entities
+                .advance_beam(mob.id, target.map_or(0, |player| player.entity_id));
+            match outcome {
+                crate::mob_entity::BeamOutcome::Charging => {
+                    world.publish_entity_status(mob.id, mob.position, 21)?;
+                }
+                crate::mob_entity::BeamOutcome::Strike => {
+                    if let Some(player) = target {
+                        let magic = 1.0
+                            + if world.difficulty() >= 3 { 2.0 } else { 0.0 }
+                            + if elder { 2.0 } else { 0.0 };
+                        let dx = player.position[0] - mob.position[0];
+                        let dz = player.position[2] - mob.position[2];
+                        let source_yaw = (-(dx as f32)).atan2(dz as f32).to_degrees();
+                        world.player_broadcast.queue_attack(
+                            player.entity_id,
+                            PendingPlayerAttack {
+                                damage: magic,
+                                source_yaw,
+                                damage_name: "minecraft:indirect_magic",
+                                attacker_name: None,
+                                effect: None,
+                            },
+                        );
+                        let damage = world
+                            .resources
+                            .entity_attribute_default(&mob.kind, "minecraft:attack_damage")
+                            .unwrap_or(6.0) as f32;
+                        world.player_broadcast.queue_attack(
+                            player.entity_id,
+                            PendingPlayerAttack {
+                                damage,
+                                source_yaw,
+                                damage_name: "minecraft:mob_attack",
+                                attacker_name: None,
+                                effect: None,
+                            },
+                        );
+                    }
+                }
+                crate::mob_entity::BeamOutcome::Idle => {}
+            }
         }
         // Projectiles: arrow physics on the shared tick, then player hits.
         world.projectile_entities.tick(|projectile, wanted| {
@@ -7057,6 +7129,22 @@ fn process_player_attack(
         outcome.position,
         if outcome.died { "death" } else { "hurt" },
     )?;
+    if !outcome.died
+        && crate::mob_entity::definition(&mob.kind).is_some_and(|definition| definition.beam)
+        && mob.velocity[0].abs() + mob.velocity[2].abs() < 0.01
+    {
+        // Guardian spikes: a still guardian thorns a melee attacker.
+        world.player_broadcast.queue_attack(
+            attacker.entity_id,
+            PendingPlayerAttack {
+                damage: 2.0,
+                source_yaw: attacker.yaw,
+                damage_name: "minecraft:thorns",
+                attacker_name: None,
+                effect: None,
+            },
+        );
+    }
     if outcome.died {
         spawn_mob_death_loot(world, &mob.kind, outcome.position, mob.width, true)?;
     } else if crate::mob_entity::definition(&mob.kind)
@@ -13175,6 +13263,19 @@ fn send_mob_metadata(
             16,
             entity_data::serializer::BOOLEAN,
             EntityDataValue::Bool(mob.baby),
+        ));
+    }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:guardian" | "minecraft:elder_guardian"
+    ) && previous.map_or(mob.beam_target != 0, |prev| {
+        prev.beam_target != mob.beam_target
+    }) {
+        // Guardian.DATA_ID_ATTACK_TARGET: the client draws the beam.
+        values.push((
+            17,
+            entity_data::serializer::INT,
+            EntityDataValue::Int(mob.beam_target),
         ));
     }
     if mob.kind == "minecraft:sheep"

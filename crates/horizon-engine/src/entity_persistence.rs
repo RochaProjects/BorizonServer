@@ -686,6 +686,8 @@ mod tests {
             fall_distance: 0.0,
             sheared: false,
             wool_regrow_at: 0,
+            beam_target: 0,
+            beam_charge: 0,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

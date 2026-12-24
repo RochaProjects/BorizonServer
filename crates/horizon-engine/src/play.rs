@@ -4682,15 +4682,29 @@ impl PlayServer {
                             f64::from(ground_y + 1),
                             f64::from(z) + 0.5,
                         ];
-                        // Monster pool: every hostile family with a
-                        // definition, equal weight until biome spawn
-                        // lists (E6) replace this.
-                        let definition = [
-                            crate::mob_entity::ZOMBIE,
-                            crate::mob_entity::SKELETON,
-                            crate::mob_entity::CREEPER,
-                            crate::mob_entity::SPIDER,
-                        ][(random.next_double() * 4.0) as usize % 4];
+                        // Monster pool weighted like vanilla overworld
+                        // spawn lists until biome lists (E6) replace it.
+                        let pool: &[(&str, u32)] = &[
+                            ("minecraft:zombie", 95),
+                            ("minecraft:skeleton", 100),
+                            ("minecraft:creeper", 100),
+                            ("minecraft:spider", 100),
+                            ("minecraft:enderman", 10),
+                            ("minecraft:witch", 5),
+                            ("minecraft:slime", 5),
+                        ];
+                        let total: u32 = pool.iter().map(|(_, weight)| weight).sum();
+                        let mut roll = (random.next_double() * f64::from(total)) as u32;
+                        let mut definition = crate::mob_entity::ZOMBIE;
+                        for (kind, weight) in pool {
+                            if roll < *weight {
+                                if let Some(found) = crate::mob_entity::definition(kind) {
+                                    definition = found;
+                                }
+                                break;
+                            }
+                            roll -= weight;
+                        }
                         let max_health = world
                             .resources
                             .entity_attribute_default(definition.kind, "minecraft:max_health")
@@ -4773,12 +4787,32 @@ impl PlayServer {
                         ) else {
                             continue;
                         };
-                        let definition = [
-                            crate::mob_entity::COW,
-                            crate::mob_entity::PIG,
-                            crate::mob_entity::SHEEP,
-                            crate::mob_entity::CHICKEN,
-                        ][(random.next_double() * 4.0) as usize % 4];
+                        let pool: &[(&str, u32)] = &[
+                            ("minecraft:cow", 8),
+                            ("minecraft:pig", 10),
+                            ("minecraft:sheep", 12),
+                            ("minecraft:chicken", 10),
+                            ("minecraft:horse", 5),
+                            ("minecraft:donkey", 1),
+                            ("minecraft:rabbit", 4),
+                            ("minecraft:fox", 2),
+                            ("minecraft:wolf", 5),
+                            ("minecraft:bee", 5),
+                            ("minecraft:goat", 5),
+                            ("minecraft:llama", 2),
+                        ];
+                        let total: u32 = pool.iter().map(|(_, weight)| weight).sum();
+                        let mut roll = (random.next_double() * f64::from(total)) as u32;
+                        let mut definition = crate::mob_entity::COW;
+                        for (kind, weight) in pool {
+                            if roll < *weight {
+                                if let Some(found) = crate::mob_entity::definition(kind) {
+                                    definition = found;
+                                }
+                                break;
+                            }
+                            roll -= weight;
+                        }
                         let max_health = world
                             .resources
                             .entity_attribute_default(definition.kind, "minecraft:max_health")

@@ -1126,6 +1126,26 @@ pub(crate) const COPPER_GOLEM: MobDefinition = MobDefinition {
     beam: false,
 };
 
+pub(crate) const SNOW_GOLEM: MobDefinition = MobDefinition {
+    kind: "minecraft:snow_golem",
+    width: 0.7,
+    height: 1.9,
+    step_height: 0.6,
+    max_health: 4.0,
+    xp_reward: (0, 0),
+    hostile: false,
+    burns_in_daylight: false,
+    ranged: true,
+    explodes: false,
+    neutral_in_daylight: false,
+    neutral_until_provoked: false,
+    hops_and_splits: false,
+    attacks_hostiles: true,
+    projectile: "minecraft:snowball",
+    flies: false,
+    beam: false,
+};
+
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
     match kind {
         "minecraft:zombie" => Some(ZOMBIE),
@@ -1211,6 +1231,7 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:skeleton_horse" => Some(SKELETON_HORSE),
         "minecraft:zombie_horse" => Some(ZOMBIE_HORSE),
         "minecraft:copper_golem" => Some(COPPER_GOLEM),
+        "minecraft:snow_golem" => Some(SNOW_GOLEM),
         _ => None,
     }
 }

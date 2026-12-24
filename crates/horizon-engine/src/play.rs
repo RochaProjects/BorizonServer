@@ -1938,6 +1938,8 @@ struct PendingPlayerAttack {
     /// slowness, ...): applied by the target session only when the hit
     /// actually lowered health, like the reference `doHurtTarget`.
     effect: Option<(&'static str, i32, i32)>,
+    /// Knockback velocity applied to the target on a landed hit.
+    knockback: [f64; 3],
 }
 
 impl PlayerBroadcast {
@@ -2992,6 +2994,13 @@ impl PlayServer {
             }
             let dx = target.position[0] - mob.position[0];
             let dz = target.position[2] - mob.position[2];
+            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+            let knockback_power = match mob.kind.as_str() {
+                // Goat ram, hoglin and ravager shove much harder.
+                "minecraft:goat" | "minecraft:hoglin" | "minecraft:zoglin"
+                | "minecraft:ravager" => 0.9,
+                _ => 0.4,
+            };
             world.player_broadcast.queue_attack(
                 target.entity_id,
                 PendingPlayerAttack {
@@ -3003,6 +3012,11 @@ impl PlayServer {
                         &mob.kind,
                         world.difficulty(),
                     ),
+                    knockback: [
+                        dx / horizontal * knockback_power,
+                        0.4,
+                        dz / horizontal * knockback_power,
+                    ],
                 },
             );
         }
@@ -3071,6 +3085,9 @@ impl PlayServer {
         // Blaze volleys and ghast charging run their own state machines;
         // the rest shoot on the shared 40-tick cooldown.
         for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:snow_golem" {
+                continue;
+            }
             let trident_drowned = mob.kind == "minecraft:drowned" && mob.uuid % 2 == 0;
             if !trident_drowned
                 && !crate::mob_entity::definition(&mob.kind)
@@ -3117,6 +3134,7 @@ impl PlayServer {
                                 damage_name: "minecraft:mob_attack",
                                 attacker_name: None,
                                 effect: None,
+                                knockback: [0.0; 3],
                             },
                         );
                         continue;
@@ -3228,6 +3246,56 @@ impl PlayServer {
                 damage,
                 mob.id,
                 effect,
+            );
+        }
+        // Snow golems throw snowballs at hostile mobs (0 damage, 3 to
+        // blazes, handled in the projectile-vs-mob hit below).
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:snow_golem" || mob.attack_cooldown > 0 {
+                continue;
+            }
+            let target = world
+                .mob_entities
+                .all()
+                .into_iter()
+                .filter(|other| {
+                    crate::mob_entity::definition(&other.kind)
+                        .is_some_and(|definition| definition.hostile)
+                })
+                .map(|other| {
+                    let distance_squared = (0..3)
+                        .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>();
+                    (distance_squared, other)
+                })
+                .filter(|(distance_squared, _)| *distance_squared <= 100.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, other)| other);
+            let Some(target) = target else { continue };
+            if !world.mob_entities.try_shoot(mob.id) {
+                continue;
+            }
+            let eye = [mob.position[0], mob.position[1] + 1.7, mob.position[2]];
+            let aim = [
+                target.position[0],
+                target.position[1] + target.height / 2.0,
+                target.position[2],
+            ];
+            let delta = [aim[0] - eye[0], aim[1] - eye[1], aim[2] - eye[2]];
+            let length = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
+                .sqrt()
+                .max(0.001);
+            let _ = world.projectile_entities.spawn(
+                "minecraft:snowball",
+                eye,
+                [
+                    delta[0] / length * 1.2,
+                    delta[1] / length * 1.2 + 0.1,
+                    delta[2] / length * 1.2,
+                ],
+                0.0,
+                mob.id,
+                None,
             );
         }
         // Evoker spells: summon 3 vexes (30-120s lifetime) when few are
@@ -3512,6 +3580,10 @@ impl PlayServer {
                             damage_name: "minecraft:sonic_boom",
                             attacker_name: None,
                             effect: None,
+                            knockback: {
+                                let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                                [dx / horizontal * 2.5, 0.5, dz / horizontal * 2.5]
+                            },
                         },
                     );
                     // Cooldown via spell_next_at age gate below.
@@ -3573,6 +3645,7 @@ impl PlayServer {
                                 damage_name: "minecraft:indirect_magic",
                                 attacker_name: None,
                                 effect: None,
+                                knockback: [0.0; 3],
                             },
                         );
                         let damage = world
@@ -3587,6 +3660,7 @@ impl PlayServer {
                                 damage_name: "minecraft:mob_attack",
                                 attacker_name: None,
                                 effect: None,
+                                knockback: [0.0; 3],
                             },
                         );
                     }
@@ -3679,6 +3753,7 @@ impl PlayServer {
                                     damage_name: "minecraft:indirect_magic",
                                     attacker_name: None,
                                     effect: None,
+                                    knockback: [0.0; 3],
                                 },
                             );
                         }
@@ -3715,11 +3790,65 @@ impl PlayServer {
                             },
                             attacker_name: None,
                             effect: projectile.effect,
+                            knockback: [0.0; 3],
                         },
                     );
                     world.projectile_entities.remove(projectile.id);
                     break;
                 }
+            }
+        }
+        // Projectiles also hit mobs (snowball vs blaze, stray arrows
+        // in a crossfire): swept point against the mob box.
+        for projectile in world.projectile_entities.all() {
+            if projectile.in_ground || projectile.kind == "minecraft:evoker_fangs" {
+                continue;
+            }
+            for mob in world.mob_entities.all() {
+                if mob.id == projectile.owner_id {
+                    continue;
+                }
+                let inside = (projectile.position[0] - mob.position[0]).abs()
+                    <= mob.width / 2.0 + 0.3
+                    && (projectile.position[2] - mob.position[2]).abs() <= mob.width / 2.0 + 0.3
+                    && projectile.position[1] >= mob.position[1] - 0.3
+                    && projectile.position[1] <= mob.position[1] + mob.height + 0.3;
+                if !inside {
+                    continue;
+                }
+                let damage = if projectile.kind == "minecraft:snowball" {
+                    if mob.kind == "minecraft:blaze" {
+                        3.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    projectile.damage
+                };
+                world.projectile_entities.remove(projectile.id);
+                if damage > 0.0
+                    && let Some(outcome) = world.mob_entities.hurt(mob.id, damage, [0.0; 3])
+                {
+                    world
+                        .entity_chunks_to_save
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(entity_chunk(outcome.position));
+                    world.publish_entity_status(
+                        mob.id,
+                        outcome.position,
+                        if outcome.died { 3 } else { 2 },
+                    )?;
+                    world.publish_mob_sound(
+                        &mob.kind,
+                        outcome.position,
+                        if outcome.died { "death" } else { "hurt" },
+                    )?;
+                    if outcome.died {
+                        deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                    }
+                }
+                break;
             }
         }
         // Daylight burning for undead: bright sky ignites, fire deals 1
@@ -4007,6 +4136,7 @@ impl PlayServer {
                                     damage_name: "minecraft:lightning_bolt",
                                     attacker_name: None,
                                     effect: None,
+                                    knockback: [0.0; 3],
                                 },
                             );
                         }
@@ -4300,6 +4430,7 @@ impl PlayServer {
                                     damage_name: "minecraft:explosion",
                                     attacker_name: None,
                                     effect: None,
+                                    knockback: [0.0; 3],
                                 },
                             );
                         }
@@ -7785,6 +7916,7 @@ fn process_player_attack(
                 damage_name: "minecraft:player_attack",
                 attacker_name: Some(attacker.name.clone()),
                 effect: None,
+                knockback: [0.0; 3],
             },
         );
         return Ok(());
@@ -7854,6 +7986,7 @@ fn process_player_attack(
                 damage_name: "minecraft:thorns",
                 attacker_name: None,
                 effect: None,
+                knockback: [0.0; 3],
             },
         );
     }
@@ -8010,6 +8143,63 @@ fn process_mob_interact(
                 1.0,
                 1.0,
             )?;
+        }
+        ("minecraft:piglin", "minecraft:gold_ingot") => {
+            // Bartering: gold ingot for a random nether good.
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            let roll = {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                random.next_double()
+            };
+            let (item, count) = match roll {
+                r if r < 0.05 => ("minecraft:ender_pearl", 3),
+                r if r < 0.13 => ("minecraft:string", 6),
+                r if r < 0.21 => ("minecraft:quartz", 8),
+                r if r < 0.29 => ("minecraft:obsidian", 1),
+                r if r < 0.37 => ("minecraft:crying_obsidian", 2),
+                r if r < 0.45 => ("minecraft:fire_charge", 1),
+                r if r < 0.55 => ("minecraft:leather", 3),
+                r if r < 0.65 => ("minecraft:soul_sand", 3),
+                r if r < 0.75 => ("minecraft:nether_brick", 3),
+                r if r < 0.85 => ("minecraft:spectral_arrow", 8),
+                r if r < 0.93 => ("minecraft:gravel", 6),
+                _ => ("minecraft:blackstone", 8),
+            };
+            if let Some(stack) = item_stack_by_name(world, item, count) {
+                world.item_entities.spawn(
+                    stack,
+                    [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
+                    [0.0, 0.2, 0.0],
+                )?;
+            }
+            world.publish_named_sound(
+                mob.position,
+                "minecraft:entity.piglin.admiring_item",
+                1.0,
+                1.0,
+            )?;
+        }
+        ("minecraft:villager", "minecraft:emerald") => {
+            // First trade slice: emerald for bread (profession trades
+            // arrive with the trading owner).
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            if let Some(stack) = item_stack_by_name(world, "minecraft:bread", 6) {
+                world.item_entities.spawn(
+                    stack,
+                    [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
+                    [0.0, 0.2, 0.0],
+                )?;
+            }
+            world.publish_named_sound(mob.position, "minecraft:entity.villager.trade", 1.0, 1.0)?;
         }
         ("minecraft:sheep", "minecraft:shears") if world.mob_entities.try_shear(target_id) => {
             let wool_count = {
@@ -8527,6 +8717,17 @@ fn apply_pending_player_attacks(
                 .encode(),
             )
             .map_err(|error| format!("send player melee hurt animation: {error}"))?;
+        if player.health < health_before && attack.knockback != [0.0; 3] {
+            writer
+                .send(
+                    &play::Clientbound::SetEntityMotion(play::SetEntityMotion {
+                        id: player.entity_id,
+                        velocity: attack.knockback,
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("send player knockback: {error}"))?;
+        }
     }
     Ok(())
 }
@@ -8842,6 +9043,7 @@ fn handle_chat_command(
                                         damage_name: "minecraft:generic_kill",
                                         attacker_name: None,
                                         effect: None,
+                                knockback: [0.0; 3],
                                     },
                                 );
                                 killed += 1;

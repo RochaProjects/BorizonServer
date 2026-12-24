@@ -6381,7 +6381,7 @@ fn handle_chat_command(
     let name = args.first().copied().unwrap_or_default();
     let content = match name {
         "help" | "?" => {
-            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp"
+            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill"
                 .to_string()
         }
         "summon" => {
@@ -6437,6 +6437,86 @@ fn handle_chat_command(
                 }
                 (false, _, _, _) => "You do not have permission to use this command".to_string(),
                 _ => "Unknown or incomplete command: /summon".to_string(),
+            }
+        }
+        "kill" => {
+            // Vanilla /kill [targets], operator level 2. Targets here:
+            // self (bare or @s) and mobs via @e / @e[type=<kind>]; the
+            // full selector grammar arrives with the command tree.
+            let target = args.get(1).copied();
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if target.is_none() || target == Some("@s") {
+                match world {
+                    Some(world) => {
+                        world.player_broadcast.queue_attack(
+                            player.entity_id,
+                            PendingPlayerAttack {
+                                damage: f32::MAX / 4.0,
+                                source_yaw: player.yaw,
+                                damage_name: "minecraft:generic_kill",
+                                attacker_name: None,
+                            },
+                        );
+                        format!("Killed {player_name}")
+                    }
+                    None => "Unknown or incomplete command: /kill".to_string(),
+                }
+            } else if let Some(selector) = target.filter(|t| t.starts_with("@e")) {
+                let kind_filter = selector
+                    .strip_prefix("@e[type=")
+                    .and_then(|rest| rest.strip_suffix(']'))
+                    .map(|kind| {
+                        if kind.contains(':') {
+                            kind.to_string()
+                        } else {
+                            format!("minecraft:{kind}")
+                        }
+                    });
+                if selector != "@e" && kind_filter.is_none() {
+                    "Unknown or incomplete command: /kill".to_string()
+                } else {
+                    match world {
+                        Some(world) => {
+                            let mut killed = 0;
+                            for mob in world.mob_entities.all() {
+                                if kind_filter
+                                    .as_deref()
+                                    .is_some_and(|kind| kind != mob.kind)
+                                {
+                                    continue;
+                                }
+                                if world.mob_entities.remove(mob.id) {
+                                    killed += 1;
+                                    world
+                                        .entity_chunks_to_save
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner())
+                                        .insert(entity_chunk(mob.position));
+                                    let _ = world.publish_entity_status(
+                                        mob.id,
+                                        mob.position,
+                                        3,
+                                    );
+                                    let _ = spawn_mob_death_loot(
+                                        world,
+                                        &mob.kind,
+                                        mob.position,
+                                        false,
+                                    );
+                                }
+                            }
+                            if killed == 0 {
+                                "No entity was found".to_string()
+                            } else {
+                                format!("Killed {killed} entities")
+                            }
+                        }
+                        None => "Unknown or incomplete command: /kill".to_string(),
+                    }
+                }
+            } else {
+                "Unknown or incomplete command: /kill".to_string()
             }
         }
         "tp" | "teleport" => {
@@ -6639,7 +6719,23 @@ fn handle_chat_command(
                         _ => "Unknown or incomplete command: /time".to_string(),
                     }
                 }
-                (Some("set"), Some(_)) => {
+                (Some("add"), Some(value)) if permission >= 2 => {
+                    match (value.parse::<i64>().ok(), world) {
+                        (Some(delta), Some(world)) => {
+                            let target = day_time + delta;
+                            let mut runtime = world
+                                .runtime
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if let Some(dimension) = runtime.dimension_mut("minecraft:overworld") {
+                                dimension.set_day_time(target);
+                            }
+                            format!("Set the time to {target}")
+                        }
+                        _ => "Unknown or incomplete command: /time".to_string(),
+                    }
+                }
+                (Some("set" | "add"), Some(_)) => {
                     "You do not have permission to use this command".to_string()
                 }
                 _ => "Unknown or incomplete command: /time".to_string(),
@@ -12623,7 +12719,7 @@ mod tests {
         for (command, expected) in [
             (
                 "help",
-                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp",
+                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill",
             ),
             (
                 "gamerule advance_time",
@@ -12669,6 +12765,7 @@ mod tests {
                 "tp 0 64 0",
                 "You do not have permission to use this command",
             ),
+            ("kill", "You do not have permission to use this command"),
         ] {
             process_play_packet(
                 &mut writer,

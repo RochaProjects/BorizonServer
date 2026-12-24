@@ -1237,6 +1237,11 @@ pub(crate) struct MobEntity {
     /// Remaining air ticks before drowning damage (vanilla 300).
     pub(crate) air: i32,
     pub(crate) fall_distance: f64,
+    /// Sheep sheared of its wool; regrows after `wool_regrow_at` age tick
+    /// (vanilla regrows by eating grass; the timer is this slice's stand-in
+    /// so shearing cannot be farmed without pause).
+    pub(crate) sheared: bool,
+    pub(crate) wool_regrow_at: u64,
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -1350,6 +1355,8 @@ impl MobEntityStore {
                 in_water: false,
                 air: 300,
                 fall_distance: 0.0,
+                sheared: false,
+                wool_regrow_at: 0,
             },
         );
         Ok(id)
@@ -1409,6 +1416,8 @@ impl MobEntityStore {
                 in_water: false,
                 air: 300,
                 fall_distance: 0.0,
+                sheared: false,
+                wool_regrow_at: 0,
             },
         );
         Ok(id)
@@ -1630,6 +1639,38 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.aggro = true;
+        }
+    }
+
+    /// Shear a sheep: succeeds once until the wool regrows.
+    pub(crate) fn try_shear(&self, id: i32) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        match store.mobs.get_mut(&id) {
+            Some(mob) if !mob.sheared && mob.health > 0.0 => {
+                mob.sheared = true;
+                mob.wool_regrow_at = mob.age_ticks + 6_000;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Restore the sheared state from a saved compound.
+    pub(crate) fn set_sheared(&self, id: i32, sheared: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.sheared = sheared;
+            mob.wool_regrow_at = mob.age_ticks + 6_000;
+        }
+    }
+
+    /// Regrow wool whose timer elapsed; called from the shared tick.
+    pub(crate) fn regrow_wool(&self) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        for mob in store.mobs.values_mut() {
+            if mob.sheared && mob.age_ticks >= mob.wool_regrow_at {
+                mob.sheared = false;
+            }
         }
     }
 
@@ -1945,6 +1986,17 @@ mod tests {
         assert!(definition("minecraft:spider").unwrap().neutral_in_daylight);
         assert!(definition("minecraft:creeper").unwrap().explodes);
         assert_eq!(definition("minecraft:spider").unwrap().max_health, 16.0);
+    }
+
+    #[test]
+    fn shearing_works_once_until_wool_regrows() {
+        let store = MobEntityStore::default();
+        let id = store.spawn(SHEEP, [0.5, 64.0, 0.5], 0.0, 8.0).unwrap();
+        assert!(store.try_shear(id));
+        assert!(!store.try_shear(id));
+        assert!(store.get(id).unwrap().sheared);
+        store.regrow_wool();
+        assert!(store.get(id).unwrap().sheared, "timer not elapsed yet");
     }
 
     #[test]

@@ -40,6 +40,7 @@ pub(crate) enum RestoredEntity {
         max_health: f32,
         on_ground: bool,
         persistent: bool,
+        sheared: bool,
     },
 }
 
@@ -278,6 +279,7 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 max_health,
                 on_ground,
                 persistent: number(tag.get("PersistenceRequired")).is_some_and(|value| value != 0),
+                sheared: number(tag.get("Sheared")).is_some_and(|value| value != 0),
             })
         }
     }
@@ -370,6 +372,9 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
         ("PersistenceRequired", Tag::Byte(i8::from(mob.persistent))),
     ] {
         put(&mut tag, key, value);
+    }
+    if mob.kind == "minecraft:sheep" {
+        put(&mut tag, "Sheared", Tag::Byte(i8::from(mob.sheared)));
     }
     tag
 }
@@ -679,6 +684,8 @@ mod tests {
             in_water: false,
             air: 300,
             fall_distance: 0.0,
+            sheared: false,
+            wool_regrow_at: 0,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

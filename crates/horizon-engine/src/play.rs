@@ -1649,6 +1649,7 @@ fn load_runtime_entity_chunk(
                 max_health,
                 on_ground,
                 persistent,
+                sheared,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
                     .ok_or_else(|| format!("mob kind {kind} lost its definition during restore"));
@@ -1658,7 +1659,10 @@ fn load_runtime_entity_chunk(
                         on_ground, persistent,
                     )
                 }) {
-                    Ok(_) => {
+                    Ok(id) => {
+                        if sheared {
+                            stores.mob_entities.set_sheared(id, true);
+                        }
                         stores
                             .raw_entity_tags
                             .lock()
@@ -3228,6 +3232,7 @@ impl PlayServer {
                 }
             }
         }
+        world.mob_entities.regrow_wool();
         // Ambient mob sounds, roughly vanilla cadence.
         for mob in world.mob_entities.all() {
             if mob.age_ticks > 0 && (mob.uuid as u64 ^ mob.age_ticks).is_multiple_of(997) {
@@ -7170,7 +7175,7 @@ fn process_mob_interact(
             sync_inventory = true;
             world.publish_mob_sound(&mob.kind, mob.position, "milk")?;
         }
-        ("minecraft:sheep", "minecraft:shears") => {
+        ("minecraft:sheep", "minecraft:shears") if world.mob_entities.try_shear(target_id) => {
             let wool_count = {
                 let mut random = world
                     .loot_random
@@ -12958,6 +12963,7 @@ fn sync_mob_entities(
             if previous.health != mob.health {
                 send_mob_health(writer, world, &mob)?;
             }
+            send_mob_metadata(writer, Some(previous), &mob)?;
             player.known_mob_entities.insert(mob.id, mob);
             continue;
         }
@@ -12978,6 +12984,7 @@ fn sync_mob_entities(
             )
             .map_err(|error| format!("send mob entity spawn: {error}"))?;
         send_mob_health(writer, world, &mob)?;
+        send_mob_metadata(writer, None, &mob)?;
         player.known_mob_entities.insert(mob.id, mob);
     }
     let stale: Vec<i32> = player
@@ -13134,6 +13141,60 @@ fn send_mob_health(
             .encode(),
         )
         .map_err(|error| format!("send mob health metadata: {error}"))
+}
+
+/// Signature metadata diff for one mob (indices per the reference
+/// `mob_meta`: Entity shared flags 0, AgeableMob baby 16, Creeper
+/// swell-dir 16, Sheep wool 18). `previous` is what this session last
+/// saw; `None` is a fresh spawn, where only non-default values go out.
+fn send_mob_metadata(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    previous: Option<&MobEntity>,
+    mob: &MobEntity,
+) -> Result<(), String> {
+    let mut values = Vec::new();
+    let on_fire = mob.fire_ticks > 0;
+    if previous.map_or(on_fire, |prev| (prev.fire_ticks > 0) != on_fire) {
+        values.push((
+            0,
+            entity_data::serializer::BYTE,
+            EntityDataValue::Byte(i8::from(on_fire)),
+        ));
+    }
+    if mob.kind == "minecraft:creeper" {
+        let dir = if mob.swell > 0 { 1 } else { -1 };
+        let previous_dir = previous.map(|prev| if prev.swell > 0 { 1 } else { -1 });
+        if previous_dir != Some(dir) && (previous.is_some() || dir > 0) {
+            values.push((16, entity_data::serializer::INT, EntityDataValue::Int(dir)));
+        }
+    } else if previous.map_or(mob.baby, |prev| prev.baby != mob.baby) {
+        // AgeableMob/Zombie DATA_BABY_ID. Kinds whose index 16 means
+        // something else (phantom size, guardian moving, ...) are never
+        // babies in this owner, so the flag only fires for breedables.
+        values.push((
+            16,
+            entity_data::serializer::BOOLEAN,
+            EntityDataValue::Bool(mob.baby),
+        ));
+    }
+    if mob.kind == "minecraft:sheep"
+        && previous.map_or(mob.sheared, |prev| prev.sheared != mob.sheared)
+    {
+        // Sheep.DATA_WOOL_ID: colour low nibble (white = 0), 16 sheared.
+        values.push((
+            18,
+            entity_data::serializer::BYTE,
+            EntityDataValue::Byte(if mob.sheared { 16 } else { 0 }),
+        ));
+    }
+    if values.is_empty() {
+        return Ok(());
+    }
+    writer
+        .send(
+            &play::Clientbound::SetEntityData(play::SetEntityData { id: mob.id, values }).encode(),
+        )
+        .map_err(|error| format!("send mob metadata: {error}"))
 }
 
 /// Replicate other connected players to this session. The pattern mirrors

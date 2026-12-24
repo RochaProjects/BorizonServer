@@ -4627,6 +4627,96 @@ impl PlayServer {
                 }
             }
         }
+        // Pillager patrols by day and wandering trader visits,
+        // cadence simplified from vanilla's per-player timers.
+        if runtime.game_time().rem_euclid(24_000) == 12_000
+            && world.difficulty() > 0
+            && runtime.game_rules().bool("spawn_monsters")
+            && !mob_targets.is_empty()
+        {
+            let player = &mob_targets[0];
+            if let Some(definition) = crate::mob_entity::definition("minecraft:pillager") {
+                for index in 0..3 {
+                    let position = [
+                        player.position[0] + 32.0 + f64::from(index) * 2.0,
+                        player.position[1],
+                        player.position[2] + f64::from(index),
+                    ];
+                    let _ = world.mob_entities.spawn(
+                        definition,
+                        position,
+                        player.yaw,
+                        definition.max_health,
+                    );
+                }
+            }
+        }
+        if runtime.game_time().rem_euclid(48_000) == 24_000
+            && runtime.game_rules().bool("spawn_mobs")
+            && !mob_targets.is_empty()
+        {
+            let player = &mob_targets[0];
+            for (kind, offset) in [
+                ("minecraft:wandering_trader", 0.0),
+                ("minecraft:trader_llama", 2.0),
+                ("minecraft:trader_llama", -2.0),
+            ] {
+                if let Some(definition) = crate::mob_entity::definition(kind) {
+                    let position = [
+                        player.position[0] + 24.0 + offset,
+                        player.position[1],
+                        player.position[2] + offset,
+                    ];
+                    if let Ok(id) = world.mob_entities.spawn(
+                        definition,
+                        position,
+                        player.yaw,
+                        definition.max_health,
+                    ) {
+                        world.mob_entities.set_persistent(id);
+                    }
+                }
+            }
+        }
+        // Zombies maul villagers they reach; a villager killed by a
+        // zombie converts on normal/hard (vanilla odds simplified).
+        for mob in world.mob_entities.all() {
+            if !matches!(
+                mob.kind.as_str(),
+                "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned"
+            ) || mob.attack_cooldown > 0
+            {
+                continue;
+            }
+            let victim = world.mob_entities.all().into_iter().find(|other| {
+                other.kind == "minecraft:villager"
+                    && (0..3)
+                        .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>()
+                        <= 4.0
+            });
+            if let Some(victim) = victim
+                && world.mob_entities.try_shoot(mob.id)
+                && let Some(outcome) = world.mob_entities.hurt(victim.id, 3.0, [0.0; 3])
+            {
+                world.publish_entity_status(
+                    victim.id,
+                    outcome.position,
+                    if outcome.died { 3 } else { 2 },
+                )?;
+                if outcome.died {
+                    if world.difficulty() >= 2 {
+                        convert_mob(world, &victim, "minecraft:zombie_villager");
+                    } else {
+                        deferred_mob_loot.push((
+                            victim.kind.clone(),
+                            outcome.position,
+                            victim.width,
+                        ));
+                    }
+                }
+            }
+        }
         world.mob_entities.regrow_wool();
         world.mob_entities.expire_lifetimes();
         // Ambient mob sounds, roughly vanilla cadence.

@@ -45,6 +45,9 @@ pub(crate) enum RestoredEntity {
         sitting: bool,
         wool_color: u8,
         custom_name: Option<String>,
+        villager_profession: Option<String>,
+        villager_level: u8,
+        villager_xp: i32,
     },
 }
 
@@ -296,6 +299,21 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                     Some(Tag::String(name)) => name.to_string().ok(),
                     _ => None,
                 },
+                villager_profession: match tag
+                    .get("VillagerData")
+                    .and_then(|data| data.get("profession"))
+                {
+                    Some(Tag::String(name)) => name.to_string().ok(),
+                    _ => None,
+                },
+                villager_level: tag
+                    .get("VillagerData")
+                    .and_then(|data| number(data.get("level")))
+                    .map(|value| value.clamp(1, 5) as u8)
+                    .unwrap_or(1),
+                villager_xp: number(tag.get("Xp"))
+                    .map(|value| value.clamp(0, 250) as i32)
+                    .unwrap_or(0),
             })
         }
     }
@@ -395,6 +413,26 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
     }
     if let Some(name) = &mob.custom_name {
         put(&mut tag, "CustomName", Tag::String(name.as_str().into()));
+    }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:villager" | "minecraft:zombie_villager"
+    ) {
+        // Vanilla VillagerData; type stays plains until biome typing lands.
+        let profession = mob
+            .villager_profession
+            .clone()
+            .unwrap_or_else(|| crate::mob_entity::villager_profession_for(mob.uuid).to_owned());
+        put(
+            &mut tag,
+            "VillagerData",
+            Tag::compound([
+                ("type", Tag::String("minecraft:plains".into())),
+                ("profession", Tag::String(profession.as_str().into())),
+                ("level", Tag::Int(i32::from(mob.villager_level.clamp(1, 5)))),
+            ]),
+        );
+        put(&mut tag, "Xp", Tag::Int(mob.villager_xp.clamp(0, 250)));
     }
     if let Some(owner) = &mob.owner {
         put(&mut tag, "OwnerName", Tag::String(owner.as_str().into()));
@@ -727,6 +765,9 @@ mod tests {
             carried_block: None,
             water_ticks: 0,
             custom_name: None,
+            villager_profession: None,
+            villager_level: 1,
+            villager_xp: 0,
         };
         let saved = encode_mob(&mob, Some(&raw));
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

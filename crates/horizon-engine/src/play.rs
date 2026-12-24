@@ -1663,6 +1663,9 @@ fn load_runtime_entity_chunk(
                 sitting,
                 wool_color,
                 custom_name,
+                villager_profession,
+                villager_level,
+                villager_xp,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
                     .ok_or_else(|| format!("mob kind {kind} lost its definition during restore"));
@@ -1682,6 +1685,12 @@ fn load_runtime_entity_chunk(
                         if let Some(name) = custom_name {
                             stores.mob_entities.set_custom_name(id, name);
                         }
+                        stores.mob_entities.set_villager_data(
+                            id,
+                            villager_profession,
+                            villager_level,
+                            villager_xp,
+                        );
                         if let Some(owner) = owner {
                             stores.mob_entities.set_owner(id, owner);
                             if sitting {
@@ -9525,27 +9534,31 @@ fn process_mob_interact(
             )?;
         }
         ("minecraft:villager", "minecraft:emerald") => {
-            // Trade slice: profession is deterministic per villager
-            // until job-site assignment lands; each sells a signature
-            // good for one emerald (full trade UI/levels later).
+            // Trade slice: the modelled profession sells its signature
+            // good for one emerald (full trade UI/offers later); each
+            // trade earns villager XP toward the next level badge.
             if !creative {
                 player.inventory.consume_hand(hand, player.selected_slot);
                 sync_inventory = true;
             }
-            let (goods, count) = match mob.uuid % 13 {
-                0 => ("minecraft:bread", 6),            // farmer
-                1 => ("minecraft:bookshelf", 1),        // librarian
-                2 => ("minecraft:redstone", 2),         // cleric
-                3 => ("minecraft:iron_helmet", 1),      // armorer
-                4 => ("minecraft:cooked_porkchop", 5),  // butcher
-                5 => ("minecraft:cooked_cod", 6),       // fisherman
-                6 => ("minecraft:arrow", 16),           // fletcher
-                7 => ("minecraft:leather_leggings", 1), // leatherworker
-                8 => ("minecraft:brick", 10),           // mason
-                9 => ("minecraft:shears", 1),           // shepherd
-                10 => ("minecraft:iron_pickaxe", 1),    // toolsmith
-                11 => ("minecraft:iron_sword", 1),      // weaponsmith
-                _ => ("minecraft:map", 1),              // cartographer
+            let profession = mob
+                .villager_profession
+                .clone()
+                .unwrap_or_else(|| crate::mob_entity::villager_profession_for(mob.uuid).to_owned());
+            let (goods, count) = match profession.as_str() {
+                "minecraft:farmer" => ("minecraft:bread", 6),
+                "minecraft:librarian" => ("minecraft:bookshelf", 1),
+                "minecraft:cleric" => ("minecraft:redstone", 2),
+                "minecraft:armorer" => ("minecraft:iron_helmet", 1),
+                "minecraft:butcher" => ("minecraft:cooked_porkchop", 5),
+                "minecraft:fisherman" => ("minecraft:cooked_cod", 6),
+                "minecraft:fletcher" => ("minecraft:arrow", 16),
+                "minecraft:leatherworker" => ("minecraft:leather_leggings", 1),
+                "minecraft:mason" => ("minecraft:brick", 10),
+                "minecraft:shepherd" => ("minecraft:shears", 1),
+                "minecraft:toolsmith" => ("minecraft:iron_pickaxe", 1),
+                "minecraft:weaponsmith" => ("minecraft:iron_sword", 1),
+                _ => ("minecraft:map", 1), // cartographer
             };
             if let Some(stack) = item_stack_by_name(world, goods, count) {
                 world.item_entities.spawn(
@@ -9555,6 +9568,14 @@ fn process_mob_interact(
                 )?;
             }
             world.publish_named_sound(mob.position, "minecraft:entity.villager.trade", 1.0, 1.0)?;
+            if world.mob_entities.add_villager_xp(target_id, 2) {
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.villager.yes",
+                    1.0,
+                    1.0,
+                )?;
+            }
         }
         (_, "minecraft:name_tag") => {
             if let Some(name) = player.inventory.held_custom_name(player.selected_slot) {
@@ -17266,7 +17287,7 @@ fn sync_mob_entities(
             if previous.health != mob.health {
                 send_mob_health(writer, world, &mob)?;
             }
-            send_mob_metadata(writer, Some(previous), &mob)?;
+            send_mob_metadata(writer, world, Some(previous), &mob)?;
             player.known_mob_entities.insert(mob.id, mob);
             continue;
         }
@@ -17287,7 +17308,7 @@ fn sync_mob_entities(
             )
             .map_err(|error| format!("send mob entity spawn: {error}"))?;
         send_mob_health(writer, world, &mob)?;
-        send_mob_metadata(writer, None, &mob)?;
+        send_mob_metadata(writer, world, None, &mob)?;
         // Signature held item (and occasional armor) so ranged and
         // melee families read correctly on the client.
         let mainhand = match mob.kind.as_str() {
@@ -17567,6 +17588,7 @@ fn send_mob_health(
 /// saw; `None` is a fresh spawn, where only non-default values go out.
 fn send_mob_metadata(
     writer: &mut horizon_protocol::connection::ConnWriter,
+    world: &PreparedPlayWorld,
     previous: Option<&MobEntity>,
     mob: &MobEntity,
 ) -> Result<(), String> {
@@ -17760,6 +17782,42 @@ fn send_mob_metadata(
         {
             // Wolf.DATA_COLLAR_COLOR: red (14) by default once tamed.
             values.push((20, entity_data::serializer::INT, EntityDataValue::Int(14)));
+        }
+    }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:villager" | "minecraft:zombie_villager"
+    ) && previous.map_or(true, |prev| {
+        prev.villager_profession != mob.villager_profession
+            || prev.villager_level != mob.villager_level
+    }) {
+        // Villager.DATA_VILLAGER_DATA (19; zombie villager 20 after
+        // Zombie's baby/converting slots): type/profession registry IDs
+        // plus level, so the client draws the profession outfit/badge.
+        let profession = mob
+            .villager_profession
+            .clone()
+            .unwrap_or_else(|| crate::mob_entity::villager_profession_for(mob.uuid).to_owned());
+        let ids = &world.resources.builtin_registries;
+        if let (Some(villager_type), Some(profession_id)) = (
+            ids.get("minecraft:villager_type")
+                .and_then(|registry| registry.id("minecraft:plains")),
+            ids.get("minecraft:villager_profession")
+                .and_then(|registry| registry.id(&profession)),
+        ) {
+            values.push((
+                if mob.kind == "minecraft:villager" {
+                    19
+                } else {
+                    20
+                },
+                entity_data::serializer::VILLAGER_DATA,
+                EntityDataValue::Ids(vec![
+                    villager_type,
+                    profession_id,
+                    i32::from(mob.villager_level.clamp(1, 5)),
+                ]),
+            ));
         }
     }
     if values.is_empty() {

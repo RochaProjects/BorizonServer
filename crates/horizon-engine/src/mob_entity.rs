@@ -1317,6 +1317,33 @@ pub(crate) fn ranged_signature_effect(kind: &str) -> Option<(&'static str, i32, 
     }
 }
 
+/// Villager professions with a signature trade, in deterministic
+/// assignment order (job-site assignment is a later slice).
+pub(crate) const VILLAGER_PROFESSIONS: [&str; 13] = [
+    "minecraft:farmer",
+    "minecraft:librarian",
+    "minecraft:cleric",
+    "minecraft:armorer",
+    "minecraft:butcher",
+    "minecraft:fisherman",
+    "minecraft:fletcher",
+    "minecraft:leatherworker",
+    "minecraft:mason",
+    "minecraft:shepherd",
+    "minecraft:toolsmith",
+    "minecraft:weaponsmith",
+    "minecraft:cartographer",
+];
+
+/// Deterministic profession for a fresh villager until job sites assign
+/// one; stable for a given UUID so restarts do not reshuffle trades.
+pub(crate) fn villager_profession_for(uuid: u128) -> &'static str {
+    VILLAGER_PROFESSIONS[(uuid % 13) as usize]
+}
+
+/// Vanilla villager level thresholds (XP total to reach levels 1..=5).
+pub(crate) const VILLAGER_LEVEL_XP: [i32; 5] = [0, 10, 70, 150, 250];
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MobEntity {
     pub(crate) id: i32,
@@ -1398,6 +1425,11 @@ pub(crate) struct MobEntity {
     /// Consecutive ticks in water (zombie/husk conversion timer).
     pub(crate) water_ticks: u64,
     pub(crate) custom_name: Option<String>,
+    /// Villager/zombie-villager profession (`VillagerData.profession`),
+    /// level 1..=5 and trade XP; `None`/1/0 for other kinds.
+    pub(crate) villager_profession: Option<String>,
+    pub(crate) villager_level: u8,
+    pub(crate) villager_xp: i32,
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -1544,6 +1576,13 @@ impl MobEntityStore {
                 carried_block: None,
                 water_ticks: 0,
                 custom_name: None,
+                villager_profession: matches!(
+                    definition.kind,
+                    "minecraft:villager" | "minecraft:zombie_villager"
+                )
+                .then(|| villager_profession_for(uuid).to_owned()),
+                villager_level: 1,
+                villager_xp: 0,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -1622,6 +1661,13 @@ impl MobEntityStore {
                 carried_block: None,
                 water_ticks: 0,
                 custom_name: None,
+                villager_profession: matches!(
+                    definition.kind,
+                    "minecraft:villager" | "minecraft:zombie_villager"
+                )
+                .then(|| villager_profession_for(uuid).to_owned()),
+                villager_level: 1,
+                villager_xp: 0,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -1899,6 +1945,42 @@ impl MobEntityStore {
             mob.custom_name = Some(name);
             mob.persistent = true;
         }
+    }
+
+    /// Restore modelled `VillagerData` from a saved compound.
+    pub(crate) fn set_villager_data(
+        &self,
+        id: i32,
+        profession: Option<String>,
+        level: u8,
+        xp: i32,
+    ) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            if profession.is_some() {
+                mob.villager_profession = profession;
+            }
+            mob.villager_level = level.clamp(1, 5);
+            mob.villager_xp = xp.max(0);
+        }
+    }
+
+    /// Add trade XP; returns true when the villager levelled up.
+    pub(crate) fn add_villager_xp(&self, id: i32, amount: i32) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return false;
+        };
+        mob.villager_xp = (mob.villager_xp + amount.max(0)).min(VILLAGER_LEVEL_XP[4]);
+        let mut level = 1u8;
+        for (index, threshold) in VILLAGER_LEVEL_XP.iter().enumerate() {
+            if mob.villager_xp >= *threshold {
+                level = index as u8 + 1;
+            }
+        }
+        let levelled = level > mob.villager_level;
+        mob.villager_level = mob.villager_level.max(level);
+        levelled
     }
 
     pub(crate) fn tick_water(&self, id: i32, in_water: bool) -> u64 {
@@ -2587,5 +2669,27 @@ mod tests {
         assert!(mob.position[1] < 64.0);
         assert_eq!(mob.age_ticks, 1);
         assert!(mob.velocity[1] < 0.0);
+    }
+
+    #[test]
+    fn villager_profession_is_deterministic_and_levels_with_trade_xp() {
+        let store = MobEntityStore::default();
+        let villager = definition("minecraft:villager").expect("villager definition");
+        let id = store.spawn(villager, [0.5, 64.0, 0.5], 0.0, 20.0).unwrap();
+        let mob = store.get(id).unwrap();
+        assert_eq!(
+            mob.villager_profession.as_deref(),
+            Some(villager_profession_for(mob.uuid))
+        );
+        assert_eq!((mob.villager_level, mob.villager_xp), (1, 0));
+        assert!(!store.add_villager_xp(id, 9));
+        assert!(store.add_villager_xp(id, 1));
+        assert_eq!(store.get(id).unwrap().villager_level, 2);
+        assert!(store.add_villager_xp(id, 1000));
+        let mob = store.get(id).unwrap();
+        assert_eq!((mob.villager_level, mob.villager_xp), (5, 250));
+        // Non-villagers carry no profession.
+        let (store, zombie) = store_with_zombie();
+        assert_eq!(store.get(zombie).unwrap().villager_profession, None);
     }
 }

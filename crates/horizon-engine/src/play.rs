@@ -2875,6 +2875,69 @@ impl PlayServer {
                 }
             }
         }
+        // Breeding: two adults of a kind in love mode within 8 blocks
+        // produce a baby (half geometry/health, grows after 20 minutes).
+        {
+            let lovers: Vec<_> = world
+                .mob_entities
+                .all()
+                .into_iter()
+                .filter(|mob| !mob.baby && mob.age_ticks < mob.love_until)
+                .collect();
+            let mut paired: Vec<i32> = Vec::new();
+            for (index, first) in lovers.iter().enumerate() {
+                if paired.contains(&first.id) {
+                    continue;
+                }
+                let partner = lovers[index + 1..].iter().find(|second| {
+                    second.kind == first.kind
+                        && !paired.contains(&second.id)
+                        && (0..3)
+                            .map(|axis| (second.position[axis] - first.position[axis]).powi(2))
+                            .sum::<f64>()
+                            <= 64.0
+                });
+                if let Some(partner) = partner
+                    && let Some(definition) = crate::mob_entity::definition(&first.kind)
+                {
+                    paired.push(first.id);
+                    paired.push(partner.id);
+                    world.mob_entities.clear_love(first.id);
+                    world.mob_entities.clear_love(partner.id);
+                    let position = [
+                        (first.position[0] + partner.position[0]) / 2.0,
+                        first.position[1],
+                        (first.position[2] + partner.position[2]) / 2.0,
+                    ];
+                    if let Ok(baby_id) = world.mob_entities.spawn(
+                        definition,
+                        position,
+                        first.yaw,
+                        definition.max_health / 2.0,
+                    ) {
+                        world.mob_entities.set_baby(baby_id);
+                        world
+                            .entity_chunks_to_save
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(entity_chunk(position));
+                    }
+                }
+            }
+            for mob in world.mob_entities.all() {
+                if mob.baby
+                    && mob.age_ticks >= 24_000
+                    && let Some(definition) = crate::mob_entity::definition(&mob.kind)
+                {
+                    world.mob_entities.grow_up(
+                        mob.id,
+                        definition.width,
+                        definition.height,
+                        definition.max_health,
+                    );
+                }
+            }
+        }
         // Chickens lay an egg every 5-10 minutes (deterministic per mob
         // from its UUID, inside the vanilla window).
         for mob in world.mob_entities.all() {
@@ -6808,6 +6871,7 @@ fn process_mob_interact(
                 sync_inventory = true;
             }
             world.mob_entities.heal(target_id, 4.0);
+            world.mob_entities.set_love(target_id);
             world.publish_mob_sound(&mob.kind, mob.position, "ambient")?;
         }
         _ => return Ok(()),

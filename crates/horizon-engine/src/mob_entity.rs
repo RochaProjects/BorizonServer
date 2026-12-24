@@ -1047,6 +1047,9 @@ pub(crate) struct MobEntity {
     pub(crate) aggro: bool,
     /// Age tick until which a hurt passive flees (panic goal).
     pub(crate) frightened_until: u64,
+    /// Age tick until which a fed adult is in love mode (breeding).
+    pub(crate) love_until: u64,
+    pub(crate) baby: bool,
 }
 
 /// Vanilla creeper fuse length (`maxSwell`, 1.5 seconds).
@@ -1145,6 +1148,8 @@ impl MobEntityStore {
                 path: Vec::new(),
                 aggro: false,
                 frightened_until: 0,
+                love_until: 0,
+                baby: false,
             },
         );
         Ok(id)
@@ -1199,6 +1204,8 @@ impl MobEntityStore {
                 path: Vec::new(),
                 aggro: false,
                 frightened_until: 0,
+                love_until: 0,
+                baby: false,
             },
         );
         Ok(id)
@@ -1345,6 +1352,50 @@ impl MobEntityStore {
         let mob = store.mobs.get_mut(&id)?;
         mob.health = (mob.health + amount).min(mob.max_health);
         Some(mob.health)
+    }
+
+    pub(crate) fn set_love(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id)
+            && !mob.baby
+        {
+            mob.love_until = mob.age_ticks + 600;
+        }
+    }
+
+    pub(crate) fn clear_love(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.love_until = 0;
+        }
+    }
+
+    pub(crate) fn set_baby(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.baby = true;
+            mob.width /= 2.0;
+            mob.height /= 2.0;
+        }
+    }
+
+    /// Grow a baby to adult geometry, preserving health fraction.
+    pub(crate) fn grow_up(&self, id: i32, width: f64, height: f64, max_health: f32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id)
+            && mob.baby
+        {
+            let fraction = if mob.max_health > 0.0 {
+                mob.health / mob.max_health
+            } else {
+                1.0
+            };
+            mob.baby = false;
+            mob.width = width;
+            mob.height = height;
+            mob.max_health = max_health;
+            mob.health = (max_health * fraction).max(1.0);
+        }
     }
 
     pub(crate) fn set_aggro(&self, id: i32) {

@@ -7876,6 +7876,35 @@ fn handle_chat_command(
                 }
             }
         }
+        "title" => {
+            // Vanilla /title <targets> <title|subtitle|actionbar|clear>
+            // <text>; self form, operator level 2.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match args.get(1).copied() {
+                    Some("clear") => {
+                        writer
+                            .send(&play::Clientbound::ClearTitles(play::Bool(true)).encode())
+                            .map_err(|error| format!("clear titles: {error}"))?;
+                        "Cleared titles".to_string()
+                    }
+                    Some(kind @ ("title" | "subtitle" | "actionbar")) if args.len() >= 3 => {
+                        let text = play::Text { text: horizon_world::nbt::Tag::String(args[2..].join(" ").as_str().into()) };
+                        let packet = match kind {
+                            "title" => play::Clientbound::SetTitleText(text),
+                            "subtitle" => play::Clientbound::SetSubtitleText(text),
+                            _ => play::Clientbound::SetActionBarText(text),
+                        };
+                        writer
+                            .send(&packet.encode())
+                            .map_err(|error| format!("send title: {error}"))?;
+                        format!("Showing {kind}")
+                    }
+                    _ => "Unknown or incomplete command: /title".to_string(),
+                }
+            }
+        }
         "tp" | "teleport" => {
             // Vanilla /tp <x> <y> <z> for self, operator level 2.
             let position = if args.len() == 4 {

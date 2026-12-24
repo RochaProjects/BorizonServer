@@ -3022,6 +3022,21 @@ impl PlayServer {
                     });
                 }
                 if mob.kind == "minecraft:phantom" {
+                    // Cats scare phantoms away.
+                    if let Some(cat) = cat_positions.iter().find(|cat| {
+                        (cat[0] - mob.position[0]).powi(2) + (cat[2] - mob.position[2]).powi(2)
+                            < 256.0
+                    }) {
+                        let dx = mob.position[0] - cat[0];
+                        let dz = mob.position[2] - cat[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * 0.3, dz / horizontal * 0.3],
+                            jump_velocity: None,
+                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            vertical_velocity: Some(0.2),
+                        });
+                    }
                     // Circle above the target, then swoop through it.
                     let swooping = mob.age_ticks % 160 >= 100;
                     let speed = if swooping { 0.35 } else { 0.2 };
@@ -9243,6 +9258,37 @@ fn process_mob_interact(
             sync_inventory = true;
             world.mob_entities.remove(target_id);
             world.publish_named_sound(mob.position, "minecraft:item.bucket.fill_fish", 1.0, 1.0)?;
+        }
+        ("minecraft:fox", "minecraft:sweet_berries" | "minecraft:glow_berries") => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world.mob_entities.heal(target_id, 4.0);
+            world.publish_entity_status(target_id, mob.position, 7)?;
+        }
+        (
+            "minecraft:wolf",
+            "minecraft:cooked_beef"
+            | "minecraft:cooked_porkchop"
+            | "minecraft:cooked_chicken"
+            | "minecraft:cooked_mutton"
+            | "minecraft:cooked_rabbit",
+        ) if mob.owner.is_some() => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world.mob_entities.heal(target_id, 8.0);
+            world.publish_entity_status(target_id, mob.position, 7)?;
+        }
+        ("minecraft:cat", "minecraft:cod" | "minecraft:salmon") if mob.owner.is_some() => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world.mob_entities.heal(target_id, 4.0);
+            world.publish_entity_status(target_id, mob.position, 7)?;
         }
         ("minecraft:armadillo", "minecraft:brush") => {
             if let Some(stack) = item_stack_by_name(world, "minecraft:armadillo_scute", 1) {

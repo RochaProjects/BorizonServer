@@ -6810,7 +6810,7 @@ fn handle_chat_command(
     let name = args.first().copied().unwrap_or_default();
     let content = match name {
         "help" | "?" => {
-            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear"
+            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp"
                 .to_string()
         }
         "summon" => {
@@ -7023,6 +7023,58 @@ fn handle_chat_command(
                 format!("Removed {removed} items from player {player_name}")
             } else {
                 "Unknown or incomplete command: /clear".to_string()
+            }
+        }
+        "xp" | "experience" => {
+            // Vanilla /xp add <amount> [points|levels], /xp query
+            // <points|levels>; self form, add requires operator level 2.
+            match (args.get(1).copied(), args.get(2).copied(), args.get(3).copied()) {
+                (Some("query"), Some("levels"), None) => {
+                    format!("{player_name} has {} experience levels", player.experience_level)
+                }
+                (Some("query"), Some("points"), None) => {
+                    format!("{player_name} has {} experience points", player.experience_total)
+                }
+                (Some("add"), Some(amount), unit) if permission >= 2 => {
+                    match amount.parse::<i32>() {
+                        Ok(amount) if amount != 0 => {
+                            if unit == Some("levels") {
+                                player.experience_level =
+                                    (player.experience_level + amount).max(0);
+                            } else if amount > 0 {
+                                crate::experience::give_points(
+                                    &mut player.experience_level,
+                                    &mut player.experience_progress,
+                                    &mut player.experience_total,
+                                    amount as u32,
+                                );
+                            } else {
+                                player.experience_total =
+                                    (player.experience_total + amount).max(0);
+                            }
+                            writer
+                                .send(
+                                    &play::Clientbound::SetExperience(play::SetExperience {
+                                        progress: player.experience_progress,
+                                        level: player.experience_level,
+                                        total: player.experience_total,
+                                    })
+                                    .encode(),
+                                )
+                                .map_err(|error| format!("sync experience after /xp: {error}"))?;
+                            format!(
+                                "Gave {} experience {} to {player_name}",
+                                amount,
+                                if unit == Some("levels") { "levels" } else { "points" }
+                            )
+                        }
+                        _ => "Unknown or incomplete command: /xp".to_string(),
+                    }
+                }
+                (Some("add"), Some(_), _) => {
+                    "You do not have permission to use this command".to_string()
+                }
+                _ => "Unknown or incomplete command: /xp".to_string(),
             }
         }
         "tp" | "teleport" => {
@@ -13247,7 +13299,7 @@ mod tests {
         for (command, expected) in [
             (
                 "help",
-                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear",
+                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp",
             ),
             (
                 "gamerule advance_time",

@@ -2656,11 +2656,21 @@ impl PlayServer {
                 delta[1] / length * speed + horizontal * 0.02,
                 delta[2] / length * speed,
             ];
-            let damage = [0.0, 3.0, 4.0, 5.0][world.difficulty().clamp(0, 3) as usize];
-            let _ =
-                world
-                    .projectile_entities
-                    .spawn("minecraft:arrow", eye, velocity, damage, mob.id);
+            let definition =
+                crate::mob_entity::definition(&mob.kind).expect("ranged mob has a definition");
+            let damage = match definition.projectile {
+                // Blaze fireball and witch harming potion are flat.
+                "minecraft:small_fireball" => 5.0,
+                "minecraft:potion" => 6.0,
+                _ => [0.0, 3.0, 4.0, 5.0][world.difficulty().clamp(0, 3) as usize],
+            };
+            let _ = world.projectile_entities.spawn(
+                definition.projectile,
+                eye,
+                velocity,
+                damage,
+                mob.id,
+            );
         }
         // Projectiles: arrow physics on the shared tick, then player hits.
         world.projectile_entities.tick(|projectile, wanted| {
@@ -2710,7 +2720,11 @@ impl PlayServer {
                         PendingPlayerAttack {
                             damage: projectile.damage,
                             source_yaw: projectile.yaw,
-                            damage_name: "minecraft:arrow",
+                            damage_name: match projectile.kind.as_str() {
+                                "minecraft:small_fireball" => "minecraft:fireball",
+                                "minecraft:potion" => "minecraft:magic",
+                                _ => "minecraft:arrow",
+                            },
                             attacker_name: None,
                         },
                     );

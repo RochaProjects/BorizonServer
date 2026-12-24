@@ -46,6 +46,8 @@ pub(crate) struct MobDefinition {
     pub(crate) hops_and_splits: bool,
     /// Iron golem: hunts hostile mobs (never creepers, per the reference).
     pub(crate) attacks_hostiles: bool,
+    /// Projectile kind for ranged families (arrow, small fireball, potion).
+    pub(crate) projectile: &'static str,
 }
 
 /// First vertical slice (E4 order): zombie, 0.6 × 1.95 as in the reference.
@@ -64,6 +66,7 @@ pub(crate) const ZOMBIE: MobDefinition = MobDefinition {
     neutral_until_provoked: false,
     hops_and_splits: false,
     attacks_hostiles: false,
+    projectile: "minecraft:arrow",
 };
 
 /// Second family, proving the owner is not zombie-shaped: passive, wider,
@@ -83,6 +86,7 @@ pub(crate) const COW: MobDefinition = MobDefinition {
     neutral_until_provoked: false,
     hops_and_splits: false,
     attacks_hostiles: false,
+    projectile: "minecraft:arrow",
 };
 
 pub(crate) const PIG: MobDefinition = MobDefinition {
@@ -100,6 +104,7 @@ pub(crate) const PIG: MobDefinition = MobDefinition {
     neutral_until_provoked: false,
     hops_and_splits: false,
     attacks_hostiles: false,
+    projectile: "minecraft:arrow",
 };
 
 pub(crate) const SHEEP: MobDefinition = MobDefinition {
@@ -117,6 +122,7 @@ pub(crate) const SHEEP: MobDefinition = MobDefinition {
     neutral_until_provoked: false,
     hops_and_splits: false,
     attacks_hostiles: false,
+    projectile: "minecraft:arrow",
 };
 
 pub(crate) const CHICKEN: MobDefinition = MobDefinition {
@@ -134,6 +140,7 @@ pub(crate) const CHICKEN: MobDefinition = MobDefinition {
     neutral_until_provoked: false,
     hops_and_splits: false,
     attacks_hostiles: false,
+    projectile: "minecraft:arrow",
 };
 
 pub(crate) const SKELETON: MobDefinition = MobDefinition {
@@ -151,6 +158,7 @@ pub(crate) const SKELETON: MobDefinition = MobDefinition {
     neutral_until_provoked: false,
     hops_and_splits: false,
     attacks_hostiles: false,
+    projectile: "minecraft:arrow",
 };
 
 pub(crate) const CREEPER: MobDefinition = MobDefinition {
@@ -168,6 +176,7 @@ pub(crate) const CREEPER: MobDefinition = MobDefinition {
     neutral_until_provoked: false,
     hops_and_splits: false,
     attacks_hostiles: false,
+    projectile: "minecraft:arrow",
 };
 
 pub(crate) const SPIDER: MobDefinition = MobDefinition {
@@ -185,6 +194,7 @@ pub(crate) const SPIDER: MobDefinition = MobDefinition {
     neutral_until_provoked: false,
     hops_and_splits: false,
     attacks_hostiles: false,
+    projectile: "minecraft:arrow",
 };
 
 macro_rules! variant {
@@ -207,6 +217,7 @@ macro_rules! variant {
             neutral_until_provoked: false,
             hops_and_splits: false,
             attacks_hostiles: false,
+            projectile: "minecraft:arrow",
         };
     };
 }
@@ -263,6 +274,7 @@ pub(crate) const ENDERMAN: MobDefinition = MobDefinition {
     neutral_until_provoked: true,
     hops_and_splits: false,
     attacks_hostiles: false,
+    projectile: "minecraft:arrow",
 };
 
 /// Medium slime (size 2): 1.04 × 1.04, health size². Death splits into
@@ -283,6 +295,7 @@ pub(crate) const SLIME: MobDefinition = MobDefinition {
     neutral_until_provoked: false,
     hops_and_splits: true,
     attacks_hostiles: false,
+    projectile: "minecraft:arrow",
 };
 
 pub(crate) const MAGMA_CUBE: MobDefinition = MobDefinition {
@@ -300,6 +313,7 @@ pub(crate) const MAGMA_CUBE: MobDefinition = MobDefinition {
     neutral_until_provoked: false,
     hops_and_splits: true,
     attacks_hostiles: false,
+    projectile: "minecraft:arrow",
 };
 
 pub(crate) const IRON_GOLEM: MobDefinition = MobDefinition {
@@ -317,6 +331,7 @@ pub(crate) const IRON_GOLEM: MobDefinition = MobDefinition {
     neutral_until_provoked: false,
     hops_and_splits: false,
     attacks_hostiles: true,
+    projectile: "minecraft:arrow",
 };
 
 variant!(
@@ -375,6 +390,42 @@ variant!(
     (1, 3)
 );
 
+pub(crate) const BLAZE: MobDefinition = MobDefinition {
+    kind: "minecraft:blaze",
+    width: 0.6,
+    height: 1.8,
+    step_height: 0.6,
+    max_health: 20.0,
+    xp_reward: (10, 10),
+    hostile: true,
+    burns_in_daylight: false,
+    ranged: true,
+    explodes: false,
+    neutral_in_daylight: false,
+    neutral_until_provoked: false,
+    hops_and_splits: false,
+    attacks_hostiles: false,
+    projectile: "minecraft:small_fireball",
+};
+
+pub(crate) const WITCH: MobDefinition = MobDefinition {
+    kind: "minecraft:witch",
+    width: 0.6,
+    height: 1.95,
+    step_height: 0.6,
+    max_health: 26.0,
+    xp_reward: (5, 5),
+    hostile: true,
+    burns_in_daylight: false,
+    ranged: true,
+    explodes: false,
+    neutral_in_daylight: false,
+    neutral_until_provoked: false,
+    hops_and_splits: false,
+    attacks_hostiles: false,
+    projectile: "minecraft:potion",
+};
+
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
     match kind {
         "minecraft:zombie" => Some(ZOMBIE),
@@ -399,6 +450,8 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:cat" => Some(CAT),
         "minecraft:horse" => Some(HORSE),
         "minecraft:squid" => Some(SQUID),
+        "minecraft:blaze" => Some(BLAZE),
+        "minecraft:witch" => Some(WITCH),
         _ => None,
     }
 }

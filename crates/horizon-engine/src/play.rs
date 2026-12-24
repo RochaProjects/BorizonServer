@@ -2309,6 +2309,17 @@ impl PlayServer {
             .unwrap_or_default();
             world.mob_entities.set_path(mob.id, path);
         }
+        // Hostile mob positions for iron-golem defence steering.
+        let hostile_positions: Vec<[f64; 3]> = world
+            .mob_entities
+            .all()
+            .iter()
+            .filter(|mob| {
+                crate::mob_entity::definition(&mob.kind)
+                    .is_some_and(|definition| definition.hostile && !definition.explodes)
+            })
+            .map(|mob| mob.position)
+            .collect();
         world.mob_entities.tick(
             |mob| {
                 let definition = crate::mob_entity::definition(&mob.kind)?;
@@ -2322,6 +2333,45 @@ impl PlayServer {
                         mob.position[2].floor() as i32,
                     )) - resident.level().sky_darken()
                         >= 12;
+                if definition.attacks_hostiles {
+                    // Iron golem: chase the nearest hostile mob inside 16
+                    // blocks, otherwise fall through to passive wander.
+                    let nearest = hostile_positions
+                        .iter()
+                        .map(|position| {
+                            let dx = position[0] - mob.position[0];
+                            let dz = position[2] - mob.position[2];
+                            (dx * dx + dz * dz, dx, dz)
+                        })
+                        .filter(|(distance_squared, _, _)| *distance_squared <= 256.0)
+                        .min_by(|a, b| a.0.total_cmp(&b.0));
+                    if let Some((_, dx, dz)) = nearest {
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                        if horizontal <= 1.8 {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                jump_velocity: None,
+                                yaw,
+                            });
+                        }
+                        let speed = world
+                            .resources
+                            .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                            .unwrap_or(0.25)
+                            / 2.0;
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                            jump_velocity: mob.blocked_horizontal.then(|| {
+                                world
+                                    .resources
+                                    .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
+                                    .unwrap_or(0.42)
+                            }),
+                            yaw,
+                        });
+                    }
+                }
                 if !definition.hostile
                     || spider_neutral
                     || (definition.neutral_until_provoked && !mob.aggro)
@@ -2513,6 +2563,67 @@ impl PlayServer {
                     attacker_name: None,
                 },
             );
+        }
+        // Iron golems melee hostile mobs in reach (never creepers).
+        for golem in world.mob_entities.all() {
+            if golem.attack_cooldown > 0
+                || !crate::mob_entity::definition(&golem.kind)
+                    .is_some_and(|definition| definition.attacks_hostiles)
+            {
+                continue;
+            }
+            let target = world
+                .mob_entities
+                .all()
+                .into_iter()
+                .filter(|mob| {
+                    crate::mob_entity::definition(&mob.kind)
+                        .is_some_and(|definition| definition.hostile && !definition.explodes)
+                })
+                .map(|mob| {
+                    let distance_squared = (0..3)
+                        .map(|axis| (mob.position[axis] - golem.position[axis]).powi(2))
+                        .sum::<f64>();
+                    (distance_squared, mob)
+                })
+                .filter(|(distance_squared, _)| *distance_squared <= 2.8 * 2.8)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, mob)| mob);
+            let Some(target) = target else { continue };
+            if !world.mob_entities.try_attack(golem.id) {
+                continue;
+            }
+            let damage = world
+                .resources
+                .entity_attribute_default(&golem.kind, "minecraft:attack_damage")
+                .unwrap_or(15.0) as f32;
+            let dx = target.position[0] - golem.position[0];
+            let dz = target.position[2] - golem.position[2];
+            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+            if let Some(outcome) = world.mob_entities.hurt(
+                target.id,
+                damage,
+                [dx / horizontal * 0.6, 0.5, dz / horizontal * 0.6],
+            ) {
+                world
+                    .entity_chunks_to_save
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(entity_chunk(outcome.position));
+                world.publish_entity_status(
+                    target.id,
+                    outcome.position,
+                    if outcome.died { 3 } else { 2 },
+                )?;
+                world.publish_mob_sound(
+                    &target.kind,
+                    outcome.position,
+                    if outcome.died { "death" } else { "hurt" },
+                )?;
+                if outcome.died {
+                    deferred_mob_loot.push((target.kind.clone(), outcome.position, target.width));
+                }
+            }
         }
         // Ranged hostiles shoot arrows at targets inside 16 blocks.
         for mob in world.mob_entities.all() {

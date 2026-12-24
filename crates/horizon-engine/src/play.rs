@@ -130,6 +130,30 @@ pub(crate) struct PreparedPlayWorld {
     scoreboard_scores: Mutex<std::collections::HashMap<(String, String), i32>>,
     scoreboard_display: Mutex<std::collections::HashMap<i32, String>>,
     teams: Mutex<std::collections::HashMap<String, Vec<String>>>,
+    bossbars: Mutex<std::collections::HashMap<String, BossBarState>>,
+}
+
+/// Custom boss bar (`/bossbar`); shown to every session while visible
+/// (per-player assignment is a later slice).
+#[derive(Clone, Debug, PartialEq)]
+struct BossBarState {
+    uuid: u128,
+    title: String,
+    value: i32,
+    max: i32,
+    color: i32,
+    overlay: i32,
+    visible: bool,
+}
+
+impl BossBarState {
+    fn progress(&self) -> f32 {
+        if self.max <= 0 {
+            0.0
+        } else {
+            (self.value as f32 / self.max as f32).clamp(0.0, 1.0)
+        }
+    }
 }
 
 /// Vanilla world border defaults (damage 0.2/block beyond a 5-block
@@ -6133,6 +6157,7 @@ impl PreparedPlayWorld {
             scoreboard_scores: Mutex::new(std::collections::HashMap::new()),
             scoreboard_display: Mutex::new(std::collections::HashMap::new()),
             teams: Mutex::new(std::collections::HashMap::new()),
+            bossbars: Mutex::new(std::collections::HashMap::new()),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -7877,6 +7902,7 @@ struct PlayerSession {
     /// Mob entity ID this player is riding, if any.
     riding: Option<i32>,
     known_passengers: HashMap<i32, Vec<i32>>,
+    known_bossbars: HashMap<String, BossBarState>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -8153,6 +8179,7 @@ impl PlayerSession {
             known_border: None,
             riding: None,
             known_passengers: HashMap::new(),
+            known_bossbars: HashMap::new(),
         };
         // The spawn batch is sent first, but the rest of the announced view
         // must already be queued even if the player remains in this chunk.
@@ -8685,6 +8712,7 @@ fn run_play_session(
                 sync_other_players(writer, player, world)?;
                 sync_scoreboard(writer, player, world)?;
                 sync_world_border(writer, player, world)?;
+                sync_bossbars(writer, player, world)?;
                 publish_player_state(player, world);
             }
             next_tick += SERVER_TICK;
@@ -12684,12 +12712,144 @@ fn handle_chat_command(
             }
         }
         "bossbar" => {
+            // Vanilla /bossbar add|remove|list|set <id> value|max|name|
+            // color|style|visible; bars show to every session while
+            // visible (players assignment is a later slice).
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
-            } else if args.get(1).copied() == Some("list") {
-                "There are no custom bossbars".to_string()
             } else {
-                "Bossbar state is not modelled yet".to_string()
+                match (args.get(1).copied(), world) {
+                    (Some("list"), Some(world)) => {
+                        let bars = world
+                            .bossbars
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if bars.is_empty() {
+                            "There are no custom bossbars".to_string()
+                        } else {
+                            let mut names: Vec<_> = bars.keys().cloned().collect();
+                            names.sort();
+                            format!(
+                                "There are {} custom bossbars: {}",
+                                names.len(),
+                                names.join(", ")
+                            )
+                        }
+                    }
+                    (Some("add"), Some(world)) => match args.get(2) {
+                        Some(id) => {
+                            let title = if args.len() > 3 {
+                                args[3..].join(" ")
+                            } else {
+                                id.to_string()
+                            };
+                            let mut uuid = 0xcbf29ce484222325u128;
+                            for byte in id.bytes() {
+                                uuid ^= u128::from(byte);
+                                uuid = uuid.wrapping_mul(0x100000001b3);
+                            }
+                            world
+                                .bossbars
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .insert(
+                                    id.to_string(),
+                                    BossBarState {
+                                        uuid,
+                                        title: title.clone(),
+                                        value: 0,
+                                        max: 100,
+                                        color: 6,
+                                        overlay: 0,
+                                        visible: true,
+                                    },
+                                );
+                            format!("Created custom bossbar [{title}]")
+                        }
+                        None => "Unknown or incomplete command: /bossbar".to_string(),
+                    },
+                    (Some("remove"), Some(world)) => match args.get(2) {
+                        Some(id)
+                            if world
+                                .bossbars
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .remove(*id)
+                                .is_some() =>
+                        {
+                            format!("Removed custom bossbar [{id}]")
+                        }
+                        _ => "Unknown bossbar".to_string(),
+                    },
+                    (Some("set"), Some(world)) => {
+                        let mut bars = world
+                            .bossbars
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        match (args.get(2), args.get(3).copied()) {
+                            (Some(id), Some(field)) => match bars.get_mut(*id) {
+                                Some(bar) => {
+                                    let value = args.get(4).copied();
+                                    match field {
+                                        "value" => {
+                                            bar.value = value
+                                                .and_then(|v| v.parse().ok())
+                                                .unwrap_or(bar.value);
+                                            format!("Custom bossbar [{id}] has value {}", bar.value)
+                                        }
+                                        "max" => {
+                                            bar.max = value
+                                                .and_then(|v| v.parse::<i32>().ok())
+                                                .filter(|max| *max > 0)
+                                                .unwrap_or(bar.max);
+                                            format!("Custom bossbar [{id}] has max {}", bar.max)
+                                        }
+                                        "name" => {
+                                            if args.len() > 4 {
+                                                bar.title = args[4..].join(" ");
+                                            }
+                                            format!("Custom bossbar [{id}] has name {}", bar.title)
+                                        }
+                                        "color" => {
+                                            bar.color = match value {
+                                                Some("pink") => 0,
+                                                Some("blue") => 1,
+                                                Some("red") => 2,
+                                                Some("green") => 3,
+                                                Some("yellow") => 4,
+                                                Some("purple") => 5,
+                                                _ => 6,
+                                            };
+                                            format!("Custom bossbar [{id}] color updated")
+                                        }
+                                        "style" => {
+                                            bar.overlay = match value {
+                                                Some("notched_6") => 1,
+                                                Some("notched_10") => 2,
+                                                Some("notched_12") => 3,
+                                                Some("notched_20") => 4,
+                                                _ => 0,
+                                            };
+                                            format!("Custom bossbar [{id}] style updated")
+                                        }
+                                        "visible" => {
+                                            bar.visible = value != Some("false");
+                                            format!(
+                                                "Custom bossbar [{id}] visible: {}",
+                                                bar.visible
+                                            )
+                                        }
+                                        _ => "Unknown or incomplete command: /bossbar"
+                                            .to_string(),
+                                    }
+                                }
+                                None => "Unknown bossbar".to_string(),
+                            },
+                            _ => "Unknown or incomplete command: /bossbar".to_string(),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /bossbar".to_string(),
+                }
             }
         }
         "forceload" => {
@@ -18431,6 +18591,110 @@ fn sync_world_border(
     Ok(())
 }
 
+/// Diff custom boss bars into this session (add/remove/update packets).
+fn sync_bossbars(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    if !player.loaded {
+        return Ok(());
+    }
+    let bars: std::collections::HashMap<String, BossBarState> = world
+        .bossbars
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .filter(|(_, bar)| bar.visible)
+        .map(|(id, bar)| (id.clone(), bar.clone()))
+        .collect();
+    if bars == player.known_bossbars {
+        return Ok(());
+    }
+    let text = |value: &str| Tag::compound([("text", Tag::String(value.into()))]);
+    for (id, bar) in &player.known_bossbars {
+        if !bars.contains_key(id) {
+            writer
+                .send(
+                    &play::Clientbound::BossEvent(play::BossEvent {
+                        id: bar.uuid,
+                        action: play::BossAction::Remove,
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("remove bossbar: {error}"))?;
+        }
+    }
+    for (id, bar) in &bars {
+        match player.known_bossbars.get(id) {
+            None => {
+                writer
+                    .send(
+                        &play::Clientbound::BossEvent(play::BossEvent {
+                            id: bar.uuid,
+                            action: play::BossAction::Add {
+                                name: text(&bar.title),
+                                progress: bar.progress(),
+                                color: bar.color,
+                                overlay: bar.overlay,
+                                darken: false,
+                                music: false,
+                                fog: false,
+                            },
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("add bossbar: {error}"))?;
+            }
+            Some(previous) if previous != bar => {
+                if previous.progress() != bar.progress() {
+                    writer
+                        .send(
+                            &play::Clientbound::BossEvent(play::BossEvent {
+                                id: bar.uuid,
+                                action: play::BossAction::UpdateProgress {
+                                    progress: bar.progress(),
+                                },
+                            })
+                            .encode(),
+                        )
+                        .map_err(|error| format!("update bossbar progress: {error}"))?;
+                }
+                if previous.title != bar.title {
+                    writer
+                        .send(
+                            &play::Clientbound::BossEvent(play::BossEvent {
+                                id: bar.uuid,
+                                action: play::BossAction::UpdateName {
+                                    name: text(&bar.title),
+                                },
+                            })
+                            .encode(),
+                        )
+                        .map_err(|error| format!("update bossbar name: {error}"))?;
+                }
+                if previous.color != bar.color || previous.overlay != bar.overlay {
+                    writer
+                        .send(
+                            &play::Clientbound::BossEvent(play::BossEvent {
+                                id: bar.uuid,
+                                action: play::BossAction::UpdateStyle {
+                                    color: bar.color,
+                                    overlay: bar.overlay,
+                                },
+                            })
+                            .encode(),
+                        )
+                        .map_err(|error| format!("update bossbar style: {error}"))?;
+                }
+            }
+            _ => {}
+        }
+    }
+    player.known_bossbars = bars;
+    Ok(())
+}
+
 fn sync_scoreboard(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -21211,6 +21475,7 @@ mod tests {
             scoreboard_scores: Mutex::new(std::collections::HashMap::new()),
             scoreboard_display: Mutex::new(std::collections::HashMap::new()),
             teams: Mutex::new(std::collections::HashMap::new()),
+            bossbars: Mutex::new(std::collections::HashMap::new()),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

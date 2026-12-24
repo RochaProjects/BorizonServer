@@ -975,6 +975,84 @@ flyer!(
 );
 flyer!(WITHER, "minecraft:wither", 0.9, 3.5, 300.0, true, (50, 50));
 
+variant!(
+    ILLUSIONER,
+    "minecraft:illusioner",
+    0.6,
+    1.95,
+    32.0,
+    true,
+    false,
+    true,
+    (5, 5)
+);
+variant!(
+    GIANT,
+    "minecraft:giant",
+    3.6,
+    12.0,
+    100.0,
+    true,
+    false,
+    false,
+    (5, 5)
+);
+variant!(
+    ZOMBIE_VILLAGER,
+    "minecraft:zombie_villager",
+    0.6,
+    1.95,
+    20.0,
+    true,
+    true,
+    false,
+    (5, 5)
+);
+variant!(
+    WANDERING_TRADER,
+    "minecraft:wandering_trader",
+    0.6,
+    1.95,
+    20.0,
+    false,
+    false,
+    false,
+    (0, 0)
+);
+variant!(
+    TRADER_LLAMA,
+    "minecraft:trader_llama",
+    0.9,
+    1.87,
+    15.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    SKELETON_HORSE,
+    "minecraft:skeleton_horse",
+    1.4,
+    1.6,
+    15.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    ZOMBIE_HORSE,
+    "minecraft:zombie_horse",
+    1.4,
+    1.6,
+    15.0,
+    false,
+    false,
+    false,
+    (1, 3)
+);
+
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
     match kind {
         "minecraft:zombie" => Some(ZOMBIE),
@@ -1052,6 +1130,13 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:zombified_piglin" => Some(ZOMBIFIED_PIGLIN),
         "minecraft:ender_dragon" => Some(ENDER_DRAGON),
         "minecraft:wither" => Some(WITHER),
+        "minecraft:illusioner" => Some(ILLUSIONER),
+        "minecraft:giant" => Some(GIANT),
+        "minecraft:zombie_villager" => Some(ZOMBIE_VILLAGER),
+        "minecraft:wandering_trader" => Some(WANDERING_TRADER),
+        "minecraft:trader_llama" => Some(TRADER_LLAMA),
+        "minecraft:skeleton_horse" => Some(SKELETON_HORSE),
+        "minecraft:zombie_horse" => Some(ZOMBIE_HORSE),
         _ => None,
     }
 }

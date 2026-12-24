@@ -1395,6 +1395,8 @@ pub(crate) struct MobEntity {
     pub(crate) ignited: bool,
     /// Block an enderman is carrying, by registry name.
     pub(crate) carried_block: Option<String>,
+    /// Consecutive ticks in water (zombie/husk conversion timer).
+    pub(crate) water_ticks: u64,
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -1539,6 +1541,7 @@ impl MobEntityStore {
                 wool_color: 0,
                 ignited: false,
                 carried_block: None,
+                water_ticks: 0,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -1615,6 +1618,7 @@ impl MobEntityStore {
                 wool_color: 0,
                 ignited: false,
                 carried_block: None,
+                water_ticks: 0,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -1883,6 +1887,17 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.ignited = true;
+        }
+    }
+
+    pub(crate) fn tick_water(&self, id: i32, in_water: bool) -> u64 {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        match store.mobs.get_mut(&id) {
+            Some(mob) => {
+                mob.water_ticks = if in_water { mob.water_ticks + 1 } else { 0 };
+                mob.water_ticks
+            }
+            None => 0,
         }
     }
 

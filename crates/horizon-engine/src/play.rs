@@ -4522,6 +4522,19 @@ impl PlayServer {
                             .sum::<f64>()
                             .sqrt();
                         if distance <= 3.0 {
+                            // Lightning conversions: pig -> zombified
+                            // piglin, villager -> witch.
+                            match mob.kind.as_str() {
+                                "minecraft:pig" => {
+                                    convert_mob(world, &mob, "minecraft:zombified_piglin");
+                                    continue;
+                                }
+                                "minecraft:villager" => {
+                                    convert_mob(world, &mob, "minecraft:witch");
+                                    continue;
+                                }
+                                _ => {}
+                            }
                             if mob.kind == "minecraft:creeper" {
                                 world.mob_entities.set_powered(mob.id);
                             }
@@ -4561,6 +4574,56 @@ impl PlayServer {
                             );
                         }
                     }
+                }
+            }
+        }
+        // Zombie drowns into a drowned, husk into a zombie, after
+        // 30 seconds in water (vanilla conversion timers).
+        for mob in world.mob_entities.all() {
+            if matches!(mob.kind.as_str(), "minecraft:zombie" | "minecraft:husk") {
+                let ticks = world.mob_entities.tick_water(mob.id, mob.in_water);
+                if ticks >= 600 {
+                    convert_mob(
+                        world,
+                        &mob,
+                        if mob.kind == "minecraft:zombie" {
+                            "minecraft:drowned"
+                        } else {
+                            "minecraft:zombie"
+                        },
+                    );
+                }
+            }
+        }
+        // Phantom insomnia spawns at night above survival players
+        // (sleep tracking is a later slice; cadence simplified).
+        if (13_000..23_000).contains(&day_time)
+            && runtime.game_time().rem_euclid(1200) == 0
+            && world.difficulty() > 0
+            && runtime.game_rules().bool("spawn_monsters")
+        {
+            for player in &mob_targets {
+                let roll = {
+                    let mut random = world
+                        .loot_random
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    random.next_double()
+                };
+                if roll < 0.3
+                    && let Some(definition) = crate::mob_entity::definition("minecraft:phantom")
+                {
+                    let position = [
+                        player.position[0] + (roll * 40.0) % 16.0 - 8.0,
+                        player.position[1] + 24.0,
+                        player.position[2] + (roll * 90.0) % 16.0 - 8.0,
+                    ];
+                    let _ = world.mob_entities.spawn(
+                        definition,
+                        position,
+                        player.yaw,
+                        definition.max_health,
+                    );
                 }
             }
         }
@@ -8537,6 +8600,29 @@ fn process_player_attack(
         }
     }
     Ok(())
+}
+
+/// Replace a mob with another kind in place (conversions), keeping
+/// position, yaw, health fraction and persistence.
+fn convert_mob(world: &PreparedPlayWorld, mob: &MobEntity, new_kind: &str) {
+    let Some(definition) = crate::mob_entity::definition(new_kind) else {
+        return;
+    };
+    let health = (mob.health / mob.max_health.max(1.0) * definition.max_health).max(1.0);
+    world.mob_entities.remove(mob.id);
+    if let Ok(new_id) = world
+        .mob_entities
+        .spawn(definition, mob.position, mob.yaw, health)
+    {
+        if mob.persistent {
+            world.mob_entities.set_persistent(new_id);
+        }
+        world
+            .entity_chunks_to_save
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(entity_chunk(mob.position));
+    }
 }
 
 /// Find a standable spot within 16 blocks for an enderman teleport:

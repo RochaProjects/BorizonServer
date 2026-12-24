@@ -18879,6 +18879,17 @@ mod tests {
         assert_eq!(selector.sort, "nearest");
         assert_eq!(selector.distance_max, Some(16.0));
         assert_eq!(parse_selector("@p").unwrap().sort, "nearest");
+        let extended =
+            parse_selector("@a[gamemode=creative,team=red,distance=5..20,x=1,y=64,z=-2]")
+                .expect("extended selector");
+        assert_eq!(extended.gamemode_filter, Some(1));
+        assert_eq!(extended.team_filter.as_deref(), Some("red"));
+        assert_eq!(extended.distance_min, Some(5.0));
+        assert_eq!(extended.distance_max, Some(20.0));
+        assert_eq!(extended.center, [Some(1.0), Some(64.0), Some(-2.0)]);
+        let negated = parse_selector("@e[type=!player]").expect("negated type");
+        assert!(negated.type_negated);
+        assert_eq!(negated.type_filter.as_deref(), Some("minecraft:player"));
         assert!(parse_selector("@x").is_none());
         assert!(parse_selector("@a[foo=bar]").is_none());
         assert!(parse_selector("Steve").is_none());

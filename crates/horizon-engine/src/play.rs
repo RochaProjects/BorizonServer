@@ -2626,7 +2626,9 @@ impl PlayServer {
                         });
                     }
                 }
-                if !definition.hostile
+                if (!definition.hostile
+                    && !(mob.aggro
+                        && matches!(mob.kind.as_str(), "minecraft:bee" | "minecraft:wolf")))
                     || spider_neutral
                     || (definition.neutral_until_provoked && !mob.aggro)
                 {
@@ -2727,6 +2729,34 @@ impl PlayServer {
                         vertical_velocity: None,
                     });
                 }
+                if mob.kind == "minecraft:phantom" {
+                    // Circle above the target, then swoop through it.
+                    let swooping = mob.age_ticks % 160 >= 100;
+                    let speed = if swooping { 0.35 } else { 0.2 };
+                    let (vx, vz) = if horizontal > 0.001 {
+                        if swooping {
+                            (dx / horizontal * speed, dz / horizontal * speed)
+                        } else {
+                            // Orbit: perpendicular heading.
+                            (-dz / horizontal * speed, dx / horizontal * speed)
+                        }
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let target_y = if swooping {
+                        target.position[1] + 0.5
+                    } else {
+                        target.position[1] + 8.0
+                    };
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity: [vx, vz],
+                        jump_velocity: None,
+                        yaw,
+                        vertical_velocity: Some(
+                            ((target_y - mob.position[1]) * 0.1).clamp(-0.3, 0.3),
+                        ),
+                    });
+                }
                 if definition.beam && mob.beam_target != 0 {
                     // GuardianAttackGoal stops navigation while charging.
                     return Some(crate::mob_entity::MobSteer {
@@ -2813,6 +2843,13 @@ impl PlayServer {
                     velocity: [adx / aim_horizontal * speed, adz / aim_horizontal * speed],
                     vertical_velocity: if definition.flies {
                         Some(((target.position[1] + 1.0 - mob.position[1]) * 0.1).clamp(-0.2, 0.2))
+                    } else if matches!(
+                        mob.kind.as_str(),
+                        "minecraft:spider" | "minecraft:cave_spider"
+                    ) && mob.blocked_horizontal
+                    {
+                        // Spider climbing: steady rise against the wall.
+                        Some(0.2)
                     } else if mob.in_water {
                         Some(0.04)
                     } else {
@@ -2907,10 +2944,30 @@ impl PlayServer {
             if !world.mob_entities.try_attack(mob.id) {
                 continue;
             }
-            let damage = world
-                .resources
-                .entity_attribute_default(&mob.kind, "minecraft:attack_damage")
-                .unwrap_or(1.0) as f32;
+            let damage = if crate::mob_entity::definition(&mob.kind)
+                .is_some_and(|definition| definition.hops_and_splits)
+            {
+                // Slime damage scales with size; small slimes are harmless.
+                if mob.width < 0.6 {
+                    0.0
+                } else if mob.width < 1.5 {
+                    2.0
+                } else {
+                    4.0
+                }
+            } else {
+                world
+                    .resources
+                    .entity_attribute_default(&mob.kind, "minecraft:attack_damage")
+                    .unwrap_or(1.0) as f32
+            };
+            if damage <= 0.0 {
+                continue;
+            }
+            if mob.kind == "minecraft:bee" {
+                // A stung bee loses its stinger and dies within a minute.
+                world.mob_entities.set_lifetime(mob.id, 1200);
+            }
             let dx = target.position[0] - mob.position[0];
             let dz = target.position[2] - mob.position[2];
             world.player_broadcast.queue_attack(
@@ -7685,6 +7742,11 @@ fn process_player_attack(
     }
     if outcome.died {
         spawn_mob_death_loot(world, &mob.kind, outcome.position, mob.width, true)?;
+    } else if matches!(
+        mob.kind.as_str(),
+        "minecraft:bee" | "minecraft:wolf" | "minecraft:piglin" | "minecraft:zombified_piglin"
+    ) {
+        world.mob_entities.set_aggro(target_id);
     } else if crate::mob_entity::definition(&mob.kind)
         .is_some_and(|definition| definition.neutral_until_provoked)
     {
@@ -14347,6 +14409,42 @@ fn send_mob_metadata(
                 17,
                 entity_data::serializer::BOOLEAN,
                 EntityDataValue::Bool(charging(mob)),
+            ));
+        }
+    }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:spider" | "minecraft:cave_spider"
+    ) {
+        // Spider.DATA_FLAGS_ID: climbing bit.
+        let climbing = |m: &MobEntity| m.blocked_horizontal && !m.on_ground;
+        if previous.map_or(climbing(mob), |prev| climbing(prev) != climbing(mob)) {
+            values.push((
+                16,
+                entity_data::serializer::BYTE,
+                EntityDataValue::Byte(i8::from(climbing(mob))),
+            ));
+        }
+    }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:slime" | "minecraft:magma_cube"
+    ) {
+        // AbstractCubeMob.ID_SIZE from the modelled width.
+        let size = |m: &MobEntity| {
+            if m.width < 0.6 {
+                1
+            } else if m.width < 1.5 {
+                2
+            } else {
+                4
+            }
+        };
+        if previous.map_or(size(mob) != 1, |prev| size(prev) != size(mob)) {
+            values.push((
+                18,
+                entity_data::serializer::INT,
+                EntityDataValue::Int(size(mob)),
             ));
         }
     }

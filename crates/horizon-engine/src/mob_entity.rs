@@ -1224,6 +1224,12 @@ pub(crate) fn melee_signature_effect(
         )),
         "minecraft:husk" if difficulty > 0 => Some(("minecraft:hunger", 140 * difficulty, 0)),
         "minecraft:wither_skeleton" => Some(("minecraft:wither", 200, 0)),
+        // Bee sting: poison 10s normal, 18s hard.
+        "minecraft:bee" if difficulty >= 2 => Some((
+            "minecraft:poison",
+            if difficulty == 2 { 200 } else { 360 },
+            0,
+        )),
         _ => None,
     }
 }
@@ -2261,6 +2267,10 @@ mod tests {
             Some(("minecraft:wither", 200, 0))
         );
         assert_eq!(melee_signature_effect("minecraft:zombie", 3), None);
+        assert_eq!(
+            melee_signature_effect("minecraft:bee", 3),
+            Some(("minecraft:poison", 360, 0))
+        );
         assert_eq!(
             ranged_signature_effect("minecraft:stray"),
             Some(("minecraft:slowness", 600, 0))

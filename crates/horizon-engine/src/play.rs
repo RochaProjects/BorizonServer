@@ -6685,7 +6685,7 @@ fn handle_chat_command(
     let name = args.first().copied().unwrap_or_default();
     let content = match name {
         "help" | "?" => {
-            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill"
+            "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear"
                 .to_string()
         }
         "summon" => {
@@ -6822,6 +6822,82 @@ fn handle_chat_command(
                 }
             } else {
                 "Unknown or incomplete command: /kill".to_string()
+            }
+        }
+        "give" => {
+            // Vanilla /give <targets> <item> [count], operator level 2;
+            // self form here: /give <item> [count].
+            let item = args.get(1).map(|item| {
+                if item.contains(':') {
+                    item.to_string()
+                } else {
+                    format!("minecraft:{item}")
+                }
+            });
+            let count = match args.get(2) {
+                None => Some(1),
+                Some(value) => value.parse::<i32>().ok().filter(|count| *count > 0),
+            };
+            match (permission >= 2, item, count, world) {
+                (true, Some(item), Some(count), Some(world)) => {
+                    if world.resources.item_ids.id(&item).is_none() {
+                        format!("Unknown item: {item}")
+                    } else {
+                        use horizon_world::nbt::{Compound, Tag};
+                        let saved = Tag::compound([
+                            ("id", Tag::String(item.as_str().into())),
+                            ("count", Tag::Int(count)),
+                            ("components", Tag::Compound(Compound::new())),
+                        ]);
+                        match world.resources.saved_item_nbt.read(&saved) {
+                            Ok(stack) => {
+                                let max_stack = world.resources.loot.max_stack(&item);
+                                let inserted =
+                                    player.inventory.insert_stack(&stack, max_stack);
+                                writer
+                                    .send(
+                                        &play::Clientbound::ContainerSetContent(
+                                            player.inventory.content_packet(),
+                                        )
+                                        .encode(),
+                                    )
+                                    .map_err(|error| {
+                                        format!("sync inventory after /give: {error}")
+                                    })?;
+                                if inserted < count {
+                                    format!(
+                                        "Gave {inserted} [{item}] to {player_name} (inventory full for the rest)"
+                                    )
+                                } else {
+                                    format!("Gave {count} [{item}] to {player_name}")
+                                }
+                            }
+                            Err(error) => format!("Could not give {item}: {error}"),
+                        }
+                    }
+                }
+                (false, _, _, _) => "You do not have permission to use this command".to_string(),
+                _ => "Unknown or incomplete command: /give".to_string(),
+            }
+        }
+        "clear" => {
+            // Vanilla /clear [targets] [item] [maxCount], operator level
+            // 2; self, everything form here.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if args.len() == 1 {
+                let removed = player.inventory.clear_all();
+                writer
+                    .send(
+                        &play::Clientbound::ContainerSetContent(
+                            player.inventory.content_packet(),
+                        )
+                        .encode(),
+                    )
+                    .map_err(|error| format!("sync inventory after /clear: {error}"))?;
+                format!("Removed {removed} items from player {player_name}")
+            } else {
+                "Unknown or incomplete command: /clear".to_string()
             }
         }
         "tp" | "teleport" => {
@@ -13046,7 +13122,7 @@ mod tests {
         for (command, expected) in [
             (
                 "help",
-                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill",
+                "Available commands: /help, /list, /time query, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear",
             ),
             (
                 "gamerule advance_time",

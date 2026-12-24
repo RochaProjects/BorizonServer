@@ -1350,6 +1350,18 @@ impl PlayerInventory {
     /// Insert as much of a server-authored stack as the vanilla player
     /// inventory can hold. Returns the amount accepted; the caller retains
     /// any remainder in its item entity.
+    /// `/clear`: remove every stack (menu, armor, offhand, carried) and
+    /// report how many items were removed.
+    pub(crate) fn clear_all(&mut self) -> i32 {
+        let mut removed = self.carried.take().map_or(0, |stack| stack.count);
+        for slot in &mut self.slots {
+            if let Some(stack) = slot.take() {
+                removed += stack.count;
+            }
+        }
+        removed
+    }
+
     pub(crate) fn insert_stack(&mut self, stack: &Stack, max_stack: i32) -> i32 {
         let limit = max_stack.max(1);
         let mut remaining = stack.count.max(0);

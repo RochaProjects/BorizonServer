@@ -1917,6 +1917,10 @@ struct PendingPlayerAttack {
     damage_name: &'static str,
     /// Set only for player attackers (death-message attribution).
     attacker_name: Option<String>,
+    /// Signature status effect carried by the hit (husk hunger, stray
+    /// slowness, ...): applied by the target session only when the hit
+    /// actually lowered health, like the reference `doHurtTarget`.
+    effect: Option<(&'static str, i32, i32)>,
 }
 
 impl PlayerBroadcast {
@@ -2754,6 +2758,10 @@ impl PlayServer {
                     source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
                     damage_name: "minecraft:mob_attack",
                     attacker_name: None,
+                    effect: crate::mob_entity::melee_signature_effect(
+                        &mob.kind,
+                        world.difficulty(),
+                    ),
                 },
             );
         }
@@ -2864,6 +2872,7 @@ impl PlayServer {
                 velocity,
                 damage,
                 mob.id,
+                crate::mob_entity::ranged_signature_effect(&mob.kind),
             );
         }
         // Projectiles: arrow physics on the shared tick, then player hits.
@@ -2922,6 +2931,7 @@ impl PlayServer {
                                 _ => "minecraft:arrow",
                             },
                             attacker_name: None,
+                            effect: projectile.effect,
                         },
                     );
                     world.projectile_entities.remove(projectile.id);
@@ -3210,6 +3220,7 @@ impl PlayServer {
                                     source_yaw: player.yaw,
                                     damage_name: "minecraft:lightning_bolt",
                                     attacker_name: None,
+                                    effect: None,
                                 },
                             );
                         }
@@ -3499,6 +3510,7 @@ impl PlayServer {
                                     source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
                                     damage_name: "minecraft:explosion",
                                     attacker_name: None,
+                                    effect: None,
                                 },
                             );
                         }
@@ -6983,6 +6995,7 @@ fn process_player_attack(
                 source_yaw,
                 damage_name: "minecraft:player_attack",
                 attacker_name: Some(attacker.name.clone()),
+                effect: None,
             },
         );
         return Ok(());
@@ -7546,10 +7559,25 @@ fn apply_pending_player_attacks(
             attack.damage_name,
             attack.damage,
         )?;
-        if player.health < health_before
-            && let Some(attacker_name) = attack.attacker_name
-        {
-            player.last_player_attacker = Some((attacker_name, player.server_tick));
+        if player.health < health_before {
+            if let Some(attacker_name) = attack.attacker_name {
+                player.last_player_attacker = Some((attacker_name, player.server_tick));
+            }
+            if let Some((name, duration, amplifier)) = attack.effect
+                && let Some(id) = world.resources.mob_effect_ids.id(name)
+            {
+                let spec = crate::resources::StatusEffectSpec {
+                    id,
+                    name: name.to_owned(),
+                    duration,
+                    amplifier,
+                    ambient: false,
+                    show_particles: true,
+                    show_icon: true,
+                    hidden: None,
+                };
+                add_status_effect(writer, player, world, &spec)?;
+            }
         }
         writer
             .send(
@@ -7714,6 +7742,7 @@ fn handle_chat_command(
                                 source_yaw: player.yaw,
                                 damage_name: "minecraft:generic_kill",
                                 attacker_name: None,
+                            effect: None,
                             },
                         );
                         format!("Killed {player_name}")

@@ -236,8 +236,8 @@ macro_rules! variant {
 
 // Zombie/skeleton/spider variants: same owner behaviour, own geometry,
 // daylight rule and loot/attribute rows from the official bundle. Their
-// signature effects (husk hunger, stray slowness, cave-spider poison)
-// wait for the mob-effect-on-hit slice.
+// signature effects live in `melee_signature_effect` /
+// `ranged_signature_effect` below.
 variant!(HUSK, "minecraft:husk", 0.6, 1.95, 20.0, true, false, false);
 variant!(
     DROWNED,
@@ -1161,6 +1161,37 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
     }
 }
 
+/// Signature status effect a melee hit carries, per the reference
+/// `doHurtTarget` overrides: cave spider poisons on normal/hard, husk
+/// hungers for 140 ticks per difficulty point (local difficulty is not
+/// modelled yet, so the world difficulty stands in), wither skeleton
+/// withers. Returns (effect name, duration ticks, amplifier).
+pub(crate) fn melee_signature_effect(
+    kind: &str,
+    difficulty: i32,
+) -> Option<(&'static str, i32, i32)> {
+    match kind {
+        "minecraft:cave_spider" if difficulty >= 2 => Some((
+            "minecraft:poison",
+            if difficulty == 2 { 140 } else { 300 },
+            0,
+        )),
+        "minecraft:husk" if difficulty > 0 => Some(("minecraft:hunger", 140 * difficulty, 0)),
+        "minecraft:wither_skeleton" => Some(("minecraft:wither", 200, 0)),
+        _ => None,
+    }
+}
+
+/// Signature effect a ranged family's projectile carries on hit: stray
+/// arrows slow, bogged arrows poison (reference `performRangedAttack`).
+pub(crate) fn ranged_signature_effect(kind: &str) -> Option<(&'static str, i32, i32)> {
+    match kind {
+        "minecraft:stray" => Some(("minecraft:slowness", 600, 0)),
+        "minecraft:bogged" => Some(("minecraft:poison", 100, 0)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MobEntity {
     pub(crate) id: i32,
@@ -1875,6 +1906,38 @@ mod tests {
             outcome = store.advance_fuse(id, true);
         }
         assert_eq!(outcome, FuseOutcome::Explode);
+    }
+
+    #[test]
+    fn signature_effects_follow_reference_durations() {
+        assert_eq!(melee_signature_effect("minecraft:cave_spider", 1), None);
+        assert_eq!(
+            melee_signature_effect("minecraft:cave_spider", 2),
+            Some(("minecraft:poison", 140, 0))
+        );
+        assert_eq!(
+            melee_signature_effect("minecraft:cave_spider", 3),
+            Some(("minecraft:poison", 300, 0))
+        );
+        assert_eq!(
+            melee_signature_effect("minecraft:husk", 2),
+            Some(("minecraft:hunger", 280, 0))
+        );
+        assert_eq!(melee_signature_effect("minecraft:husk", 0), None);
+        assert_eq!(
+            melee_signature_effect("minecraft:wither_skeleton", 1),
+            Some(("minecraft:wither", 200, 0))
+        );
+        assert_eq!(melee_signature_effect("minecraft:zombie", 3), None);
+        assert_eq!(
+            ranged_signature_effect("minecraft:stray"),
+            Some(("minecraft:slowness", 600, 0))
+        );
+        assert_eq!(
+            ranged_signature_effect("minecraft:bogged"),
+            Some(("minecraft:poison", 100, 0))
+        );
+        assert_eq!(ranged_signature_effect("minecraft:skeleton"), None);
     }
 
     #[test]

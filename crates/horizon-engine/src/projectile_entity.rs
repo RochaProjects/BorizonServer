@@ -21,6 +21,9 @@ pub(crate) struct ProjectileEntity {
     pub(crate) yaw: f32,
     pub(crate) pitch: f32,
     pub(crate) damage: f32,
+    /// Status effect applied to a player this projectile hits
+    /// (stray slowness, bogged poison): (name, duration, amplifier).
+    pub(crate) effect: Option<(&'static str, i32, i32)>,
     /// Entity ID of the shooter; its own projectile never hits it.
     pub(crate) owner_id: i32,
     pub(crate) age_ticks: u64,
@@ -62,6 +65,7 @@ impl ProjectileEntityStore {
         velocity: [f64; 3],
         damage: f32,
         owner_id: i32,
+        effect: Option<(&'static str, i32, i32)>,
     ) -> Result<i32, String> {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         let id = self.entity_ids.allocate()?;
@@ -83,6 +87,7 @@ impl ProjectileEntityStore {
                 yaw,
                 pitch,
                 damage,
+                effect,
                 owner_id,
                 age_ticks: 0,
                 in_ground: false,
@@ -185,7 +190,14 @@ mod tests {
     fn arrow_falls_with_gravity_and_sticks_on_impact() {
         let store = ProjectileEntityStore::default();
         let id = store
-            .spawn("minecraft:arrow", [0.0, 64.0, 0.0], [1.0, 0.0, 0.0], 4.0, 7)
+            .spawn(
+                "minecraft:arrow",
+                [0.0, 64.0, 0.0],
+                [1.0, 0.0, 0.0],
+                4.0,
+                7,
+                None,
+            )
             .unwrap();
         store.tick(|_, wanted| Ok(Some((wanted, false)))).unwrap();
         let arrow = &store.all()[0];
@@ -206,7 +218,14 @@ mod tests {
     fn frozen_projectile_does_not_age() {
         let store = ProjectileEntityStore::default();
         store
-            .spawn("minecraft:arrow", [0.0, 64.0, 0.0], [1.0, 0.0, 0.0], 4.0, 7)
+            .spawn(
+                "minecraft:arrow",
+                [0.0, 64.0, 0.0],
+                [1.0, 0.0, 0.0],
+                4.0,
+                7,
+                None,
+            )
             .unwrap();
         store.tick(|_, _| Ok(None)).unwrap();
         assert_eq!(store.all()[0].age_ticks, 0);

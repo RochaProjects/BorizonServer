@@ -9119,6 +9119,15 @@ fn process_player_attack(
                     .insert(entity_chunk(position));
             }
         }
+    } else if mob.kind == "minecraft:creaking" {
+        // Creaking sheds resin when hurt.
+        if let Some(stack) = item_stack_by_name(world, "minecraft:resin_clump", 1) {
+            let _ = world.item_entities.spawn(
+                stack,
+                [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
+                [0.0, 0.2, 0.0],
+            );
+        }
     } else if matches!(
         mob.kind.as_str(),
         "minecraft:squid" | "minecraft:glow_squid"

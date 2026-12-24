@@ -129,7 +129,7 @@ pub(crate) struct PreparedPlayWorld {
     scoreboard_objectives: Mutex<std::collections::HashMap<String, String>>,
     scoreboard_scores: Mutex<std::collections::HashMap<(String, String), i32>>,
     scoreboard_display: Mutex<std::collections::HashMap<i32, String>>,
-    teams: Mutex<std::collections::HashMap<String, Vec<String>>>,
+    teams: Mutex<std::collections::HashMap<String, TeamState>>,
     bossbars: Mutex<std::collections::HashMap<String, BossBarState>>,
 }
 
@@ -152,6 +152,38 @@ impl BossBarState {
             0.0
         } else {
             (self.value as f32 / self.max as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Scoreboard team (`/team`): members plus display parameters.
+#[derive(Clone, Debug, PartialEq)]
+struct TeamState {
+    members: Vec<String>,
+    display_name: String,
+    prefix: String,
+    suffix: String,
+    /// Team.Visibility id: 0 always, 1 never, 2 hide for other, 3 own.
+    name_tag_visibility: i32,
+    /// Team.CollisionRule id: 0 always, 1 never, 2 push other, 3 own.
+    collision_rule: i32,
+    color: Option<i32>,
+    friendly_fire: bool,
+    see_friendly_invisibles: bool,
+}
+
+impl Default for TeamState {
+    fn default() -> Self {
+        Self {
+            members: Vec::new(),
+            display_name: String::new(),
+            prefix: String::new(),
+            suffix: String::new(),
+            name_tag_visibility: 0,
+            collision_rule: 0,
+            color: None,
+            friendly_fire: true,
+            see_friendly_invisibles: false,
         }
     }
 }
@@ -7932,7 +7964,7 @@ struct PlayerSession {
     known_objectives: HashSet<String>,
     known_scores: HashMap<(String, String), i32>,
     known_display: HashMap<i32, String>,
-    known_teams: HashMap<String, Vec<String>>,
+    known_teams: HashMap<String, TeamState>,
     known_border: Option<WorldBorderState>,
     /// Mob entity ID this player is riding, if any.
     riding: Option<i32>,
@@ -10879,7 +10911,7 @@ fn resolve_player_selector(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(team)
-            .cloned()
+            .map(|state| state.members.clone())
             .unwrap_or_default();
         candidates.retain(|candidate| members.contains(&candidate.name));
     }
@@ -12447,7 +12479,10 @@ fn handle_chat_command(
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner())
                                 .entry(name.to_string())
-                                .or_default();
+                                .or_insert_with(|| TeamState {
+                                    display_name: name.to_string(),
+                                    ..TeamState::default()
+                                });
                             format!("Created new team [{name}]")
                         }
                         None => "Unknown or incomplete command: /team".to_string(),
@@ -12489,9 +12524,9 @@ fn handle_chat_command(
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner());
                             match teams.get_mut(*name) {
-                                Some(members) => {
-                                    if !members.contains(&member) {
-                                        members.push(member.clone());
+                                Some(team) => {
+                                    if !team.members.contains(&member) {
+                                        team.members.push(member.clone());
                                     }
                                     format!("Added {member} to team [{name}]")
                                 }
@@ -12500,6 +12535,92 @@ fn handle_chat_command(
                         }
                         None => "Unknown or incomplete command: /team".to_string(),
                     },
+                    (Some("modify"), Some(world)) => {
+                        // Vanilla /team modify <team> <option> <value>.
+                        let mut teams = world
+                            .teams
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        match (args.get(2), args.get(3).copied()) {
+                            (Some(name), Some(option)) => match teams.get_mut(*name) {
+                                Some(team) => {
+                                    let value = args.get(4).copied();
+                                    match option {
+                                        "color" => {
+                                            team.color = match value {
+                                                Some("black") => Some(0),
+                                                Some("dark_blue") => Some(1),
+                                                Some("dark_green") => Some(2),
+                                                Some("dark_aqua") => Some(3),
+                                                Some("dark_red") => Some(4),
+                                                Some("dark_purple") => Some(5),
+                                                Some("gold") => Some(6),
+                                                Some("gray") => Some(7),
+                                                Some("dark_gray") => Some(8),
+                                                Some("blue") => Some(9),
+                                                Some("green") => Some(10),
+                                                Some("aqua") => Some(11),
+                                                Some("red") => Some(12),
+                                                Some("light_purple") => Some(13),
+                                                Some("yellow") => Some(14),
+                                                Some("white") => Some(15),
+                                                _ => None,
+                                            };
+                                            format!("Team [{name}] color updated")
+                                        }
+                                        "prefix" => {
+                                            team.prefix =
+                                                args[4..].join(" ");
+                                            format!("Team [{name}] prefix updated")
+                                        }
+                                        "suffix" => {
+                                            team.suffix =
+                                                args[4..].join(" ");
+                                            format!("Team [{name}] suffix updated")
+                                        }
+                                        "displayName" => {
+                                            team.display_name =
+                                                args[4..].join(" ");
+                                            format!("Team [{name}] display name updated")
+                                        }
+                                        "nametagVisibility" => {
+                                            team.name_tag_visibility = match value {
+                                                Some("never") => 1,
+                                                Some("hideForOtherTeams") => 2,
+                                                Some("hideForOwnTeam") => 3,
+                                                _ => 0,
+                                            };
+                                            format!("Team [{name}] nametag visibility updated")
+                                        }
+                                        "collisionRule" => {
+                                            team.collision_rule = match value {
+                                                Some("never") => 1,
+                                                Some("pushOtherTeams") => 2,
+                                                Some("pushOwnTeam") => 3,
+                                                _ => 0,
+                                            };
+                                            format!("Team [{name}] collision rule updated")
+                                        }
+                                        "friendlyFire" => {
+                                            team.friendly_fire = value != Some("false");
+                                            format!("Team [{name}] friendly fire updated")
+                                        }
+                                        "seeFriendlyInvisibles" => {
+                                            team.see_friendly_invisibles =
+                                                value == Some("true");
+                                            format!(
+                                                "Team [{name}] see friendly invisibles updated"
+                                            )
+                                        }
+                                        _ => "Unknown or incomplete command: /team"
+                                            .to_string(),
+                                    }
+                                }
+                                None => "Unknown team".to_string(),
+                            },
+                            _ => "Unknown or incomplete command: /team".to_string(),
+                        }
+                    }
                     (Some("leave"), Some(world)) => {
                         let member = args
                             .get(2)
@@ -12510,9 +12631,9 @@ fn handle_chat_command(
                             .lock()
                             .unwrap_or_else(|error| error.into_inner());
                         let mut left = None;
-                        for (name, members) in teams.iter_mut() {
-                            if let Some(index) = members.iter().position(|m| m == &member) {
-                                members.remove(index);
+                        for (name, team) in teams.iter_mut() {
+                            if let Some(index) = team.members.iter().position(|m| m == &member) {
+                                team.members.remove(index);
                                 left = Some(name.clone());
                             }
                         }
@@ -18858,7 +18979,20 @@ fn sync_scoreboard(
                 .map_err(|error| format!("remove team: {error}"))?;
         }
     }
-    for (name, members) in &teams {
+    for (name, team) in &teams {
+        let parameters = play::TeamParameters {
+            display_name: text(if team.display_name.is_empty() {
+                name
+            } else {
+                &team.display_name
+            }),
+            prefix: text(&team.prefix),
+            suffix: text(&team.suffix),
+            name_tag_visibility: team.name_tag_visibility,
+            collision_rule: team.collision_rule,
+            color: team.color,
+            options: i8::from(team.friendly_fire) | (i8::from(team.see_friendly_invisibles) << 1),
+        };
         match player.known_teams.get(name) {
             None => {
                 writer
@@ -18866,46 +19000,57 @@ fn sync_scoreboard(
                         &play::Clientbound::SetPlayerTeam(play::SetPlayerTeam {
                             name: name.clone(),
                             method: 0,
-                            parameters: Some(play::TeamParameters {
-                                display_name: text(name),
-                                prefix: text(""),
-                                suffix: text(""),
-                                name_tag_visibility: 0,
-                                collision_rule: 0,
-                                color: None,
-                                options: 1,
-                            }),
-                            players: members.clone(),
+                            parameters: Some(parameters),
+                            players: team.members.clone(),
                         })
                         .encode(),
                     )
                     .map_err(|error| format!("add team: {error}"))?;
             }
-            Some(previous) if previous != members => {
-                let joined: Vec<_> = members
-                    .iter()
-                    .filter(|member| !previous.contains(member))
-                    .cloned()
-                    .collect();
-                let left: Vec<_> = previous
-                    .iter()
-                    .filter(|member| !members.contains(member))
-                    .cloned()
-                    .collect();
-                for (method, players) in [(3, joined), (4, left)] {
-                    if !players.is_empty() {
-                        writer
-                            .send(
-                                &play::Clientbound::SetPlayerTeam(play::SetPlayerTeam {
-                                    name: name.clone(),
-                                    method,
-                                    parameters: None,
-                                    players,
-                                })
-                                .encode(),
-                            )
-                            .map_err(|error| format!("update team members: {error}"))?;
+            Some(previous) if previous != team => {
+                if previous.members != team.members {
+                    let joined: Vec<_> = team
+                        .members
+                        .iter()
+                        .filter(|member| !previous.members.contains(member))
+                        .cloned()
+                        .collect();
+                    let left: Vec<_> = previous
+                        .members
+                        .iter()
+                        .filter(|member| !team.members.contains(member))
+                        .cloned()
+                        .collect();
+                    for (method, players) in [(3, joined), (4, left)] {
+                        if !players.is_empty() {
+                            writer
+                                .send(
+                                    &play::Clientbound::SetPlayerTeam(play::SetPlayerTeam {
+                                        name: name.clone(),
+                                        method,
+                                        parameters: None,
+                                        players,
+                                    })
+                                    .encode(),
+                                )
+                                .map_err(|error| format!("update team members: {error}"))?;
+                        }
                     }
+                }
+                let mut previous_params = previous.clone();
+                previous_params.members = team.members.clone();
+                if previous_params != *team {
+                    writer
+                        .send(
+                            &play::Clientbound::SetPlayerTeam(play::SetPlayerTeam {
+                                name: name.clone(),
+                                method: 2,
+                                parameters: Some(parameters),
+                                players: Vec::new(),
+                            })
+                            .encode(),
+                        )
+                        .map_err(|error| format!("update team parameters: {error}"))?;
                 }
             }
             _ => {}

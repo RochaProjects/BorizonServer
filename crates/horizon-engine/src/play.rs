@@ -2937,10 +2937,11 @@ impl PlayServer {
                         });
                     }
                 }
-                let piglin_calm = mob.kind == "minecraft:piglin"
+                let piglin_calm = (mob.kind == "minecraft:piglin"
                     && !mob.aggro
                     && nearest_target(mob.position, 16.0)
-                        .is_none_or(|player| wearing_gold_armor(world, player));
+                        .is_none_or(|player| wearing_gold_armor(world, player)))
+                    || (mob.kind == "minecraft:zombified_piglin" && !mob.aggro);
                 if (!definition.hostile
                     && !(mob.aggro
                         && matches!(mob.kind.as_str(), "minecraft:bee" | "minecraft:wolf")))

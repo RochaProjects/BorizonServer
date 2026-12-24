@@ -3340,7 +3340,12 @@ impl PlayServer {
                 continue;
             }
             let trident_drowned = mob.kind == "minecraft:drowned" && mob.uuid % 2 == 0;
+            let boss_shooter = matches!(
+                mob.kind.as_str(),
+                "minecraft:wither" | "minecraft:ender_dragon"
+            );
             if !trident_drowned
+                && !boss_shooter
                 && !crate::mob_entity::definition(&mob.kind)
                     .is_some_and(|definition| definition.ranged)
             {
@@ -3348,6 +3353,8 @@ impl PlayServer {
             }
             let range = if mob.kind == "minecraft:ghast" {
                 64.0
+            } else if boss_shooter {
+                32.0
             } else {
                 16.0
             };
@@ -3476,8 +3483,10 @@ impl PlayServer {
                     roll,
                 )
             } else {
-                let damage = if trident_drowned {
+                let damage = if trident_drowned || mob.kind == "minecraft:wither" {
                     8.0
+                } else if mob.kind == "minecraft:ender_dragon" {
+                    6.0
                 } else {
                     match definition.projectile {
                         // Blaze fireball and witch harming potion are flat.
@@ -3491,7 +3500,11 @@ impl PlayServer {
                 };
                 (
                     damage,
-                    crate::mob_entity::ranged_signature_effect(&mob.kind),
+                    if mob.kind == "minecraft:wither" {
+                        Some(("minecraft:wither", 200, 0))
+                    } else {
+                        crate::mob_entity::ranged_signature_effect(&mob.kind)
+                    },
                 )
             };
             if mob.kind == "minecraft:witch" {
@@ -3502,9 +3515,21 @@ impl PlayServer {
                     1.0,
                 )?;
             }
+            if mob.kind == "minecraft:wither" {
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.wither.shoot",
+                    2.0,
+                    1.0,
+                )?;
+            }
             let _ = world.projectile_entities.spawn(
                 if trident_drowned {
                     "minecraft:trident"
+                } else if mob.kind == "minecraft:wither" {
+                    "minecraft:wither_skull"
+                } else if mob.kind == "minecraft:ender_dragon" {
+                    "minecraft:dragon_fireball"
                 } else {
                     definition.projectile
                 },
@@ -3852,6 +3877,15 @@ impl PlayServer {
                         [0.0, 0.2, 0.0],
                     );
                 }
+            }
+        }
+        // Wither regeneration: 1 health per second.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:wither"
+                && mob.age_ticks % 20 == 0
+                && mob.health < mob.max_health
+            {
+                world.mob_entities.heal(mob.id, 1.0);
             }
         }
         // Ravager roar: periodic knockback wave around a fighting

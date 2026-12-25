@@ -142,6 +142,9 @@ pub(crate) struct PreparedPlayWorld {
     brewing_stands: Mutex<HashMap<[i32; 3], (i32, i32)>>,
     /// Beacon powers by position: (primary, secondary) effect ids.
     beacons: Mutex<HashMap<[i32; 3], (Option<i32>, Option<i32>)>>,
+    /// Crafters seen powered on the last scan: the auto-craft fires
+    /// on the rising edge only, not while the signal is held.
+    crafters_powered: Mutex<HashSet<[i32; 3]>>,
 }
 
 /// Custom boss bar (`/bossbar`); shown to every session while visible
@@ -2077,6 +2080,9 @@ struct PlayerBroadcast {
     /// Advancement triggers queued by shared ticks (bred_animals):
     /// (trigger, entity kind, item).
     pending_triggers: Mutex<HashMap<i32, VecDeque<(&'static str, Option<String>, Option<String>)>>>,
+    /// `crafter_recipe_crafted` events queued by the shared crafter
+    /// tick for nearby players: (recipe id, ingredient item ids).
+    pending_crafter_crafted: Mutex<HashMap<i32, VecDeque<(String, Vec<String>)>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -2263,6 +2269,24 @@ impl PlayerBroadcast {
 
     fn take_triggers(&self, entity_id: i32) -> Vec<(&'static str, Option<String>, Option<String>)> {
         self.pending_triggers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&entity_id)
+            .map(VecDeque::into)
+            .unwrap_or_default()
+    }
+
+    fn queue_crafter_crafted(&self, entity_id: i32, recipe_id: String, ingredients: Vec<String>) {
+        self.pending_crafter_crafted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(entity_id)
+            .or_default()
+            .push_back((recipe_id, ingredients));
+    }
+
+    fn take_crafter_crafted(&self, entity_id: i32) -> Vec<(String, Vec<String>)> {
+        self.pending_crafter_crafted
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&entity_id)
@@ -6074,6 +6098,7 @@ impl PlayServer {
             tick_hoppers(world);
             tick_brewing(world);
             tick_dispensers(world);
+            tick_crafters(world);
         }
         if runtime.game_time().rem_euclid(80) == 0 {
             tick_beacons(world);
@@ -6905,6 +6930,7 @@ impl PreparedPlayWorld {
             furnaces: Mutex::new(HashMap::new()),
             brewing_stands: Mutex::new(HashMap::new()),
             beacons: Mutex::new(HashMap::new()),
+            crafters_powered: Mutex::new(HashSet::new()),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -8698,6 +8724,8 @@ struct PlayerSession {
     /// Queued `recipe_crafted` events: (recipe id, ingredient item ids
     /// per grid slot, `minecraft:air` for an empty slot).
     pending_recipe_crafted: Vec<(String, Vec<String>)>,
+    /// Queued `crafter_recipe_crafted` events from the shared tick.
+    pending_crafter_crafted: Vec<(String, Vec<String>)>,
     experience_pickup_delay: u8,
     input_flags: u8,
     sprinting: bool,
@@ -9113,6 +9141,7 @@ impl PlayerSession {
             advancements_done: std::collections::HashMap::new(),
             pending_advancement_triggers: Vec::new(),
             pending_recipe_crafted: Vec::new(),
+            pending_crafter_crafted: Vec::new(),
             recipes_to_display: BTreeSet::new(),
             experience_pickup_delay: 0,
             input_flags: 0,
@@ -10090,30 +10119,39 @@ fn drain_advancement_triggers(
     player
         .pending_advancement_triggers
         .extend(world.player_broadcast.take_triggers(player.entity_id));
+    player.pending_crafter_crafted.extend(
+        world
+            .player_broadcast
+            .take_crafter_crafted(player.entity_id),
+    );
     // Vanilla `LocationTrigger` fires every 20 ticks.
     let location_due = player.server_tick.is_multiple_of(20);
     if player.pending_advancement_triggers.is_empty()
         && player.pending_recipe_crafted.is_empty()
+        && player.pending_crafter_crafted.is_empty()
         && !location_due
     {
         return Ok(());
     }
     let events = std::mem::take(&mut player.pending_advancement_triggers);
     let crafted = std::mem::take(&mut player.pending_recipe_crafted);
-    let biome = (location_due || !events.is_empty() || !crafted.is_empty()).then(|| {
-        let pos = BlockPos::new(
-            player.position[0].floor() as i32,
-            player.position[1].floor() as i32,
-            player.position[2].floor() as i32,
-        );
-        world
-            .runtime
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .dimension("minecraft:overworld")
-            .and_then(|dimension| dimension.retained_chunk_data(pos.chunk()))
-            .and_then(|chunk| chunk.biome_at(pos))
-    });
+    let crafter_crafted = std::mem::take(&mut player.pending_crafter_crafted);
+    let biome =
+        (location_due || !events.is_empty() || !crafted.is_empty() || !crafter_crafted.is_empty())
+            .then(|| {
+                let pos = BlockPos::new(
+                    player.position[0].floor() as i32,
+                    player.position[1].floor() as i32,
+                    player.position[2].floor() as i32,
+                );
+                world
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .dimension("minecraft:overworld")
+                    .and_then(|dimension| dimension.retained_chunk_data(pos.chunk()))
+                    .and_then(|chunk| chunk.biome_at(pos))
+            });
     let loot = &world.resources.loot;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -10149,6 +10187,19 @@ fn drain_advancement_triggers(
                         loot,
                     )
                 }),
+                // Same condition shape as `recipe_crafted` (recipes,
+                // ingredients, player), credited to nearby players.
+                "minecraft:crafter_recipe_crafted" => {
+                    crafter_crafted.iter().any(|(recipe_id, ingredients)| {
+                        recipe_crafted_conditions_match(
+                            &criterion["conditions"],
+                            recipe_id,
+                            ingredients,
+                            &context,
+                            loot,
+                        )
+                    })
+                }
                 "minecraft:location" => {
                     location_due
                         && advancement_conditions_match(&criterion["conditions"], &context, loot)
@@ -23002,6 +23053,258 @@ fn tick_dispensers(world: &PreparedPlayWorld) {
     }
 }
 
+/// Front direction of a crafter `orientation` (`front_top`, e.g.
+/// `north_up` ejects north, `up_north` ejects up).
+fn crafter_front_offset(orientation: &str) -> [i32; 3] {
+    match orientation.split('_').next().unwrap_or("north") {
+        "south" => [0, 0, 1],
+        "west" => [-1, 0, 0],
+        "east" => [1, 0, 0],
+        "up" => [0, 1, 0],
+        "down" => [0, -1, 0],
+        _ => [0, 0, -1],
+    }
+}
+
+/// Consume one item from each `consumed` grid slot and put each
+/// remainder back into its slot (merging when the slot still holds
+/// the same item). Remainders that do not fit are returned for
+/// ejection, like vanilla ejecting crafting remainders.
+fn apply_crafter_craft(
+    slots: &mut [Option<Stack>],
+    consumed: &[usize],
+    remainders: &[(usize, Stack)],
+    max_stack: impl Fn(i32) -> i32,
+) -> Vec<Stack> {
+    for &index in consumed {
+        if let Some(stack) = slots.get_mut(index).and_then(Option::as_mut) {
+            stack.count -= 1;
+            if stack.count <= 0 {
+                slots[index] = None;
+            }
+        }
+    }
+    let mut ejected = Vec::new();
+    for (index, remainder) in remainders {
+        match slots.get_mut(*index) {
+            Some(slot @ None) => *slot = Some(remainder.clone()),
+            Some(Some(existing))
+                if existing.item == remainder.item
+                    && existing.added == remainder.added
+                    && existing.count + remainder.count <= max_stack(remainder.item) =>
+            {
+                existing.count += remainder.count;
+            }
+            _ => ejected.push(remainder.clone()),
+        }
+    }
+    ejected
+}
+
+/// Insert as much of `stack` as fits into container `slots`
+/// (matching stacks first, then empty slots); returns the leftover.
+fn insert_stack_into_slots(
+    slots: &mut [Option<Stack>],
+    stack: &Stack,
+    max_stack: i32,
+) -> Option<Stack> {
+    let mut remaining = stack.count;
+    for slot in slots.iter_mut() {
+        if remaining <= 0 {
+            break;
+        }
+        if let Some(existing) = slot.as_mut()
+            && existing.item == stack.item
+            && existing.added == stack.added
+            && existing.count < max_stack
+        {
+            let moved = remaining.min(max_stack - existing.count);
+            existing.count += moved;
+            remaining -= moved;
+        }
+    }
+    for slot in slots.iter_mut() {
+        if remaining <= 0 {
+            break;
+        }
+        if slot.is_none() {
+            let moved = remaining.min(max_stack);
+            let mut placed = stack.clone();
+            placed.count = moved;
+            *slot = Some(placed);
+            remaining -= moved;
+        }
+    }
+    (remaining > 0).then(|| {
+        let mut leftover = stack.clone();
+        leftover.count = remaining;
+        leftover
+    })
+}
+
+/// Crafters auto-craft on the rising edge of their redstone signal
+/// (the `triggered` blockstate the level already maintains): the
+/// grid is consumed, the result and any remainders that do not fit
+/// back are ejected out the front — into the container there when
+/// one accepts them, else as item entities — and nearby players
+/// get the `crafter_recipe_crafted` trigger. Scanned once a second
+/// around players like dispensers, so a pulse shorter than the
+/// scan can be missed; a held signal crafts only once.
+fn tick_crafters(world: &PreparedPlayWorld) {
+    let players = world.player_broadcast.all();
+    if players.is_empty() {
+        return;
+    }
+    // (pos, orientation, triggered)
+    let mut crafters: Vec<(BlockPos, String, bool)> = Vec::new();
+    {
+        let runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(dimension) = runtime.dimension("minecraft:overworld") else {
+            return;
+        };
+        let level = dimension.resident().level();
+        for player in &players {
+            let center = [
+                player.position[0].floor() as i32,
+                player.position[1].floor() as i32,
+                player.position[2].floor() as i32,
+            ];
+            for dx in -16..=16 {
+                for dy in -8..=8 {
+                    for dz in -16..=16 {
+                        let pos = BlockPos::new(center[0] + dx, center[1] + dy, center[2] + dz);
+                        if !level.is_loaded(pos) || crafters.iter().any(|(seen, _, _)| *seen == pos)
+                        {
+                            continue;
+                        }
+                        let state = level.block_state(pos);
+                        let Some(block) = world.resources.registry.state(state) else {
+                            continue;
+                        };
+                        if block.name == "minecraft:crafter" {
+                            crafters.push((
+                                pos,
+                                block
+                                    .properties
+                                    .get("orientation")
+                                    .cloned()
+                                    .unwrap_or_else(|| "north_up".to_owned()),
+                                block.properties.get("triggered").map(String::as_str)
+                                    == Some("true"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut firing: Vec<(BlockPos, String)> = Vec::new();
+    {
+        let mut powered = world
+            .crafters_powered
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for (pos, orientation, triggered) in crafters {
+            let key = [pos.x, pos.y, pos.z];
+            if triggered {
+                if powered.insert(key) {
+                    firing.push((pos, orientation));
+                }
+            } else {
+                powered.remove(&key);
+            }
+        }
+    }
+    for (pos, orientation) in firing {
+        let Ok(mut slots) = load_chest_menu_slots(world, [pos, pos], 1) else {
+            continue;
+        };
+        slots.truncate(9);
+        slots.resize(9, None);
+        let Some((recipe_id, result, consumed, remainders)) = crafter_result(world, &slots) else {
+            let _ = world.publish_named_sound(
+                [f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)],
+                "minecraft:block.crafter.fail",
+                1.0,
+                1.0,
+            );
+            continue;
+        };
+        let ingredients = grid_ingredient_names(world, &slots);
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        let mut eject = vec![result];
+        eject.extend(apply_crafter_craft(
+            &mut slots,
+            &consumed,
+            &remainders,
+            max_stack,
+        ));
+        let _ = save_furnace_slots(world, pos, &slots);
+        let offset = crafter_front_offset(&orientation);
+        let target = BlockPos::new(pos.x + offset[0], pos.y + offset[1], pos.z + offset[2]);
+        let origin = [
+            f64::from(pos.x) + 0.5 + f64::from(offset[0]) * 0.7,
+            f64::from(pos.y) + 0.5 + f64::from(offset[1]) * 0.7,
+            f64::from(pos.z) + 0.5 + f64::from(offset[2]) * 0.7,
+        ];
+        for stack in eject {
+            let leftover = match container_slots_at(world, target) {
+                Some(mut into) => {
+                    let leftover =
+                        insert_stack_into_slots(&mut into, &stack, max_stack(stack.item));
+                    if leftover.as_ref().map(|left| left.count) != Some(stack.count) {
+                        let _ = save_furnace_slots(world, target, &into);
+                    }
+                    leftover
+                }
+                None => Some(stack),
+            };
+            if let Some(leftover) = leftover {
+                let _ = world.item_entities.spawn(
+                    leftover,
+                    origin,
+                    [
+                        f64::from(offset[0]) * 0.3,
+                        f64::from(offset[1]) * 0.3 + 0.1,
+                        f64::from(offset[2]) * 0.3,
+                    ],
+                );
+            }
+        }
+        let _ = world.publish_named_sound(
+            [f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)],
+            "minecraft:block.crafter.craft",
+            1.0,
+            1.0,
+        );
+        // Vanilla credits players near the crafter; the scan radius
+        // is the approximation recorded in the coverage matrix.
+        for player in &players {
+            let near = (player.position[0] - (f64::from(pos.x) + 0.5)).powi(2)
+                + (player.position[1] - (f64::from(pos.y) + 0.5)).powi(2)
+                + (player.position[2] - (f64::from(pos.z) + 0.5)).powi(2)
+                <= 256.0;
+            if near {
+                world.player_broadcast.queue_crafter_crafted(
+                    player.entity_id,
+                    recipe_id.clone(),
+                    ingredients.clone(),
+                );
+            }
+        }
+    }
+}
+
 fn crafter_result(
     world: &PreparedPlayWorld,
     grid: &[Option<Stack>],
@@ -28666,6 +28969,48 @@ mod tests {
     }
 
     #[test]
+    fn crafter_auto_craft_consumes_grid_and_ejects_overflow() {
+        // Orientation front is the first half.
+        assert_eq!(crafter_front_offset("north_up"), [0, 0, -1]);
+        assert_eq!(crafter_front_offset("up_north"), [0, 1, 0]);
+        assert_eq!(crafter_front_offset("east_up"), [1, 0, 0]);
+        // Grid: 2 milk buckets + 1 wheat; recipe consumes one of
+        // each and returns an empty bucket remainder per bucket.
+        let mut slots: Vec<Option<Stack>> = vec![None; 9];
+        slots[0] = Some(Stack::new(10, 2));
+        slots[1] = Some(Stack::new(10, 1));
+        slots[4] = Some(Stack::new(11, 3));
+        let ejected = apply_crafter_craft(
+            &mut slots,
+            &[0, 1, 4],
+            &[(0, Stack::new(12, 1)), (1, Stack::new(12, 1))],
+            |_| 64,
+        );
+        // Slot 0 still holds a milk bucket, so its empty-bucket
+        // remainder ejects; slot 1 emptied, so the remainder stays.
+        assert_eq!(
+            slots[0].as_ref().map(|stack| (stack.item, stack.count)),
+            Some((10, 1))
+        );
+        assert_eq!(
+            slots[1].as_ref().map(|stack| (stack.item, stack.count)),
+            Some((12, 1))
+        );
+        assert_eq!(slots[4].as_ref().map(|stack| stack.count), Some(2));
+        assert_eq!(ejected.len(), 1);
+        assert_eq!((ejected[0].item, ejected[0].count), (12, 1));
+        // Inserting into a front container merges, then fills, and
+        // reports only the true leftover.
+        let mut into: Vec<Option<Stack>> = vec![Some(Stack::new(20, 60)), None];
+        assert!(insert_stack_into_slots(&mut into, &Stack::new(20, 10), 64).is_none());
+        assert_eq!(into[0].as_ref().map(|stack| stack.count), Some(64));
+        assert_eq!(into[1].as_ref().map(|stack| stack.count), Some(6));
+        let leftover = insert_stack_into_slots(&mut into, &Stack::new(20, 200), 64)
+            .expect("full container leaves a leftover");
+        assert_eq!(leftover.count, 200 - 58);
+    }
+
+    #[test]
     fn recipe_crafted_conditions_match_recipe_and_distinct_ingredients() {
         let loot = advancement_test_loot();
         let here = advancement_context(None, None, [0.0, 64.0, 0.0], None);
@@ -29775,6 +30120,7 @@ mod tests {
             furnaces: Mutex::new(HashMap::new()),
             brewing_stands: Mutex::new(HashMap::new()),
             beacons: Mutex::new(HashMap::new()),
+            crafters_powered: Mutex::new(HashSet::new()),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

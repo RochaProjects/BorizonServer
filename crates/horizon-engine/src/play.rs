@@ -137,7 +137,7 @@ pub(crate) struct PreparedPlayWorld {
     spawner_delays: Mutex<HashMap<[i32; 3], i32>>,
     /// Furnace burn/cook progress by block position:
     /// (burn remaining, burn total, cook progress).
-    furnaces: Mutex<HashMap<[i32; 3], (i32, i32, i32)>>,
+    furnaces: Mutex<HashMap<[i32; 3], (i32, i32, i32, i32)>>,
     /// Brewing stand progress by position: (brew ticks, fuel brews).
     brewing_stands: Mutex<HashMap<[i32; 3], (i32, i32)>>,
     /// Beacon powers by position: (primary, secondary) effect ids.
@@ -18988,7 +18988,7 @@ fn open_furnace_menu(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .entry([pos.x, pos.y, pos.z])
-        .or_insert((0, 0, 0));
+        .or_insert((0, 0, 0, 0));
     let menu = OpenFurnaceMenu {
         container: 4,
         pos,
@@ -19015,13 +19015,13 @@ fn send_furnace_state(
             .encode(),
         )
         .map_err(|error| format!("sync furnace menu: {error}"))?;
-    let (burn, burn_total, cook) = world
+    let (burn, burn_total, cook, _) = world
         .furnaces
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&[menu.pos.x, menu.pos.y, menu.pos.z])
         .copied()
-        .unwrap_or((0, 0, 0));
+        .unwrap_or((0, 0, 0, 0));
     let cook_total = slots[0]
         .as_ref()
         .and_then(|input| {
@@ -19108,6 +19108,7 @@ fn process_furnace_click(
         return Ok(());
     };
     let mut slots = load_furnace_slots(world, menu.pos)?;
+    let output_before = slots[2].as_ref().map_or(0, |stack| stack.count);
     if packet.state == menu.state_id {
         let max_stack = |item| {
             world
@@ -19146,7 +19147,38 @@ fn process_furnace_click(
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .entry([menu.pos.x, menu.pos.y, menu.pos.z])
-                .or_insert((0, 0, 0));
+                .or_insert((0, 0, 0, 0));
+        }
+    }
+    if packet.state == menu.state_id {
+        let output_after = slots[2].as_ref().map_or(0, |stack| stack.count);
+        if output_after < output_before {
+            let key = [menu.pos.x, menu.pos.y, menu.pos.z];
+            let xp = {
+                let mut furnaces = world
+                    .furnaces
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                furnaces
+                    .get_mut(&key)
+                    .map(|state| std::mem::take(&mut state.3) / 1000)
+                    .unwrap_or(0)
+            };
+            if xp > 0 {
+                let mut rng = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let _ = world.experience_orbs.spawn_reward(
+                    xp as u32,
+                    [
+                        f64::from(menu.pos.x) + 0.5,
+                        f64::from(menu.pos.y) + 1.0,
+                        f64::from(menu.pos.z) + 0.5,
+                    ],
+                    &mut *rng,
+                );
+            }
         }
     }
     menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
@@ -19243,7 +19275,7 @@ fn tick_furnaces(world: &PreparedPlayWorld) {
             .unwrap_or_else(|error| error.into_inner())
             .get(&key)
             .copied()
-            .unwrap_or((0, 0, 0));
+            .unwrap_or((0, 0, 0, 0));
         let mut changed = false;
         for _ in 0..20 {
             if state.0 <= 0 && can_smelt {
@@ -19268,7 +19300,7 @@ fn tick_furnaces(world: &PreparedPlayWorld) {
                 state.0 -= 1;
                 if can_smelt {
                     state.2 += 1;
-                    if let Some((result, cooking_time, _)) = &recipe
+                    if let Some((result, cooking_time, xp)) = &recipe
                         && state.2 >= *cooking_time
                     {
                         state.2 = 0;
@@ -19282,6 +19314,7 @@ fn tick_furnaces(world: &PreparedPlayWorld) {
                             Some(output) => output.count += result.count,
                             None => slots[2] = Some(result.clone()),
                         }
+                        state.3 += (xp * 1000.0) as i32;
                         changed = true;
                         break;
                     }

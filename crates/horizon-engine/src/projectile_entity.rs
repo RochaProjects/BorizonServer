@@ -197,7 +197,14 @@ impl ProjectileEntityStore {
                     | "minecraft:shulker_bullet"
                     | "minecraft:wind_charge"
             ) {
-                velocity[1] -= 0.05;
+                // Thrown items arc less than arrows (vanilla 0.03).
+                velocity[1] -= match snapshot.kind.as_str() {
+                    "minecraft:snowball"
+                    | "minecraft:egg"
+                    | "minecraft:ender_pearl"
+                    | "minecraft:experience_bottle" => 0.03,
+                    _ => 0.05,
+                };
             }
             let wanted = std::array::from_fn(|axis| snapshot.position[axis] + velocity[axis]);
             let Some((position, _)) = move_projectile(&snapshot, wanted)? else {

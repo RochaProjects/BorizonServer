@@ -4593,6 +4593,80 @@ impl PlayServer {
                 Err(error) => Err(format!("tick projectile {}: {error}", projectile.id)),
             }
         })?;
+        // Throwable impacts: pearl teleports its owner (5 damage),
+        // egg may hatch, bottle releases XP, snowball just breaks.
+        for projectile in world.projectile_entities.all() {
+            if !projectile.in_ground
+                || !matches!(
+                    projectile.kind.as_str(),
+                    "minecraft:snowball"
+                        | "minecraft:egg"
+                        | "minecraft:ender_pearl"
+                        | "minecraft:experience_bottle"
+                )
+            {
+                continue;
+            }
+            world.projectile_entities.remove(projectile.id);
+            match projectile.kind.as_str() {
+                "minecraft:ender_pearl" => {
+                    world.player_broadcast.queue_action(
+                        projectile.owner_id,
+                        PendingPlayerAction::Teleport(projectile.position),
+                    );
+                    world.player_broadcast.queue_attack(
+                        projectile.owner_id,
+                        PendingPlayerAttack {
+                            damage: 5.0,
+                            source_yaw: projectile.yaw,
+                            damage_name: "minecraft:ender_pearl",
+                            attacker_name: None,
+                            effect: None,
+                            knockback: [0.0; 3],
+                        },
+                    );
+                    world.publish_named_sound(
+                        projectile.position,
+                        "minecraft:entity.enderman.teleport",
+                        1.0,
+                        1.0,
+                    )?;
+                }
+                "minecraft:egg" => {
+                    let hatch = {
+                        let mut random = world
+                            .loot_random
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        random.next_double() < 0.125
+                    };
+                    if hatch
+                        && let Some(definition) = crate::mob_entity::definition("minecraft:chicken")
+                        && let Ok(baby_id) = world.mob_entities.spawn(
+                            definition,
+                            projectile.position,
+                            projectile.yaw,
+                            definition.max_health / 2.0,
+                        )
+                    {
+                        world.mob_entities.set_baby(baby_id);
+                    }
+                }
+                "minecraft:experience_bottle" => {
+                    let mut random = world
+                        .loot_random
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let reward = 3 + (random.next_double() * 9.0) as u32;
+                    world.experience_orbs.spawn_reward(
+                        reward,
+                        projectile.position,
+                        &mut *random,
+                    )?;
+                }
+                _ => {}
+            }
+        }
         for projectile in world.projectile_entities.all() {
             if projectile.kind == "minecraft:evoker_fangs" {
                 // Bite once, 8 ticks after the warmup delay, in the
@@ -15631,6 +15705,50 @@ fn start_food_use(
         send_player_use_flags(writer, player.entity_id, None)?;
         return Ok(());
     };
+    // Throwable items: snowball/egg/ender pearl/experience bottle.
+    if let Some(item_name) = world.resources.item_ids.name(stack.item)
+        && let Some((kind, speed)) = match item_name {
+            "minecraft:snowball" => Some(("minecraft:snowball", 1.5)),
+            "minecraft:egg" => Some(("minecraft:egg", 1.5)),
+            "minecraft:ender_pearl" => Some(("minecraft:ender_pearl", 1.5)),
+            "minecraft:experience_bottle" => Some(("minecraft:experience_bottle", 0.7)),
+            _ => None,
+        }
+    {
+        let yaw = f64::from(player.yaw).to_radians();
+        let pitch = f64::from(player.pitch).to_radians();
+        let velocity = [
+            -yaw.sin() * pitch.cos() * speed,
+            -pitch.sin() * speed,
+            yaw.cos() * pitch.cos() * speed,
+        ];
+        world.projectile_entities.spawn(
+            kind,
+            [
+                player.position[0],
+                player.position[1] + player.eye_height() - 0.1,
+                player.position[2],
+            ],
+            velocity,
+            0.0,
+            player.entity_id,
+            None,
+        )?;
+        if player.game_mode != 1 {
+            player
+                .inventory
+                .consume_hand(packet.hand, player.selected_slot);
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| format!("sync inventory after throw: {error}"))?;
+        }
+        world.publish_named_sound(player.position, "minecraft:entity.snowball.throw", 0.5, 1.0)?;
+        send_player_use_flags(writer, player.entity_id, None)?;
+        return Ok(());
+    }
     let Some(food) = food_use_for_stack(stack, &world.resources) else {
         send_player_use_flags(writer, player.entity_id, None)?;
         return Ok(());

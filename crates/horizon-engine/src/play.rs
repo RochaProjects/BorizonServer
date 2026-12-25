@@ -6741,6 +6741,9 @@ impl PreparedPlayWorld {
                     .collect::<HashMap<_, _>>()
             })
             .unwrap_or_default();
+        let ender_items = saved_player
+            .as_ref()
+            .map_or_else(|| vec![None; 27], |saved| saved.ender_items.clone());
         let inventory = saved_player.map_or_else(PlayerInventory::default, |saved| saved.inventory);
         let view_distance = configured
             .client_information
@@ -7024,6 +7027,7 @@ impl PreparedPlayWorld {
             player_name,
             player_uuid,
             selected_slot,
+            ender_items,
             inventory,
             health,
             food,
@@ -7146,6 +7150,7 @@ impl PreparedPlayWorld {
             &player.known_recipes,
             &player.recipes_to_display,
             &player.advancements_done,
+            &player.ender_items,
         )
     }
 
@@ -8340,6 +8345,7 @@ struct PlayerSession {
     enchanting: Option<OpenEnchantingMenu>,
     smithing: Option<OpenSmithingMenu>,
     container: Option<OpenContainerMenu>,
+    ender_items: Vec<Option<Stack>>,
     fishing_bobber: Option<i32>,
     bow_draw: Option<(i32, u64)>,
     blocking_since: Option<u64>,
@@ -8464,6 +8470,7 @@ struct OpenContainerMenu {
     container: i32,
     pos: BlockPos,
     state_id: i32,
+    ender: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -8700,6 +8707,7 @@ impl PlayerSession {
             enchanting: None,
             smithing: None,
             container: None,
+            ender_items: vec![None; 27],
             fishing_bobber: None,
             bow_draw: None,
             blocking_since: None,
@@ -8945,6 +8953,7 @@ fn serve_until_disconnect_with_player_data(
     player_name: String,
     player_uuid: u128,
     selected_slot: i16,
+    ender_items: Vec<Option<Stack>>,
     inventory: PlayerInventory,
     health: f32,
     food: horizon_world::food::FoodData,
@@ -8975,6 +8984,7 @@ fn serve_until_disconnect_with_player_data(
     player.pitch = pitch;
     player.selected_slot = selected_slot.clamp(0, 8);
     player.inventory = inventory;
+    player.ender_items = ender_items;
     player.respawn_point = respawn_point;
     player.recipe_book_settings = recipe_book_settings;
     player.known_recipes = known_recipes;
@@ -17440,6 +17450,23 @@ fn process_use_item_on(
         .then_some(*pos)
     });
 
+    let ender_chest_to_open = events.iter().find_map(|(dimension, event)| {
+        let horizon_world::level::LevelEvent::Player {
+            pos,
+            state,
+            effect: horizon_world::level::PlayerEffect::OpenMenu,
+        } = event
+        else {
+            return None;
+        };
+        (dimension == "minecraft:overworld"
+            && world
+                .resources
+                .registry
+                .state(*state)
+                .is_some_and(|block| block.name == "minecraft:ender_chest"))
+        .then_some(*pos)
+    });
     let container_to_open = events.iter().find_map(|(dimension, event)| {
         let horizon_world::level::LevelEvent::Player {
             pos,
@@ -17533,6 +17560,9 @@ fn process_use_item_on(
     }
     if let Some(pos) = container_to_open {
         open_container_menu(writer, player, world, pos)?;
+    }
+    if let Some(pos) = ender_chest_to_open {
+        open_ender_chest_menu(writer, player, world, pos)?;
     }
     if let Some(pos) = crafting_table_to_open {
         open_crafting_table_menu(writer, player, world, pos)?;
@@ -19981,6 +20011,7 @@ fn open_container_menu(
         container: 9,
         pos,
         state_id: 1,
+        ender: false,
     };
     player.container = Some(menu);
     send_container_state(writer, player, world, menu)
@@ -19993,10 +20024,14 @@ fn send_container_state(
     menu: OpenContainerMenu,
 ) -> Result<(), String> {
     let (_, size) = container_block_kind(world, menu.pos).unwrap_or(("minecraft:generic_9x3", 27));
-    let slots: Vec<_> = load_chest_menu_slots(world, [menu.pos, menu.pos], 1)?
-        .into_iter()
-        .take(size)
-        .collect();
+    let slots: Vec<_> = if menu.ender {
+        player.ender_items.clone()
+    } else {
+        load_chest_menu_slots(world, [menu.pos, menu.pos], 1)?
+            .into_iter()
+            .take(size)
+            .collect()
+    };
     writer
         .send(
             &play::Clientbound::ContainerSetContent(player.inventory.chest_menu_packet(
@@ -20063,10 +20098,14 @@ fn process_container_click(
         return Ok(());
     };
     let (_, size) = container_block_kind(world, menu.pos).unwrap_or(("minecraft:generic_9x3", 27));
-    let mut slots: Vec<_> = load_chest_menu_slots(world, [menu.pos, menu.pos], 1)?
-        .into_iter()
-        .take(size)
-        .collect();
+    let mut slots: Vec<_> = if menu.ender {
+        player.ender_items.clone()
+    } else {
+        load_chest_menu_slots(world, [menu.pos, menu.pos], 1)?
+            .into_iter()
+            .take(size)
+            .collect()
+    };
     if packet.state == menu.state_id {
         let max_stack = |item| {
             world
@@ -20092,7 +20131,11 @@ fn process_container_click(
             _ => false,
         };
         if changed {
-            save_furnace_slots(world, menu.pos, &slots)?;
+            if menu.ender {
+                player.ender_items = slots.clone();
+            } else {
+                save_furnace_slots(world, menu.pos, &slots)?;
+            }
         }
     }
     menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
@@ -20271,6 +20314,44 @@ fn clean_empty_stacks(slots: &mut [Option<Stack>]) {
             *slot = None;
         }
     }
+}
+
+fn open_ender_chest_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<(), String> {
+    if player.container.is_some() {
+        close_container_menu(writer, player, Some(world), true)?;
+    }
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id("minecraft:generic_9x3"))
+        .ok_or("built-in menu registry has no minecraft:generic_9x3")?;
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 9,
+                menu: menu_type,
+                title: horizon_world::nbt::Tag::compound([(
+                    "translate",
+                    horizon_world::nbt::Tag::String("container.enderchest".into()),
+                )]),
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open ender chest menu: {error}"))?;
+    let menu = OpenContainerMenu {
+        container: 9,
+        pos,
+        state_id: 1,
+        ender: true,
+    };
+    player.container = Some(menu);
+    send_container_state(writer, player, world, menu)
 }
 
 fn open_chest_menu(

@@ -2,6 +2,7 @@
 
 use crate::inventory::PlayerInventory;
 use horizon_protocol::item::SavedNbtContext;
+use horizon_protocol::item::Stack;
 use horizon_world::{
     datafix::files::{read_dat, write_dat},
     food::FoodData,
@@ -35,6 +36,7 @@ pub(crate) struct SavedPlayer {
     pub(crate) known_recipes: BTreeSet<String>,
     pub(crate) recipes_to_display: BTreeSet<String>,
     pub(crate) advancements_done: std::collections::HashMap<String, Vec<String>>,
+    pub(crate) ender_items: Vec<Option<Stack>>,
 }
 
 const RECIPE_BOOK_SETTING_KEYS: [(&str, &str); 4] = [
@@ -155,6 +157,22 @@ pub(crate) fn load(
         Some(Tag::Float(value)) => f32::from_bits(*value),
         _ => 0.0,
     };
+    let mut ender_items = vec![None; 27];
+    if let Some(Tag::List(items)) = root.get("EnderItems") {
+        for item in items {
+            let slot = match item.get("Slot") {
+                Some(Tag::Byte(slot)) => usize::try_from(*slot).ok(),
+                Some(Tag::Int(slot)) => usize::try_from(*slot).ok(),
+                _ => None,
+            };
+            if let Some(slot) = slot.filter(|slot| *slot < 27)
+                && let Ok(stack) = item_nbt.read(item)
+                && stack.count > 0
+            {
+                ender_items[slot] = Some(stack);
+            }
+        }
+    }
     Ok(Some(SavedPlayer {
         position,
         fall_distance: load_fall_distance(&root),
@@ -195,6 +213,7 @@ pub(crate) fn load(
         known_recipes: load_known_recipes(&root),
         recipes_to_display: load_recipe_list(&root, "toBeDisplayed"),
         advancements_done: load_advancements(&root),
+        ender_items,
     }))
 }
 
@@ -477,6 +496,7 @@ pub(crate) fn save(
     known_recipes: &BTreeSet<String>,
     recipes_to_display: &BTreeSet<String>,
     advancements_done: &std::collections::HashMap<String, Vec<String>>,
+    ender_items: &[Option<Stack>],
 ) -> Result<(), String> {
     if position.iter().any(|value| !value.is_finite())
         || !fall_distance.is_finite()
@@ -522,6 +542,20 @@ pub(crate) fn save(
         return Err(format!("player data {} is not a compound", file.display()));
     };
     fields.insert("Inventory".into(), inventory.save_nbt(item_nbt)?);
+    {
+        let mut items = Vec::new();
+        for (slot, stack) in ender_items.iter().enumerate().take(27) {
+            let Some(stack) = stack.as_ref().filter(|stack| stack.count > 0) else {
+                continue;
+            };
+            let mut saved = item_nbt.write(stack).map_err(|error| error.to_string())?;
+            if let Tag::Compound(fields) = &mut saved {
+                fields.insert(JavaString::from("Slot"), Tag::Byte(slot as i8));
+            }
+            items.push(saved);
+        }
+        fields.insert("EnderItems".into(), Tag::List(items));
+    }
     fields.insert("Health".into(), Tag::Float(health.to_bits()));
     fields.insert(
         "Fire".into(),

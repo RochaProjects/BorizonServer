@@ -4810,8 +4810,8 @@ impl PlayServer {
         }
         // Guardian beam: charge 80 ticks (60 elder) at a target beyond
         // 3 blocks, then indirect-magic plus attack damage, per the
-        // reference GuardianAttackGoal. Line-of-sight is not modelled
-        // yet (senses slice), so walls do not break the beam.
+        // reference GuardianAttackGoal. Line of sight gates the
+        // target, so walls break the beam.
         for mob in world.mob_entities.all() {
             if !crate::mob_entity::definition(&mob.kind).is_some_and(|definition| definition.beam) {
                 continue;
@@ -6068,10 +6068,11 @@ impl PlayServer {
                 }
             }
         }
-        // Natural monster spawning (first slice): every second, each
-        // survival player gets a few attempts at a dark, solid-ground spot
-        // 24-32 blocks away, under the vanilla monster cap. Biome spawn
-        // lists, pack spawning and structure spawns are the E6 extraction.
+        // Natural monster spawning: every second, each survival
+        // player gets a few attempts at a dark, solid-ground spot
+        // 24-32 blocks away, under the vanilla monster cap, picking
+        // from the exact datapack biome list. Structure spawns are
+        // still pending.
         if runtime.game_time().rem_euclid(20) == 0
             && world.difficulty() > 0
             && runtime.game_rules().bool("spawn_mobs")

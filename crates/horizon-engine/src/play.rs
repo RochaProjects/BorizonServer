@@ -2081,7 +2081,8 @@ struct PlayerBroadcast {
     pending_actions: Mutex<HashMap<i32, VecDeque<PendingPlayerAction>>>,
     /// Advancement triggers queued by shared ticks (bred_animals):
     /// (trigger, entity kind, item).
-    pending_triggers: Mutex<HashMap<i32, VecDeque<(&'static str, Option<String>, Option<String>)>>>,
+    pending_triggers:
+        Mutex<HashMap<i32, VecDeque<(&'static str, Option<String>, Option<String>, bool)>>>,
     /// `crafter_recipe_crafted` events queued by the shared crafter
     /// tick for nearby players: (recipe id, ingredient item ids).
     pending_crafter_crafted: Mutex<HashMap<i32, VecDeque<(String, Vec<String>)>>>,
@@ -2260,16 +2261,20 @@ impl PlayerBroadcast {
         trigger: &'static str,
         kind: Option<String>,
         item: Option<String>,
+        baby: bool,
     ) {
         self.pending_triggers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(entity_id)
             .or_default()
-            .push_back((trigger, kind, item));
+            .push_back((trigger, kind, item, baby));
     }
 
-    fn take_triggers(&self, entity_id: i32) -> Vec<(&'static str, Option<String>, Option<String>)> {
+    fn take_triggers(
+        &self,
+        entity_id: i32,
+    ) -> Vec<(&'static str, Option<String>, Option<String>, bool)> {
         self.pending_triggers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5294,6 +5299,7 @@ impl PlayServer {
                             "minecraft:bred_animals",
                             Some(first.kind.clone()),
                             None,
+                            false,
                         );
                     }
                     world.mob_entities.clear_love(first.id);
@@ -8974,7 +8980,7 @@ struct PlayerSession {
     recipes_to_display: BTreeSet<String>,
     advancements_done: std::collections::HashMap<String, Vec<String>>,
     /// Queued advancement trigger events: (trigger, entity kind, item).
-    pending_advancement_triggers: Vec<(&'static str, Option<String>, Option<String>)>,
+    pending_advancement_triggers: Vec<(&'static str, Option<String>, Option<String>, bool)>,
     /// Queued `recipe_crafted` events: (recipe id, ingredient item ids
     /// per grid slot, `minecraft:air` for an empty slot).
     pending_recipe_crafted: Vec<(String, Vec<String>)>,
@@ -10170,6 +10176,8 @@ struct AdvancementEventContext<'a> {
     equipment: &'a [(&'a str, Option<String>)],
     /// Block name under the player's feet for `minecraft:stepping_on`.
     stepping_on: Option<&'a str>,
+    /// Whether the event entity is a baby (`minecraft:flags.is_baby`).
+    entity_baby: bool,
 }
 
 /// Structure ids containing `pos`, the vanilla way: the player
@@ -10374,11 +10382,16 @@ fn advancement_conditions_match(
                 let Some(predicate) = value["predicate"].as_object() else {
                     return false;
                 };
-                predicate.iter().all(|(name, want)| {
-                    name == "minecraft:entity_type"
-                        && context
-                            .entity_kind
-                            .is_some_and(|kind| holder_set_matches(want, "entity_type", kind, loot))
+                predicate.iter().all(|(name, want)| match name.as_str() {
+                    "minecraft:entity_type" => context
+                        .entity_kind
+                        .is_some_and(|kind| holder_set_matches(want, "entity_type", kind, loot)),
+                    "minecraft:flags" => want.as_object().is_some_and(|flags| {
+                        flags.iter().all(|(flag, value)| {
+                            flag == "is_baby" && value.as_bool() == Some(context.entity_baby)
+                        })
+                    }),
+                    _ => false,
                 })
             }
             "item" => {
@@ -10590,6 +10603,7 @@ fn drain_advancement_triggers(
                 structures: &structures,
                 equipment: &equipment,
                 stepping_on: stepping_on.as_deref(),
+                entity_baby: false,
             };
             let matched = match trigger {
                 "minecraft:recipe_crafted" => crafted.iter().any(|(recipe_id, ingredients)| {
@@ -10618,13 +10632,14 @@ fn drain_advancement_triggers(
                     location_due
                         && advancement_conditions_match(&criterion["conditions"], &context, loot)
                 }
-                _ => events.iter().any(|(event_trigger, kind, item)| {
+                _ => events.iter().any(|(event_trigger, kind, item, baby)| {
                     *event_trigger == trigger
                         && advancement_conditions_match(
                             &criterion["conditions"],
                             &AdvancementEventContext {
                                 entity_kind: kind.as_deref(),
                                 item: item.as_deref(),
+                                entity_baby: *baby,
                                 ..context
                             },
                             loot,
@@ -11303,6 +11318,7 @@ fn process_player_attack(
             "minecraft:player_killed_entity",
             Some(mob.kind.clone()),
             None,
+            false,
         ));
         spawn_mob_death_loot(world, &mob.kind, outcome.position, mob.width, true)?;
         if mob.kind == "minecraft:ender_dragon"
@@ -11579,6 +11595,12 @@ fn process_mob_interact(
         .hotbar(player.selected_slot)
         .and_then(|stack| world.resources.item_ids.name(stack.item))
         .map(str::to_owned);
+    player.pending_advancement_triggers.push((
+        "minecraft:player_interacted_with_entity",
+        Some(mob.kind.clone()),
+        held.clone(),
+        mob.baby,
+    ));
     // Mount: empty hand on a saddled mount with a free seat. An untamed
     // equine may buck the rider off instead (vanilla taming by riding);
     // success tames it to the rider.
@@ -11615,6 +11637,7 @@ fn process_mob_interact(
                 "minecraft:tame_animal",
                 Some(mob.kind.clone()),
                 None,
+                false,
             ));
         }
         if world
@@ -11652,6 +11675,7 @@ fn process_mob_interact(
                 "minecraft:started_riding",
                 Some(mob.kind.clone()),
                 None,
+                false,
             ));
         }
         return Ok(());
@@ -11945,6 +11969,7 @@ fn process_mob_interact(
                     "minecraft:tame_animal",
                     Some(mob.kind.clone()),
                     None,
+                    false,
                 ));
             } else {
                 world.publish_entity_status(target_id, mob.position, 6)?;
@@ -11972,6 +11997,7 @@ fn process_mob_interact(
                 "minecraft:tame_animal",
                 Some(mob.kind.clone()),
                 None,
+                false,
             ));
         }
         ("minecraft:wolf", "minecraft:bone")
@@ -11998,6 +12024,7 @@ fn process_mob_interact(
                     "minecraft:tame_animal",
                     Some(mob.kind.clone()),
                     None,
+                    false,
                 ));
             } else {
                 world.publish_entity_status(target_id, mob.position, 6)?;
@@ -17668,6 +17695,7 @@ fn finish_food_use(
         "minecraft:consume_item",
         None,
         world.resources.item_ids.name(item_id).map(str::to_owned),
+        false,
     ));
     emit_consumable_feedback(world, player, held.clone(), &food)?;
     if let (Some(nutrition), Some(saturation)) = (food.nutrition, food.saturation) {
@@ -18158,7 +18186,7 @@ fn hurt_player_environmentally(
             world.publish_named_sound(player.position, "minecraft:item.totem.use", 1.0, 1.0)?;
             player
                 .pending_advancement_triggers
-                .push(("minecraft:used_totem", None, None));
+                .push(("minecraft:used_totem", None, None, false));
         }
     }
     Ok(())
@@ -18697,6 +18725,7 @@ fn process_use_item_on(
                     "minecraft:placed_block",
                     Some(item.to_owned()),
                     Some(item.to_owned()),
+                    false,
                 ));
                 if player.game_mode != 1 {
                     player
@@ -18782,6 +18811,7 @@ fn process_use_item_on(
                         "minecraft:slept_in_bed",
                         None,
                         None,
+                        false,
                     ));
                 } else {
                     writer
@@ -19687,6 +19717,7 @@ fn process_merchant_click(
                     "minecraft:villager_trade",
                     Some(mob.kind.clone()),
                     None,
+                    false,
                 ));
                 if packet.input == 0 {
                     break;
@@ -29827,6 +29858,7 @@ mod tests {
             structures: &[],
             equipment: &[],
             stepping_on: None,
+            entity_baby: false,
         }
     }
 

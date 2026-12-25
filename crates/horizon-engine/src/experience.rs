@@ -30,19 +30,77 @@ pub(crate) fn block_break_reward<R: horizon_core::random::RandomSource>(
     (block_drops && !creative && (!silk_touch || is_spawner)).then_some(reward)
 }
 
+/// Points needed to advance from `level` to the next (vanilla
+/// `Player.getXpNeededForNextLevel`).
+pub(crate) fn needed(level: i32) -> i32 {
+    if level >= 30 {
+        112 + (level - 30) * 9
+    } else if level >= 15 {
+        37 + (level - 15) * 5
+    } else {
+        7 + level * 2
+    }
+}
+
+/// Cumulative points at the start of `level`.
+pub(crate) fn total_for_level(level: i32) -> i32 {
+    let mut total = 0_i64;
+    for current in 0..level.max(0) {
+        total += i64::from(needed(current));
+    }
+    total.min(i64::from(i32::MAX)) as i32
+}
+
+/// Derive level/progress from a total point count (`/xp set ... points`
+/// and negative `/xp add ... points`).
+pub(crate) fn set_from_total(level: &mut i32, progress: &mut f32, total: &mut i32, points: i32) {
+    *total = points.max(0);
+    *level = 0;
+    let mut remaining = *total;
+    while remaining >= needed(*level) {
+        remaining -= needed(*level);
+        *level += 1;
+    }
+    *progress = remaining as f32 / needed(*level) as f32;
+}
+
+/// Apply a `/xp add|set <amount> [points|levels]` operation. Adding
+/// levels below zero resets everything, as vanilla
+/// `giveExperienceLevels` does; setting levels zeroes progress and
+/// re-derives the total from the level.
+pub(crate) fn apply(
+    level: &mut i32,
+    progress: &mut f32,
+    total: &mut i32,
+    amount: i32,
+    levels: bool,
+    set: bool,
+) {
+    if set {
+        if levels {
+            *level = amount.max(0);
+            *progress = 0.0;
+            *total = total_for_level(*level);
+        } else {
+            set_from_total(level, progress, total, amount);
+        }
+    } else if levels {
+        *level += amount;
+        if *level < 0 {
+            *level = 0;
+            *progress = 0.0;
+            *total = 0;
+        }
+    } else if amount > 0 {
+        give_points(level, progress, total, amount as u32);
+    } else if amount < 0 {
+        set_from_total(level, progress, total, *total + amount);
+    }
+}
+
 /// Add experience points while preserving the normalized progress fraction
 /// across level thresholds, as `Experience::give` does.
 pub(crate) fn give_points(level: &mut i32, progress: &mut f32, total: &mut i32, points: u32) {
-    fn needed(level: i32) -> i32 {
-        if level >= 30 {
-            112 + (level - 30) * 9
-        } else if level >= 15 {
-            37 + (level - 15) * 5
-        } else {
-            7 + level * 2
-        }
-    }
-
     let points = points.min(i32::MAX as u32) as i32;
     *progress += points as f32 / needed(*level) as f32;
     *total = total.saturating_add(points).max(0);
@@ -80,6 +138,27 @@ mod tests {
         assert_eq!(level, 2);
         assert!((progress - (4.5_f32 / 11.0)).abs() < 1e-6);
         assert_eq!(total, 13);
+    }
+
+    #[test]
+    fn xp_set_and_negative_add_derive_level_and_progress_from_total() {
+        let (mut level, mut progress, mut total) = (0, 0.0, 0);
+        apply(&mut level, &mut progress, &mut total, 100, false, true);
+        // Levels 0..6 cost 7+9+11+13+15+17+19 = 91; 9 into level 7 (21).
+        assert_eq!((level, total), (7, 100));
+        assert!((progress - 9.0 / 21.0).abs() < 1e-6);
+
+        apply(&mut level, &mut progress, &mut total, -100, false, false);
+        assert_eq!((level, total), (0, 0));
+        assert_eq!(progress, 0.0);
+
+        apply(&mut level, &mut progress, &mut total, 30, true, true);
+        assert_eq!((level, progress), (30, 0.0));
+        assert_eq!(total, total_for_level(30));
+
+        // Adding levels below zero resets, like vanilla.
+        apply(&mut level, &mut progress, &mut total, -31, true, false);
+        assert_eq!((level, progress, total), (0, 0.0, 0));
     }
 
     #[test]

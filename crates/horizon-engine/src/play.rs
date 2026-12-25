@@ -2058,6 +2058,8 @@ struct BroadcastedPlayer {
     equipment: Vec<(u8, Option<Stack>)>,
     using_hand: Option<i32>,
     sleeping: bool,
+    experience_level: i32,
+    experience_total: i32,
 }
 
 #[derive(Default)]
@@ -2092,7 +2094,7 @@ enum PendingPlayerAction {
     ClearEffects(Option<i32>),
     GiveItem(String, i32),
     ClearInventory(Option<String>, i32),
-    Experience(i32, bool),
+    Experience(i32, bool, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -7486,6 +7488,8 @@ impl PreparedPlayWorld {
             equipment: inventory.equipment_snapshot(selected_slot),
             using_hand: None,
             sleeping: false,
+            experience_level,
+            experience_total,
         });
         let player_name = configured.profile.name.clone();
         let player_uuid = configured.profile.uuid;
@@ -12340,19 +12344,15 @@ fn apply_pending_player_attacks(
                     )
                     .map_err(|error| format!("sync inventory after /clear: {error}"))?;
             }
-            PendingPlayerAction::Experience(amount, levels) => {
-                if levels {
-                    player.experience_level = (player.experience_level + amount).max(0);
-                } else if amount > 0 {
-                    crate::experience::give_points(
-                        &mut player.experience_level,
-                        &mut player.experience_progress,
-                        &mut player.experience_total,
-                        amount as u32,
-                    );
-                } else {
-                    player.experience_total = (player.experience_total + amount).max(0);
-                }
+            PendingPlayerAction::Experience(amount, levels, set) => {
+                crate::experience::apply(
+                    &mut player.experience_level,
+                    &mut player.experience_progress,
+                    &mut player.experience_total,
+                    amount,
+                    levels,
+                    set,
+                );
                 writer
                     .send(
                         &play::Clientbound::SetExperience(play::SetExperience {
@@ -13192,36 +13192,42 @@ fn handle_chat_command(
             }
         }
         "xp" | "experience" => {
-            // Vanilla /xp add <amount> [points|levels], /xp query
-            // <points|levels>; self form, add requires operator level 2.
-            if args.get(1).copied() == Some("add")
-                && args.get(2).is_some_and(|arg| parse_selector(arg).is_some())
-                && permission >= 2
-                && world.is_some()
+            // Vanilla /xp add|set <targets> <amount> [points|levels]
+            // and /xp query <targets> points|levels; the bare self
+            // forms (/xp add <amount>, /xp query points) stay as a
+            // convenience. Add/set require operator level 2.
+            let verb = args.get(1).copied();
+            // Target may be a selector or a plain online player name.
+            let target_arg = args.get(2).is_some_and(|arg| {
+                parse_selector(arg).is_some()
+                    || world.is_some_and(|world| {
+                        !resolve_player_selector(world, player, arg)
+                            .unwrap_or_default()
+                            .is_empty()
+                    })
+            });
+            if matches!(verb, Some("add" | "set")) && permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if matches!(verb, Some("add" | "set")) && target_arg && world.is_some()
             {
                 let world = world.expect("checked above");
                 let targets =
                     resolve_player_selector(world, player, args[2]).unwrap_or_default();
                 let amount = args.get(3).and_then(|value| value.parse::<i32>().ok());
                 let levels = args.get(4).copied() == Some("levels");
+                let set = verb == Some("set");
                 match (targets.is_empty(), amount) {
-                    (false, Some(amount)) if amount != 0 => {
+                    (false, Some(amount)) if set || amount != 0 => {
                         for target in &targets {
                             if target.entity_id == player.entity_id {
-                                if levels {
-                                    player.experience_level =
-                                        (player.experience_level + amount).max(0);
-                                } else if amount > 0 {
-                                    crate::experience::give_points(
-                                        &mut player.experience_level,
-                                        &mut player.experience_progress,
-                                        &mut player.experience_total,
-                                        amount as u32,
-                                    );
-                                } else {
-                                    player.experience_total =
-                                        (player.experience_total + amount).max(0);
-                                }
+                                crate::experience::apply(
+                                    &mut player.experience_level,
+                                    &mut player.experience_progress,
+                                    &mut player.experience_total,
+                                    amount,
+                                    levels,
+                                    set,
+                                );
                                 writer
                                     .send(
                                         &play::Clientbound::SetExperience(
@@ -13239,68 +13245,98 @@ fn handle_chat_command(
                             } else {
                                 world.player_broadcast.queue_action(
                                     target.entity_id,
-                                    PendingPlayerAction::Experience(amount, levels),
+                                    PendingPlayerAction::Experience(amount, levels, set),
                                 );
                             }
                         }
-                        format!(
-                            "Gave {} experience {} to {} players",
-                            amount,
-                            if levels { "levels" } else { "points" },
-                            targets.len()
-                        )
+                        if set {
+                            format!(
+                                "Set {} experience {} for {} players",
+                                amount,
+                                if levels { "levels" } else { "points" },
+                                targets.len()
+                            )
+                        } else {
+                            format!(
+                                "Gave {} experience {} to {} players",
+                                amount,
+                                if levels { "levels" } else { "points" },
+                                targets.len()
+                            )
+                        }
                     }
+                    (true, Some(_)) => "No entity was found".to_string(),
                     _ => "Unknown or incomplete command: /xp".to_string(),
                 }
+            } else if verb == Some("query") && target_arg
+                && matches!(args.get(3).copied(), Some("points" | "levels"))
+                && world.is_some()
+            {
+                let world = world.expect("checked above");
+                let targets =
+                    resolve_player_selector(world, player, args[2]).unwrap_or_default();
+                match targets.first() {
+                    Some(target) if args[3] == "levels" => format!(
+                        "{} has {} experience levels",
+                        target.name, target.experience_level
+                    ),
+                    Some(target) => format!(
+                        "{} has {} experience points",
+                        target.name, target.experience_total
+                    ),
+                    None => "No entity was found".to_string(),
+                }
             } else {
-            match (args.get(1).copied(), args.get(2).copied(), args.get(3).copied()) {
-                (Some("query"), Some("levels"), None) => {
-                    format!("{player_name} has {} experience levels", player.experience_level)
-                }
-                (Some("query"), Some("points"), None) => {
-                    format!("{player_name} has {} experience points", player.experience_total)
-                }
-                (Some("add"), Some(amount), unit) if permission >= 2 => {
-                    match amount.parse::<i32>() {
-                        Ok(amount) if amount != 0 => {
-                            if unit == Some("levels") {
-                                player.experience_level =
-                                    (player.experience_level + amount).max(0);
-                            } else if amount > 0 {
-                                crate::experience::give_points(
+                match (verb, args.get(2).copied(), args.get(3).copied()) {
+                    (Some("query"), Some("levels"), None) => {
+                        format!("{player_name} has {} experience levels", player.experience_level)
+                    }
+                    (Some("query"), Some("points"), None) => {
+                        format!("{player_name} has {} experience points", player.experience_total)
+                    }
+                    (Some(verb @ ("add" | "set")), Some(amount), unit) => {
+                        match amount.parse::<i32>() {
+                            Ok(amount) if verb == "set" || amount != 0 => {
+                                let levels = unit == Some("levels");
+                                crate::experience::apply(
                                     &mut player.experience_level,
                                     &mut player.experience_progress,
                                     &mut player.experience_total,
-                                    amount as u32,
+                                    amount,
+                                    levels,
+                                    verb == "set",
                                 );
-                            } else {
-                                player.experience_total =
-                                    (player.experience_total + amount).max(0);
+                                writer
+                                    .send(
+                                        &play::Clientbound::SetExperience(play::SetExperience {
+                                            progress: player.experience_progress,
+                                            level: player.experience_level,
+                                            total: player.experience_total,
+                                        })
+                                        .encode(),
+                                    )
+                                    .map_err(|error| {
+                                        format!("sync experience after /xp: {error}")
+                                    })?;
+                                if verb == "set" {
+                                    format!(
+                                        "Set {} experience {} for {player_name}",
+                                        amount,
+                                        if levels { "levels" } else { "points" }
+                                    )
+                                } else {
+                                    format!(
+                                        "Gave {} experience {} to {player_name}",
+                                        amount,
+                                        if levels { "levels" } else { "points" }
+                                    )
+                                }
                             }
-                            writer
-                                .send(
-                                    &play::Clientbound::SetExperience(play::SetExperience {
-                                        progress: player.experience_progress,
-                                        level: player.experience_level,
-                                        total: player.experience_total,
-                                    })
-                                    .encode(),
-                                )
-                                .map_err(|error| format!("sync experience after /xp: {error}"))?;
-                            format!(
-                                "Gave {} experience {} to {player_name}",
-                                amount,
-                                if unit == Some("levels") { "levels" } else { "points" }
-                            )
+                            _ => "Unknown or incomplete command: /xp".to_string(),
                         }
-                        _ => "Unknown or incomplete command: /xp".to_string(),
                     }
+                    _ => "Unknown or incomplete command: /xp".to_string(),
                 }
-                (Some("add"), Some(_), _) => {
-                    "You do not have permission to use this command".to_string()
-                }
-                _ => "Unknown or incomplete command: /xp".to_string(),
-            }
             }
         }
         "effect" => {
@@ -26318,6 +26354,8 @@ fn publish_player_state(player: &PlayerSession, world: &PreparedPlayWorld) {
         entry.equipment = player.inventory.equipment_snapshot(player.selected_slot);
         entry.using_hand = player.item_use.as_ref().map(|use_state| use_state.hand);
         entry.sleeping = player.sleeping;
+        entry.experience_level = player.experience_level;
+        entry.experience_total = player.experience_total;
     }
     // If the entry was removed by finish_player_session racing with a final
     // tick, do not re-insert a stale snapshot.
@@ -31826,6 +31864,8 @@ mod tests {
             equipment: Vec::new(),
             using_hand: None,
             sleeping: false,
+            experience_level: 0,
+            experience_total: 0,
         });
         world
             .set_player_chunk(drop_viewer.entity_id, ChunkPos::new(0, 0))
@@ -31910,6 +31950,8 @@ mod tests {
             equipment: Vec::new(),
             using_hand: None,
             sleeping: false,
+            experience_level: 0,
+            experience_total: 0,
         });
         let far_id = world
             .mob_entities
@@ -31961,6 +32003,8 @@ mod tests {
             equipment: Vec::new(),
             using_hand: None,
             sleeping: false,
+            experience_level: 0,
+            experience_total: 0,
         });
         world
             .set_player_chunk(drop_viewer.entity_id, ChunkPos::new(0, 0))

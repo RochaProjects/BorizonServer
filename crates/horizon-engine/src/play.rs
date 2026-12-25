@@ -6073,6 +6073,7 @@ impl PlayServer {
             tick_furnaces(world);
             tick_hoppers(world);
             tick_brewing(world);
+            tick_dispensers(world);
         }
         if runtime.game_time().rem_euclid(80) == 0 {
             tick_beacons(world);
@@ -22262,6 +22263,135 @@ fn is_breeding_food(kind: &str, item: &str) -> bool {
             | ("minecraft:fox", "minecraft:sweet_berries")
             | ("minecraft:turtle", "minecraft:seagrass")
     )
+}
+
+/// Dispensers/dropper fire once per second while triggered: arrows
+/// and throwables launch, everything else drops out the facing.
+fn tick_dispensers(world: &PreparedPlayWorld) {
+    let players = world.player_broadcast.all();
+    if players.is_empty() {
+        return;
+    }
+    let mut dispensers: Vec<BlockPos> = Vec::new();
+    {
+        let runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(dimension) = runtime.dimension("minecraft:overworld") else {
+            return;
+        };
+        let level = dimension.resident().level();
+        for player in &players {
+            let center = [
+                player.position[0].floor() as i32,
+                player.position[1].floor() as i32,
+                player.position[2].floor() as i32,
+            ];
+            for dx in -16..=16 {
+                for dy in -8..=8 {
+                    for dz in -16..=16 {
+                        let pos = BlockPos::new(center[0] + dx, center[1] + dy, center[2] + dz);
+                        if !level.is_loaded(pos) {
+                            continue;
+                        }
+                        let state = level.block_state(pos);
+                        let Some(block) = world.resources.registry.state(state) else {
+                            continue;
+                        };
+                        if matches!(
+                            block.name.as_str(),
+                            "minecraft:dispenser" | "minecraft:dropper"
+                        ) && block.properties.get("triggered").map(String::as_str)
+                            == Some("true")
+                            && !dispensers.contains(&pos)
+                        {
+                            dispensers.push(pos);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for pos in dispensers {
+        let facing = {
+            let runtime = world
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            runtime
+                .dimension("minecraft:overworld")
+                .map(|dimension| dimension.resident().level().block_state(pos))
+                .and_then(|state| world.resources.registry.state(state))
+                .and_then(|block| block.properties.get("facing").cloned())
+                .unwrap_or_else(|| "north".to_owned())
+        };
+        let dir = match facing.as_str() {
+            "south" => [0.0, 0.0, 1.0],
+            "west" => [-1.0, 0.0, 0.0],
+            "east" => [1.0, 0.0, 0.0],
+            "up" => [0.0, 1.0, 0.0],
+            "down" => [0.0, -1.0, 0.0],
+            _ => [0.0, 0.0, -1.0],
+        };
+        let Ok(mut slots) = load_chest_menu_slots(world, [pos, pos], 1) else {
+            continue;
+        };
+        slots.truncate(9);
+        let Some(slot) = slots.iter().position(|stack| stack.is_some()) else {
+            continue;
+        };
+        let stack = slots[slot].as_ref().expect("checked").clone();
+        let item_name = world
+            .resources
+            .item_ids
+            .name(stack.item)
+            .unwrap_or("")
+            .to_owned();
+        let origin = [
+            f64::from(pos.x) + 0.5 + dir[0] * 0.7,
+            f64::from(pos.y) + 0.5 + dir[1] * 0.7,
+            f64::from(pos.z) + 0.5 + dir[2] * 0.7,
+        ];
+        let projectile = match item_name.as_str() {
+            "minecraft:arrow" => Some(("minecraft:arrow", 1.1, 4.0)),
+            "minecraft:snowball" => Some(("minecraft:snowball", 1.1, 0.0)),
+            "minecraft:egg" => Some(("minecraft:egg", 1.1, 0.0)),
+            "minecraft:fire_charge" => Some(("minecraft:small_fireball", 1.0, 5.0)),
+            _ => None,
+        };
+        if let Some((kind, speed, damage)) = projectile {
+            let _ = world.projectile_entities.spawn(
+                kind,
+                origin,
+                [dir[0] * speed, dir[1] * speed, dir[2] * speed],
+                damage,
+                0,
+                None,
+            );
+        } else {
+            let mut one = stack.clone();
+            one.count = 1;
+            let _ = world.item_entities.spawn(
+                one,
+                origin,
+                [dir[0] * 0.3, dir[1] * 0.3 + 0.1, dir[2] * 0.3],
+            );
+        }
+        if let Some(stack) = slots[slot].as_mut() {
+            stack.count -= 1;
+            if stack.count <= 0 {
+                slots[slot] = None;
+            }
+        }
+        let _ = save_furnace_slots(world, pos, &slots);
+        let _ = world.publish_named_sound(
+            [f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)],
+            "minecraft:block.dispenser.dispense",
+            1.0,
+            1.0,
+        );
+    }
 }
 
 fn open_chest_menu(

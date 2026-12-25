@@ -4620,6 +4620,8 @@ impl PlayServer {
                         | "minecraft:egg"
                         | "minecraft:ender_pearl"
                         | "minecraft:experience_bottle"
+                        | "minecraft:splash_potion"
+                        | "minecraft:lingering_potion"
                 )
             {
                 continue;
@@ -4679,6 +4681,32 @@ impl PlayServer {
                         reward,
                         projectile.position,
                         &mut *random,
+                    )?;
+                }
+                "minecraft:splash_potion" | "minecraft:lingering_potion" => {
+                    if let Some((effect, duration, amplifier)) = projectile.effect {
+                        for player in world.player_broadcast.all() {
+                            let dist = (0..3)
+                                .map(|axis| {
+                                    (player.position[axis] - projectile.position[axis]).powi(2)
+                                })
+                                .sum::<f64>();
+                            if dist <= 16.0 {
+                                world.player_broadcast.queue_effect(
+                                    player.entity_id,
+                                    effect,
+                                    duration,
+                                    amplifier,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                    world.publish_named_sound(
+                        projectile.position,
+                        "minecraft:entity.splash_potion.break",
+                        1.0,
+                        1.0,
                     )?;
                 }
                 _ => {}
@@ -16231,6 +16259,8 @@ fn start_food_use(
             "minecraft:egg" => Some(("minecraft:egg", 1.5)),
             "minecraft:ender_pearl" => Some(("minecraft:ender_pearl", 1.5)),
             "minecraft:experience_bottle" => Some(("minecraft:experience_bottle", 0.7)),
+            "minecraft:splash_potion" => Some(("minecraft:splash_potion", 0.5)),
+            "minecraft:lingering_potion" => Some(("minecraft:lingering_potion", 0.5)),
             _ => None,
         }
     {
@@ -16241,6 +16271,11 @@ fn start_food_use(
             -pitch.sin() * speed,
             yaw.cos() * pitch.cos() * speed,
         ];
+        let effect = if kind.contains("potion") {
+            potion_effect_for_stack(world, stack)
+        } else {
+            None
+        };
         world.projectile_entities.spawn(
             kind,
             [
@@ -16251,7 +16286,7 @@ fn start_food_use(
             velocity,
             0.0,
             player.entity_id,
-            None,
+            effect,
         )?;
         if player.game_mode != 1 {
             player
@@ -20790,6 +20825,54 @@ fn tick_brewing(world: &PreparedPlayWorld) {
             .unwrap_or_else(|error| error.into_inner())
             .insert(key, state);
     }
+}
+
+/// Status effect of a potion stack by its potion contents, with
+/// long_/strong_ variants approximated.
+fn potion_effect_for_stack(
+    world: &PreparedPlayWorld,
+    stack: &Stack,
+) -> Option<(&'static str, i32, i32)> {
+    use horizon_protocol::item::{Component, component};
+    let potion_id = match stack.component(component::POTION_CONTENTS) {
+        Some(Component::Potion { potion, .. }) => (*potion)?,
+        _ => return None,
+    };
+    let name = world
+        .resources
+        .dynamic_registries
+        .name("minecraft:potion", potion_id)?;
+    let base = name
+        .strip_prefix("minecraft:")
+        .unwrap_or(&name)
+        .trim_start_matches("long_")
+        .trim_start_matches("strong_");
+    let (effect, duration) = match base {
+        "swiftness" => ("minecraft:speed", 3600),
+        "slowness" => ("minecraft:slowness", 1800),
+        "strength" => ("minecraft:strength", 3600),
+        "weakness" => ("minecraft:weakness", 1800),
+        "healing" => ("minecraft:instant_health", 1),
+        "harming" => ("minecraft:instant_damage", 1),
+        "poison" => ("minecraft:poison", 900),
+        "regeneration" => ("minecraft:regeneration", 900),
+        "fire_resistance" => ("minecraft:fire_resistance", 3600),
+        "water_breathing" => ("minecraft:water_breathing", 3600),
+        "night_vision" => ("minecraft:night_vision", 3600),
+        "invisibility" => ("minecraft:invisibility", 3600),
+        "leaping" => ("minecraft:jump_boost", 3600),
+        "slow_falling" => ("minecraft:slow_falling", 1800),
+        "turtle_master" => ("minecraft:resistance", 400),
+        _ => return None,
+    };
+    let (duration, amplifier) = if name.contains("long_") {
+        (duration * 8 / 3, 0)
+    } else if name.contains("strong_") {
+        (duration / 2, 1)
+    } else {
+        (duration, 0)
+    };
+    Some((effect, duration, amplifier))
 }
 
 fn open_chest_menu(

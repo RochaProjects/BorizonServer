@@ -114,6 +114,81 @@ pub(crate) struct ServerResources {
     pub(crate) saved_item_nbt: horizon_protocol::item::SavedNbtContext,
     pub(crate) loot: LootData,
     pub(crate) light_occlusion: crate::light::LightOcclusion,
+    /// Exact vanilla natural-spawn lists per biome/category from
+    /// `worldgen/biomes.json` (`natural_mob_spawns` attribute); empty
+    /// when the bundle predates the attribute, and callers fall back
+    /// to their built-in pools then.
+    pub(crate) biome_spawns: HashMap<String, HashMap<String, Vec<BiomeSpawn>>>,
+}
+
+/// One `spawns_by_category` entry: weighted kind with a pack count
+/// (fixed or uniform range in the datapack).
+#[derive(Clone, Debug)]
+pub(crate) struct BiomeSpawn {
+    pub(crate) kind: String,
+    pub(crate) weight: u32,
+    pub(crate) min_count: u32,
+    pub(crate) max_count: u32,
+}
+
+/// Parse `worldgen/biomes.json` (biome name -> JSON string) into the
+/// natural-spawn lists. Biomes without the attribute (or with empty
+/// categories, like deep_dark) keep an empty list: vanilla spawns
+/// nothing there, which callers must not confuse with "no data" —
+/// `None` from `biome_spawn_list` means no data, `Some(&[])` means
+/// the datapack list is really empty.
+fn parse_biome_spawns(
+    value: &serde_json::Value,
+) -> HashMap<String, HashMap<String, Vec<BiomeSpawn>>> {
+    let mut biomes = HashMap::new();
+    let Some(entries) = value.as_object() else {
+        return biomes;
+    };
+    for (biome, encoded) in entries {
+        let Some(text) = encoded.as_str() else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) else {
+            continue;
+        };
+        let Some(categories) = parsed["attributes"]["minecraft:gameplay/natural_mob_spawns"]
+            ["argument"]["spawns_by_category"]
+            .as_object()
+        else {
+            continue;
+        };
+        let mut by_category = HashMap::new();
+        for (category, list) in categories {
+            let mut spawns = Vec::new();
+            for entry in list.as_array().into_iter().flatten() {
+                let Some(kind) = entry["type"].as_str() else {
+                    continue;
+                };
+                let weight = entry["weight"].as_u64().unwrap_or(0) as u32;
+                let (min_count, max_count) = match &entry["count"] {
+                    serde_json::Value::Number(count) => {
+                        let count = count.as_u64().unwrap_or(1) as u32;
+                        (count, count)
+                    }
+                    count => (
+                        count["min_inclusive"].as_u64().unwrap_or(1) as u32,
+                        count["max_inclusive"].as_u64().unwrap_or(1) as u32,
+                    ),
+                };
+                if weight > 0 {
+                    spawns.push(BiomeSpawn {
+                        kind: kind.to_owned(),
+                        weight,
+                        min_count: min_count.max(1),
+                        max_count: max_count.max(min_count.max(1)),
+                    });
+                }
+            }
+            by_category.insert(category.clone(), spawns);
+        }
+        biomes.insert(biome.clone(), by_category);
+    }
+    biomes
 }
 
 /// Load only gameplay resources. Client model bindings, textures, fonts, audio,
@@ -403,6 +478,9 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         );
     }
 
+    let biome_spawns = horizon_world::json_file::read(&root.join("worldgen/biomes.json"))
+        .map(|value| parse_biome_spawns(&value))
+        .unwrap_or_default();
     Ok(ServerResources {
         registry,
         behaviours,
@@ -435,6 +513,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         saved_item_nbt,
         loot,
         light_occlusion,
+        biome_spawns,
     })
 }
 
@@ -554,6 +633,15 @@ fn parse_exported_float(
 }
 
 impl ServerResources {
+    /// Datapack spawn list for a biome/category, or `None` when the
+    /// bundle has no spawn data for that biome at all.
+    pub(crate) fn biome_spawn_list(&self, biome: &str, category: &str) -> Option<&[BiomeSpawn]> {
+        self.biome_spawns
+            .get(biome)?
+            .get(category)
+            .map(Vec::as_slice)
+    }
+
     pub(crate) fn mob_effect_name(&self, id: i32) -> Option<&str> {
         self.mob_effect_ids.name(id)
     }
@@ -884,5 +972,42 @@ mod landing_definition_tests {
                 .unwrap_err()
                 .contains("no bounce flag")
         );
+    }
+
+    #[test]
+    fn biome_spawns_parse_datapack_categories_and_counts() {
+        let plains = serde_json::json!({
+            "attributes": {"minecraft:gameplay/natural_mob_spawns": {"argument": {
+                "spawn_costs": {},
+                "spawns_by_category": {
+                    "monster": [
+                        {"type": "minecraft:zombie", "weight": 90, "count": 4},
+                        {"type": "minecraft:enderman", "weight": 10,
+                         "count": {"type": "minecraft:uniform",
+                                   "min_inclusive": 1, "max_inclusive": 4}}
+                    ],
+                    "creature": []
+                }
+            }}}
+        })
+        .to_string();
+        let value = serde_json::json!({"minecraft:plains": plains, "minecraft:the_void": "{}"});
+        let spawns = parse_biome_spawns(&value);
+        let monster = &spawns["minecraft:plains"]["monster"];
+        assert_eq!(monster.len(), 2);
+        assert_eq!(
+            (
+                monster[0].kind.as_str(),
+                monster[0].weight,
+                monster[0].min_count,
+                monster[0].max_count
+            ),
+            ("minecraft:zombie", 90, 4, 4)
+        );
+        assert_eq!((monster[1].min_count, monster[1].max_count), (1, 4));
+        // Empty category stays present (really empty, e.g. deep_dark);
+        // a biome without the attribute is absent entirely.
+        assert!(spawns["minecraft:plains"]["creature"].is_empty());
+        assert!(!spawns.contains_key("minecraft:the_void"));
     }
 }

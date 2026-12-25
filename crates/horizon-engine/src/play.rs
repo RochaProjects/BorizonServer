@@ -6134,8 +6134,9 @@ impl PlayServer {
                             f64::from(ground_y + 1),
                             f64::from(z) + 0.5,
                         ];
-                        // Monster pool by biome (vanilla spawn-list
-                        // shape; exact datapack lists are E6).
+                        // Monster pool: exact datapack list for the
+                        // biome when the bundle has it; the built-in
+                        // pool below is only the no-data fallback.
                         let biome = level
                             .biome_name(BlockPos::new(x, ground_y + 1, z))
                             .unwrap_or("");
@@ -6195,25 +6196,17 @@ impl PlayServer {
                                     ("minecraft:slime", 5),
                                 ]
                             };
-                        let total: u32 = pool.iter().map(|(_, weight)| weight).sum();
-                        let mut roll = (random.next_double() * f64::from(total)) as u32;
-                        let mut definition = crate::mob_entity::ZOMBIE;
-                        for (kind, weight) in pool {
-                            if roll < *weight {
-                                if let Some(found) = crate::mob_entity::definition(kind) {
-                                    definition = found;
-                                }
-                                break;
-                            }
-                            roll -= weight;
-                        }
+                        let Some((definition, pack)) =
+                            pick_biome_spawn(world, biome, "monster", pool, &mut random)
+                        else {
+                            continue;
+                        };
                         let max_health = world
                             .resources
                             .entity_attribute_default(definition.kind, "minecraft:max_health")
                             .map(|value| value as f32)
                             .filter(|value| value.is_finite() && *value > 0.0)
                             .unwrap_or(definition.max_health);
-                        let pack = 1 + (random.next_double() * 4.0) as usize;
                         for member in 0..pack {
                             let offset = [
                                 position[0] + f64::from(member as i32 % 2) * 1.5,
@@ -6393,7 +6386,8 @@ impl PlayServer {
         }
         // Natural passive spawning: every 20 seconds, farm animals on
         // bright solid ground 24-32 blocks out, under the vanilla
-        // passive cap (10 per player). Biome lists/packs are E6.
+        // passive cap (10 per player). Exact datapack creature lists
+        // per biome; built-in pool is the no-data fallback.
         if runtime.game_time().rem_euclid(400) == 0 && runtime.game_rules().bool("spawn_mobs") {
             let players: Vec<_> = world
                 .player_broadcast
@@ -6517,25 +6511,17 @@ impl PlayServer {
                                     ("minecraft:llama", 2),
                                 ]
                             };
-                        let total: u32 = pool.iter().map(|(_, weight)| weight).sum();
-                        let mut roll = (random.next_double() * f64::from(total)) as u32;
-                        let mut definition = crate::mob_entity::COW;
-                        for (kind, weight) in pool {
-                            if roll < *weight {
-                                if let Some(found) = crate::mob_entity::definition(kind) {
-                                    definition = found;
-                                }
-                                break;
-                            }
-                            roll -= weight;
-                        }
+                        let Some((definition, pack)) =
+                            pick_biome_spawn(world, biome, "creature", pool, &mut random)
+                        else {
+                            continue;
+                        };
                         let max_health = world
                             .resources
                             .entity_attribute_default(definition.kind, "minecraft:max_health")
                             .map(|value| value as f32)
                             .filter(|value| value.is_finite() && *value > 0.0)
                             .unwrap_or(definition.max_health);
-                        let pack = 2 + (random.next_double() * 3.0) as usize;
                         for member in 0..pack {
                             world.mob_entities.spawn(
                                 definition,
@@ -12196,6 +12182,57 @@ fn find_mob_path(
                 break;
             }
         }
+    }
+    None
+}
+
+/// Weighted natural-spawn pick for a biome/category. The exact
+/// datapack list (`natural_mob_spawns`) wins when the bundle has it —
+/// including a really-empty list (deep_dark spawns nothing), which
+/// returns `None`. The built-in fallback pool only covers bundles
+/// without spawn data. Kinds with no mob definition yet are skipped
+/// and the remaining weights renormalize. Pack size rolls inside the
+/// entry's datapack count range (fallback: 1-4).
+fn pick_biome_spawn(
+    world: &PreparedPlayWorld,
+    biome: &str,
+    category: &str,
+    fallback: &[(&str, u32)],
+    random: &mut LegacyRandom,
+) -> Option<(crate::mob_entity::MobDefinition, usize)> {
+    use horizon_core::random::RandomSource as _;
+    let entries: Vec<(&str, u32, u32, u32)> =
+        match world.resources.biome_spawn_list(biome, category) {
+            Some(list) => list
+                .iter()
+                .filter(|entry| crate::mob_entity::definition(&entry.kind).is_some())
+                .map(|entry| {
+                    (
+                        entry.kind.as_str(),
+                        entry.weight,
+                        entry.min_count,
+                        entry.max_count,
+                    )
+                })
+                .collect(),
+            None => fallback
+                .iter()
+                .map(|(kind, weight)| (*kind, *weight, 1, 4))
+                .collect(),
+        };
+    let total: u32 = entries.iter().map(|(_, weight, _, _)| weight).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut roll = (random.next_double() * f64::from(total)) as u32;
+    for (kind, weight, min_count, max_count) in entries {
+        if roll < weight {
+            let definition = crate::mob_entity::definition(kind)?;
+            let span = max_count.saturating_sub(min_count) + 1;
+            let pack = min_count + (random.next_double() * f64::from(span)) as u32;
+            return Some((definition, pack.max(1) as usize));
+        }
+        roll -= weight;
     }
     None
 }

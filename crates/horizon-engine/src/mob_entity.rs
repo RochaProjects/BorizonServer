@@ -1434,8 +1434,8 @@ pub(crate) fn ranged_signature_effect(kind: &str) -> Option<(&'static str, i32, 
     match kind {
         "minecraft:stray" => Some(("minecraft:slowness", 600, 0)),
         "minecraft:bogged" => Some(("minecraft:poison", 100, 0)),
-        // Weakness tipped arrows (loot table drops them); duration
-        // mirrors the stray/bogged tipped-arrow scale.
+        // Weakness tipped arrows; duration confirmed against the
+        // official 26.3 server jar (`Parched.getArrow`: weakness 600).
         "minecraft:parched" => Some(("minecraft:weakness", 600, 0)),
         "minecraft:shulker" => Some(("minecraft:levitation", 200, 0)),
         _ => None,
@@ -3038,6 +3038,10 @@ mod tests {
         assert_eq!(
             ranged_signature_effect("minecraft:bogged"),
             Some(("minecraft:poison", 100, 0))
+        );
+        assert_eq!(
+            ranged_signature_effect("minecraft:parched"),
+            Some(("minecraft:weakness", 600, 0))
         );
         assert_eq!(ranged_signature_effect("minecraft:skeleton"), None);
     }

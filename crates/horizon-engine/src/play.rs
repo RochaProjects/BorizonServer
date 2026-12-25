@@ -15777,6 +15777,57 @@ fn start_food_use(
         send_player_use_flags(writer, player.entity_id, None)?;
         return Ok(());
     };
+    if world.resources.item_ids.name(stack.item) == Some("minecraft:firework_rocket") {
+        if player.game_mode != 1 {
+            player
+                .inventory
+                .consume_hand(packet.hand, player.selected_slot);
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| format!("sync inventory after firework: {error}"))?;
+        }
+        if player.fall_flying {
+            let yaw = f64::from(player.yaw).to_radians();
+            let pitch = f64::from(player.pitch).to_radians();
+            writer
+                .send(
+                    &play::Clientbound::SetEntityMotion(play::SetEntityMotion {
+                        id: player.entity_id,
+                        velocity: [
+                            -yaw.sin() * pitch.cos() * 1.5,
+                            -pitch.sin() * 1.5,
+                            yaw.cos() * pitch.cos() * 1.5,
+                        ],
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("send firework boost: {error}"))?;
+        } else {
+            world.projectile_entities.spawn(
+                "minecraft:firework_rocket",
+                [
+                    player.position[0],
+                    player.position[1] + player.eye_height(),
+                    player.position[2],
+                ],
+                [0.0, 0.8, 0.0],
+                0.0,
+                player.entity_id,
+                None,
+            )?;
+        }
+        world.publish_named_sound(
+            player.position,
+            "minecraft:entity.firework_rocket.launch",
+            1.0,
+            1.0,
+        )?;
+        send_player_use_flags(writer, player.entity_id, None)?;
+        return Ok(());
+    }
     if world.resources.item_ids.name(stack.item) == Some("minecraft:shield") {
         player.blocking_since = Some(player.server_tick);
         send_player_use_flags(writer, player.entity_id, Some(packet.hand))?;
@@ -16494,6 +16545,48 @@ fn hurt_player_environmentally(
         damage_result?;
         cleanup_result?;
         player.health = health.health();
+    }
+    // Totem of undying: lethal damage with a totem in either hand
+    // consumes it, leaves 1 health and grants the vanilla effects.
+    if player.health <= 0.0 && damage_name != "minecraft:out_of_world" {
+        let totem_id = world.resources.item_ids.id("minecraft:totem_of_undying");
+        let in_hand = totem_id.is_some_and(|id| {
+            player
+                .inventory
+                .hand(0, player.selected_slot)
+                .is_some_and(|stack| stack.item == id)
+                || player
+                    .inventory
+                    .hand(1, player.selected_slot)
+                    .is_some_and(|stack| stack.item == id)
+        });
+        if in_hand && let Some(id) = totem_id {
+            player.inventory.clear_item(id, 1);
+            if let Some(health) = player.health_state.as_mut() {
+                let _ = health.heal(1.0);
+                player.health = health.health().max(1.0);
+            } else {
+                player.health = 1.0;
+            }
+            player.fire_ticks = 0;
+            for (effect, duration, amplifier) in [
+                ("minecraft:regeneration", 900, 1),
+                ("minecraft:absorption", 100, 1),
+                ("minecraft:fire_resistance", 800, 0),
+            ] {
+                world.player_broadcast.queue_effect(
+                    player.entity_id,
+                    effect,
+                    duration,
+                    amplifier,
+                    0,
+                );
+            }
+            world.publish_named_sound(player.position, "minecraft:item.totem.use", 1.0, 1.0)?;
+            player
+                .pending_advancement_triggers
+                .push(("minecraft:used_totem", None, None));
+        }
     }
     Ok(())
 }

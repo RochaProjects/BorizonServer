@@ -150,6 +150,7 @@ struct ItemFacts {
     max_damage: i32,
     enchantable: Option<i32>,
     crafting_remainder: Option<String>,
+    trim_material: Option<String>,
     tool: Option<ToolFacts>,
 }
 
@@ -1038,6 +1039,11 @@ impl LootData {
                                     .or(c["minecraft:crafting_remainder"].as_str())
                                     .map(str::to_owned)
                             }),
+                        // `provides_trim_material`: the named trim
+                        // material this item applies at a smithing table.
+                        trim_material: c["minecraft:provides_trim_material"]
+                            .as_str()
+                            .map(str::to_owned),
                         tool: c.get("minecraft:tool").map(|tool| ToolFacts {
                             rules: tool["rules"]
                                 .as_array()
@@ -1218,6 +1224,11 @@ impl LootData {
                     .find(|(source, _)| *source == item)
                     .map(|(_, remainder)| *remainder)
             })
+    }
+    /// The `minecraft:trim_material` entry this item provides as a
+    /// smithing trim addition, if any.
+    pub fn trim_material(&self, item: &str) -> Option<&str> {
+        self.items.get(item)?.trim_material.as_deref()
     }
     pub fn max_damage(&self, item: &str) -> i32 {
         self.facts(item).max_damage

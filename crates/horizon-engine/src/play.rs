@@ -20862,8 +20862,8 @@ fn process_enchanting_button(
 }
 
 /// The smithing recipe a take would craft (its id, for
-/// `recipe_crafted`) and the result stack. Only the netherite
-/// upgrade is modelled; trim recipes are a later slice.
+/// `recipe_crafted`) and the result stack: the netherite upgrade and
+/// armor trims (`smithing_trim`).
 fn smithing_result(
     world: &PreparedPlayWorld,
     inputs: &[Option<Stack>; 3],
@@ -20871,13 +20871,36 @@ fn smithing_result(
     let template = inputs[0].as_ref()?;
     let base = inputs[1].as_ref()?;
     let addition = inputs[2].as_ref()?;
-    if world.resources.item_ids.name(template.item)
-        != Some("minecraft:netherite_upgrade_smithing_template")
-        || world.resources.item_ids.name(addition.item) != Some("minecraft:netherite_ingot")
-    {
+    let template_name = world.resources.item_ids.name(template.item)?;
+    let base_name = world.resources.item_ids.name(base.item)?;
+    let addition_name = world.resources.item_ids.name(addition.item)?;
+    if template_name != "minecraft:netherite_upgrade_smithing_template" {
+        // Trim: template names the pattern, the addition provides the
+        // material, the base must be trimmable armor.
+        let material = world
+            .resources
+            .loot
+            .trim_material(addition_name)
+            .and_then(|name| {
+                world
+                    .resources
+                    .dynamic_registries
+                    .id("minecraft:trim_material", name)
+            });
+        let trimmable = world
+            .resources
+            .loot
+            .in_tag("item", "minecraft:trimmable_armor", base_name);
+        return smithing_trim_result(template_name, base, trimmable, material, |pattern| {
+            world
+                .resources
+                .dynamic_registries
+                .id("minecraft:trim_pattern", pattern)
+        });
+    }
+    if addition_name != "minecraft:netherite_ingot" {
         return None;
     }
-    let base_name = world.resources.item_ids.name(base.item)?;
     let upgraded = base_name.replacen("minecraft:diamond_", "minecraft:netherite_", 1);
     if upgraded == base_name {
         return None;
@@ -20888,6 +20911,47 @@ fn smithing_result(
     result.wire = Default::default();
     let piece = upgraded.strip_prefix("minecraft:netherite_")?;
     Some((format!("minecraft:netherite_{piece}_smithing"), result))
+}
+
+/// Vanilla `SmithingTrimRecipe`: a `<pattern>_armor_trim_smithing_template`
+/// plus trimmable armor plus a trim material yields the same armor with
+/// that trim, preserving its other components; reapplying the trim it
+/// already has yields nothing. The recipe id is the template's own
+/// `<template>_smithing_trim`, what `recipe_crafted` criteria name.
+fn smithing_trim_result(
+    template_name: &str,
+    base: &Stack,
+    base_trimmable: bool,
+    material_id: Option<i32>,
+    pattern_id: impl Fn(&str) -> Option<i32>,
+) -> Option<(String, Stack)> {
+    use horizon_protocol::item::{Component, component};
+    if !base_trimmable {
+        return None;
+    }
+    let pattern_short = template_name
+        .strip_prefix("minecraft:")?
+        .strip_suffix("_armor_trim_smithing_template")?;
+    if pattern_short.is_empty() {
+        return None;
+    }
+    let trim = Component::Trim {
+        material: material_id?,
+        pattern: pattern_id(&format!("minecraft:{pattern_short}"))?,
+    };
+    if base.component(component::TRIM) == Some(&trim) {
+        return None;
+    }
+    let mut result = base.clone();
+    result.count = 1;
+    result.added.retain(|(kind, _)| *kind != component::TRIM);
+    result.added.push((component::TRIM, trim));
+    result.removed.retain(|kind| *kind != component::TRIM);
+    result.wire = Default::default();
+    Some((
+        format!("minecraft:{pattern_short}_armor_trim_smithing_template_smithing_trim"),
+        result,
+    ))
 }
 
 fn open_smithing_menu(
@@ -21064,7 +21128,15 @@ fn process_smithing_click(
             };
             if taken {
                 player.pending_recipe_crafted.push((recipe_id, ingredients));
-                menu.inputs = [None, None, None];
+                // Vanilla consumes one of each input, not whole stacks.
+                for input in &mut menu.inputs {
+                    if let Some(stack) = input {
+                        stack.count -= 1;
+                        if stack.count <= 0 {
+                            *input = None;
+                        }
+                    }
+                }
                 if xp > 0 {
                     let mut random = world
                         .loot_random
@@ -28430,6 +28502,81 @@ mod tests {
         assert_eq!(furnace_xp_award(1400, 0.99), 1);
         assert_eq!(furnace_xp_award(1400, 0.39), 2);
         assert_eq!(furnace_xp_award(0, 0.0), 0);
+    }
+
+    #[test]
+    fn smithing_trim_applies_pattern_and_material_preserving_components() {
+        use horizon_protocol::item::{Component, component};
+        let mut armor = Stack::new(10, 1);
+        armor.added.push((component::DAMAGE, Component::Int(5)));
+        let pattern = |name: &str| (name == "minecraft:dune").then_some(3);
+        let (recipe_id, result) = smithing_trim_result(
+            "minecraft:dune_armor_trim_smithing_template",
+            &armor,
+            true,
+            Some(4),
+            pattern,
+        )
+        .expect("trim result");
+        // The id vanilla `recipe_crafted` criteria name for this trim.
+        assert_eq!(
+            recipe_id,
+            "minecraft:dune_armor_trim_smithing_template_smithing_trim"
+        );
+        assert_eq!(
+            result.component(component::TRIM),
+            Some(&Component::Trim {
+                material: 4,
+                pattern: 3
+            })
+        );
+        // Other components (damage) survive the trim.
+        assert_eq!(
+            result.component(component::DAMAGE),
+            Some(&Component::Int(5))
+        );
+        // Reapplying the same trim, a non-trimmable base, a material-less
+        // addition and a non-trim template all yield nothing.
+        assert!(
+            smithing_trim_result(
+                "minecraft:dune_armor_trim_smithing_template",
+                &result,
+                true,
+                Some(4),
+                pattern,
+            )
+            .is_none()
+        );
+        assert!(
+            smithing_trim_result(
+                "minecraft:dune_armor_trim_smithing_template",
+                &armor,
+                false,
+                Some(4),
+                pattern,
+            )
+            .is_none()
+        );
+        assert!(
+            smithing_trim_result(
+                "minecraft:dune_armor_trim_smithing_template",
+                &armor,
+                true,
+                None,
+                pattern,
+            )
+            .is_none()
+        );
+        assert!(
+            smithing_trim_result(
+                "minecraft:netherite_upgrade_smithing_template",
+                &armor,
+                true,
+                Some(4),
+                pattern,
+            )
+            .is_none()
+        );
     }
 
     #[test]

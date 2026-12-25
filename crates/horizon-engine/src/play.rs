@@ -3172,6 +3172,19 @@ impl PlayServer {
             .filter(|mob| !mob.baby)
             .map(|mob| (mob.kind.clone(), mob.position))
             .collect();
+        // Every mob with its hostility, for passive AvoidEntityGoal
+        // threats (a rabbit flees wolves and monsters, creeper included,
+        // so this is not the golem's non-exploding hostile list).
+        let mob_positions: Vec<(String, [f64; 3], bool)> = world
+            .mob_entities
+            .all()
+            .iter()
+            .map(|mob| {
+                let hostile = crate::mob_entity::definition(&mob.kind)
+                    .is_some_and(|definition| definition.hostile);
+                (mob.kind.clone(), mob.position, hostile)
+            })
+            .collect();
         let all_players = world.player_broadcast.all();
         let fall_events = world.mob_entities.tick(
             |mob| {
@@ -3466,6 +3479,130 @@ impl PlayServer {
                                 jump_velocity: None,
                                 yaw: (-dx).atan2(dz).to_degrees() as f32,
                             });
+                        }
+                    }
+                    // AvoidEntityGoal, below panic/tempt in vanilla
+                    // priority: an untrusting ocelot flees players inside
+                    // 16 blocks; a rabbit flees players inside 8, wolves
+                    // inside 10 and monsters inside 4 (that goal order).
+                    // `mob_targets` already excludes Peaceful and
+                    // creative/spectator players, a player holding the
+                    // mob's breeding food does not scare it (tempt above
+                    // wins anyway), and line of sight is required, so a
+                    // threat behind a wall is ignored. Steering is the
+                    // existing straight-line flee with a jump when
+                    // blocked; the vanilla random retreat destination
+                    // with an A* path and visibility-percent range
+                    // scaling (sneaking/invisible) are later slices.
+                    if matches!(mob.kind.as_str(), "minecraft:ocelot" | "minecraft:rabbit") {
+                        let trusting = mob.owner.is_some();
+                        let mut threat: Option<([f64; 3], AvoidGoal)> = None;
+                        if let Some(goal) = avoid_goal(&mob.kind, AvoidThreat::Player, trusting) {
+                            threat = mob_targets
+                                .iter()
+                                .filter(|player| {
+                                    let held = player
+                                        .equipment
+                                        .iter()
+                                        .find(|(slot, _)| *slot == 0)
+                                        .and_then(|(_, stack)| stack.as_ref())
+                                        .and_then(|stack| {
+                                            world.resources.item_ids.name(stack.item)
+                                        });
+                                    !held.is_some_and(|item| is_breeding_food(&mob.kind, item))
+                                })
+                                .map(|player| {
+                                    let distance_squared = (0..3)
+                                        .map(|axis| {
+                                            (player.position[axis] - mob.position[axis]).powi(2)
+                                        })
+                                        .sum::<f64>();
+                                    (distance_squared, player)
+                                })
+                                .filter(|(distance_squared, _)| {
+                                    *distance_squared <= goal.radius * goal.radius
+                                })
+                                .filter(|(_, player)| mob_sees_player(mob, player))
+                                .min_by(|a, b| a.0.total_cmp(&b.0))
+                                .map(|(_, player)| (player.position, goal));
+                        }
+                        if threat.is_none() && mob.kind == "minecraft:rabbit" {
+                            for wanted in [AvoidThreat::Wolf, AvoidThreat::Monster] {
+                                let Some(goal) = avoid_goal(&mob.kind, wanted, trusting) else {
+                                    continue;
+                                };
+                                threat = mob_positions
+                                    .iter()
+                                    .filter(|(kind, position, hostile)| {
+                                        *position != mob.position
+                                            && match wanted {
+                                                AvoidThreat::Wolf => kind == "minecraft:wolf",
+                                                AvoidThreat::Monster => *hostile,
+                                                AvoidThreat::Player => false,
+                                            }
+                                    })
+                                    .map(|(_, position, _)| {
+                                        let distance_squared = (0..3)
+                                            .map(|axis| {
+                                                (position[axis] - mob.position[axis]).powi(2)
+                                            })
+                                            .sum::<f64>();
+                                        (distance_squared, *position)
+                                    })
+                                    .filter(|(distance_squared, _)| {
+                                        *distance_squared <= goal.radius * goal.radius
+                                    })
+                                    .filter(|(_, position)| {
+                                        has_line_of_sight(
+                                            [
+                                                mob.position[0],
+                                                mob.position[1] + mob.height * 0.85,
+                                                mob.position[2],
+                                            ],
+                                            [position[0], position[1] + 0.5, position[2]],
+                                            |cell| {
+                                                let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                                                resident.level().is_loaded(pos)
+                                                    && world
+                                                        .resources
+                                                        .behaviours
+                                                        .facts(resident.level().block_state(pos))
+                                                        .flags
+                                                        & state_flags::FULL_COLLISION
+                                                        != 0
+                                            },
+                                        )
+                                    })
+                                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                                    .map(|(_, position)| (position, goal));
+                                if threat.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((threat_position, goal)) = threat {
+                            let movement_speed = world
+                                .resources
+                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                                .unwrap_or(0.3);
+                            if let Some(velocity) =
+                                avoid_velocity(mob.position, threat_position, goal, movement_speed)
+                            {
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity,
+                                    vertical_velocity: mob.in_water.then_some(0.04),
+                                    jump_velocity: mob.blocked_horizontal.then(|| {
+                                        world
+                                            .resources
+                                            .entity_attribute_default(
+                                                &mob.kind,
+                                                "minecraft:jump_strength",
+                                            )
+                                            .unwrap_or(0.42)
+                                    }),
+                                    yaw: (-velocity[0]).atan2(velocity[1]).to_degrees() as f32,
+                                });
+                            }
                         }
                     }
                     // Baby follows the nearest adult of its kind.
@@ -11850,6 +11987,90 @@ fn explosion_exposure(
         }
     }
     f64::from(seen) / f64::from(total)
+}
+
+/// Vanilla `AvoidEntityGoal` parameters for one fleeing kind/threat
+/// pair: the radius the threat is picked up at and the walk/sprint
+/// speed modifiers (`AvoidEntityGoal.tick` sprints inside 7 blocks).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AvoidGoal {
+    radius: f64,
+    walk_modifier: f64,
+    sprint_modifier: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AvoidThreat {
+    Player,
+    Wolf,
+    Monster,
+}
+
+/// The avoid goals ported so far, from the reference registrations:
+/// `OcelotAvoidEntityGoal(player, 16, 0.8, 1.33)`, disabled once the
+/// ocelot trusts a player (modelled here by `owner`), and
+/// `RabbitAvoidEntityGoal(class, maxDist, 2.2, 2.2)` for players (8),
+/// wolves (10) and monsters (4). The killer bunny variant flees
+/// nothing in vanilla; variants are not modelled yet, so a summoned
+/// rabbit always flees.
+fn avoid_goal(kind: &str, threat: AvoidThreat, trusting: bool) -> Option<AvoidGoal> {
+    match (kind, threat) {
+        ("minecraft:ocelot", AvoidThreat::Player) if !trusting => Some(AvoidGoal {
+            radius: 16.0,
+            walk_modifier: 0.8,
+            sprint_modifier: 1.33,
+        }),
+        ("minecraft:rabbit", AvoidThreat::Player) => Some(AvoidGoal {
+            radius: 8.0,
+            walk_modifier: 2.2,
+            sprint_modifier: 2.2,
+        }),
+        ("minecraft:rabbit", AvoidThreat::Wolf) => Some(AvoidGoal {
+            radius: 10.0,
+            walk_modifier: 2.2,
+            sprint_modifier: 2.2,
+        }),
+        ("minecraft:rabbit", AvoidThreat::Monster) => Some(AvoidGoal {
+            radius: 4.0,
+            walk_modifier: 2.2,
+            sprint_modifier: 2.2,
+        }),
+        _ => None,
+    }
+}
+
+/// Horizontal flee velocity directly away from the threat, or `None`
+/// when the threat is outside the goal radius (3D distance, like the
+/// vanilla `distanceToSqr` checks) or exactly overhead/underfoot,
+/// where straight-line steering has no away direction. Speed uses
+/// this tick's existing steering scale (half the `movement_speed`
+/// attribute, as in chase/panic) times the vanilla modifier, sprint
+/// inside 7 blocks and walk beyond it.
+fn avoid_velocity(
+    mob_position: [f64; 3],
+    threat_position: [f64; 3],
+    goal: AvoidGoal,
+    movement_speed: f64,
+) -> Option<[f64; 2]> {
+    let distance_squared = (0..3)
+        .map(|axis| (mob_position[axis] - threat_position[axis]).powi(2))
+        .sum::<f64>();
+    if distance_squared > goal.radius * goal.radius {
+        return None;
+    }
+    let dx = mob_position[0] - threat_position[0];
+    let dz = mob_position[2] - threat_position[2];
+    let horizontal = (dx * dx + dz * dz).sqrt();
+    if horizontal <= 0.001 {
+        return None;
+    }
+    let modifier = if distance_squared < 49.0 {
+        goal.sprint_modifier
+    } else {
+        goal.walk_modifier
+    };
+    let speed = movement_speed / 2.0 * modifier;
+    Some([dx / horizontal * speed, dz / horizontal * speed])
 }
 
 /// Line of sight between two eye points: sampled every quarter block,
@@ -29237,6 +29458,57 @@ mod tests {
             [4.5, 65.6, 0.5],
             floor_only
         ));
+    }
+
+    #[test]
+    fn passive_avoid_goals_match_vanilla_radii_and_modifiers() {
+        // Ocelot: players inside 16, walk 0.8 / sprint 1.33, and a
+        // trusting ocelot (owner set) does not flee at all.
+        let ocelot = avoid_goal("minecraft:ocelot", AvoidThreat::Player, false)
+            .expect("wild ocelot flees players");
+        assert_eq!(ocelot.radius, 16.0);
+        assert_eq!(
+            avoid_goal("minecraft:ocelot", AvoidThreat::Player, true),
+            None
+        );
+        assert_eq!(
+            avoid_goal("minecraft:ocelot", AvoidThreat::Wolf, false),
+            None
+        );
+        // Rabbit: players 8, wolves 10, monsters 4, always 2.2.
+        for (threat, radius) in [
+            (AvoidThreat::Player, 8.0),
+            (AvoidThreat::Wolf, 10.0),
+            (AvoidThreat::Monster, 4.0),
+        ] {
+            let goal = avoid_goal("minecraft:rabbit", threat, false).expect("rabbit flees");
+            assert_eq!(goal.radius, radius);
+            assert_eq!(goal.walk_modifier, 2.2);
+            assert_eq!(goal.sprint_modifier, 2.2);
+        }
+        // Other passives have no avoid goal in this slice.
+        assert_eq!(
+            avoid_goal("minecraft:cow", AvoidThreat::Player, false),
+            None
+        );
+
+        // Flee direction is directly away from the threat, sprinting
+        // inside 7 blocks and walking beyond it (ocelot modifiers on
+        // the half-attribute steering scale).
+        let mob = [0.5, 64.0, 0.5];
+        let near = avoid_velocity(mob, [3.5, 64.0, 0.5], ocelot, 0.3).expect("near threat");
+        assert!((near[0] + 0.3 / 2.0 * 1.33).abs() < 1e-9 && near[1].abs() < 1e-9);
+        let far = avoid_velocity(mob, [10.5, 64.0, 0.5], ocelot, 0.3).expect("far threat");
+        assert!((far[0] + 0.3 / 2.0 * 0.8).abs() < 1e-9 && far[1].abs() < 1e-9);
+        // At the radius edge it still flees; beyond it, and with the
+        // threat exactly overhead, there is no flee velocity. The
+        // radius is 3D: a threat 8 across and 8 up is outside the
+        // rabbit's 8-block player radius.
+        assert!(avoid_velocity(mob, [16.5, 64.0, 0.5], ocelot, 0.3).is_some());
+        assert!(avoid_velocity(mob, [16.6, 64.0, 0.5], ocelot, 0.3).is_none());
+        assert!(avoid_velocity(mob, [0.5, 67.0, 0.5], ocelot, 0.3).is_none());
+        let rabbit = avoid_goal("minecraft:rabbit", AvoidThreat::Player, false).unwrap();
+        assert!(avoid_velocity(mob, [8.5, 72.0, 0.5], rabbit, 0.3).is_none());
     }
 
     #[test]

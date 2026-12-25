@@ -8670,6 +8670,7 @@ struct PlayerSession {
     beacon: Option<OpenBeaconMenu>,
     crafter: Option<OpenCrafterMenu>,
     stonecutter: Option<OpenStonecutterMenu>,
+    cartography: Option<OpenCartographyMenu>,
     ender_items: Vec<Option<Stack>>,
     fishing_bobber: Option<i32>,
     bow_draw: Option<(i32, u64)>,
@@ -8824,6 +8825,14 @@ struct OpenLoomMenu {
     state_id: i32,
     inputs: [Option<Stack>; 3],
     selected: usize,
+}
+
+#[derive(Clone, Debug)]
+struct OpenCartographyMenu {
+    container: i32,
+    pos: BlockPos,
+    state_id: i32,
+    inputs: [Option<Stack>; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -9080,6 +9089,7 @@ impl PlayerSession {
             beacon: None,
             crafter: None,
             stonecutter: None,
+            cartography: None,
             ender_items: vec![None; 27],
             fishing_bobber: None,
             bow_draw: None,
@@ -15927,6 +15937,7 @@ fn process_play_packet(
                 && player.beacon.is_none()
                 && player.crafter.is_none()
                 && player.stonecutter.is_none()
+                && player.cartography.is_none()
                 && player.merchant.is_none() =>
         {
             if packet.state == player.inventory.state_id() {
@@ -16172,6 +16183,22 @@ fn process_play_packet(
                 .is_some_and(|menu| menu.container == packet.container) =>
         {
             close_loom_menu(writer, player, world, false)?;
+        }
+        play::Serverbound::ContainerClick(packet)
+            if player
+                .cartography
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_cartography_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .cartography
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            close_cartography_menu(writer, player, world, false)?;
         }
         play::Serverbound::ContainerButtonClick(packet)
             if player
@@ -18222,6 +18249,23 @@ fn process_use_item_on(
                 .is_some_and(|block| block.name == "minecraft:loom"))
         .then_some(*pos)
     });
+    let cartography_to_open = events.iter().find_map(|(dimension, event)| {
+        let horizon_world::level::LevelEvent::Player {
+            pos,
+            state,
+            effect: horizon_world::level::PlayerEffect::OpenMenu,
+        } = event
+        else {
+            return None;
+        };
+        (dimension == "minecraft:overworld"
+            && world
+                .resources
+                .registry
+                .state(*state)
+                .is_some_and(|block| block.name == "minecraft:cartography_table"))
+        .then_some(*pos)
+    });
     let brewing_to_open = events.iter().find_map(|(dimension, event)| {
         let horizon_world::level::LevelEvent::Player {
             pos,
@@ -18358,6 +18402,9 @@ fn process_use_item_on(
     }
     if let Some(pos) = loom_to_open {
         open_loom_menu(writer, player, world, pos)?;
+    }
+    if let Some(pos) = cartography_to_open {
+        open_cartography_menu(writer, player, world, pos)?;
     }
     if let Some(pos) = beacon_to_open {
         open_beacon_menu(writer, player, world, pos)?;
@@ -22176,6 +22223,288 @@ fn process_loom_click(
     send_loom_state(writer, player, world, &menu)
 }
 
+/// `CartographyTableMenu.setupResultSlot`: cloning with an empty map
+/// (`minecraft:map`) yields two copies of the input map, paper zooms out
+/// (`MAP_POST_PROCESSING` 1 = scale, only for `extendable_maps`, here the
+/// filled map) and a glass pane locks (0 = lock). Vanilla only offers a
+/// result when the level holds the map's `MapItemSavedData` and refuses
+/// scale/lock for locked or max-scale maps; this server has no map data
+/// state yet, so a present `map_id` component stands in for the saved map
+/// and the locked/scale gates cannot be checked. The result preserves the
+/// input map's components and `map_id`; taking it consumes one of each
+/// input and strips the post-processing directive (vanilla's
+/// `onCraftedPostProcess` would instead mint a new scaled/locked map id,
+/// which needs the missing map data).
+fn cartography_result(world: &PreparedPlayWorld, inputs: &[Option<Stack>; 2]) -> Option<Stack> {
+    let name = |stack: &Option<Stack>| {
+        stack
+            .as_ref()
+            .and_then(|stack| world.resources.item_ids.name(stack.item))
+    };
+    cartography_result_for(name(&inputs[0]), name(&inputs[1]), inputs)
+}
+
+fn cartography_result_for(
+    map_name: Option<&str>,
+    extra_name: Option<&str>,
+    inputs: &[Option<Stack>; 2],
+) -> Option<Stack> {
+    use horizon_protocol::item::{Component, component};
+    let map = inputs[0].as_ref()?;
+    inputs[1].as_ref()?;
+    // The map slot only accepts stacks carrying a `map_id`.
+    if !matches!(map.component(component::MAP_ID), Some(Component::Int(_))) {
+        return None;
+    }
+    let (count, post) = match extra_name {
+        Some("minecraft:map") => (2, None),
+        Some("minecraft:paper") if map_name == Some("minecraft:filled_map") => (1, Some(1)),
+        Some("minecraft:glass_pane") => (1, Some(0)),
+        _ => return None,
+    };
+    let mut result = map.clone();
+    result.count = count;
+    if let Some(post) = post {
+        result
+            .added
+            .retain(|(kind, _)| *kind != component::MAP_POST_PROCESSING);
+        result
+            .added
+            .push((component::MAP_POST_PROCESSING, Component::Int(post)));
+        result
+            .removed
+            .retain(|kind| *kind != component::MAP_POST_PROCESSING);
+    }
+    result.wire = Default::default();
+    Some(result)
+}
+
+fn open_cartography_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<(), String> {
+    if let Some(chest) = player.open_chest {
+        close_invalid_chest_menu(writer, player, world, chest.container)?;
+    }
+    if player.crafting_table.is_some() {
+        close_crafting_table_menu(writer, player, Some(world), true)?;
+    }
+    if player.merchant.is_some() {
+        close_merchant_menu(writer, player, Some(world), true)?;
+    }
+    if player.furnace.is_some() {
+        close_furnace_menu(writer, player, Some(world), true)?;
+    }
+    if player.grindstone.is_some() {
+        close_grindstone_menu(writer, player, Some(world), true)?;
+    }
+    if player.loom.is_some() {
+        close_loom_menu(writer, player, Some(world), true)?;
+    }
+    if player.stonecutter.is_some() {
+        close_stonecutter_menu(writer, player, Some(world), true)?;
+    }
+    if player.crafter.is_some() {
+        close_crafter_menu(writer, player, Some(world), true)?;
+    }
+    if player.cartography.is_some() {
+        close_cartography_menu(writer, player, Some(world), true)?;
+    }
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id("minecraft:cartography_table"))
+        .ok_or("built-in menu registry has no minecraft:cartography_table")?;
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 15,
+                menu: menu_type,
+                title: horizon_world::nbt::Tag::compound([(
+                    "translate",
+                    horizon_world::nbt::Tag::String("container.cartography_table".into()),
+                )]),
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open cartography menu: {error}"))?;
+    let menu = OpenCartographyMenu {
+        container: 15,
+        pos,
+        state_id: 1,
+        inputs: [None, None],
+    };
+    player.cartography = Some(menu.clone());
+    send_cartography_state(writer, player, world, &menu)
+}
+
+fn send_cartography_state(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    menu: &OpenCartographyMenu,
+) -> Result<(), String> {
+    let slots = vec![
+        menu.inputs[0].clone(),
+        menu.inputs[1].clone(),
+        cartography_result(world, &menu.inputs),
+    ];
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.chest_menu_packet(
+                menu.container,
+                menu.state_id,
+                &slots,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("sync cartography menu: {error}"))
+}
+
+fn close_cartography_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+    notify_client: bool,
+) -> Result<(), String> {
+    let Some(menu) = player.cartography.take() else {
+        return Ok(());
+    };
+    if notify_client {
+        writer
+            .send(
+                &play::Clientbound::ContainerClose(play::ContainerClose {
+                    container: menu.container,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("close cartography menu: {error}"))?;
+    }
+    if let Some(world) = world {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        for stack in menu.inputs.into_iter().flatten() {
+            let moved = player.inventory.insert_stack(&stack, max_stack(stack.item));
+            if moved < stack.count {
+                let mut overflow = stack.clone();
+                overflow.count -= moved;
+                world.item_entities.spawn(
+                    overflow,
+                    player.death_drop_position(),
+                    [0.0, 0.1, 0.0],
+                )?;
+            }
+        }
+        if let Some(stack) = player.inventory.return_carried_to_storage(max_stack) {
+            world
+                .item_entities
+                .spawn(stack, player.death_drop_position(), [0.0, 0.1, 0.0])?;
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after cartography close: {error}"))?;
+    }
+    Ok(())
+}
+
+fn process_cartography_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    use horizon_protocol::item::component;
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.cartography.take() else {
+        return Ok(());
+    };
+    if packet.state == menu.state_id {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        if packet.slot == 2 {
+            if let Some(mut result) = cartography_result(world, &menu.inputs) {
+                // `onCraftedPostProcess` removes the directive on take;
+                // without map data the taken map keeps the input `map_id`.
+                result
+                    .added
+                    .retain(|(kind, _)| *kind != component::MAP_POST_PROCESSING);
+                result.wire = Default::default();
+                let taken = match packet.input {
+                    0 if player.inventory.carried_stack().is_none() => {
+                        player.inventory.set_carried(Some(result));
+                        true
+                    }
+                    1 => {
+                        let moved = player
+                            .inventory
+                            .insert_stack(&result, max_stack(result.item));
+                        moved >= result.count
+                    }
+                    _ => false,
+                };
+                if taken {
+                    for slot in 0..2 {
+                        if let Some(input) = menu.inputs[slot].as_mut() {
+                            input.count -= 1;
+                            if input.count <= 0 {
+                                menu.inputs[slot] = None;
+                            }
+                        }
+                    }
+                    world.publish_named_sound(
+                        player.position,
+                        "minecraft:ui.cartography_table.take_result",
+                        1.0,
+                        1.0,
+                    )?;
+                }
+            }
+        } else {
+            let mut slots = vec![menu.inputs[0].clone(), menu.inputs[1].clone(), None];
+            let changed = match packet.input {
+                0 => player.inventory.click_chest_menu(
+                    &mut slots,
+                    packet.slot,
+                    packet.button,
+                    packet.input,
+                    max_stack,
+                ),
+                1 if matches!(packet.button, 0 | 1) => {
+                    player
+                        .inventory
+                        .quick_move_chest_menu(&mut slots, packet.slot, max_stack)
+                }
+                _ => false,
+            };
+            if changed {
+                menu.inputs = [slots[0].take(), slots[1].take()];
+            }
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.cartography = Some(menu.clone());
+    send_cartography_state(writer, player, world, &menu)
+}
+
 fn beacon_pyramid_level(world: &PreparedPlayWorld, pos: BlockPos) -> i32 {
     let runtime = world
         .runtime
@@ -23747,6 +24076,25 @@ fn validate_open_menus(
             .sum::<f64>();
         if dist > 64.0 {
             close_loom_menu(writer, player, Some(world), true)?;
+        }
+    }
+    if let Some(menu) = &player.cartography {
+        let eye = [
+            player.position[0],
+            player.position[1] + player.eye_height(),
+            player.position[2],
+        ];
+        let dist = (0..3)
+            .map(|axis| {
+                let cell = f64::from([menu.pos.x, menu.pos.y, menu.pos.z][axis]);
+                (cell - eye[axis])
+                    .max(eye[axis] - cell - 1.0)
+                    .max(0.0)
+                    .powi(2)
+            })
+            .sum::<f64>();
+        if dist > 64.0 {
+            close_cartography_menu(writer, player, Some(world), true)?;
         }
     }
     if let Some(menu) = &player.beacon {
@@ -27558,6 +27906,83 @@ mod tests {
         assert_eq!(furnace_xp_award(1400, 0.99), 1);
         assert_eq!(furnace_xp_award(1400, 0.39), 2);
         assert_eq!(furnace_xp_award(0, 0.0), 0);
+    }
+
+    #[test]
+    fn cartography_result_clones_scales_and_locks_preserving_map_id() {
+        use horizon_protocol::item::{Component, component};
+        let mut map = Stack::new(10, 1);
+        map.added.push((component::MAP_ID, Component::Int(7)));
+        let extra = |item| Some(Stack::new(item, 3));
+        let inputs = |extra| [Some(map.clone()), extra];
+
+        // Clone: empty map yields two copies, same map_id, no directive.
+        let clone = cartography_result_for(
+            Some("minecraft:filled_map"),
+            Some("minecraft:map"),
+            &inputs(extra(11)),
+        )
+        .expect("clone result");
+        assert_eq!(clone.count, 2);
+        assert_eq!(clone.component(component::MAP_ID), Some(&Component::Int(7)));
+        assert_eq!(clone.component(component::MAP_POST_PROCESSING), None);
+
+        // Zoom out: paper yields one copy marked scale (1).
+        let scaled = cartography_result_for(
+            Some("minecraft:filled_map"),
+            Some("minecraft:paper"),
+            &inputs(extra(12)),
+        )
+        .expect("scale result");
+        assert_eq!(scaled.count, 1);
+        assert_eq!(
+            scaled.component(component::MAP_ID),
+            Some(&Component::Int(7))
+        );
+        assert_eq!(
+            scaled.component(component::MAP_POST_PROCESSING),
+            Some(&Component::Int(1))
+        );
+
+        // Lock: glass pane yields one copy marked lock (0).
+        let locked = cartography_result_for(
+            Some("minecraft:filled_map"),
+            Some("minecraft:glass_pane"),
+            &inputs(extra(13)),
+        )
+        .expect("lock result");
+        assert_eq!(locked.count, 1);
+        assert_eq!(
+            locked.component(component::MAP_POST_PROCESSING),
+            Some(&Component::Int(0))
+        );
+
+        // No result without a map_id, without an extra, or for other items;
+        // paper only zooms extendable (filled) maps.
+        let bare = [Some(Stack::new(10, 1)), extra(11)];
+        assert!(
+            cartography_result_for(Some("minecraft:filled_map"), Some("minecraft:map"), &bare)
+                .is_none()
+        );
+        assert!(
+            cartography_result_for(Some("minecraft:filled_map"), None, &inputs(None)).is_none()
+        );
+        assert!(
+            cartography_result_for(
+                Some("minecraft:filled_map"),
+                Some("minecraft:stick"),
+                &inputs(extra(14))
+            )
+            .is_none()
+        );
+        assert!(
+            cartography_result_for(
+                Some("minecraft:ocean_explorer_map"),
+                Some("minecraft:paper"),
+                &inputs(extra(12))
+            )
+            .is_none()
+        );
     }
 
     #[test]

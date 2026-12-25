@@ -10164,6 +10164,11 @@ struct AdvancementEventContext<'a> {
     /// Structure ids whose pieces' bounding boxes contain the player
     /// (vanilla `LocationPredicate.structures`).
     structures: &'a [String],
+    /// Equipped item names by equipment slot name (mainhand, offhand,
+    /// head, chest, legs, feet) for `minecraft:equipment`.
+    equipment: &'a [(&'a str, Option<String>)],
+    /// Block name under the player's feet for `minecraft:stepping_on`.
+    stepping_on: Option<&'a str>,
 }
 
 /// Structure ids containing `pos`, the vanilla way: the player
@@ -10313,8 +10318,9 @@ fn location_predicate_matches(
 }
 
 /// The `player` condition: an entity-properties predicate over the
-/// player. Only the `minecraft:location` sub-predicate is evaluated;
-/// equipment/stepping-on/flags and friends do not grant yet.
+/// player. `minecraft:location`, `minecraft:equipment` (item holder
+/// sets per slot) and `minecraft:stepping_on` (block holder set) are
+/// evaluated; flags and friends do not grant yet.
 fn player_condition_matches(
     value: &serde_json::Value,
     context: &AdvancementEventContext<'_>,
@@ -10323,8 +10329,28 @@ fn player_condition_matches(
     let Some(predicate) = value["predicate"].as_object() else {
         return false;
     };
-    predicate.iter().all(|(name, want)| {
-        name == "minecraft:location" && location_predicate_matches(want, context, loot)
+    predicate.iter().all(|(name, want)| match name.as_str() {
+        "minecraft:location" => location_predicate_matches(want, context, loot),
+        "minecraft:equipment" => want.as_object().is_some_and(|slots| {
+            slots.iter().all(|(slot, item_predicate)| {
+                let equipped = context
+                    .equipment
+                    .iter()
+                    .find(|(name, _)| name == slot)
+                    .and_then(|(_, item)| item.as_deref());
+                item_predicate.as_object().is_some_and(|fields| {
+                    fields.iter().all(|(field, holder)| {
+                        field == "items"
+                            && equipped
+                                .is_some_and(|item| holder_set_matches(holder, "item", item, loot))
+                    })
+                })
+            })
+        }),
+        "minecraft:stepping_on" => context.stepping_on.is_some_and(|block| {
+            holder_set_matches(&want["block"]["blocks"], "block", block, loot)
+        }),
+        _ => false,
     })
 }
 
@@ -10502,6 +10528,40 @@ fn drain_advancement_triggers(
     } else {
         Vec::new()
     };
+    let equipment: Vec<(&str, Option<String>)> = player
+        .inventory
+        .equipment_snapshot(player.selected_slot)
+        .into_iter()
+        .map(|(slot, stack)| {
+            let name = match slot {
+                0 => "mainhand",
+                1 => "offhand",
+                2 => "feet",
+                3 => "legs",
+                4 => "chest",
+                _ => "head",
+            };
+            let item = stack
+                .and_then(|stack| world.resources.item_ids.name(stack.item).map(str::to_owned));
+            (name, item)
+        })
+        .collect();
+    let stepping_on = {
+        let pos = BlockPos::new(
+            player.position[0].floor() as i32,
+            player.position[1].floor() as i32 - 1,
+            player.position[2].floor() as i32,
+        );
+        let runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        runtime
+            .dimension("minecraft:overworld")
+            .map(|dimension| dimension.resident().level().block_state(pos))
+            .and_then(|state| world.resources.registry.state(state))
+            .map(|block| block.name.clone())
+    };
     let loot = &world.resources.loot;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -10527,6 +10587,8 @@ fn drain_advancement_triggers(
                 position: player.position,
                 biome: biome.as_ref().and_then(|biome| biome.as_deref()),
                 structures: &structures,
+                equipment: &equipment,
+                stepping_on: stepping_on.as_deref(),
             };
             let matched = match trigger {
                 "minecraft:recipe_crafted" => crafted.iter().any(|(recipe_id, ingredients)| {
@@ -29762,6 +29824,8 @@ mod tests {
             position,
             biome,
             structures: &[],
+            equipment: &[],
+            stepping_on: None,
         }
     }
 
@@ -29853,6 +29917,11 @@ mod tests {
         ));
         let powder = serde_json::json!({"player": {"predicate": {"minecraft:equipment": {"feet": {"items": "minecraft:leather_boots"}}, "minecraft:stepping_on": {"block": {"blocks": "minecraft:powder_snow"}}}}});
         assert!(!advancement_conditions_match(&powder, &here, &loot));
+        let boots = [("feet", Some("minecraft:leather_boots".to_owned()))];
+        let mut on_powder = here;
+        on_powder.equipment = &boots;
+        on_powder.stepping_on = Some("minecraft:powder_snow");
+        assert!(advancement_conditions_match(&powder, &on_powder, &loot));
     }
 
     #[test]

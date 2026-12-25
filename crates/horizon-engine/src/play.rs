@@ -3105,8 +3105,10 @@ impl PlayServer {
         let fall_events = world.mob_entities.tick(
             |mob| {
                 let definition = crate::mob_entity::definition(&mob.kind)?;
-                // Boats never wander; they float and wait for a rider.
-                if crate::mob_entity::is_boat(&mob.kind) {
+                // Boats/minecarts never wander; they wait for a rider.
+                if crate::mob_entity::is_boat(&mob.kind)
+                    || crate::mob_entity::is_minecart(&mob.kind)
+                {
                     return Some(crate::mob_entity::MobSteer {
                         velocity: [0.0, 0.0],
                         jump_velocity: None,
@@ -10444,8 +10446,12 @@ fn process_mob_interact(
     // equine may buck the rider off instead (vanilla taming by riding);
     // success tames it to the rider.
     if held.is_none()
-        && (is_mountable(&mob.kind) || crate::mob_entity::is_boat(&mob.kind))
-        && (mob.saddled || crate::mob_entity::is_boat(&mob.kind))
+        && (is_mountable(&mob.kind)
+            || crate::mob_entity::is_boat(&mob.kind)
+            || mob.kind == "minecraft:minecart")
+        && (mob.saddled
+            || crate::mob_entity::is_boat(&mob.kind)
+            || mob.kind == "minecraft:minecart")
         && mob.passengers.len() < crate::mob_entity::MobEntityStore::seat_capacity(&mob.kind)
         && player.riding.is_none()
         && !mob.baby

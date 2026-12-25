@@ -60,6 +60,11 @@ pub(crate) fn is_boat(kind: &str) -> bool {
     kind.ends_with("_boat") || kind.ends_with("_raft")
 }
 
+/// Minecart vehicle kinds (only the plain cart takes a passenger).
+pub(crate) fn is_minecart(kind: &str) -> bool {
+    kind == "minecraft:minecart" || kind.ends_with("_minecart")
+}
+
 /// Kinds that swim instead of walking when in water.
 pub(crate) fn is_aquatic(kind: &str) -> bool {
     matches!(
@@ -1193,6 +1198,28 @@ fn boat_definition(kind: &'static str) -> MobDefinition {
     }
 }
 
+fn minecart_definition(kind: &'static str) -> MobDefinition {
+    MobDefinition {
+        kind,
+        width: 0.98,
+        height: 0.7,
+        step_height: 0.0,
+        max_health: 40.0,
+        xp_reward: (0, 0),
+        hostile: false,
+        burns_in_daylight: false,
+        ranged: false,
+        explodes: false,
+        neutral_in_daylight: false,
+        neutral_until_provoked: false,
+        hops_and_splits: false,
+        attacks_hostiles: false,
+        projectile: "minecraft:arrow",
+        flies: false,
+        beam: false,
+    }
+}
+
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
     match kind {
         "minecraft:zombie" => Some(ZOMBIE),
@@ -1299,6 +1326,15 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:pale_oak_chest_boat" => Some(boat_definition("minecraft:pale_oak_chest_boat")),
         "minecraft:bamboo_raft" => Some(boat_definition("minecraft:bamboo_raft")),
         "minecraft:bamboo_chest_raft" => Some(boat_definition("minecraft:bamboo_chest_raft")),
+        "minecraft:minecart" => Some(minecart_definition("minecraft:minecart")),
+        "minecraft:chest_minecart" => Some(minecart_definition("minecraft:chest_minecart")),
+        "minecraft:furnace_minecart" => Some(minecart_definition("minecraft:furnace_minecart")),
+        "minecraft:tnt_minecart" => Some(minecart_definition("minecraft:tnt_minecart")),
+        "minecraft:hopper_minecart" => Some(minecart_definition("minecraft:hopper_minecart")),
+        "minecraft:spawner_minecart" => Some(minecart_definition("minecraft:spawner_minecart")),
+        "minecraft:command_block_minecart" => {
+            Some(minecart_definition("minecraft:command_block_minecart"))
+        }
         _ => None,
     }
 }

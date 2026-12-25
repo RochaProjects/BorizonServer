@@ -1767,6 +1767,7 @@ fn load_runtime_entity_chunk(
                 villager_profession,
                 villager_level,
                 villager_xp,
+                trade_uses,
                 saddled,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
@@ -1796,6 +1797,7 @@ fn load_runtime_entity_chunk(
                             villager_level,
                             villager_xp,
                         );
+                        stores.mob_entities.set_trade_uses(id, trade_uses);
                         if let Some(owner) = owner {
                             stores.mob_entities.set_owner(id, owner);
                             if sitting {
@@ -8009,6 +8011,7 @@ struct PlayerSession {
     inventory: PlayerInventory,
     open_chest: Option<OpenChestMenu>,
     crafting_table: Option<OpenCraftingTable>,
+    merchant: Option<OpenMerchant>,
     health: f32,
     health_state: Option<crate::survival::PlayerHealth>,
     last_player_attacker: Option<(String, u64)>,
@@ -8069,6 +8072,15 @@ struct OpenChestMenu {
     container: i32,
     positions: [BlockPos; 2],
     part_count: usize,
+    state_id: i32,
+}
+
+#[derive(Clone, Debug)]
+struct OpenMerchant {
+    container: i32,
+    villager_id: i32,
+    costs: [Option<Stack>; 2],
+    selected: Option<usize>,
     state_id: i32,
 }
 
@@ -8295,6 +8307,7 @@ impl PlayerSession {
             inventory: PlayerInventory::default(),
             open_chest: None,
             crafting_table: None,
+            merchant: None,
             health: 20.0,
             health_state: None,
             last_player_attacker: None,
@@ -10025,6 +10038,14 @@ fn process_mob_interact(
         world.mob_entities.toggle_sitting(target_id);
         return Ok(());
     }
+    // Villager trading: right-click opens the merchant menu (name tag
+    // still renames, like vanilla).
+    if mob.kind == "minecraft:villager"
+        && !mob.baby
+        && held.as_deref() != Some("minecraft:name_tag")
+    {
+        return open_merchant_menu(writer, player, world, &mob);
+    }
     let Some(held) = held else {
         return Ok(());
     };
@@ -10121,50 +10142,6 @@ fn process_mob_interact(
                 1.0,
                 1.0,
             )?;
-        }
-        ("minecraft:villager", "minecraft:emerald") => {
-            // Trade slice: the modelled profession sells its signature
-            // good for one emerald (full trade UI/offers later); each
-            // trade earns villager XP toward the next level badge.
-            if !creative {
-                player.inventory.consume_hand(hand, player.selected_slot);
-                sync_inventory = true;
-            }
-            let profession = mob
-                .villager_profession
-                .clone()
-                .unwrap_or_else(|| crate::mob_entity::villager_profession_for(mob.uuid).to_owned());
-            let (goods, count) = match profession.as_str() {
-                "minecraft:farmer" => ("minecraft:bread", 6),
-                "minecraft:librarian" => ("minecraft:bookshelf", 1),
-                "minecraft:cleric" => ("minecraft:redstone", 2),
-                "minecraft:armorer" => ("minecraft:iron_helmet", 1),
-                "minecraft:butcher" => ("minecraft:cooked_porkchop", 5),
-                "minecraft:fisherman" => ("minecraft:cooked_cod", 6),
-                "minecraft:fletcher" => ("minecraft:arrow", 16),
-                "minecraft:leatherworker" => ("minecraft:leather_leggings", 1),
-                "minecraft:mason" => ("minecraft:brick", 10),
-                "minecraft:shepherd" => ("minecraft:shears", 1),
-                "minecraft:toolsmith" => ("minecraft:iron_pickaxe", 1),
-                "minecraft:weaponsmith" => ("minecraft:iron_sword", 1),
-                _ => ("minecraft:map", 1), // cartographer
-            };
-            if let Some(stack) = item_stack_by_name(world, goods, count) {
-                world.item_entities.spawn(
-                    stack,
-                    [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
-                    [0.0, 0.2, 0.0],
-                )?;
-            }
-            world.publish_named_sound(mob.position, "minecraft:entity.villager.trade", 1.0, 1.0)?;
-            if world.mob_entities.add_villager_xp(target_id, 2) {
-                world.publish_named_sound(
-                    mob.position,
-                    "minecraft:entity.villager.yes",
-                    1.0,
-                    1.0,
-                )?;
-            }
         }
         (_, "minecraft:name_tag") => {
             if let Some(name) = player.inventory.held_custom_name(player.selected_slot) {
@@ -14614,6 +14591,25 @@ fn process_play_packet(
         play::Serverbound::PlaceRecipe(packet) => {
             process_place_recipe(writer, player, packet, world)?;
         }
+        play::Serverbound::SelectTrade(packet) => {
+            process_select_trade(writer, player, packet.item, world)?;
+        }
+        play::Serverbound::ContainerClick(packet)
+            if player
+                .merchant
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_merchant_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .merchant
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            close_merchant_menu(writer, player, world, false)?;
+        }
         play::Serverbound::ContainerClick(packet)
             if player
                 .crafting_table
@@ -14625,7 +14621,8 @@ fn process_play_packet(
         play::Serverbound::ContainerClick(packet)
             if packet.container == 0
                 && player.open_chest.is_none()
-                && player.crafting_table.is_none() =>
+                && player.crafting_table.is_none()
+                && player.merchant.is_none() =>
         {
             if packet.state == player.inventory.state_id() {
                 let overflow = if packet.slot == 0 && packet.input == 0 && packet.button == 0 {
@@ -16464,6 +16461,428 @@ fn save_chest_menu_slots(
     Ok(())
 }
 
+/// World day number (for villager restock).
+fn world_day(world: &PreparedPlayWorld) -> i64 {
+    let runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    runtime
+        .dimension("minecraft:overworld")
+        .map_or(0, |dimension| dimension.day_time())
+        .div_euclid(24_000)
+}
+
+fn merchant_offers_packet(
+    world: &PreparedPlayWorld,
+    container: i32,
+    mob: &MobEntity,
+) -> Option<play::MerchantOffers> {
+    let profession = mob
+        .villager_profession
+        .clone()
+        .unwrap_or_else(|| crate::mob_entity::villager_profession_for(mob.uuid).to_owned());
+    let mut offers = Vec::new();
+    for (index, offer) in crate::mob_entity::villager_offers(&profession, mob.villager_level)
+        .into_iter()
+        .enumerate()
+    {
+        let cost =
+            |item: (&str, i32)| {
+                world.resources.item_ids.id(item.0).map(|id| {
+                    horizon_protocol::packets::play::NetCost {
+                        item: id,
+                        count: item.1,
+                        components: Vec::new(),
+                    }
+                })
+            };
+        offers.push(horizon_protocol::packets::play::NetOffer {
+            cost_a: cost(offer.cost_a)?,
+            result: item_stack_by_name(world, offer.result.0, offer.result.1)?,
+            cost_b: match offer.cost_b {
+                Some(cost_b) => Some(cost(cost_b)?),
+                None => None,
+            },
+            out_of_stock: mob.trade_uses.get(index).copied().unwrap_or(0) >= offer.max_uses,
+            uses: mob.trade_uses.get(index).copied().unwrap_or(0),
+            max_uses: offer.max_uses,
+            xp: offer.xp,
+            special_price: 0,
+            price_multiplier: 0.05,
+            demand: 0,
+        });
+    }
+    Some(play::MerchantOffers {
+        container,
+        offers,
+        level: i32::from(mob.villager_level),
+        xp: mob.villager_xp,
+        show_progress: true,
+        can_restock: true,
+    })
+}
+
+/// The offer the current payment slots satisfy, if any: the selected
+/// offer wins, otherwise the first matching in-stock offer (vanilla
+/// `MerchantMenu.getResult` recomputes from the payment slots).
+fn merchant_result(
+    world: &PreparedPlayWorld,
+    menu: &OpenMerchant,
+    mob: &MobEntity,
+) -> Option<(usize, crate::mob_entity::TradeOffer, Stack)> {
+    let profession = mob
+        .villager_profession
+        .clone()
+        .unwrap_or_else(|| crate::mob_entity::villager_profession_for(mob.uuid).to_owned());
+    let offers = crate::mob_entity::villager_offers(&profession, mob.villager_level);
+    let satisfies = |slot: &Option<Stack>, want: Option<(&str, i32)>| match (slot, want) {
+        (_, None) => true,
+        (Some(stack), Some((name, count))) => {
+            stack.count >= count && world.resources.item_ids.name(stack.item) == Some(name)
+        }
+        (None, Some(_)) => false,
+    };
+    let mut order: Vec<usize> = menu.selected.into_iter().collect();
+    order.extend((0..offers.len()).filter(|index| Some(*index) != menu.selected));
+    for index in order {
+        let offer = offers[index];
+        if mob.trade_uses.get(index).copied().unwrap_or(0) >= offer.max_uses {
+            continue;
+        }
+        if satisfies(&menu.costs[0], Some(offer.cost_a))
+            && satisfies(&menu.costs[1], offer.cost_b)
+            && let Some(result) = item_stack_by_name(world, offer.result.0, offer.result.1)
+        {
+            return Some((index, offer, result));
+        }
+    }
+    None
+}
+
+fn send_merchant_state(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    menu: &OpenMerchant,
+) -> Result<(), String> {
+    let result = world
+        .mob_entities
+        .get(menu.villager_id)
+        .and_then(|mob| merchant_result(world, menu, &mob))
+        .map(|(_, _, result)| result);
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.merchant_menu_packet(
+                menu.container,
+                menu.state_id,
+                &menu.costs,
+                result,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("sync merchant menu: {error}"))
+}
+
+fn open_merchant_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    mob: &MobEntity,
+) -> Result<(), String> {
+    if let Some(chest) = player.open_chest {
+        close_invalid_chest_menu(writer, player, world, chest.container)?;
+    }
+    if player.crafting_table.is_some() {
+        close_crafting_table_menu(writer, player, Some(world), true)?;
+    }
+    if player.merchant.is_some() {
+        close_merchant_menu(writer, player, Some(world), true)?;
+    }
+    world.mob_entities.restock_trades(mob.id, world_day(world));
+    let Some(mob) = world.mob_entities.get(mob.id) else {
+        return Ok(());
+    };
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id("minecraft:merchant"))
+        .ok_or("built-in menu registry has no minecraft:merchant")?;
+    let title = match &mob.custom_name {
+        Some(name) => horizon_world::nbt::Tag::compound([(
+            "text",
+            horizon_world::nbt::Tag::String(name.as_str().into()),
+        )]),
+        None => horizon_world::nbt::Tag::compound([(
+            "translate",
+            horizon_world::nbt::Tag::String("entity.minecraft.villager".into()),
+        )]),
+    };
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 3,
+                menu: menu_type,
+                title,
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open merchant menu: {error}"))?;
+    let menu = OpenMerchant {
+        container: 3,
+        villager_id: mob.id,
+        costs: [None, None],
+        selected: None,
+        state_id: 1,
+    };
+    if let Some(offers) = merchant_offers_packet(world, menu.container, &mob) {
+        writer
+            .send(&play::Clientbound::MerchantOffers(offers).encode())
+            .map_err(|error| format!("send merchant offers: {error}"))?;
+    }
+    player.merchant = Some(menu.clone());
+    send_merchant_state(writer, player, world, &menu)
+}
+
+fn close_merchant_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+    notify_client: bool,
+) -> Result<(), String> {
+    let Some(mut menu) = player.merchant.take() else {
+        return Ok(());
+    };
+    if notify_client {
+        writer
+            .send(
+                &play::Clientbound::ContainerClose(play::ContainerClose {
+                    container: menu.container,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("close merchant menu: {error}"))?;
+    }
+    if let Some(world) = world {
+        let max_stack = |item: i32| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        let mut overflow = player
+            .inventory
+            .return_merchant_costs(&mut menu.costs, max_stack);
+        if let Some(stack) = player.inventory.return_carried_to_storage(max_stack) {
+            overflow.push(stack);
+        }
+        for stack in overflow {
+            world.item_entities.spawn(
+                stack,
+                [
+                    player.position[0],
+                    player.position[1] + 0.25,
+                    player.position[2],
+                ],
+                [0.0, 0.1, 0.0],
+            )?;
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after closing merchant: {error}"))?;
+    }
+    Ok(())
+}
+
+fn process_select_trade(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    index: i32,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.merchant.clone() else {
+        return Ok(());
+    };
+    let Some(mob) = world.mob_entities.get(menu.villager_id) else {
+        return close_merchant_menu(writer, player, Some(world), true);
+    };
+    let profession = mob
+        .villager_profession
+        .clone()
+        .unwrap_or_else(|| crate::mob_entity::villager_profession_for(mob.uuid).to_owned());
+    let offers = crate::mob_entity::villager_offers(&profession, mob.villager_level);
+    let Ok(index) = usize::try_from(index) else {
+        return Ok(());
+    };
+    let Some(offer) = offers.get(index) else {
+        return Ok(());
+    };
+    menu.selected = Some(index);
+    if let (Some(cost_a), cost_b) = (
+        item_stack_by_name(world, offer.cost_a.0, offer.cost_a.1),
+        offer
+            .cost_b
+            .and_then(|cost| item_stack_by_name(world, cost.0, cost.1)),
+    ) {
+        player
+            .inventory
+            .fill_trade_costs(&mut menu.costs, &cost_a, cost_b.as_ref(), |item| {
+                world
+                    .resources
+                    .item_ids
+                    .name(item)
+                    .map(|name| world.resources.loot.max_stack(name))
+                    .unwrap_or(64)
+            });
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.merchant = Some(menu.clone());
+    send_merchant_state(writer, player, world, &menu)
+}
+
+fn process_merchant_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.merchant.clone() else {
+        return Ok(());
+    };
+    let Some(mob) = world.mob_entities.get(menu.villager_id) else {
+        return close_merchant_menu(writer, player, Some(world), true);
+    };
+    // Walking away closes the trade, like a chest menu.
+    let distance = (0..3)
+        .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+        .sum::<f64>();
+    if distance > 64.0 {
+        return close_merchant_menu(writer, player, Some(world), true);
+    }
+    let max_stack = |item: i32| {
+        world
+            .resources
+            .item_ids
+            .name(item)
+            .map(|name| world.resources.loot.max_stack(name))
+            .unwrap_or(64)
+    };
+    if packet.state == menu.state_id {
+        if packet.slot == 2 && matches!(packet.input, 0 | 1) {
+            // Take the result: complete the trade (shift-click repeats
+            // while payment and stock last).
+            let repeats = if packet.input == 1 { 64 } else { 1 };
+            let mut traded = false;
+            let mut levelled = false;
+            for _ in 0..repeats {
+                let Some(mob) = world.mob_entities.get(menu.villager_id) else {
+                    break;
+                };
+                let Some((index, offer, result)) = merchant_result(world, &menu, &mob) else {
+                    break;
+                };
+                if !world
+                    .mob_entities
+                    .record_trade(menu.villager_id, index, offer.max_uses)
+                {
+                    break;
+                }
+                for (slot, want) in menu
+                    .costs
+                    .iter_mut()
+                    .zip([Some(offer.cost_a), offer.cost_b])
+                {
+                    if let (Some(stack), Some((_, count))) = (slot.as_mut(), want) {
+                        stack.count -= count;
+                        if stack.count <= 0 {
+                            *slot = None;
+                        }
+                    }
+                }
+                let limit = max_stack(result.item);
+                if let Some(overflow) = player.inventory.take_trade_result(result, limit) {
+                    world.item_entities.spawn(
+                        overflow,
+                        player.death_drop_position(),
+                        [0.0, 0.1, 0.0],
+                    )?;
+                }
+                if world
+                    .mob_entities
+                    .add_villager_xp(menu.villager_id, offer.xp)
+                {
+                    levelled = true;
+                }
+                // Vanilla rewards player XP for most trades.
+                {
+                    let mut random = world
+                        .loot_random
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    world.experience_orbs.spawn_reward(
+                        offer.xp.max(0) as u32,
+                        mob.position,
+                        &mut *random,
+                    )?;
+                }
+                traded = true;
+                if packet.input == 0 {
+                    break;
+                }
+            }
+            if traded {
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.villager.trade",
+                    1.0,
+                    1.0,
+                )?;
+                if levelled {
+                    world.publish_named_sound(
+                        mob.position,
+                        "minecraft:entity.villager.yes",
+                        1.0,
+                        1.0,
+                    )?;
+                }
+                if let Some(mob) = world.mob_entities.get(menu.villager_id)
+                    && let Some(offers) = merchant_offers_packet(world, menu.container, &mob)
+                {
+                    writer
+                        .send(&play::Clientbound::MerchantOffers(offers).encode())
+                        .map_err(|error| format!("refresh merchant offers: {error}"))?;
+                }
+            }
+        } else if packet.input == 1 {
+            player
+                .inventory
+                .quick_move_merchant_menu(&mut menu.costs, packet.slot, max_stack);
+        } else {
+            player.inventory.click_merchant_menu(
+                &mut menu.costs,
+                packet.slot,
+                packet.button,
+                packet.input,
+                max_stack,
+            );
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.merchant = Some(menu.clone());
+    send_merchant_state(writer, player, world, &menu)
+}
+
 fn open_chest_menu(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -17139,6 +17558,17 @@ fn validate_open_menus(
         .is_some_and(|menu| !crafting_table_is_valid(player, world, menu.position))
     {
         close_crafting_table_menu(writer, player, Some(world), true)?;
+    }
+    if let Some(menu) = &player.merchant {
+        let valid = world.mob_entities.get(menu.villager_id).is_some_and(|mob| {
+            (0..3)
+                .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                .sum::<f64>()
+                <= 64.0
+        });
+        if !valid {
+            close_merchant_menu(writer, player, Some(world), true)?;
+        }
     }
     Ok(())
 }

@@ -48,6 +48,7 @@ pub(crate) enum RestoredEntity {
         villager_profession: Option<String>,
         villager_level: u8,
         villager_xp: i32,
+        trade_uses: Vec<i32>,
         saddled: bool,
     },
 }
@@ -315,6 +316,17 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 villager_xp: number(tag.get("Xp"))
                     .map(|value| value.clamp(0, 250) as i32)
                     .unwrap_or(0),
+                trade_uses: match tag.get("Offers").and_then(|offers| offers.get("Recipes")) {
+                    Some(Tag::List(recipes)) => recipes
+                        .iter()
+                        .map(|recipe| {
+                            number(recipe.get("uses"))
+                                .map(|value| value.clamp(0, 1024) as i32)
+                                .unwrap_or(0)
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                },
                 saddled: number(tag.get("Saddled")).is_some_and(|value| value != 0),
             })
         }
@@ -435,6 +447,20 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
             ]),
         );
         put(&mut tag, "Xp", Tag::Int(mob.villager_xp.clamp(0, 250)));
+        if !mob.trade_uses.is_empty() {
+            // Vanilla Offers shape; only uses are modelled, the offer
+            // list itself is rebuilt from profession/level on open.
+            let recipes = mob
+                .trade_uses
+                .iter()
+                .map(|uses| Tag::compound([("uses", Tag::Int(*uses))]))
+                .collect();
+            put(
+                &mut tag,
+                "Offers",
+                Tag::compound([("Recipes", Tag::List(recipes))]),
+            );
+        }
     }
     if mob.saddled {
         put(&mut tag, "Saddled", Tag::Byte(1));
@@ -773,6 +799,8 @@ mod tests {
             villager_profession: None,
             villager_level: 1,
             villager_xp: 0,
+            trade_uses: Vec::new(),
+            trade_restock_day: -1,
             saddled: false,
             rider: None,
             last_seen_pos: None,

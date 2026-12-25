@@ -1344,6 +1344,202 @@ pub(crate) fn villager_profession_for(uuid: u128) -> &'static str {
 /// Vanilla villager level thresholds (XP total to reach levels 1..=5).
 pub(crate) const VILLAGER_LEVEL_XP: [i32; 5] = [0, 10, 70, 150, 250];
 
+/// One merchant offer: costs and result by item name, the vanilla
+/// `maxUses` before restock and the villager XP one trade earns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TradeOffer {
+    pub(crate) cost_a: (&'static str, i32),
+    pub(crate) cost_b: Option<(&'static str, i32)>,
+    pub(crate) result: (&'static str, i32),
+    pub(crate) max_uses: i32,
+    pub(crate) xp: i32,
+}
+
+const fn offer(
+    cost_a: (&'static str, i32),
+    result: (&'static str, i32),
+    max_uses: i32,
+    xp: i32,
+) -> TradeOffer {
+    TradeOffer {
+        cost_a,
+        cost_b: None,
+        result,
+        max_uses,
+        xp,
+    }
+}
+
+/// Offers unlocked at `level` for a profession: two per level, in the
+/// vanilla shape (buy the profession's goods for emeralds, sell its raw
+/// material for emeralds). Deterministic per profession until the data
+/// pack trade tables land; counts follow the vanilla tables' scale.
+pub(crate) fn villager_offers(profession: &str, level: u8) -> Vec<TradeOffer> {
+    use offer as o;
+    let e = "minecraft:emerald";
+    let all: [TradeOffer; 10] = match profession {
+        "minecraft:farmer" => [
+            o(("minecraft:wheat", 20), (e, 1), 16, 2),
+            o((e, 1), ("minecraft:bread", 6), 16, 1),
+            o(("minecraft:carrot", 22), (e, 1), 16, 5),
+            o((e, 1), ("minecraft:pumpkin_pie", 4), 12, 5),
+            o(("minecraft:potato", 26), (e, 1), 16, 10),
+            o((e, 1), ("minecraft:apple", 4), 12, 10),
+            o(("minecraft:beetroot", 15), (e, 1), 16, 15),
+            o((e, 3), ("minecraft:cookie", 18), 12, 15),
+            o(("minecraft:melon", 4), (e, 1), 16, 30),
+            o((e, 3), ("minecraft:cake", 1), 12, 30),
+        ],
+        "minecraft:librarian" => [
+            o(("minecraft:paper", 24), (e, 1), 16, 2),
+            o((e, 9), ("minecraft:bookshelf", 1), 12, 1),
+            o(("minecraft:book", 4), (e, 1), 16, 5),
+            o((e, 1), ("minecraft:lantern", 1), 12, 5),
+            o(("minecraft:ink_sac", 5), (e, 1), 16, 10),
+            o((e, 1), ("minecraft:glass", 4), 12, 10),
+            o(("minecraft:writable_book", 2), (e, 1), 16, 15),
+            o((e, 5), ("minecraft:clock", 1), 12, 15),
+            o(("minecraft:compass", 1), (e, 1), 16, 30),
+            o((e, 20), ("minecraft:name_tag", 1), 12, 30),
+        ],
+        "minecraft:cleric" => [
+            o(("minecraft:rotten_flesh", 32), (e, 1), 16, 2),
+            o((e, 1), ("minecraft:redstone", 2), 12, 1),
+            o(("minecraft:gold_ingot", 3), (e, 1), 16, 5),
+            o((e, 1), ("minecraft:lapis_lazuli", 1), 12, 5),
+            o(("minecraft:rabbit_foot", 2), (e, 1), 16, 10),
+            o((e, 5), ("minecraft:glowstone", 1), 12, 10),
+            o(("minecraft:scute", 4), (e, 1), 16, 15),
+            o((e, 5), ("minecraft:ender_pearl", 1), 12, 15),
+            o(("minecraft:nether_wart", 22), (e, 1), 16, 30),
+            o((e, 3), ("minecraft:experience_bottle", 1), 12, 30),
+        ],
+        "minecraft:armorer" => [
+            o(("minecraft:coal", 15), (e, 1), 16, 2),
+            o((e, 5), ("minecraft:iron_helmet", 1), 12, 1),
+            o(("minecraft:iron_ingot", 4), (e, 1), 16, 5),
+            o((e, 9), ("minecraft:iron_chestplate", 1), 12, 5),
+            o(("minecraft:lava_bucket", 1), (e, 1), 16, 10),
+            o((e, 4), ("minecraft:chainmail_boots", 1), 12, 10),
+            o(("minecraft:diamond", 1), (e, 1), 16, 15),
+            o((e, 12), ("minecraft:diamond_leggings", 1), 12, 15),
+            o(("minecraft:flint", 24), (e, 1), 16, 30),
+            o((e, 16), ("minecraft:diamond_chestplate", 1), 12, 30),
+        ],
+        "minecraft:butcher" => [
+            o(("minecraft:chicken", 14), (e, 1), 16, 2),
+            o((e, 1), ("minecraft:cooked_porkchop", 5), 16, 1),
+            o(("minecraft:rabbit", 4), (e, 1), 16, 5),
+            o((e, 1), ("minecraft:cooked_chicken", 8), 16, 5),
+            o(("minecraft:porkchop", 7), (e, 1), 16, 10),
+            o((e, 1), ("minecraft:cooked_rabbit", 4), 16, 10),
+            o(("minecraft:beef", 10), (e, 1), 16, 15),
+            o((e, 1), ("minecraft:cooked_beef", 3), 16, 15),
+            o(("minecraft:sweet_berries", 10), (e, 1), 16, 30),
+            o((e, 1), ("minecraft:dried_kelp_block", 1), 16, 30),
+        ],
+        "minecraft:fisherman" => [
+            o(("minecraft:string", 20), (e, 1), 16, 2),
+            o((e, 1), ("minecraft:cooked_cod", 6), 16, 1),
+            o(("minecraft:cod", 15), (e, 1), 16, 5),
+            o((e, 1), ("minecraft:cooked_salmon", 6), 16, 5),
+            o(("minecraft:salmon", 13), (e, 1), 16, 10),
+            o((e, 3), ("minecraft:fishing_rod", 1), 12, 10),
+            o(("minecraft:tropical_fish", 6), (e, 1), 16, 15),
+            o((e, 4), ("minecraft:campfire", 1), 12, 15),
+            o(("minecraft:pufferfish", 4), (e, 1), 16, 30),
+            o((e, 1), ("minecraft:boat", 1), 12, 30),
+        ],
+        "minecraft:fletcher" => [
+            o(("minecraft:stick", 32), (e, 1), 16, 2),
+            o((e, 1), ("minecraft:arrow", 16), 16, 1),
+            o(("minecraft:flint", 26), (e, 1), 16, 5),
+            o((e, 2), ("minecraft:bow", 1), 12, 5),
+            o(("minecraft:string", 14), (e, 1), 16, 10),
+            o((e, 3), ("minecraft:crossbow", 1), 12, 10),
+            o(("minecraft:feather", 24), (e, 1), 16, 15),
+            o((e, 5), ("minecraft:tipped_arrow", 5), 12, 15),
+            o(("minecraft:gravel", 10), (e, 1), 16, 30),
+            o((e, 8), ("minecraft:spectral_arrow", 5), 12, 30),
+        ],
+        "minecraft:leatherworker" => [
+            o(("minecraft:leather", 6), (e, 1), 16, 2),
+            o((e, 3), ("minecraft:leather_leggings", 1), 12, 1),
+            o(("minecraft:flint", 26), (e, 1), 16, 5),
+            o((e, 5), ("minecraft:leather_chestplate", 1), 12, 5),
+            o(("minecraft:rabbit_hide", 9), (e, 1), 16, 10),
+            o((e, 4), ("minecraft:leather_helmet", 1), 12, 10),
+            o(("minecraft:scute", 4), (e, 1), 16, 15),
+            o((e, 6), ("minecraft:saddle", 1), 12, 15),
+            o(("minecraft:leather", 6), (e, 1), 16, 30),
+            o((e, 8), ("minecraft:leather_horse_armor", 1), 12, 30),
+        ],
+        "minecraft:mason" => [
+            o(("minecraft:clay_ball", 10), (e, 1), 16, 2),
+            o((e, 1), ("minecraft:brick", 10), 16, 1),
+            o(("minecraft:stone", 20), (e, 1), 16, 5),
+            o((e, 1), ("minecraft:chiseled_stone_bricks", 4), 16, 5),
+            o(("minecraft:granite", 16), (e, 1), 16, 10),
+            o((e, 1), ("minecraft:polished_andesite", 4), 16, 10),
+            o(("minecraft:andesite", 16), (e, 1), 16, 15),
+            o((e, 1), ("minecraft:dripstone_block", 4), 16, 15),
+            o(("minecraft:quartz", 12), (e, 1), 16, 30),
+            o((e, 1), ("minecraft:terracotta", 1), 16, 30),
+        ],
+        "minecraft:shepherd" => [
+            o(("minecraft:white_wool", 18), (e, 1), 16, 2),
+            o((e, 2), ("minecraft:shears", 1), 12, 1),
+            o(("minecraft:white_dye", 12), (e, 1), 16, 5),
+            o((e, 1), ("minecraft:white_wool", 1), 16, 5),
+            o(("minecraft:orange_dye", 12), (e, 1), 16, 10),
+            o((e, 1), ("minecraft:orange_carpet", 4), 16, 10),
+            o(("minecraft:magenta_dye", 12), (e, 1), 16, 15),
+            o((e, 3), ("minecraft:white_bed", 1), 12, 15),
+            o(("minecraft:pink_dye", 12), (e, 1), 16, 30),
+            o((e, 4), ("minecraft:painting", 3), 12, 30),
+        ],
+        "minecraft:toolsmith" => [
+            o(("minecraft:coal", 15), (e, 1), 16, 2),
+            o((e, 1), ("minecraft:stone_axe", 1), 12, 1),
+            o(("minecraft:iron_ingot", 4), (e, 1), 16, 5),
+            o((e, 4), ("minecraft:iron_pickaxe", 1), 12, 5),
+            o(("minecraft:flint", 30), (e, 1), 16, 10),
+            o((e, 5), ("minecraft:iron_shovel", 1), 12, 10),
+            o(("minecraft:diamond", 1), (e, 1), 16, 15),
+            o((e, 13), ("minecraft:diamond_pickaxe", 1), 12, 15),
+            o(("minecraft:gold_ingot", 3), (e, 1), 16, 30),
+            o((e, 14), ("minecraft:diamond_axe", 1), 12, 30),
+        ],
+        "minecraft:weaponsmith" => [
+            o(("minecraft:coal", 15), (e, 1), 16, 2),
+            o((e, 3), ("minecraft:iron_axe", 1), 12, 1),
+            o(("minecraft:iron_ingot", 4), (e, 1), 16, 5),
+            o((e, 7), ("minecraft:iron_sword", 1), 12, 5),
+            o(("minecraft:flint", 24), (e, 1), 16, 10),
+            o((e, 36), ("minecraft:bell", 1), 12, 10),
+            o(("minecraft:diamond", 1), (e, 1), 16, 15),
+            o((e, 13), ("minecraft:diamond_sword", 1), 12, 15),
+            o(("minecraft:gold_ingot", 3), (e, 1), 16, 30),
+            o((e, 12), ("minecraft:diamond_axe", 1), 12, 30),
+        ],
+        _ => [
+            // cartographer and any unknown profession
+            o(("minecraft:paper", 24), (e, 1), 16, 2),
+            o((e, 7), ("minecraft:map", 1), 12, 1),
+            o(("minecraft:glass_pane", 11), (e, 1), 16, 5),
+            o((e, 3), ("minecraft:compass", 1), 12, 5),
+            o(("minecraft:compass", 1), (e, 1), 16, 10),
+            o((e, 14), ("minecraft:ocean_explorer_map", 1), 12, 10),
+            o(("minecraft:paper", 24), (e, 1), 16, 15),
+            o((e, 14), ("minecraft:woodland_explorer_map", 1), 12, 15),
+            o(("minecraft:glass_pane", 11), (e, 1), 16, 30),
+            o((e, 8), ("minecraft:globe_banner_pattern", 1), 12, 30),
+        ],
+    };
+    let unlocked = usize::from(level.clamp(1, 5)) * 2;
+    all.into_iter().take(unlocked).collect()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MobEntity {
     pub(crate) id: i32,
@@ -1430,6 +1626,10 @@ pub(crate) struct MobEntity {
     pub(crate) villager_profession: Option<String>,
     pub(crate) villager_level: u8,
     pub(crate) villager_xp: i32,
+    /// Per-offer trade uses (index-aligned with `villager_offers`) and
+    /// the world day of the last restock; uses reset on a new day.
+    pub(crate) trade_uses: Vec<i32>,
+    pub(crate) trade_restock_day: i64,
     /// Saddle equipped (mountable families); persisted.
     pub(crate) saddled: bool,
     /// Player entity ID riding this mob, if any (runtime only).
@@ -1591,6 +1791,8 @@ impl MobEntityStore {
                 .then(|| villager_profession_for(uuid).to_owned()),
                 villager_level: 1,
                 villager_xp: 0,
+                trade_uses: Vec::new(),
+                trade_restock_day: -1,
                 saddled: false,
                 rider: None,
                 last_seen_pos: None,
@@ -1680,6 +1882,8 @@ impl MobEntityStore {
                 .then(|| villager_profession_for(uuid).to_owned()),
                 villager_level: 1,
                 villager_xp: 0,
+                trade_uses: Vec::new(),
+                trade_restock_day: -1,
                 saddled: false,
                 rider: None,
                 last_seen_pos: None,
@@ -2007,6 +2211,43 @@ impl MobEntityStore {
         let levelled = level > mob.villager_level;
         mob.villager_level = mob.villager_level.max(level);
         levelled
+    }
+
+    /// Restore persisted per-offer uses (`Offers.Recipes[].uses`).
+    pub(crate) fn set_trade_uses(&self, id: i32, uses: Vec<i32>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.trade_uses = uses;
+        }
+    }
+
+    /// Restock on a new world day: uses reset (vanilla restocks at the
+    /// job site up to twice a day; the day boundary is this slice's
+    /// stand-in until POI scheduling lands).
+    pub(crate) fn restock_trades(&self, id: i32, day: i64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id)
+            && mob.trade_restock_day != day
+        {
+            mob.trade_restock_day = day;
+            mob.trade_uses.clear();
+        }
+    }
+
+    /// Record one completed trade; fails when the offer is out of stock.
+    pub(crate) fn record_trade(&self, id: i32, index: usize, max_uses: i32) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return false;
+        };
+        if mob.trade_uses.len() <= index {
+            mob.trade_uses.resize(index + 1, 0);
+        }
+        if mob.trade_uses[index] >= max_uses {
+            return false;
+        }
+        mob.trade_uses[index] += 1;
+        true
     }
 
     pub(crate) fn set_saddled(&self, id: i32, saddled: bool) {
@@ -2771,6 +3012,28 @@ mod tests {
         // Non-villagers carry no profession.
         let (store, zombie) = store_with_zombie();
         assert_eq!(store.get(zombie).unwrap().villager_profession, None);
+    }
+
+    #[test]
+    fn villager_offers_unlock_by_level_and_restock_on_a_new_day() {
+        assert_eq!(villager_offers("minecraft:farmer", 1).len(), 2);
+        assert_eq!(villager_offers("minecraft:farmer", 5).len(), 10);
+        assert_eq!(villager_offers("minecraft:unknown", 3).len(), 6);
+        let store = MobEntityStore::default();
+        let villager = definition("minecraft:villager").expect("villager definition");
+        let id = store.spawn(villager, [0.5, 64.0, 0.5], 0.0, 20.0).unwrap();
+        assert!(store.record_trade(id, 0, 2));
+        assert!(store.record_trade(id, 0, 2));
+        assert!(!store.record_trade(id, 0, 2), "out of stock");
+        store.restock_trades(id, 4);
+        assert!(store.get(id).unwrap().trade_uses.is_empty());
+        assert!(store.record_trade(id, 0, 2));
+        store.restock_trades(id, 4);
+        assert_eq!(
+            store.get(id).unwrap().trade_uses,
+            vec![1],
+            "same day: no restock"
+        );
     }
 
     #[test]

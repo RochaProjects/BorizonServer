@@ -574,6 +574,235 @@ impl PlayerInventory {
         Some(overflow)
     }
 
+    /// Merchant menu snapshot: payment slots, result, then player
+    /// storage/hotbar (vanilla `MerchantMenu` slot order, 39 slots).
+    pub(crate) fn merchant_menu_packet(
+        &self,
+        container: i32,
+        state: i32,
+        costs: &[Option<Stack>; 2],
+        result: Option<Stack>,
+    ) -> play::ContainerSetContent {
+        let mut items = Vec::with_capacity(39);
+        items.extend(costs.iter().cloned());
+        items.push(result);
+        items.extend(self.slots[9..45].iter().cloned());
+        play::ContainerSetContent {
+            container,
+            state,
+            items,
+            carried: self.carried.clone(),
+        }
+    }
+
+    /// Ordinary click in the merchant menu (result slot is the caller's:
+    /// taking it completes a trade, not a plain pickup).
+    pub(crate) fn click_merchant_menu(
+        &mut self,
+        costs: &mut [Option<Stack>; 2],
+        menu_slot: i16,
+        button: i8,
+        input: i32,
+        mut max_stack: impl FnMut(i32) -> i32,
+    ) -> bool {
+        if input != 0 || !(0..=1).contains(&button) {
+            return false;
+        }
+        match menu_slot {
+            0 | 1 => click_menu_slot(
+                &mut costs[usize::try_from(menu_slot).expect("validated cost slot")],
+                &mut self.carried,
+                button,
+                &mut max_stack,
+            ),
+            3..=38 => {
+                let inventory_slot =
+                    usize::try_from(menu_slot + 6).expect("valid merchant storage slot");
+                click_menu_slot(
+                    &mut self.slots[inventory_slot],
+                    &mut self.carried,
+                    button,
+                    &mut max_stack,
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// Shift-click in the merchant menu: payment back to storage, or
+    /// storage into the payment slots (matching stack first).
+    pub(crate) fn quick_move_merchant_menu(
+        &mut self,
+        costs: &mut [Option<Stack>; 2],
+        menu_slot: i16,
+        mut max_stack: impl FnMut(i32) -> i32,
+    ) -> bool {
+        match menu_slot {
+            0 | 1 => {
+                let index = usize::try_from(menu_slot).expect("validated cost slot");
+                let Some(source) = costs[index].take() else {
+                    return false;
+                };
+                let inserted = self.insert_stack(&source, max_stack(source.item));
+                if inserted < source.count {
+                    costs[index] = Some(Stack {
+                        count: source.count - inserted,
+                        ..source
+                    });
+                }
+                inserted > 0
+            }
+            3..=38 => {
+                let inventory_slot =
+                    usize::try_from(menu_slot + 6).expect("valid merchant storage slot");
+                let Some(mut source) = self.slots[inventory_slot].take() else {
+                    return false;
+                };
+                let original = source.count;
+                for cost in costs.iter_mut() {
+                    if source.count <= 0 {
+                        break;
+                    }
+                    match cost {
+                        Some(existing)
+                            if existing.item == source.item
+                                && existing.added == source.added
+                                && existing.removed == source.removed =>
+                        {
+                            let room = (max_stack(source.item).max(1) - existing.count).max(0);
+                            let moved = room.min(source.count);
+                            existing.count += moved;
+                            source.count -= moved;
+                        }
+                        None => {
+                            *cost = Some(source.clone());
+                            source.count = 0;
+                        }
+                        _ => {}
+                    }
+                }
+                let moved_any = source.count < original;
+                self.slots[inventory_slot] = (source.count > 0).then_some(source);
+                moved_any
+            }
+            _ => false,
+        }
+    }
+
+    /// Return payment-slot stacks to storage; overflow is handed back
+    /// for the caller to drop (menu close / trade switch).
+    pub(crate) fn return_merchant_costs(
+        &mut self,
+        costs: &mut [Option<Stack>; 2],
+        mut max_stack: impl FnMut(i32) -> i32,
+    ) -> Vec<Stack> {
+        let mut overflow = Vec::new();
+        for cost in costs.iter_mut() {
+            if let Some(stack) = cost.take() {
+                let inserted = self.insert_stack(&stack, max_stack(stack.item));
+                if inserted < stack.count {
+                    overflow.push(Stack {
+                        count: stack.count - inserted,
+                        ..stack
+                    });
+                }
+            }
+        }
+        overflow
+    }
+
+    /// `MerchantMenu.tryMoveItems`: fill the payment slots with the
+    /// exact offer costs from storage, atomically (nothing moves when
+    /// the player cannot pay in full).
+    pub(crate) fn fill_trade_costs(
+        &mut self,
+        costs: &mut [Option<Stack>; 2],
+        cost_a: &Stack,
+        cost_b: Option<&Stack>,
+        mut max_stack: impl FnMut(i32) -> i32,
+    ) -> bool {
+        let mut overflow = self.return_merchant_costs(costs, &mut max_stack);
+        if !overflow.is_empty() {
+            // Storage is full; put back what could not return is not
+            // possible here, so surface it via the payment slots.
+            for stack in overflow.drain(..) {
+                for cost in costs.iter_mut() {
+                    if cost.is_none() {
+                        *cost = Some(stack);
+                        break;
+                    }
+                }
+            }
+            return false;
+        }
+        let needed = [Some(cost_a), cost_b];
+        for want in needed.into_iter().flatten() {
+            let available: i32 = self.slots[9..45]
+                .iter()
+                .flatten()
+                .filter(|stack| {
+                    stack.item == want.item
+                        && stack.added == want.added
+                        && stack.removed == want.removed
+                })
+                .map(|stack| stack.count)
+                .sum();
+            if available < want.count {
+                return false;
+            }
+        }
+        for (index, want) in needed.into_iter().enumerate() {
+            let Some(want) = want else { continue };
+            let mut remaining = want.count;
+            for slot in &mut self.slots[9..45] {
+                if remaining <= 0 {
+                    break;
+                }
+                if let Some(stack) = slot.as_mut()
+                    && stack.item == want.item
+                    && stack.added == want.added
+                    && stack.removed == want.removed
+                {
+                    let taken = stack.count.min(remaining);
+                    stack.count -= taken;
+                    remaining -= taken;
+                    if stack.count <= 0 {
+                        *slot = None;
+                    }
+                }
+            }
+            costs[index] = Some(want.clone());
+        }
+        true
+    }
+
+    /// Take a completed trade's result onto the cursor (merging with a
+    /// matching carried stack), else into storage; overflow returned.
+    pub(crate) fn take_trade_result(&mut self, result: Stack, max_stack: i32) -> Option<Stack> {
+        match &mut self.carried {
+            None => {
+                self.carried = Some(result);
+                None
+            }
+            Some(carried)
+                if carried.item == result.item
+                    && carried.added == result.added
+                    && carried.removed == result.removed
+                    && carried.count + result.count <= max_stack.max(1) =>
+            {
+                carried.count += result.count;
+                None
+            }
+            _ => {
+                let inserted = self.insert_stack(&result, max_stack);
+                (inserted < result.count).then_some(Stack {
+                    count: result.count - inserted,
+                    ..result
+                })
+            }
+        }
+    }
+
     pub(crate) fn click_chest_menu(
         &mut self,
         chest: &mut [Option<Stack>],
@@ -2002,5 +2231,47 @@ mod tests {
             );
         }
         assert_eq!(player_random.next_long(), expected_random.next_long());
+    }
+
+    #[test]
+    fn merchant_costs_fill_atomically_and_result_takes_to_cursor() {
+        let mut inventory = PlayerInventory::default();
+        inventory.slots[9] = Some(Stack::new(5, 30)); // wheat-ish
+        inventory.slots[36] = Some(Stack::new(7, 1));
+        let mut costs = [None, None];
+        // Cannot pay 40: nothing moves.
+        assert!(!inventory.fill_trade_costs(&mut costs, &Stack::new(5, 40), None, |_| 64));
+        assert_eq!(inventory.slots[9].as_ref().unwrap().count, 30);
+        assert!(costs[0].is_none());
+        // Can pay 20 + 1 of the second cost.
+        assert!(inventory.fill_trade_costs(
+            &mut costs,
+            &Stack::new(5, 20),
+            Some(&Stack::new(7, 1)),
+            |_| 64
+        ));
+        assert_eq!(costs[0].as_ref().unwrap().count, 20);
+        assert_eq!(costs[1].as_ref().unwrap().count, 1);
+        assert_eq!(inventory.slots[9].as_ref().unwrap().count, 10);
+        // Switching trades returns the payment first.
+        assert!(inventory.fill_trade_costs(&mut costs, &Stack::new(5, 20), None, |_| 64));
+        assert!(costs[1].is_none());
+        assert_eq!(
+            inventory.slots[9..45]
+                .iter()
+                .flatten()
+                .filter(|stack| stack.item == 7)
+                .map(|stack| stack.count)
+                .sum::<i32>(),
+            1
+        );
+        // Result goes to the cursor, then merges.
+        assert!(inventory.take_trade_result(Stack::new(9, 6), 64).is_none());
+        assert!(inventory.take_trade_result(Stack::new(9, 6), 64).is_none());
+        assert_eq!(inventory.carried.as_ref().unwrap().count, 12);
+        // Closing returns payment and cursor to storage.
+        let overflow = inventory.return_merchant_costs(&mut costs, |_| 64);
+        assert!(overflow.is_empty());
+        assert_eq!(inventory.slots[9].as_ref().unwrap().count, 30);
     }
 }

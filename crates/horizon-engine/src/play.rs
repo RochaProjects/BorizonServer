@@ -19844,7 +19844,60 @@ fn tick_furnaces(world: &PreparedPlayWorld) {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(key, state);
+        // Vanilla AbstractFurnaceBlockEntity: the lit blockstate (and
+        // its light) follows the remaining burn time, on while fuel
+        // burns and off once it runs out.
+        sync_furnace_lit(world, pos, state.0 > 0);
     }
+}
+
+/// The same furnace/blast furnace/smoker state with `lit` set to the
+/// wanted value, preserving facing; `None` for any other block or a
+/// state without the property.
+fn furnace_lit_state(
+    registry: &horizon_world::registry::BlockRegistry,
+    current: horizon_world::registry::BlockStateId,
+    lit: bool,
+) -> Option<horizon_world::registry::BlockStateId> {
+    let mut state = registry.state(current)?.clone();
+    if !matches!(
+        state.name.as_str(),
+        "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
+    ) || !state.properties.contains_key("lit")
+    {
+        return None;
+    }
+    state.properties.insert(
+        "lit".to_owned(),
+        if lit { "true" } else { "false" }.to_owned(),
+    );
+    registry.id(&state)
+}
+
+/// Flip a furnace's lit blockstate when it disagrees with `lit`,
+/// publishing the block update so clients see it light/extinguish.
+fn sync_furnace_lit(world: &PreparedPlayWorld, pos: BlockPos, lit: bool) {
+    let changes = {
+        let mut runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(dimension) = runtime.dimension_mut("minecraft:overworld") else {
+            return;
+        };
+        let current = dimension.resident().level().block_state(pos);
+        let Some(target) = furnace_lit_state(&world.resources.registry, current, lit) else {
+            return;
+        };
+        if target == current {
+            return;
+        }
+        dimension
+            .resident_mut()
+            .set_block(&world.resources.behaviours, pos, target, 3);
+        runtime.take_block_changes()
+    };
+    let _ = world.publish_block_changes(changes);
 }
 
 fn grindstone_result(
@@ -28502,6 +28555,49 @@ mod tests {
         assert_eq!(furnace_xp_award(1400, 0.99), 1);
         assert_eq!(furnace_xp_award(1400, 0.39), 2);
         assert_eq!(furnace_xp_award(0, 0.0), 0);
+    }
+
+    #[test]
+    fn furnace_lit_state_toggles_preserving_facing() {
+        // Mini registry: each furnace kind facing a different way,
+        // lit and unlit, plus a block without the property.
+        let row = |name: &str, facing: &str, lit: &str| {
+            format!(
+                r#"["{name}",false,false,"x",{{"id":"{name}","properties":{{"facing":"{facing}","lit":"{lit}"}}}}]"#
+            )
+        };
+        let facts = format!(
+            r#"{{"states":[{}, {}, {}, {}, {}, {}, ["minecraft:stone",false,false,"x",{{"id":"minecraft:stone"}}]],"defaults":{{"minecraft:furnace":0,"minecraft:blast_furnace":2,"minecraft:smoker":4,"minecraft:stone":6}}}}"#,
+            row("minecraft:furnace", "east", "false"),
+            row("minecraft:furnace", "east", "true"),
+            row("minecraft:blast_furnace", "north", "false"),
+            row("minecraft:blast_furnace", "north", "true"),
+            row("minecraft:smoker", "south", "true"),
+            row("minecraft:smoker", "south", "false"),
+        );
+        let registry = horizon_world::registry::BlockRegistry::from_facts_json(facts.as_bytes())
+            .expect("mini registry");
+        use horizon_world::registry::BlockStateId;
+        // Lighting keeps facing; already-lit is a no-op target.
+        assert_eq!(
+            furnace_lit_state(&registry, BlockStateId(0), true),
+            Some(BlockStateId(1))
+        );
+        assert_eq!(
+            furnace_lit_state(&registry, BlockStateId(1), true),
+            Some(BlockStateId(1))
+        );
+        assert_eq!(
+            furnace_lit_state(&registry, BlockStateId(2), true),
+            Some(BlockStateId(3))
+        );
+        // Burning out extinguishes the smoker, facing intact.
+        assert_eq!(
+            furnace_lit_state(&registry, BlockStateId(4), false),
+            Some(BlockStateId(5))
+        );
+        // Non-furnace blocks never gain a lit variant.
+        assert_eq!(furnace_lit_state(&registry, BlockStateId(6), true), None);
     }
 
     #[test]

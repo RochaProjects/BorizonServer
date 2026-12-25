@@ -6250,20 +6250,67 @@ impl PlayServer {
                         ) else {
                             continue;
                         };
-                        let pool: &[(&str, u32)] = &[
-                            ("minecraft:cow", 8),
-                            ("minecraft:pig", 10),
-                            ("minecraft:sheep", 12),
-                            ("minecraft:chicken", 10),
-                            ("minecraft:horse", 5),
-                            ("minecraft:donkey", 1),
-                            ("minecraft:rabbit", 4),
-                            ("minecraft:fox", 2),
-                            ("minecraft:wolf", 5),
-                            ("minecraft:bee", 5),
-                            ("minecraft:goat", 5),
-                            ("minecraft:llama", 2),
-                        ];
+                        let biome = level
+                            .biome_name(BlockPos::new(x, ground_y + 1, z))
+                            .unwrap_or("");
+                        let pool: &[(&str, u32)] =
+                            if biome.contains("desert") || biome.contains("badlands") {
+                                &[("minecraft:rabbit", 10), ("minecraft:donkey", 2)]
+                            } else if biome.contains("snowy") || biome.contains("frozen") {
+                                &[
+                                    ("minecraft:rabbit", 10),
+                                    ("minecraft:fox", 5),
+                                    ("minecraft:wolf", 5),
+                                    ("minecraft:goat", 5),
+                                ]
+                            } else if biome.contains("jungle") {
+                                &[
+                                    ("minecraft:parrot", 10),
+                                    ("minecraft:panda", 2),
+                                    ("minecraft:ocelot", 5),
+                                    ("minecraft:chicken", 10),
+                                    ("minecraft:pig", 10),
+                                ]
+                            } else if biome.contains("savanna") {
+                                &[
+                                    ("minecraft:horse", 10),
+                                    ("minecraft:donkey", 2),
+                                    ("minecraft:llama", 5),
+                                    ("minecraft:cow", 8),
+                                    ("minecraft:sheep", 12),
+                                    ("minecraft:pig", 10),
+                                    ("minecraft:chicken", 10),
+                                ]
+                            } else if biome.contains("swamp") {
+                                &[
+                                    ("minecraft:frog", 10),
+                                    ("minecraft:pig", 10),
+                                    ("minecraft:chicken", 10),
+                                    ("minecraft:cow", 8),
+                                ]
+                            } else if biome.contains("mountain") || biome.contains("peaks") {
+                                &[
+                                    ("minecraft:goat", 10),
+                                    ("minecraft:llama", 5),
+                                    ("minecraft:sheep", 12),
+                                    ("minecraft:rabbit", 4),
+                                ]
+                            } else {
+                                &[
+                                    ("minecraft:cow", 8),
+                                    ("minecraft:pig", 10),
+                                    ("minecraft:sheep", 12),
+                                    ("minecraft:chicken", 10),
+                                    ("minecraft:horse", 5),
+                                    ("minecraft:donkey", 1),
+                                    ("minecraft:rabbit", 4),
+                                    ("minecraft:fox", 2),
+                                    ("minecraft:wolf", 5),
+                                    ("minecraft:bee", 5),
+                                    ("minecraft:goat", 5),
+                                    ("minecraft:llama", 2),
+                                ]
+                            };
                         let total: u32 = pool.iter().map(|(_, weight)| weight).sum();
                         let mut roll = (random.next_double() * f64::from(total)) as u32;
                         let mut definition = crate::mob_entity::COW;
@@ -6282,16 +6329,19 @@ impl PlayServer {
                             .map(|value| value as f32)
                             .filter(|value| value.is_finite() && *value > 0.0)
                             .unwrap_or(definition.max_health);
-                        world.mob_entities.spawn(
-                            definition,
-                            [
-                                f64::from(x) + 0.5,
-                                f64::from(ground_y + 1),
-                                f64::from(z) + 0.5,
-                            ],
-                            (random.next_double() * 360.0) as f32,
-                            max_health,
-                        )?;
+                        let pack = 2 + (random.next_double() * 3.0) as usize;
+                        for member in 0..pack {
+                            world.mob_entities.spawn(
+                                definition,
+                                [
+                                    f64::from(x) + 0.5 + f64::from(member as i32 % 2) * 1.5,
+                                    f64::from(ground_y + 1),
+                                    f64::from(z) + 0.5 + f64::from(member as i32 / 2) * 1.5,
+                                ],
+                                (random.next_double() * 360.0) as f32,
+                                max_health,
+                            )?;
+                        }
                         break;
                     }
                 }

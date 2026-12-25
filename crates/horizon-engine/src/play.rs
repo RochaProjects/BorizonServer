@@ -132,6 +132,9 @@ pub(crate) struct PreparedPlayWorld {
     teams: Mutex<std::collections::HashMap<String, TeamState>>,
     bossbars: Mutex<std::collections::HashMap<String, BossBarState>>,
     forced_chunks: Mutex<HashSet<ChunkPos>>,
+    /// Mob spawner countdowns by block position (ticks until next
+    /// spawn attempt); seeded from the block entity Delay on sight.
+    spawner_delays: Mutex<HashMap<[i32; 3], i32>>,
 }
 
 /// Custom boss bar (`/bossbar`); shown to every session while visible
@@ -5733,6 +5736,157 @@ impl PlayServer {
                 }
             }
         }
+        // Mob spawners: every second, scan around survival players
+        // for spawner blocks; a spawner with a player within 16
+        // blocks counts down its Delay and spawns up to 4 of its
+        // SpawnData kind nearby (cap 6 of the kind within 9 blocks),
+        // then resets to a vanilla 200-800 tick delay.
+        if runtime.game_time().rem_euclid(20) == 0 && runtime.game_rules().bool("spawn_mobs") {
+            let players: Vec<_> = world
+                .player_broadcast
+                .all()
+                .into_iter()
+                .filter(|player| matches!(player.game_mode, 0 | 2))
+                .collect();
+            if !players.is_empty() {
+                let level = resident.level();
+                let mut spawners: Vec<BlockPos> = Vec::new();
+                for player in &players {
+                    let center = [
+                        player.position[0].floor() as i32,
+                        player.position[1].floor() as i32,
+                        player.position[2].floor() as i32,
+                    ];
+                    for dx in -16..=16 {
+                        for dy in -8..=8 {
+                            for dz in -16..=16 {
+                                let pos =
+                                    BlockPos::new(center[0] + dx, center[1] + dy, center[2] + dz);
+                                if level.is_loaded(pos)
+                                    && world
+                                        .resources
+                                        .registry
+                                        .state(level.block_state(pos))
+                                        .is_some_and(|block| {
+                                            block.name == "minecraft:spawner"
+                                                || block.name == "minecraft:mob_spawner"
+                                        })
+                                    && !spawners.contains(&pos)
+                                {
+                                    spawners.push(pos);
+                                }
+                            }
+                        }
+                    }
+                }
+                for pos in spawners {
+                    let kind = runtime
+                        .dimension("minecraft:overworld")
+                        .and_then(|dimension| dimension.retained_chunk_data(pos.chunk()))
+                        .and_then(|chunk| read_chest_block_entity(&chunk.root().tag, pos))
+                        .and_then(|entity| {
+                            let data =
+                                entity.get(&horizon_world::nbt::JavaString::from("SpawnData"))?;
+                            let id = data.get("entity")?.get("id")?;
+                            match id {
+                                horizon_world::nbt::Tag::String(name) => name.to_string().ok(),
+                                _ => None,
+                            }
+                        })
+                        .unwrap_or_else(|| "minecraft:pig".to_owned());
+                    let Some(definition) = crate::mob_entity::definition(&kind) else {
+                        continue;
+                    };
+                    let key = [pos.x, pos.y, pos.z];
+                    let ready = {
+                        let mut delays = world
+                            .spawner_delays
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let delay = delays.entry(key).or_insert(0);
+                        *delay -= 20;
+                        *delay <= 0
+                    };
+                    if !ready {
+                        continue;
+                    }
+                    let nearby = world
+                        .mob_entities
+                        .all()
+                        .iter()
+                        .filter(|mob| {
+                            mob.kind == kind
+                                && (mob.position[0] - f64::from(pos.x)).abs() <= 9.0
+                                && (mob.position[1] - f64::from(pos.y)).abs() <= 9.0
+                                && (mob.position[2] - f64::from(pos.z)).abs() <= 9.0
+                        })
+                        .count();
+                    let mut spawned = 0;
+                    if nearby < 6 {
+                        let mut random = world
+                            .loot_random
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        for _ in 0..4 {
+                            let x = f64::from(pos.x)
+                                + (random.next_double() - random.next_double()) * 4.0;
+                            let z = f64::from(pos.z)
+                                + (random.next_double() - random.next_double()) * 4.0;
+                            let y = f64::from(pos.y)
+                                + f64::from((random.next_double() * 3.0) as i32 - 1);
+                            let cell =
+                                BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
+                            let head = BlockPos::new(cell.x, cell.y + 1, cell.z);
+                            let empty = |at: BlockPos| {
+                                level.is_loaded(at)
+                                    && world
+                                        .resources
+                                        .behaviours
+                                        .facts(level.block_state(at))
+                                        .flags
+                                        & state_flags::COLLISION_EMPTY
+                                        != 0
+                            };
+                            if !empty(cell) || !empty(head) {
+                                continue;
+                            }
+                            let max_health = world
+                                .resources
+                                .entity_attribute_default(definition.kind, "minecraft:max_health")
+                                .map(|value| value as f32)
+                                .filter(|value| value.is_finite() && *value > 0.0)
+                                .unwrap_or(definition.max_health);
+                            if world
+                                .mob_entities
+                                .spawn(
+                                    definition,
+                                    [x, y, z],
+                                    (random.next_double() * 360.0) as f32,
+                                    max_health,
+                                )
+                                .is_ok()
+                            {
+                                spawned += 1;
+                            }
+                        }
+                        let reset = 200 + (random.next_double() * 600.0) as i32;
+                        world
+                            .spawner_delays
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(key, reset);
+                    }
+                    if spawned > 0 {
+                        world.publish_named_sound(
+                            [f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)],
+                            "minecraft:block.spawner.spawn_mob",
+                            1.0,
+                            1.0,
+                        )?;
+                    }
+                }
+            }
+        }
         // Natural passive spawning: every 20 seconds, farm animals on
         // bright solid ground 24-32 blocks out, under the vanilla
         // passive cap (10 per player). Biome lists/packs are E6.
@@ -6355,6 +6509,7 @@ impl PreparedPlayWorld {
             teams: Mutex::new(std::collections::HashMap::new()),
             bossbars: Mutex::new(std::collections::HashMap::new()),
             forced_chunks: Mutex::new(HashSet::new()),
+            spawner_delays: Mutex::new(HashMap::new()),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -23238,6 +23393,7 @@ mod tests {
             teams: Mutex::new(std::collections::HashMap::new()),
             bossbars: Mutex::new(std::collections::HashMap::new()),
             forced_chunks: Mutex::new(HashSet::new()),
+            spawner_delays: Mutex::new(HashMap::new()),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

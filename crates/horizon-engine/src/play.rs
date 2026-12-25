@@ -5928,17 +5928,67 @@ impl PlayServer {
                             f64::from(ground_y + 1),
                             f64::from(z) + 0.5,
                         ];
-                        // Monster pool weighted like vanilla overworld
-                        // spawn lists until biome lists (E6) replace it.
-                        let pool: &[(&str, u32)] = &[
-                            ("minecraft:zombie", 95),
-                            ("minecraft:skeleton", 100),
-                            ("minecraft:creeper", 100),
-                            ("minecraft:spider", 100),
-                            ("minecraft:enderman", 10),
-                            ("minecraft:witch", 5),
-                            ("minecraft:slime", 5),
-                        ];
+                        // Monster pool by biome (vanilla spawn-list
+                        // shape; exact datapack lists are E6).
+                        let biome = level
+                            .biome_name(BlockPos::new(x, ground_y + 1, z))
+                            .unwrap_or("");
+                        let pool: &[(&str, u32)] =
+                            if biome.contains("desert") || biome.contains("badlands") {
+                                &[
+                                    ("minecraft:husk", 80),
+                                    ("minecraft:skeleton", 100),
+                                    ("minecraft:creeper", 100),
+                                    ("minecraft:spider", 100),
+                                    ("minecraft:enderman", 10),
+                                    ("minecraft:witch", 5),
+                                ]
+                            } else if biome.contains("snowy") || biome.contains("frozen") {
+                                &[
+                                    ("minecraft:stray", 80),
+                                    ("minecraft:zombie", 95),
+                                    ("minecraft:creeper", 100),
+                                    ("minecraft:spider", 100),
+                                    ("minecraft:enderman", 10),
+                                ]
+                            } else if biome.contains("swamp") {
+                                &[
+                                    ("minecraft:slime", 100),
+                                    ("minecraft:witch", 20),
+                                    ("minecraft:zombie", 95),
+                                    ("minecraft:skeleton", 100),
+                                    ("minecraft:creeper", 100),
+                                    ("minecraft:spider", 100),
+                                ]
+                            } else if biome.contains("ocean") || biome.contains("river") {
+                                &[
+                                    ("minecraft:drowned", 100),
+                                    ("minecraft:zombie", 50),
+                                    ("minecraft:skeleton", 50),
+                                    ("minecraft:creeper", 100),
+                                    ("minecraft:spider", 100),
+                                ]
+                            } else if biome.contains("jungle") {
+                                &[
+                                    ("minecraft:zombie", 95),
+                                    ("minecraft:skeleton", 100),
+                                    ("minecraft:creeper", 100),
+                                    ("minecraft:spider", 100),
+                                    ("minecraft:cave_spider", 20),
+                                    ("minecraft:enderman", 10),
+                                    ("minecraft:witch", 5),
+                                ]
+                            } else {
+                                &[
+                                    ("minecraft:zombie", 95),
+                                    ("minecraft:skeleton", 100),
+                                    ("minecraft:creeper", 100),
+                                    ("minecraft:spider", 100),
+                                    ("minecraft:enderman", 10),
+                                    ("minecraft:witch", 5),
+                                    ("minecraft:slime", 5),
+                                ]
+                            };
                         let total: u32 = pool.iter().map(|(_, weight)| weight).sum();
                         let mut roll = (random.next_double() * f64::from(total)) as u32;
                         let mut definition = crate::mob_entity::ZOMBIE;
@@ -5957,12 +6007,20 @@ impl PlayServer {
                             .map(|value| value as f32)
                             .filter(|value| value.is_finite() && *value > 0.0)
                             .unwrap_or(definition.max_health);
-                        world.mob_entities.spawn(
-                            definition,
-                            position,
-                            (random.next_double() * 360.0) as f32,
-                            max_health,
-                        )?;
+                        let pack = 1 + (random.next_double() * 4.0) as usize;
+                        for member in 0..pack {
+                            let offset = [
+                                position[0] + f64::from(member as i32 % 2) * 1.5,
+                                position[1],
+                                position[2] + f64::from(member as i32 / 2) * 1.5,
+                            ];
+                            world.mob_entities.spawn(
+                                definition,
+                                offset,
+                                (random.next_double() * 360.0) as f32,
+                                max_health,
+                            )?;
+                        }
                         break;
                     }
                 }

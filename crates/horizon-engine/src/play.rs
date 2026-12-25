@@ -8338,6 +8338,7 @@ struct PlayerSession {
     anvil: Option<OpenAnvilMenu>,
     enchanting: Option<OpenEnchantingMenu>,
     smithing: Option<OpenSmithingMenu>,
+    container: Option<OpenContainerMenu>,
     fishing_bobber: Option<i32>,
     bow_draw: Option<(i32, u64)>,
     blocking_since: Option<u64>,
@@ -8455,6 +8456,13 @@ struct OpenSmithingMenu {
     pos: BlockPos,
     state_id: i32,
     inputs: [Option<Stack>; 3],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OpenContainerMenu {
+    container: i32,
+    pos: BlockPos,
+    state_id: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -8690,6 +8698,7 @@ impl PlayerSession {
             anvil: None,
             enchanting: None,
             smithing: None,
+            container: None,
             fishing_bobber: None,
             bow_draw: None,
             blocking_since: None,
@@ -15327,6 +15336,7 @@ fn process_play_packet(
                 && player.anvil.is_none()
                 && player.enchanting.is_none()
                 && player.smithing.is_none()
+                && player.container.is_none()
                 && player.merchant.is_none() =>
         {
             if packet.state == player.inventory.state_id() {
@@ -15493,6 +15503,20 @@ fn process_play_packet(
                 .is_some_and(|menu| menu.container == packet.container) =>
         {
             close_smithing_menu(writer, player, world, false)?;
+        }
+        play::Serverbound::ContainerClick(packet)
+            if player
+                .container
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_container_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .container
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            close_container_menu(writer, player, world, false)?;
         }
         play::Serverbound::ContainerButtonClick(packet) => {
             process_enchanting_button(writer, player, packet, world)?;
@@ -17415,6 +17439,24 @@ fn process_use_item_on(
         .then_some(*pos)
     });
 
+    let container_to_open = events.iter().find_map(|(dimension, event)| {
+        let horizon_world::level::LevelEvent::Player {
+            pos,
+            state,
+            effect: horizon_world::level::PlayerEffect::OpenMenu,
+        } = event
+        else {
+            return None;
+        };
+        (dimension == "minecraft:overworld"
+            && world.resources.registry.state(*state).is_some_and(|block| {
+                matches!(
+                    block.name.as_str(),
+                    "minecraft:hopper" | "minecraft:dispenser" | "minecraft:dropper"
+                ) || block.name.ends_with("shulker_box")
+            }))
+        .then_some(*pos)
+    });
     let smithing_to_open = events.iter().find_map(|(dimension, event)| {
         let horizon_world::level::LevelEvent::Player {
             pos,
@@ -17487,6 +17529,9 @@ fn process_use_item_on(
     }
     if let Some(pos) = smithing_to_open {
         open_smithing_menu(writer, player, world, pos)?;
+    }
+    if let Some(pos) = container_to_open {
+        open_container_menu(writer, player, world, pos)?;
     }
     if let Some(pos) = crafting_table_to_open {
         open_crafting_table_menu(writer, player, world, pos)?;
@@ -18215,7 +18260,7 @@ fn save_furnace_slots(
         fields
     });
     let mut items = Vec::new();
-    for (slot, stack) in slots.iter().enumerate().take(3) {
+    for (slot, stack) in slots.iter().enumerate() {
         let Some(stack) = stack.as_ref().filter(|stack| stack.count > 0) else {
             continue;
         };
@@ -19852,6 +19897,208 @@ fn process_smithing_click(
     send_smithing_state(writer, player, world, &menu)
 }
 
+fn container_block_kind(world: &PreparedPlayWorld, pos: BlockPos) -> Option<(&'static str, usize)> {
+    let runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let state = runtime
+        .dimension("minecraft:overworld")?
+        .resident()
+        .level()
+        .block_state(pos);
+    let name = &world.resources.registry.state(state)?.name;
+    match name.as_str() {
+        "minecraft:hopper" => Some(("minecraft:hopper", 5)),
+        "minecraft:dispenser" | "minecraft:dropper" => Some(("minecraft:generic_9x3", 9)),
+        _ if name.ends_with("shulker_box") => Some(("minecraft:shulker_box", 27)),
+        _ => None,
+    }
+}
+
+fn open_container_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<(), String> {
+    if let Some(chest) = player.open_chest {
+        close_invalid_chest_menu(writer, player, world, chest.container)?;
+    }
+    if player.crafting_table.is_some() {
+        close_crafting_table_menu(writer, player, Some(world), true)?;
+    }
+    if player.merchant.is_some() {
+        close_merchant_menu(writer, player, Some(world), true)?;
+    }
+    if player.furnace.is_some() {
+        close_furnace_menu(writer, player, Some(world), true)?;
+    }
+    if player.grindstone.is_some() {
+        close_grindstone_menu(writer, player, Some(world), true)?;
+    }
+    if player.anvil.is_some() {
+        close_anvil_menu(writer, player, Some(world), true)?;
+    }
+    if player.enchanting.is_some() {
+        close_enchanting_menu(writer, player, Some(world), true)?;
+    }
+    if player.smithing.is_some() {
+        close_smithing_menu(writer, player, Some(world), true)?;
+    }
+    if player.container.is_some() {
+        close_container_menu(writer, player, Some(world), true)?;
+    }
+    let Some((menu_name, _)) = container_block_kind(world, pos) else {
+        return Ok(());
+    };
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id(menu_name))
+        .ok_or_else(|| format!("built-in menu registry has no {menu_name}"))?;
+    let title_key = match menu_name {
+        "minecraft:hopper" => "container.hopper",
+        "minecraft:shulker_box" => "container.shulkerBox",
+        _ => "container.dispenser",
+    };
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 9,
+                menu: menu_type,
+                title: horizon_world::nbt::Tag::compound([(
+                    "translate",
+                    horizon_world::nbt::Tag::String(title_key.into()),
+                )]),
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open container menu: {error}"))?;
+    let menu = OpenContainerMenu {
+        container: 9,
+        pos,
+        state_id: 1,
+    };
+    player.container = Some(menu);
+    send_container_state(writer, player, world, menu)
+}
+
+fn send_container_state(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    menu: OpenContainerMenu,
+) -> Result<(), String> {
+    let (_, size) = container_block_kind(world, menu.pos).unwrap_or(("minecraft:generic_9x3", 27));
+    let slots: Vec<_> = load_chest_menu_slots(world, [menu.pos, menu.pos], 1)?
+        .into_iter()
+        .take(size)
+        .collect();
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.chest_menu_packet(
+                menu.container,
+                menu.state_id,
+                &slots,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("sync container menu: {error}"))
+}
+
+fn close_container_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+    notify_client: bool,
+) -> Result<(), String> {
+    let Some(menu) = player.container.take() else {
+        return Ok(());
+    };
+    if notify_client {
+        writer
+            .send(
+                &play::Clientbound::ContainerClose(play::ContainerClose {
+                    container: menu.container,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("close container menu: {error}"))?;
+    }
+    if let Some(world) = world {
+        if let Some(stack) = player.inventory.return_carried_to_storage(|item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        }) {
+            world
+                .item_entities
+                .spawn(stack, player.death_drop_position(), [0.0, 0.1, 0.0])?;
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after container close: {error}"))?;
+    }
+    Ok(())
+}
+
+fn process_container_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.container else {
+        return Ok(());
+    };
+    let (_, size) = container_block_kind(world, menu.pos).unwrap_or(("minecraft:generic_9x3", 27));
+    let mut slots: Vec<_> = load_chest_menu_slots(world, [menu.pos, menu.pos], 1)?
+        .into_iter()
+        .take(size)
+        .collect();
+    if packet.state == menu.state_id {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        let changed = match packet.input {
+            0 => player.inventory.click_chest_menu(
+                &mut slots,
+                packet.slot,
+                packet.button,
+                packet.input,
+                max_stack,
+            ),
+            1 if matches!(packet.button, 0 | 1) => {
+                player
+                    .inventory
+                    .quick_move_chest_menu(&mut slots, packet.slot, max_stack)
+            }
+            _ => false,
+        };
+        if changed {
+            save_furnace_slots(world, menu.pos, &slots)?;
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.container = Some(menu);
+    send_container_state(writer, player, world, menu)
+}
+
 fn open_chest_menu(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -20636,6 +20883,25 @@ fn validate_open_menus(
             .sum::<f64>();
         if dist > 64.0 {
             close_smithing_menu(writer, player, Some(world), true)?;
+        }
+    }
+    if let Some(menu) = player.container {
+        let eye = [
+            player.position[0],
+            player.position[1] + player.eye_height(),
+            player.position[2],
+        ];
+        let dist = (0..3)
+            .map(|axis| {
+                let cell = f64::from([menu.pos.x, menu.pos.y, menu.pos.z][axis]);
+                (cell - eye[axis])
+                    .max(eye[axis] - cell - 1.0)
+                    .max(0.0)
+                    .powi(2)
+            })
+            .sum::<f64>();
+        if dist > 64.0 {
+            close_container_menu(writer, player, Some(world), true)?;
         }
     }
     if let Some(menu) = &player.merchant {

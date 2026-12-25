@@ -291,6 +291,19 @@ variant!(
     false
 );
 variant!(STRAY, "minecraft:stray", 0.6, 1.99, 20.0, true, true, true);
+// Parched: desert skeleton variant (26.3). Not in the datapack
+// `burn_in_daylight` tag, 16 health in attributes.json, weakness
+// tipped arrows in its loot table (signature effect below).
+variant!(
+    PARCHED,
+    "minecraft:parched",
+    0.6,
+    1.99,
+    16.0,
+    true,
+    false,
+    true
+);
 variant!(
     CAVE_SPIDER,
     "minecraft:cave_spider",
@@ -357,6 +370,30 @@ pub(crate) const SLIME: MobDefinition = MobDefinition {
 
 pub(crate) const MAGMA_CUBE: MobDefinition = MobDefinition {
     kind: "minecraft:magma_cube",
+    width: 1.04,
+    height: 1.04,
+    step_height: 0.6,
+    max_health: 4.0,
+    xp_reward: (2, 2),
+    hostile: true,
+    burns_in_daylight: false,
+    ranged: false,
+    explodes: false,
+    neutral_in_daylight: false,
+    neutral_until_provoked: false,
+    hops_and_splits: true,
+    attacks_hostiles: false,
+    projectile: "minecraft:arrow",
+    flies: false,
+    beam: false,
+};
+
+/// Sulfur cube (26.3, sulfur caves): slime-family hopper. Archetype/
+/// content mechanics (absorbed block) are not modelled yet; geometry
+/// and health fallback mirror the medium slime, attributes.json
+/// carries its real defaults.
+pub(crate) const SULFUR_CUBE: MobDefinition = MobDefinition {
+    kind: "minecraft:sulfur_cube",
     width: 1.04,
     height: 1.04,
     step_height: 0.6,
@@ -1233,11 +1270,13 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:husk" => Some(HUSK),
         "minecraft:drowned" => Some(DROWNED),
         "minecraft:stray" => Some(STRAY),
+        "minecraft:parched" => Some(PARCHED),
         "minecraft:cave_spider" => Some(CAVE_SPIDER),
         "minecraft:wither_skeleton" => Some(WITHER_SKELETON),
         "minecraft:enderman" => Some(ENDERMAN),
         "minecraft:slime" => Some(SLIME),
         "minecraft:magma_cube" => Some(MAGMA_CUBE),
+        "minecraft:sulfur_cube" => Some(SULFUR_CUBE),
         "minecraft:iron_golem" => Some(IRON_GOLEM),
         "minecraft:villager" => Some(VILLAGER),
         "minecraft:wolf" => Some(WOLF),
@@ -1395,6 +1434,9 @@ pub(crate) fn ranged_signature_effect(kind: &str) -> Option<(&'static str, i32, 
     match kind {
         "minecraft:stray" => Some(("minecraft:slowness", 600, 0)),
         "minecraft:bogged" => Some(("minecraft:poison", 100, 0)),
+        // Weakness tipped arrows (loot table drops them); duration
+        // mirrors the stray/bogged tipped-arrow scale.
+        "minecraft:parched" => Some(("minecraft:weakness", 600, 0)),
         "minecraft:shulker" => Some(("minecraft:levitation", 200, 0)),
         _ => None,
     }

@@ -19154,21 +19154,25 @@ fn process_furnace_click(
         let output_after = slots[2].as_ref().map_or(0, |stack| stack.count);
         if output_after < output_before {
             let key = [menu.pos.x, menu.pos.y, menu.pos.z];
-            let xp = {
+            let xp_milli = {
                 let mut furnaces = world
                     .furnaces
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 furnaces
                     .get_mut(&key)
-                    .map(|state| std::mem::take(&mut state.3) / 1000)
+                    .map(|state| std::mem::take(&mut state.3))
                     .unwrap_or(0)
             };
-            if xp > 0 {
+            if xp_milli > 0 {
                 let mut rng = world
                     .loot_random
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
+                // Vanilla banks fractional recipe XP (raw iron is 0.7):
+                // whole points always pay out, the fraction pays with
+                // matching probability instead of truncating to zero.
+                let xp = furnace_xp_award(xp_milli, rng.next_double());
                 let _ = world.experience_orbs.spawn_reward(
                     xp as u32,
                     [
@@ -19184,6 +19188,16 @@ fn process_furnace_click(
     menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
     player.furnace = Some(menu);
     send_furnace_state(writer, player, world, menu)
+}
+
+/// Whole XP points for banked furnace XP in thousandths: the integer
+/// part plus one more with probability equal to the fraction (vanilla
+/// `AbstractFurnaceBlockEntity` award behaviour).
+fn furnace_xp_award(xp_milli: i32, roll: f64) -> i32 {
+    if xp_milli <= 0 {
+        return 0;
+    }
+    xp_milli / 1000 + i32::from(roll < f64::from(xp_milli % 1000) / 1000.0)
 }
 
 /// Vanilla fuel burn times (ticks) for common fuels.
@@ -27339,6 +27353,18 @@ mod tests {
     use super::*;
     use crate::login::OfflineProfile;
     use horizon_protocol::connection::{Connection, Pipe};
+
+    #[test]
+    fn furnace_fractional_xp_is_not_truncated_to_zero() {
+        // One raw iron banks 0.7 XP: it pays one point 70% of the time
+        // instead of the old integer truncation to zero.
+        assert_eq!(furnace_xp_award(700, 0.69), 1);
+        assert_eq!(furnace_xp_award(700, 0.71), 0);
+        // Two raw iron bank 1.4 XP: one point always, a second 40%.
+        assert_eq!(furnace_xp_award(1400, 0.99), 1);
+        assert_eq!(furnace_xp_award(1400, 0.39), 2);
+        assert_eq!(furnace_xp_award(0, 0.0), 0);
+    }
 
     #[test]
     fn floating_player_is_disconnected_after_the_vanilla_grace_period() {

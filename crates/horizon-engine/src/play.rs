@@ -138,6 +138,8 @@ pub(crate) struct PreparedPlayWorld {
     /// Furnace burn/cook progress by block position:
     /// (burn remaining, burn total, cook progress).
     furnaces: Mutex<HashMap<[i32; 3], (i32, i32, i32)>>,
+    /// Brewing stand progress by position: (brew ticks, fuel brews).
+    brewing_stands: Mutex<HashMap<[i32; 3], (i32, i32)>>,
 }
 
 /// Custom boss bar (`/bossbar`); shown to every session while visible
@@ -5828,6 +5830,7 @@ impl PlayServer {
         if runtime.game_time().rem_euclid(20) == 0 {
             tick_furnaces(world);
             tick_hoppers(world);
+            tick_brewing(world);
         }
         // Mob spawners: every second, scan around survival players
         // for spawner blocks; a spawner with a player within 16
@@ -6604,6 +6607,7 @@ impl PreparedPlayWorld {
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
             furnaces: Mutex::new(HashMap::new()),
+            brewing_stands: Mutex::new(HashMap::new()),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -8345,6 +8349,7 @@ struct PlayerSession {
     enchanting: Option<OpenEnchantingMenu>,
     smithing: Option<OpenSmithingMenu>,
     container: Option<OpenContainerMenu>,
+    brewing: Option<OpenBrewingMenu>,
     ender_items: Vec<Option<Stack>>,
     fishing_bobber: Option<i32>,
     bow_draw: Option<(i32, u64)>,
@@ -8471,6 +8476,13 @@ struct OpenContainerMenu {
     pos: BlockPos,
     state_id: i32,
     ender: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OpenBrewingMenu {
+    container: i32,
+    pos: BlockPos,
+    state_id: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -8707,6 +8719,7 @@ impl PlayerSession {
             enchanting: None,
             smithing: None,
             container: None,
+            brewing: None,
             ender_items: vec![None; 27],
             fishing_bobber: None,
             bow_draw: None,
@@ -15348,6 +15361,7 @@ fn process_play_packet(
                 && player.enchanting.is_none()
                 && player.smithing.is_none()
                 && player.container.is_none()
+                && player.brewing.is_none()
                 && player.merchant.is_none() =>
         {
             if packet.state == player.inventory.state_id() {
@@ -15528,6 +15542,20 @@ fn process_play_packet(
                 .is_some_and(|menu| menu.container == packet.container) =>
         {
             close_container_menu(writer, player, world, false)?;
+        }
+        play::Serverbound::ContainerClick(packet)
+            if player
+                .brewing
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_brewing_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .brewing
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            close_brewing_menu(writer, player, world, false)?;
         }
         play::Serverbound::ContainerButtonClick(packet) => {
             process_enchanting_button(writer, player, packet, world)?;
@@ -17450,6 +17478,23 @@ fn process_use_item_on(
         .then_some(*pos)
     });
 
+    let brewing_to_open = events.iter().find_map(|(dimension, event)| {
+        let horizon_world::level::LevelEvent::Player {
+            pos,
+            state,
+            effect: horizon_world::level::PlayerEffect::OpenMenu,
+        } = event
+        else {
+            return None;
+        };
+        (dimension == "minecraft:overworld"
+            && world
+                .resources
+                .registry
+                .state(*state)
+                .is_some_and(|block| block.name == "minecraft:brewing_stand"))
+        .then_some(*pos)
+    });
     let ender_chest_to_open = events.iter().find_map(|(dimension, event)| {
         let horizon_world::level::LevelEvent::Player {
             pos,
@@ -17563,6 +17608,9 @@ fn process_use_item_on(
     }
     if let Some(pos) = ender_chest_to_open {
         open_ender_chest_menu(writer, player, world, pos)?;
+    }
+    if let Some(pos) = brewing_to_open {
+        open_brewing_menu(writer, player, world, pos)?;
     }
     if let Some(pos) = crafting_table_to_open {
         open_crafting_table_menu(writer, player, world, pos)?;
@@ -20354,6 +20402,396 @@ fn open_ender_chest_menu(
     send_container_state(writer, player, world, menu)
 }
 
+fn brewing_result(world: &PreparedPlayWorld, bottle: &Stack, ingredient: &str) -> Option<Stack> {
+    use horizon_protocol::item::{Component, component};
+    let item_name = world.resources.item_ids.name(bottle.item)?;
+    let potion_id = match bottle.component(component::POTION_CONTENTS) {
+        Some(Component::Potion { potion, .. }) => *potion,
+        _ => None,
+    };
+    let potion_name = potion_id.and_then(|id| {
+        world
+            .resources
+            .dynamic_registries
+            .name("minecraft:potion", id)
+    });
+    // Item-form conversions first.
+    let mut result = bottle.clone();
+    match ingredient {
+        "minecraft:gunpowder" if item_name == "minecraft:potion" => {
+            result.item = world.resources.item_ids.id("minecraft:splash_potion")?;
+        }
+        "minecraft:dragon_breath" if item_name == "minecraft:splash_potion" => {
+            result.item = world.resources.item_ids.id("minecraft:lingering_potion")?;
+        }
+        _ => {
+            let current = potion_name.as_deref().unwrap_or("minecraft:water");
+            let next = match (current, ingredient) {
+                ("minecraft:water", "minecraft:nether_wart") => "minecraft:awkward",
+                ("minecraft:awkward", "minecraft:sugar") => "minecraft:swiftness",
+                ("minecraft:awkward", "minecraft:blaze_powder") => "minecraft:strength",
+                ("minecraft:awkward", "minecraft:glistering_melon_slice") => "minecraft:healing",
+                ("minecraft:awkward", "minecraft:spider_eye") => "minecraft:poison",
+                ("minecraft:awkward", "minecraft:ghast_tear") => "minecraft:regeneration",
+                ("minecraft:awkward", "minecraft:magma_cream") => "minecraft:fire_resistance",
+                ("minecraft:awkward", "minecraft:pufferfish") => "minecraft:water_breathing",
+                ("minecraft:awkward", "minecraft:golden_carrot") => "minecraft:night_vision",
+                ("minecraft:awkward", "minecraft:rabbit_foot") => "minecraft:leaping",
+                ("minecraft:awkward", "minecraft:phantom_membrane") => "minecraft:slow_falling",
+                ("minecraft:awkward", "minecraft:fermented_spider_eye") => "minecraft:weakness",
+                (base, "minecraft:redstone") if !base.contains("long_") => {
+                    return brewing_variant(world, bottle, "long_");
+                }
+                (base, "minecraft:glowstone_dust") if !base.contains("strong_") => {
+                    return brewing_variant(world, bottle, "strong_");
+                }
+                _ => return None,
+            };
+            let id = world
+                .resources
+                .dynamic_registries
+                .id("minecraft:potion", next)?;
+            result
+                .added
+                .retain(|(kind, _)| *kind != component::POTION_CONTENTS);
+            result.added.push((
+                component::POTION_CONTENTS,
+                Component::Potion {
+                    potion: Some(id),
+                    color: None,
+                    rest: Vec::new(),
+                },
+            ));
+            result
+                .removed
+                .retain(|kind| *kind != component::POTION_CONTENTS);
+        }
+    }
+    result.count = 1;
+    result.wire = Default::default();
+    Some(result)
+}
+
+fn brewing_variant(world: &PreparedPlayWorld, bottle: &Stack, prefix: &str) -> Option<Stack> {
+    use horizon_protocol::item::{Component, component};
+    let potion_id = match bottle.component(component::POTION_CONTENTS) {
+        Some(Component::Potion { potion, .. }) => (*potion)?,
+        _ => return None,
+    };
+    let current = world
+        .resources
+        .dynamic_registries
+        .name("minecraft:potion", potion_id)?;
+    let variant = current.replacen("minecraft:", &format!("minecraft:{prefix}"), 1);
+    let id = world
+        .resources
+        .dynamic_registries
+        .id("minecraft:potion", &variant)?;
+    let mut result = bottle.clone();
+    result
+        .added
+        .retain(|(kind, _)| *kind != component::POTION_CONTENTS);
+    result.added.push((
+        component::POTION_CONTENTS,
+        Component::Potion {
+            potion: Some(id),
+            color: None,
+            rest: Vec::new(),
+        },
+    ));
+    result
+        .removed
+        .retain(|kind| *kind != component::POTION_CONTENTS);
+    result.count = 1;
+    result.wire = Default::default();
+    Some(result)
+}
+
+fn open_brewing_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<(), String> {
+    if player.container.is_some() {
+        close_container_menu(writer, player, Some(world), true)?;
+    }
+    if player.brewing.is_some() {
+        close_brewing_menu(writer, player, Some(world), true)?;
+    }
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id("minecraft:brewing_stand"))
+        .ok_or("built-in menu registry has no minecraft:brewing_stand")?;
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 10,
+                menu: menu_type,
+                title: horizon_world::nbt::Tag::compound([(
+                    "translate",
+                    horizon_world::nbt::Tag::String("container.brewing".into()),
+                )]),
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open brewing menu: {error}"))?;
+    world
+        .brewing_stands
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry([pos.x, pos.y, pos.z])
+        .or_insert((0, 0));
+    let menu = OpenBrewingMenu {
+        container: 10,
+        pos,
+        state_id: 1,
+    };
+    player.brewing = Some(menu);
+    send_brewing_state(writer, player, world, menu)
+}
+
+fn send_brewing_state(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    menu: OpenBrewingMenu,
+) -> Result<(), String> {
+    let slots: Vec<_> = load_chest_menu_slots(world, [menu.pos, menu.pos], 1)?
+        .into_iter()
+        .take(5)
+        .collect();
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.chest_menu_packet(
+                menu.container,
+                menu.state_id,
+                &slots,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("sync brewing menu: {error}"))?;
+    let (brew, fuel) = world
+        .brewing_stands
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&[menu.pos.x, menu.pos.y, menu.pos.z])
+        .copied()
+        .unwrap_or((0, 0));
+    for (id, value) in [(0, brew), (1, fuel)] {
+        writer
+            .send(
+                &play::Clientbound::ContainerSetData(play::ContainerSetData {
+                    container: menu.container,
+                    id,
+                    value: value as i16,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("sync brewing progress: {error}"))?;
+    }
+    Ok(())
+}
+
+fn close_brewing_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+    notify_client: bool,
+) -> Result<(), String> {
+    let Some(menu) = player.brewing.take() else {
+        return Ok(());
+    };
+    if notify_client {
+        writer
+            .send(
+                &play::Clientbound::ContainerClose(play::ContainerClose {
+                    container: menu.container,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("close brewing menu: {error}"))?;
+    }
+    if let Some(world) = world {
+        if let Some(stack) = player.inventory.return_carried_to_storage(|item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        }) {
+            world
+                .item_entities
+                .spawn(stack, player.death_drop_position(), [0.0, 0.1, 0.0])?;
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after brewing close: {error}"))?;
+    }
+    Ok(())
+}
+
+fn process_brewing_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.brewing else {
+        return Ok(());
+    };
+    let mut slots: Vec<_> = load_chest_menu_slots(world, [menu.pos, menu.pos], 1)?
+        .into_iter()
+        .take(5)
+        .collect();
+    if packet.state == menu.state_id {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        let changed = match packet.input {
+            0 => player.inventory.click_chest_menu(
+                &mut slots,
+                packet.slot,
+                packet.button,
+                packet.input,
+                max_stack,
+            ),
+            1 if matches!(packet.button, 0 | 1) => {
+                player
+                    .inventory
+                    .quick_move_chest_menu(&mut slots, packet.slot, max_stack)
+            }
+            _ => false,
+        };
+        if changed {
+            save_furnace_slots(world, menu.pos, &slots)?;
+            world
+                .brewing_stands
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .entry([menu.pos.x, menu.pos.y, menu.pos.z])
+                .or_insert((0, 0));
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.brewing = Some(menu);
+    send_brewing_state(writer, player, world, menu)
+}
+
+/// Advance brewing stands by one second: blaze powder fuels 20
+/// brews, each brew takes 400 ticks.
+fn tick_brewing(world: &PreparedPlayWorld) {
+    let positions: Vec<[i32; 3]> = world
+        .brewing_stands
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .keys()
+        .copied()
+        .collect();
+    for key in positions {
+        let pos = BlockPos::new(key[0], key[1], key[2]);
+        if block_name_at(world, pos).as_deref() != Some("minecraft:brewing_stand") {
+            world
+                .brewing_stands
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&key);
+            continue;
+        }
+        let Ok(mut slots) = load_chest_menu_slots(world, [pos, pos], 1) else {
+            continue;
+        };
+        slots.truncate(5);
+        let ingredient = slots[3]
+            .as_ref()
+            .and_then(|stack| world.resources.item_ids.name(stack.item))
+            .map(str::to_owned);
+        let can_brew = ingredient.as_deref().is_some_and(|ingredient| {
+            (0..3).any(|slot| {
+                slots[slot]
+                    .as_ref()
+                    .is_some_and(|bottle| brewing_result(world, bottle, ingredient).is_some())
+            })
+        });
+        let mut state = world
+            .brewing_stands
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+            .copied()
+            .unwrap_or((0, 0));
+        let mut changed = false;
+        if state.1 <= 0
+            && slots[4].as_ref().is_some_and(|stack| {
+                world.resources.item_ids.name(stack.item) == Some("minecraft:blaze_powder")
+            })
+        {
+            state.1 = 20;
+            if let Some(fuel) = slots[4].as_mut() {
+                fuel.count -= 1;
+                if fuel.count <= 0 {
+                    slots[4] = None;
+                }
+            }
+            changed = true;
+        }
+        if can_brew && state.1 > 0 {
+            state.0 += 20;
+            if state.0 >= 400 {
+                state.0 = 0;
+                state.1 -= 1;
+                if let Some(ingredient) = ingredient.as_deref() {
+                    for slot in 0..3 {
+                        if let Some(bottle) = slots[slot].as_ref()
+                            && let Some(result) = brewing_result(world, bottle, ingredient)
+                        {
+                            slots[slot] = Some(result);
+                        }
+                    }
+                }
+                if let Some(stack) = slots[3].as_mut() {
+                    stack.count -= 1;
+                    if stack.count <= 0 {
+                        slots[3] = None;
+                    }
+                }
+                changed = true;
+                world
+                    .publish_named_sound(
+                        [f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)],
+                        "minecraft:block.brewing_stand.brew",
+                        1.0,
+                        1.0,
+                    )
+                    .ok();
+            }
+        } else {
+            state.0 = 0;
+        }
+        if changed {
+            let _ = save_furnace_slots(world, pos, &slots);
+        }
+        world
+            .brewing_stands
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key, state);
+    }
+}
+
 fn open_chest_menu(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -21157,6 +21595,27 @@ fn validate_open_menus(
             .sum::<f64>();
         if dist > 64.0 {
             close_container_menu(writer, player, Some(world), true)?;
+        }
+    }
+    if let Some(menu) = player.brewing {
+        let eye = [
+            player.position[0],
+            player.position[1] + player.eye_height(),
+            player.position[2],
+        ];
+        let dist = (0..3)
+            .map(|axis| {
+                let cell = f64::from([menu.pos.x, menu.pos.y, menu.pos.z][axis]);
+                (cell - eye[axis])
+                    .max(eye[axis] - cell - 1.0)
+                    .max(0.0)
+                    .powi(2)
+            })
+            .sum::<f64>();
+        if dist > 64.0 {
+            close_brewing_menu(writer, player, Some(world), true)?;
+        } else if player.server_tick % 10 == 0 {
+            send_brewing_state(writer, player, world, menu)?;
         }
     }
     if let Some(menu) = &player.merchant {

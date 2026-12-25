@@ -8337,6 +8337,7 @@ struct PlayerSession {
     grindstone: Option<OpenGrindstoneMenu>,
     anvil: Option<OpenAnvilMenu>,
     enchanting: Option<OpenEnchantingMenu>,
+    smithing: Option<OpenSmithingMenu>,
     fishing_bobber: Option<i32>,
     bow_draw: Option<(i32, u64)>,
     blocking_since: Option<u64>,
@@ -8446,6 +8447,14 @@ struct OpenEnchantingMenu {
     state_id: i32,
     inputs: [Option<Stack>; 2],
     seed: i32,
+}
+
+#[derive(Clone, Debug)]
+struct OpenSmithingMenu {
+    container: i32,
+    pos: BlockPos,
+    state_id: i32,
+    inputs: [Option<Stack>; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -8680,6 +8689,7 @@ impl PlayerSession {
             grindstone: None,
             anvil: None,
             enchanting: None,
+            smithing: None,
             fishing_bobber: None,
             bow_draw: None,
             blocking_since: None,
@@ -15316,6 +15326,7 @@ fn process_play_packet(
                 && player.grindstone.is_none()
                 && player.anvil.is_none()
                 && player.enchanting.is_none()
+                && player.smithing.is_none()
                 && player.merchant.is_none() =>
         {
             if packet.state == player.inventory.state_id() {
@@ -15466,6 +15477,22 @@ fn process_play_packet(
                 .is_some_and(|menu| menu.container == packet.container) =>
         {
             close_enchanting_menu(writer, player, world, false)?;
+        }
+        play::Serverbound::ContainerClick(packet)
+            if player
+                .smithing
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_smithing_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .smithing
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            close_smithing_menu(writer, player, world, false)?;
         }
         play::Serverbound::ContainerButtonClick(packet) => {
             process_enchanting_button(writer, player, packet, world)?;
@@ -17388,6 +17415,23 @@ fn process_use_item_on(
         .then_some(*pos)
     });
 
+    let smithing_to_open = events.iter().find_map(|(dimension, event)| {
+        let horizon_world::level::LevelEvent::Player {
+            pos,
+            state,
+            effect: horizon_world::level::PlayerEffect::OpenMenu,
+        } = event
+        else {
+            return None;
+        };
+        (dimension == "minecraft:overworld"
+            && world
+                .resources
+                .registry
+                .state(*state)
+                .is_some_and(|block| block.name == "minecraft:smithing_table"))
+        .then_some(*pos)
+    });
     let enchanting_to_open = events.iter().find_map(|(dimension, event)| {
         let horizon_world::level::LevelEvent::Player {
             pos,
@@ -17440,6 +17484,9 @@ fn process_use_item_on(
     }
     if let Some(pos) = enchanting_to_open {
         open_enchanting_menu(writer, player, world, pos)?;
+    }
+    if let Some(pos) = smithing_to_open {
+        open_smithing_menu(writer, player, world, pos)?;
     }
     if let Some(pos) = crafting_table_to_open {
         open_crafting_table_menu(writer, player, world, pos)?;
@@ -19568,6 +19615,243 @@ fn process_enchanting_button(
     send_enchanting_state(writer, player, world, &menu)
 }
 
+fn smithing_result(world: &PreparedPlayWorld, inputs: &[Option<Stack>; 3]) -> Option<Stack> {
+    let template = inputs[0].as_ref()?;
+    let base = inputs[1].as_ref()?;
+    let addition = inputs[2].as_ref()?;
+    if world.resources.item_ids.name(template.item)
+        != Some("minecraft:netherite_upgrade_smithing_template")
+        || world.resources.item_ids.name(addition.item) != Some("minecraft:netherite_ingot")
+    {
+        return None;
+    }
+    let base_name = world.resources.item_ids.name(base.item)?;
+    let upgraded = base_name.replacen("minecraft:diamond_", "minecraft:netherite_", 1);
+    if upgraded == base_name {
+        return None;
+    }
+    let mut result = item_stack_by_name(world, &upgraded, 1)?;
+    result.added = base.added.clone();
+    result.removed = base.removed.clone();
+    result.wire = Default::default();
+    Some(result)
+}
+
+fn open_smithing_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<(), String> {
+    if let Some(chest) = player.open_chest {
+        close_invalid_chest_menu(writer, player, world, chest.container)?;
+    }
+    if player.crafting_table.is_some() {
+        close_crafting_table_menu(writer, player, Some(world), true)?;
+    }
+    if player.merchant.is_some() {
+        close_merchant_menu(writer, player, Some(world), true)?;
+    }
+    if player.furnace.is_some() {
+        close_furnace_menu(writer, player, Some(world), true)?;
+    }
+    if player.anvil.is_some() {
+        close_anvil_menu(writer, player, Some(world), true)?;
+    }
+    if player.enchanting.is_some() {
+        close_enchanting_menu(writer, player, Some(world), true)?;
+    }
+    if player.smithing.is_some() {
+        close_smithing_menu(writer, player, Some(world), true)?;
+    }
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id("minecraft:smithing"))
+        .ok_or("built-in menu registry has no minecraft:smithing")?;
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 8,
+                menu: menu_type,
+                title: horizon_world::nbt::Tag::compound([(
+                    "translate",
+                    horizon_world::nbt::Tag::String("container.smithing_title".into()),
+                )]),
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open smithing menu: {error}"))?;
+    let menu = OpenSmithingMenu {
+        container: 8,
+        pos,
+        state_id: 1,
+        inputs: [None, None, None],
+    };
+    player.smithing = Some(menu.clone());
+    send_smithing_state(writer, player, world, &menu)
+}
+
+fn send_smithing_state(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    menu: &OpenSmithingMenu,
+) -> Result<(), String> {
+    let result = smithing_result(world, &menu.inputs);
+    let slots = vec![
+        menu.inputs[0].clone(),
+        menu.inputs[1].clone(),
+        menu.inputs[2].clone(),
+        result,
+    ];
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.chest_menu_packet(
+                menu.container,
+                menu.state_id,
+                &slots,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("sync smithing menu: {error}"))
+}
+
+fn close_smithing_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+    notify_client: bool,
+) -> Result<(), String> {
+    let Some(menu) = player.smithing.take() else {
+        return Ok(());
+    };
+    if notify_client {
+        writer
+            .send(
+                &play::Clientbound::ContainerClose(play::ContainerClose {
+                    container: menu.container,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("close smithing menu: {error}"))?;
+    }
+    if let Some(world) = world {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        for stack in menu.inputs.into_iter().flatten() {
+            let moved = player.inventory.insert_stack(&stack, max_stack(stack.item));
+            if moved < stack.count {
+                let mut overflow = stack.clone();
+                overflow.count -= moved;
+                world.item_entities.spawn(
+                    overflow,
+                    player.death_drop_position(),
+                    [0.0, 0.1, 0.0],
+                )?;
+            }
+        }
+        if let Some(stack) = player.inventory.return_carried_to_storage(max_stack) {
+            world
+                .item_entities
+                .spawn(stack, player.death_drop_position(), [0.0, 0.1, 0.0])?;
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after smithing close: {error}"))?;
+    }
+    Ok(())
+}
+
+fn process_smithing_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.smithing.take() else {
+        return Ok(());
+    };
+    if packet.state == menu.state_id {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        let result = smithing_result(world, &menu.inputs).map(|stack| (stack, 0));
+        if packet.slot == 3 && result.is_some() {
+            let (stack, xp) = result.expect("checked");
+            let taken = match packet.input {
+                0 if player.inventory.carried_stack().is_none() => {
+                    player.inventory.set_carried(Some(stack));
+                    true
+                }
+                1 => {
+                    let moved = player.inventory.insert_stack(&stack, max_stack(stack.item));
+                    moved >= stack.count
+                }
+                _ => false,
+            };
+            if taken {
+                menu.inputs = [None, None, None];
+                if xp > 0 {
+                    let mut random = world
+                        .loot_random
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    world
+                        .experience_orbs
+                        .spawn_reward(xp as u32, player.position, &mut *random)?;
+                }
+                world.publish_named_sound(
+                    player.position,
+                    "minecraft:block.smithing_table.use",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        } else if packet.slot != 3 {
+            let mut slots = vec![menu.inputs[0].clone(), menu.inputs[1].clone(), None];
+            let changed = match packet.input {
+                0 => player.inventory.click_chest_menu(
+                    &mut slots,
+                    packet.slot,
+                    packet.button,
+                    packet.input,
+                    max_stack,
+                ),
+                1 if matches!(packet.button, 0 | 1) => {
+                    player
+                        .inventory
+                        .quick_move_chest_menu(&mut slots, packet.slot, max_stack)
+                }
+                _ => false,
+            };
+            if changed {
+                menu.inputs = [slots[0].take(), slots[1].take(), slots[2].take()];
+            }
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.smithing = Some(menu.clone());
+    send_smithing_state(writer, player, world, &menu)
+}
+
 fn open_chest_menu(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -20333,6 +20617,25 @@ fn validate_open_menus(
             .sum::<f64>();
         if dist > 64.0 {
             close_enchanting_menu(writer, player, Some(world), true)?;
+        }
+    }
+    if let Some(menu) = &player.smithing {
+        let eye = [
+            player.position[0],
+            player.position[1] + player.eye_height(),
+            player.position[2],
+        ];
+        let dist = (0..3)
+            .map(|axis| {
+                let cell = f64::from([menu.pos.x, menu.pos.y, menu.pos.z][axis]);
+                (cell - eye[axis])
+                    .max(eye[axis] - cell - 1.0)
+                    .max(0.0)
+                    .powi(2)
+            })
+            .sum::<f64>();
+        if dist > 64.0 {
+            close_smithing_menu(writer, player, Some(world), true)?;
         }
     }
     if let Some(menu) = &player.merchant {

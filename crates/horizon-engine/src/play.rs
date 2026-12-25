@@ -8327,6 +8327,7 @@ struct PlayerSession {
     merchant: Option<OpenMerchant>,
     fishing_bobber: Option<i32>,
     bow_draw: Option<(i32, u64)>,
+    blocking_since: Option<u64>,
     health: f32,
     health_state: Option<crate::survival::PlayerHealth>,
     last_player_attacker: Option<(String, u64)>,
@@ -8627,6 +8628,7 @@ impl PlayerSession {
             merchant: None,
             fishing_bobber: None,
             bow_draw: None,
+            blocking_since: None,
             health: 20.0,
             health_state: None,
             last_player_attacker: None,
@@ -11283,6 +11285,15 @@ fn spawn_ground_y(
     })
 }
 
+/// Whether a raised shield faces the incoming hit: `source_yaw` is
+/// the knockback direction (attacker -> player), so the player must
+/// face roughly opposite it (vanilla frontal arc, simplified).
+fn shield_blocks(player_yaw: f32, source_yaw: f32) -> bool {
+    let facing_attacker = wrap_degrees(source_yaw + 180.0);
+    let diff = wrap_degrees(player_yaw - facing_attacker).abs();
+    diff <= 90.0
+}
+
 fn apply_pending_player_attacks(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -11415,6 +11426,23 @@ fn apply_pending_player_attacks(
     }
     for attack in world.player_broadcast.take_attacks(player.entity_id) {
         if player.game_mode == 3 || player.health <= 0.0 {
+            continue;
+        }
+        // Shield: raised for at least 5 ticks, frontal melee and
+        // projectile hits are negated (vanilla block arc).
+        if player
+            .blocking_since
+            .is_some_and(|since| player.server_tick.saturating_sub(since) >= 5)
+            && matches!(
+                attack.damage_name,
+                "minecraft:mob_attack"
+                    | "minecraft:player_attack"
+                    | "minecraft:arrow"
+                    | "minecraft:trident"
+            )
+            && shield_blocks(player.yaw, attack.source_yaw)
+        {
+            world.publish_named_sound(player.position, "minecraft:item.shield.block", 1.0, 1.0)?;
             continue;
         }
         let health_before = player.health;
@@ -15724,6 +15752,11 @@ fn start_food_use(
         send_player_use_flags(writer, player.entity_id, None)?;
         return Ok(());
     };
+    if world.resources.item_ids.name(stack.item) == Some("minecraft:shield") {
+        player.blocking_since = Some(player.server_tick);
+        send_player_use_flags(writer, player.entity_id, Some(packet.hand))?;
+        return Ok(());
+    }
     // Bow draws until release; crossbow shoots at once in this slice
     // (loading state is a later slice); trident throws.
     match world.resources.item_ids.name(stack.item) {
@@ -18624,6 +18657,7 @@ fn process_player_action(
     // consume duration. Other release-driven items are not wired yet.
     if action.action == 6 {
         player.item_use = None;
+        player.blocking_since = None;
         if let Some((hand, started_at)) = player.bow_draw.take()
             && let Some(world) = world
         {
@@ -22790,6 +22824,17 @@ mod tests {
             cell[0] == 2 && cell[1] <= 64
         });
         assert!(partial > 0.0 && partial < 1.0, "partial={partial}");
+    }
+
+    #[test]
+    #[test]
+    fn shield_blocks_only_frontal_hits() {
+        // Knockback heading south (yaw 0): attacker is north, player
+        // facing north (yaw 180) blocks, facing south does not.
+        assert!(shield_blocks(180.0, 0.0));
+        assert!(!shield_blocks(0.0, 0.0));
+        assert!(shield_blocks(90.0, 0.0));
+        assert!(!shield_blocks(-45.0, 0.0));
     }
 
     #[test]

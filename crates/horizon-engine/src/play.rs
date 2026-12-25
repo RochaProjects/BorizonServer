@@ -8378,6 +8378,7 @@ struct PlayerSession {
     smithing: Option<OpenSmithingMenu>,
     container: Option<OpenContainerMenu>,
     brewing: Option<OpenBrewingMenu>,
+    loom: Option<OpenLoomMenu>,
     stonecutter: Option<OpenStonecutterMenu>,
     ender_items: Vec<Option<Stack>>,
     fishing_bobber: Option<i32>,
@@ -8520,6 +8521,15 @@ struct OpenStonecutterMenu {
     pos: BlockPos,
     state_id: i32,
     input: Option<Stack>,
+    selected: usize,
+}
+
+#[derive(Clone, Debug)]
+struct OpenLoomMenu {
+    container: i32,
+    pos: BlockPos,
+    state_id: i32,
+    inputs: [Option<Stack>; 3],
     selected: usize,
 }
 
@@ -8758,6 +8768,7 @@ impl PlayerSession {
             smithing: None,
             container: None,
             brewing: None,
+            loom: None,
             stonecutter: None,
             ender_items: vec![None; 27],
             fishing_bobber: None,
@@ -15401,6 +15412,7 @@ fn process_play_packet(
                 && player.smithing.is_none()
                 && player.container.is_none()
                 && player.brewing.is_none()
+                && player.loom.is_none()
                 && player.stonecutter.is_none()
                 && player.merchant.is_none() =>
         {
@@ -15625,6 +15637,37 @@ fn process_play_packet(
                 let menu = menu.clone();
                 if let Some(world) = world {
                     send_stonecutter_state(writer, player, world, &menu)?;
+                }
+            }
+        }
+        play::Serverbound::ContainerClick(packet)
+            if player
+                .loom
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_loom_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .loom
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            close_loom_menu(writer, player, world, false)?;
+        }
+        play::Serverbound::ContainerButtonClick(packet)
+            if player
+                .loom
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            if let Some(menu) = player.loom.as_mut() {
+                menu.selected = usize::try_from(packet.button).unwrap_or(0);
+                menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+                let menu = menu.clone();
+                if let Some(world) = world {
+                    send_loom_state(writer, player, world, &menu)?;
                 }
             }
         }
@@ -17573,6 +17616,23 @@ fn process_use_item_on(
                 .is_some_and(|block| block.name == "minecraft:stonecutter"))
         .then_some(*pos)
     });
+    let loom_to_open = events.iter().find_map(|(dimension, event)| {
+        let horizon_world::level::LevelEvent::Player {
+            pos,
+            state,
+            effect: horizon_world::level::PlayerEffect::OpenMenu,
+        } = event
+        else {
+            return None;
+        };
+        (dimension == "minecraft:overworld"
+            && world
+                .resources
+                .registry
+                .state(*state)
+                .is_some_and(|block| block.name == "minecraft:loom"))
+        .then_some(*pos)
+    });
     let brewing_to_open = events.iter().find_map(|(dimension, event)| {
         let horizon_world::level::LevelEvent::Player {
             pos,
@@ -17706,6 +17766,9 @@ fn process_use_item_on(
     }
     if let Some(pos) = brewing_to_open {
         open_brewing_menu(writer, player, world, pos)?;
+    }
+    if let Some(pos) = loom_to_open {
+        open_loom_menu(writer, player, world, pos)?;
     }
     if let Some(pos) = stonecutter_to_open {
         open_stonecutter_menu(writer, player, world, pos)?;
@@ -21146,6 +21209,321 @@ fn process_stonecutter_click(
     send_stonecutter_state(writer, player, world, &menu)
 }
 
+const LOOM_PATTERNS: &[&str] = &[
+    "minecraft:square_bottom_left",
+    "minecraft:square_bottom_right",
+    "minecraft:square_top_left",
+    "minecraft:square_top_right",
+    "minecraft:stripe_bottom",
+    "minecraft:stripe_top",
+    "minecraft:stripe_left",
+    "minecraft:stripe_right",
+    "minecraft:stripe_center",
+    "minecraft:stripe_middle",
+    "minecraft:stripe_downright",
+    "minecraft:stripe_downleft",
+    "minecraft:small_stripes",
+    "minecraft:cross",
+    "minecraft:straight_cross",
+    "minecraft:triangle_bottom",
+    "minecraft:triangle_top",
+    "minecraft:triangles_bottom",
+    "minecraft:triangles_top",
+    "minecraft:diagonal_left",
+    "minecraft:diagonal_up_right",
+    "minecraft:diagonal_up_left",
+    "minecraft:diagonal_right",
+    "minecraft:circle",
+    "minecraft:rhombus",
+    "minecraft:half_vertical",
+    "minecraft:half_horizontal",
+    "minecraft:half_vertical_right",
+    "minecraft:half_horizontal_bottom",
+    "minecraft:border",
+    "minecraft:curly_border",
+    "minecraft:gradient",
+    "minecraft:gradient_up",
+    "minecraft:bricks",
+    "minecraft:globe",
+    "minecraft:creeper",
+    "minecraft:skull",
+    "minecraft:flower",
+    "minecraft:mojang",
+    "minecraft:piglin",
+    "minecraft:flow",
+    "minecraft:guster",
+];
+
+fn dye_color_id(name: &str) -> Option<i32> {
+    let color = name.strip_prefix("minecraft:")?.strip_suffix("_dye")?;
+    Some(match color {
+        "white" => 0,
+        "orange" => 1,
+        "magenta" => 2,
+        "light_blue" => 3,
+        "yellow" => 4,
+        "lime" => 5,
+        "pink" => 6,
+        "gray" => 7,
+        "light_gray" => 8,
+        "cyan" => 9,
+        "purple" => 10,
+        "blue" => 11,
+        "brown" => 12,
+        "green" => 13,
+        "red" => 14,
+        "black" => 15,
+        _ => return None,
+    })
+}
+
+fn loom_result(world: &PreparedPlayWorld, menu: &OpenLoomMenu) -> Option<Stack> {
+    use horizon_protocol::item::{Component, component};
+    let banner = menu.inputs[0].as_ref()?;
+    let dye = menu.inputs[1].as_ref()?;
+    if !world
+        .resources
+        .item_ids
+        .name(banner.item)
+        .is_some_and(|name| name.ends_with("_banner"))
+    {
+        return None;
+    }
+    let color = dye_color_id(world.resources.item_ids.name(dye.item)?)?;
+    let pattern_name = LOOM_PATTERNS.get(menu.selected)?;
+    let pattern_id = world
+        .resources
+        .dynamic_registries
+        .id("minecraft:banner_pattern", pattern_name)?;
+    let mut layers = match banner.component(component::BANNER_PATTERNS) {
+        Some(Component::BannerPatterns(layers)) => layers.clone(),
+        _ => Vec::new(),
+    };
+    if layers.len() >= 6 {
+        return None;
+    }
+    layers.push((pattern_id, color));
+    let mut result = banner.clone();
+    result.count = 1;
+    result
+        .added
+        .retain(|(kind, _)| *kind != component::BANNER_PATTERNS);
+    result.added.push((
+        component::BANNER_PATTERNS,
+        Component::BannerPatterns(layers),
+    ));
+    result
+        .removed
+        .retain(|kind| *kind != component::BANNER_PATTERNS);
+    result.wire = Default::default();
+    Some(result)
+}
+
+fn open_loom_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<(), String> {
+    if player.container.is_some() {
+        close_container_menu(writer, player, Some(world), true)?;
+    }
+    if player.brewing.is_some() {
+        close_brewing_menu(writer, player, Some(world), true)?;
+    }
+    if player.stonecutter.is_some() {
+        close_stonecutter_menu(writer, player, Some(world), true)?;
+    }
+    if player.loom.is_some() {
+        close_loom_menu(writer, player, Some(world), true)?;
+    }
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id("minecraft:loom"))
+        .ok_or("built-in menu registry has no minecraft:loom")?;
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 12,
+                menu: menu_type,
+                title: horizon_world::nbt::Tag::compound([(
+                    "translate",
+                    horizon_world::nbt::Tag::String("container.loom".into()),
+                )]),
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open loom menu: {error}"))?;
+    let menu = OpenLoomMenu {
+        container: 12,
+        pos,
+        state_id: 1,
+        inputs: [None, None, None],
+        selected: 0,
+    };
+    player.loom = Some(menu.clone());
+    send_loom_state(writer, player, world, &menu)
+}
+
+fn send_loom_state(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    menu: &OpenLoomMenu,
+) -> Result<(), String> {
+    let slots = vec![
+        menu.inputs[0].clone(),
+        menu.inputs[1].clone(),
+        menu.inputs[2].clone(),
+        loom_result(world, menu),
+    ];
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.chest_menu_packet(
+                menu.container,
+                menu.state_id,
+                &slots,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("sync loom menu: {error}"))
+}
+
+fn close_loom_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+    notify_client: bool,
+) -> Result<(), String> {
+    let Some(menu) = player.loom.take() else {
+        return Ok(());
+    };
+    if notify_client {
+        writer
+            .send(
+                &play::Clientbound::ContainerClose(play::ContainerClose {
+                    container: menu.container,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("close loom menu: {error}"))?;
+    }
+    if let Some(world) = world {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        for stack in menu.inputs.into_iter().flatten() {
+            let moved = player.inventory.insert_stack(&stack, max_stack(stack.item));
+            if moved < stack.count {
+                let mut overflow = stack.clone();
+                overflow.count -= moved;
+                world.item_entities.spawn(
+                    overflow,
+                    player.death_drop_position(),
+                    [0.0, 0.1, 0.0],
+                )?;
+            }
+        }
+        if let Some(stack) = player.inventory.return_carried_to_storage(max_stack) {
+            world
+                .item_entities
+                .spawn(stack, player.death_drop_position(), [0.0, 0.1, 0.0])?;
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after loom close: {error}"))?;
+    }
+    Ok(())
+}
+
+fn process_loom_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.loom.take() else {
+        return Ok(());
+    };
+    if packet.state == menu.state_id {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        if packet.slot == 3 {
+            if let Some(result) = loom_result(world, &menu) {
+                let taken = match packet.input {
+                    0 if player.inventory.carried_stack().is_none() => {
+                        player.inventory.set_carried(Some(result));
+                        true
+                    }
+                    1 => {
+                        let moved = player
+                            .inventory
+                            .insert_stack(&result, max_stack(result.item));
+                        moved >= result.count
+                    }
+                    _ => false,
+                };
+                if taken {
+                    for slot in 0..2 {
+                        if let Some(input) = menu.inputs[slot].as_mut() {
+                            input.count -= 1;
+                            if input.count <= 0 {
+                                menu.inputs[slot] = None;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut slots = vec![
+                menu.inputs[0].clone(),
+                menu.inputs[1].clone(),
+                menu.inputs[2].clone(),
+                None,
+            ];
+            let changed = match packet.input {
+                0 => player.inventory.click_chest_menu(
+                    &mut slots,
+                    packet.slot,
+                    packet.button,
+                    packet.input,
+                    max_stack,
+                ),
+                1 if matches!(packet.button, 0 | 1) => {
+                    player
+                        .inventory
+                        .quick_move_chest_menu(&mut slots, packet.slot, max_stack)
+                }
+                _ => false,
+            };
+            if changed {
+                menu.inputs = [slots[0].take(), slots[1].take(), slots[2].take()];
+            }
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.loom = Some(menu.clone());
+    send_loom_state(writer, player, world, &menu)
+}
+
 fn open_chest_menu(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -21989,6 +22367,25 @@ fn validate_open_menus(
             .sum::<f64>();
         if dist > 64.0 {
             close_stonecutter_menu(writer, player, Some(world), true)?;
+        }
+    }
+    if let Some(menu) = &player.loom {
+        let eye = [
+            player.position[0],
+            player.position[1] + player.eye_height(),
+            player.position[2],
+        ];
+        let dist = (0..3)
+            .map(|axis| {
+                let cell = f64::from([menu.pos.x, menu.pos.y, menu.pos.z][axis]);
+                (cell - eye[axis])
+                    .max(eye[axis] - cell - 1.0)
+                    .max(0.0)
+                    .powi(2)
+            })
+            .sum::<f64>();
+        if dist > 64.0 {
+            close_loom_menu(writer, player, Some(world), true)?;
         }
     }
     if let Some(menu) = &player.merchant {

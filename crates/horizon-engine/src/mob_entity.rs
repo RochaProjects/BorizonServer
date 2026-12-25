@@ -55,6 +55,11 @@ pub(crate) struct MobDefinition {
     pub(crate) beam: bool,
 }
 
+/// Boat/raft vehicle kinds (2 seats, chest variants 1).
+pub(crate) fn is_boat(kind: &str) -> bool {
+    kind.ends_with("_boat") || kind.ends_with("_raft")
+}
+
 /// Kinds that swim instead of walking when in water.
 pub(crate) fn is_aquatic(kind: &str) -> bool {
     matches!(
@@ -1166,6 +1171,28 @@ pub(crate) const SNOW_GOLEM: MobDefinition = MobDefinition {
     beam: false,
 };
 
+fn boat_definition(kind: &'static str) -> MobDefinition {
+    MobDefinition {
+        kind,
+        width: 1.375,
+        height: 0.5625,
+        step_height: 0.0,
+        max_health: 40.0,
+        xp_reward: (0, 0),
+        hostile: false,
+        burns_in_daylight: false,
+        ranged: false,
+        explodes: false,
+        neutral_in_daylight: false,
+        neutral_until_provoked: false,
+        hops_and_splits: false,
+        attacks_hostiles: false,
+        projectile: "minecraft:arrow",
+        flies: false,
+        beam: false,
+    }
+}
+
 pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
     match kind {
         "minecraft:zombie" => Some(ZOMBIE),
@@ -1252,6 +1279,26 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:zombie_horse" => Some(ZOMBIE_HORSE),
         "minecraft:copper_golem" => Some(COPPER_GOLEM),
         "minecraft:snow_golem" => Some(SNOW_GOLEM),
+        "minecraft:oak_boat" => Some(boat_definition("minecraft:oak_boat")),
+        "minecraft:spruce_boat" => Some(boat_definition("minecraft:spruce_boat")),
+        "minecraft:birch_boat" => Some(boat_definition("minecraft:birch_boat")),
+        "minecraft:jungle_boat" => Some(boat_definition("minecraft:jungle_boat")),
+        "minecraft:acacia_boat" => Some(boat_definition("minecraft:acacia_boat")),
+        "minecraft:dark_oak_boat" => Some(boat_definition("minecraft:dark_oak_boat")),
+        "minecraft:mangrove_boat" => Some(boat_definition("minecraft:mangrove_boat")),
+        "minecraft:cherry_boat" => Some(boat_definition("minecraft:cherry_boat")),
+        "minecraft:pale_oak_boat" => Some(boat_definition("minecraft:pale_oak_boat")),
+        "minecraft:oak_chest_boat" => Some(boat_definition("minecraft:oak_chest_boat")),
+        "minecraft:spruce_chest_boat" => Some(boat_definition("minecraft:spruce_chest_boat")),
+        "minecraft:birch_chest_boat" => Some(boat_definition("minecraft:birch_chest_boat")),
+        "minecraft:jungle_chest_boat" => Some(boat_definition("minecraft:jungle_chest_boat")),
+        "minecraft:acacia_chest_boat" => Some(boat_definition("minecraft:acacia_chest_boat")),
+        "minecraft:dark_oak_chest_boat" => Some(boat_definition("minecraft:dark_oak_chest_boat")),
+        "minecraft:mangrove_chest_boat" => Some(boat_definition("minecraft:mangrove_chest_boat")),
+        "minecraft:cherry_chest_boat" => Some(boat_definition("minecraft:cherry_chest_boat")),
+        "minecraft:pale_oak_chest_boat" => Some(boat_definition("minecraft:pale_oak_chest_boat")),
+        "minecraft:bamboo_raft" => Some(boat_definition("minecraft:bamboo_raft")),
+        "minecraft:bamboo_chest_raft" => Some(boat_definition("minecraft:bamboo_chest_raft")),
         _ => None,
     }
 }
@@ -2299,7 +2346,11 @@ impl MobEntityStore {
 
     /// Seat capacity: camel two, other mounts one.
     pub(crate) fn seat_capacity(kind: &str) -> usize {
-        if kind == "minecraft:camel" { 2 } else { 1 }
+        if kind == "minecraft:camel" || (is_boat(kind) && !kind.contains("chest")) {
+            2
+        } else {
+            1
+        }
     }
 
     /// Claim a seat (driver first); fails when full or already aboard.

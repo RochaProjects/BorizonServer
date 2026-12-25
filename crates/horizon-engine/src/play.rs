@@ -3105,6 +3105,15 @@ impl PlayServer {
         let fall_events = world.mob_entities.tick(
             |mob| {
                 let definition = crate::mob_entity::definition(&mob.kind)?;
+                // Boats never wander; they float and wait for a rider.
+                if crate::mob_entity::is_boat(&mob.kind) {
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity: [0.0, 0.0],
+                        jump_velocity: None,
+                        yaw: mob.yaw,
+                        vertical_velocity: mob.in_water.then_some(0.04),
+                    });
+                }
                 // Ridden mount: the rider's MoveVehicle drives it.
                 if !mob.passengers.is_empty() {
                     return Some(crate::mob_entity::MobSteer {
@@ -10435,8 +10444,8 @@ fn process_mob_interact(
     // equine may buck the rider off instead (vanilla taming by riding);
     // success tames it to the rider.
     if held.is_none()
-        && is_mountable(&mob.kind)
-        && mob.saddled
+        && (is_mountable(&mob.kind) || crate::mob_entity::is_boat(&mob.kind))
+        && (mob.saddled || crate::mob_entity::is_boat(&mob.kind))
         && mob.passengers.len() < crate::mob_entity::MobEntityStore::seat_capacity(&mob.kind)
         && player.riding.is_none()
         && !mob.baby
@@ -16700,7 +16709,31 @@ fn process_use_item_on(
         // Spawn egg for a kind with a mob definition: the mob appears in
         // the cell the clicked face points at, facing the player. Kinds
         // without a definition yet do nothing and keep the egg.
-        if let Some(kind) = held_item
+        if let Some(kind) = held_item.as_deref().filter(|item| {
+            crate::mob_entity::is_boat(item) && crate::mob_entity::definition(item).is_some()
+        }) {
+            let definition = crate::mob_entity::definition(kind).expect("boat definition");
+            let normal = face.normal();
+            let position = [
+                f64::from(pos.x + normal[0]) + 0.5,
+                f64::from(pos.y + normal[1]),
+                f64::from(pos.z + normal[2]) + 0.5,
+            ];
+            world
+                .mob_entities
+                .spawn(definition, position, player.yaw, definition.max_health)?;
+            world
+                .entity_chunks_to_save
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(entity_chunk(position));
+            spawned = true;
+            if player.game_mode != 1 {
+                player
+                    .inventory
+                    .consume_hand(action.hand, player.selected_slot);
+            }
+        } else if let Some(kind) = held_item
             .as_deref()
             .and_then(|item| item.strip_suffix("_spawn_egg"))
             && let Some(definition) = crate::mob_entity::definition(kind)

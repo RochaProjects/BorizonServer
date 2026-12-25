@@ -5827,6 +5827,7 @@ impl PlayServer {
         }
         if runtime.game_time().rem_euclid(20) == 0 {
             tick_furnaces(world);
+            tick_hoppers(world);
         }
         // Mob spawners: every second, scan around survival players
         // for spawner blocks; a spawner with a player within 16
@@ -20097,6 +20098,179 @@ fn process_container_click(
     menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
     player.container = Some(menu);
     send_container_state(writer, player, world, menu)
+}
+
+fn container_slots_at(world: &PreparedPlayWorld, pos: BlockPos) -> Option<Vec<Option<Stack>>> {
+    let size = if is_chest_block(&block_name_at(world, pos)?) {
+        27
+    } else {
+        container_block_kind(world, pos)?.1
+    };
+    load_chest_menu_slots(world, [pos, pos], 1)
+        .ok()
+        .map(|slots| slots.into_iter().take(size).collect())
+}
+
+fn block_name_at(world: &PreparedPlayWorld, pos: BlockPos) -> Option<String> {
+    let runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let state = runtime
+        .dimension("minecraft:overworld")?
+        .resident()
+        .level()
+        .block_state(pos);
+    world
+        .resources
+        .registry
+        .state(state)
+        .map(|block| block.name.clone())
+}
+
+fn move_one_item(
+    world: &PreparedPlayWorld,
+    from: &mut [Option<Stack>],
+    to: &mut [Option<Stack>],
+) -> bool {
+    for source in from.iter_mut() {
+        let Some(stack) = source.as_ref() else {
+            continue;
+        };
+        let max_stack = world
+            .resources
+            .item_ids
+            .name(stack.item)
+            .map(|name| world.resources.loot.max_stack(name))
+            .unwrap_or(64);
+        // Merge into a matching stack first, then an empty slot.
+        let target = to
+            .iter()
+            .position(|slot| {
+                slot.as_ref().is_some_and(|existing| {
+                    existing.item == stack.item && existing.count < max_stack
+                })
+            })
+            .or_else(|| to.iter().position(|slot| slot.is_none()));
+        let Some(target) = target else {
+            continue;
+        };
+        match to[target].as_mut() {
+            Some(existing) => existing.count += 1,
+            None => {
+                let mut one = stack.clone();
+                one.count = 1;
+                to[target] = Some(one);
+            }
+        }
+        let source = source.as_mut().expect("checked");
+        source.count -= 1;
+        if source.count <= 0 {
+            *source = Stack::new(0, 0);
+        }
+        return true;
+    }
+    false
+}
+
+/// Hoppers pull one item from the container above and push one into
+/// the container they face, once per second (vanilla is every 8
+/// ticks; the slower cadence is recorded in the coverage matrix).
+fn tick_hoppers(world: &PreparedPlayWorld) {
+    let players = world.player_broadcast.all();
+    if players.is_empty() {
+        return;
+    }
+    let mut hoppers: Vec<BlockPos> = Vec::new();
+    {
+        let runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(dimension) = runtime.dimension("minecraft:overworld") else {
+            return;
+        };
+        let level = dimension.resident().level();
+        for player in &players {
+            let center = [
+                player.position[0].floor() as i32,
+                player.position[1].floor() as i32,
+                player.position[2].floor() as i32,
+            ];
+            for dx in -16..=16 {
+                for dy in -8..=8 {
+                    for dz in -16..=16 {
+                        let pos = BlockPos::new(center[0] + dx, center[1] + dy, center[2] + dz);
+                        if level.is_loaded(pos)
+                            && world
+                                .resources
+                                .registry
+                                .state(level.block_state(pos))
+                                .is_some_and(|block| block.name == "minecraft:hopper")
+                            && !hoppers.contains(&pos)
+                        {
+                            hoppers.push(pos);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for pos in hoppers {
+        // Pull from above.
+        let above = BlockPos::new(pos.x, pos.y + 1, pos.z);
+        if let (Some(mut from), Some(mut into)) = (
+            container_slots_at(world, above),
+            container_slots_at(world, pos),
+        ) && move_one_item(world, &mut from, &mut into)
+        {
+            clean_empty_stacks(&mut from);
+            clean_empty_stacks(&mut into);
+            let _ = save_furnace_slots(world, above, &from);
+            let _ = save_furnace_slots(world, pos, &into);
+        }
+        // Push toward facing.
+        let facing = {
+            let runtime = world
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            runtime
+                .dimension("minecraft:overworld")
+                .map(|dimension| dimension.resident().level().block_state(pos))
+                .and_then(|state| world.resources.registry.state(state))
+                .and_then(|block| block.properties.get("facing").cloned())
+                .unwrap_or_else(|| "down".to_owned())
+        };
+        let offset = match facing.as_str() {
+            "north" => (0, 0, -1),
+            "south" => (0, 0, 1),
+            "west" => (-1, 0, 0),
+            "east" => (1, 0, 0),
+            _ => (0, -1, 0),
+        };
+        let target = BlockPos::new(pos.x + offset.0, pos.y + offset.1, pos.z + offset.2);
+        if target != above
+            && let (Some(mut from), Some(mut into)) = (
+                container_slots_at(world, pos),
+                container_slots_at(world, target),
+            )
+            && move_one_item(world, &mut from, &mut into)
+        {
+            clean_empty_stacks(&mut from);
+            clean_empty_stacks(&mut into);
+            let _ = save_furnace_slots(world, pos, &from);
+            let _ = save_furnace_slots(world, target, &into);
+        }
+    }
+}
+
+fn clean_empty_stacks(slots: &mut [Option<Stack>]) {
+    for slot in slots.iter_mut() {
+        if slot.as_ref().is_some_and(|stack| stack.count <= 0) {
+            *slot = None;
+        }
+    }
 }
 
 fn open_chest_menu(

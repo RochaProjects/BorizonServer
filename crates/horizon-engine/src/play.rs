@@ -8326,6 +8326,7 @@ struct PlayerSession {
     crafting_table: Option<OpenCraftingTable>,
     merchant: Option<OpenMerchant>,
     fishing_bobber: Option<i32>,
+    bow_draw: Option<(i32, u64)>,
     health: f32,
     health_state: Option<crate::survival::PlayerHealth>,
     last_player_attacker: Option<(String, u64)>,
@@ -8625,6 +8626,7 @@ impl PlayerSession {
             crafting_table: None,
             merchant: None,
             fishing_bobber: None,
+            bow_draw: None,
             health: 20.0,
             health_state: None,
             last_player_attacker: None,
@@ -15722,6 +15724,94 @@ fn start_food_use(
         send_player_use_flags(writer, player.entity_id, None)?;
         return Ok(());
     };
+    // Bow draws until release; crossbow shoots at once in this slice
+    // (loading state is a later slice); trident throws.
+    match world.resources.item_ids.name(stack.item) {
+        Some("minecraft:bow") => {
+            let has_arrow = player.game_mode == 1
+                || player
+                    .inventory
+                    .item_counts(&world.resources.item_ids)
+                    .get("minecraft:arrow")
+                    .copied()
+                    .unwrap_or(0)
+                    > 0;
+            if has_arrow {
+                player.bow_draw = Some((packet.hand, player.server_tick));
+                send_player_use_flags(writer, player.entity_id, Some(packet.hand))?;
+            } else {
+                send_player_use_flags(writer, player.entity_id, None)?;
+            }
+            return Ok(());
+        }
+        Some("minecraft:crossbow" | "minecraft:trident") => {
+            let trident = world.resources.item_ids.name(stack.item) == Some("minecraft:trident");
+            if !trident
+                && player.game_mode != 1
+                && player
+                    .inventory
+                    .item_counts(&world.resources.item_ids)
+                    .get("minecraft:arrow")
+                    .copied()
+                    .unwrap_or(0)
+                    == 0
+            {
+                send_player_use_flags(writer, player.entity_id, None)?;
+                return Ok(());
+            }
+            let yaw = f64::from(player.yaw).to_radians();
+            let pitch = f64::from(player.pitch).to_radians();
+            let speed = if trident { 2.5 } else { 3.15 };
+            world.projectile_entities.spawn(
+                if trident {
+                    "minecraft:trident"
+                } else {
+                    "minecraft:arrow"
+                },
+                [
+                    player.position[0],
+                    player.position[1] + player.eye_height() - 0.1,
+                    player.position[2],
+                ],
+                [
+                    -yaw.sin() * pitch.cos() * speed,
+                    -pitch.sin() * speed,
+                    yaw.cos() * pitch.cos() * speed,
+                ],
+                if trident { 8.0 } else { 9.0 },
+                player.entity_id,
+                None,
+            )?;
+            if player.game_mode != 1 {
+                if trident {
+                    player
+                        .inventory
+                        .consume_hand(packet.hand, player.selected_slot);
+                } else if let Some(arrow_id) = world.resources.item_ids.id("minecraft:arrow") {
+                    player.inventory.clear_item(arrow_id, 1);
+                }
+                writer
+                    .send(
+                        &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                            .encode(),
+                    )
+                    .map_err(|error| format!("sync inventory after shot: {error}"))?;
+            }
+            world.publish_named_sound(
+                player.position,
+                if trident {
+                    "minecraft:item.trident.throw"
+                } else {
+                    "minecraft:item.crossbow.shoot"
+                },
+                1.0,
+                1.0,
+            )?;
+            send_player_use_flags(writer, player.entity_id, None)?;
+            return Ok(());
+        }
+        _ => {}
+    }
     // Fishing rod: cast a bobber, use again to reel. A bite is
     // ready after ~5 seconds in this slice (vanilla waits 5-30s and
     // checks open water; recorded approximation).
@@ -18534,6 +18624,53 @@ fn process_player_action(
     // consume duration. Other release-driven items are not wired yet.
     if action.action == 6 {
         player.item_use = None;
+        if let Some((hand, started_at)) = player.bow_draw.take()
+            && let Some(world) = world
+        {
+            let charge =
+                ((player.server_tick.saturating_sub(started_at)) as f64 / 20.0).clamp(0.0, 1.0);
+            if charge >= 0.1 {
+                let speed = 3.0 * charge;
+                let yaw = f64::from(player.yaw).to_radians();
+                let pitch = f64::from(player.pitch).to_radians();
+                world.projectile_entities.spawn(
+                    "minecraft:arrow",
+                    [
+                        player.position[0],
+                        player.position[1] + player.eye_height() - 0.1,
+                        player.position[2],
+                    ],
+                    [
+                        -yaw.sin() * pitch.cos() * speed,
+                        -pitch.sin() * speed,
+                        yaw.cos() * pitch.cos() * speed,
+                    ],
+                    (2.0 + charge * 7.0) as f32,
+                    player.entity_id,
+                    None,
+                )?;
+                if player.game_mode != 1
+                    && let Some(arrow_id) = world.resources.item_ids.id("minecraft:arrow")
+                {
+                    player.inventory.clear_item(arrow_id, 1);
+                    writer
+                        .send(
+                            &play::Clientbound::ContainerSetContent(
+                                player.inventory.content_packet(),
+                            )
+                            .encode(),
+                        )
+                        .map_err(|error| format!("sync inventory after bow shot: {error}"))?;
+                }
+                world.publish_named_sound(
+                    player.position,
+                    "minecraft:entity.arrow.shoot",
+                    1.0,
+                    1.0,
+                )?;
+                let _ = hand;
+            }
+        }
         send_player_use_flags(writer, player.entity_id, None)?;
         return Ok(());
     }

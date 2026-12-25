@@ -8335,6 +8335,7 @@ struct PlayerSession {
     merchant: Option<OpenMerchant>,
     furnace: Option<OpenFurnaceMenu>,
     grindstone: Option<OpenGrindstoneMenu>,
+    anvil: Option<OpenAnvilMenu>,
     fishing_bobber: Option<i32>,
     bow_draw: Option<(i32, u64)>,
     blocking_since: Option<u64>,
@@ -8426,6 +8427,15 @@ struct OpenGrindstoneMenu {
     pos: BlockPos,
     state_id: i32,
     inputs: [Option<Stack>; 2],
+}
+
+#[derive(Clone, Debug)]
+struct OpenAnvilMenu {
+    container: i32,
+    pos: BlockPos,
+    state_id: i32,
+    inputs: [Option<Stack>; 2],
+    name: String,
 }
 
 #[derive(Clone, Debug)]
@@ -8658,6 +8668,7 @@ impl PlayerSession {
             merchant: None,
             furnace: None,
             grindstone: None,
+            anvil: None,
             fishing_bobber: None,
             bow_draw: None,
             blocking_since: None,
@@ -15292,6 +15303,7 @@ fn process_play_packet(
                 && player.crafting_table.is_none()
                 && player.furnace.is_none()
                 && player.grindstone.is_none()
+                && player.anvil.is_none()
                 && player.merchant.is_none() =>
         {
             if packet.state == player.inventory.state_id() {
@@ -15410,6 +15422,31 @@ fn process_play_packet(
                 .is_some_and(|menu| menu.container == packet.container) =>
         {
             close_grindstone_menu(writer, player, world, false)?;
+        }
+        play::Serverbound::ContainerClick(packet)
+            if player
+                .anvil
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_anvil_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .anvil
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            close_anvil_menu(writer, player, world, false)?;
+        }
+        play::Serverbound::RenameItem(packet) => {
+            if let Some(menu) = player.anvil.as_mut() {
+                menu.name = packet.name.chars().take(50).collect();
+                let menu = menu.clone();
+                if let Some(world) = world {
+                    send_anvil_state(writer, player, world, &menu)?;
+                }
+            }
         }
         play::Serverbound::ContainerClose(packet)
             if player
@@ -17320,6 +17357,25 @@ fn process_use_item_on(
         .then_some(*pos)
     });
 
+    let anvil_to_open = events.iter().find_map(|(dimension, event)| {
+        let horizon_world::level::LevelEvent::Player {
+            pos,
+            state,
+            effect: horizon_world::level::PlayerEffect::OpenMenu,
+        } = event
+        else {
+            return None;
+        };
+        (dimension == "minecraft:overworld"
+            && world.resources.registry.state(*state).is_some_and(|block| {
+                matches!(
+                    block.name.as_str(),
+                    "minecraft:anvil" | "minecraft:chipped_anvil" | "minecraft:damaged_anvil"
+                )
+            }))
+        .then_some(*pos)
+    });
+
     world.publish_block_changes(changes)?;
     world.publish_level_events(events)?;
     if let Some(pos) = chest_to_open {
@@ -17330,6 +17386,9 @@ fn process_use_item_on(
     }
     if let Some(pos) = grindstone_to_open {
         open_grindstone_menu(writer, player, world, pos)?;
+    }
+    if let Some(pos) = anvil_to_open {
+        open_anvil_menu(writer, player, world, pos)?;
     }
     if let Some(pos) = crafting_table_to_open {
         open_crafting_table_menu(writer, player, world, pos)?;
@@ -18705,6 +18764,339 @@ fn process_grindstone_click(
     send_grindstone_state(writer, player, world, &menu)
 }
 
+fn anvil_result(world: &PreparedPlayWorld, menu: &OpenAnvilMenu) -> Option<(Stack, i32)> {
+    use horizon_protocol::item::{Component, component};
+    let first = menu.inputs[0].as_ref()?;
+    let mut result = first.clone();
+    let mut cost = 0;
+    if let Some(second) = menu.inputs[1].as_ref() {
+        let second_name = world.resources.item_ids.name(second.item);
+        if second_name == Some("minecraft:enchanted_book") {
+            // Merge book enchantments (higher level wins, equal bumps).
+            let mut enchantments = match result.component(component::ENCHANTMENTS) {
+                Some(Component::Enchantments(list)) => list.clone(),
+                _ => Vec::new(),
+            };
+            if let Some(Component::Enchantments(book)) =
+                second.component(component::STORED_ENCHANTMENTS)
+            {
+                for (id, level) in book {
+                    match enchantments.iter_mut().find(|(existing, _)| existing == id) {
+                        Some((_, current)) => {
+                            *current = if *current == *level {
+                                *current + 1
+                            } else {
+                                (*current).max(*level)
+                            };
+                        }
+                        None => enchantments.push((*id, *level)),
+                    }
+                }
+            }
+            result
+                .added
+                .retain(|(kind, _)| *kind != component::ENCHANTMENTS);
+            result.added.push((
+                component::ENCHANTMENTS,
+                Component::Enchantments(enchantments),
+            ));
+            result
+                .removed
+                .retain(|kind| *kind != component::ENCHANTMENTS);
+            cost += 3;
+        } else if second.item == first.item {
+            let damage = (first.damage() - second.damage().max(1)).max(0);
+            result.added.retain(|(kind, _)| *kind != component::DAMAGE);
+            if damage > 0 {
+                result
+                    .added
+                    .push((component::DAMAGE, Component::Int(damage)));
+            }
+            result.removed.retain(|kind| *kind != component::DAMAGE);
+            cost += 2;
+        } else {
+            return None;
+        }
+    }
+    let current_name = player_inventory_custom_name(first);
+    if menu.name.is_empty() {
+        if current_name.is_some() {
+            result
+                .added
+                .retain(|(kind, _)| *kind != component::CUSTOM_NAME);
+            if !result.removed.contains(&component::CUSTOM_NAME) {
+                result.removed.push(component::CUSTOM_NAME);
+            }
+            cost += 1;
+        }
+    } else if current_name.as_deref() != Some(menu.name.as_str()) {
+        result
+            .added
+            .retain(|(kind, _)| *kind != component::CUSTOM_NAME);
+        result.added.push((
+            component::CUSTOM_NAME,
+            Component::Text(horizon_world::nbt::Tag::compound([(
+                "text",
+                horizon_world::nbt::Tag::String(menu.name.as_str().into()),
+            )])),
+        ));
+        result
+            .removed
+            .retain(|kind| *kind != component::CUSTOM_NAME);
+        cost += 1;
+    }
+    if cost == 0 {
+        return None;
+    }
+    result.count = 1;
+    result.wire = Default::default();
+    Some((result, cost))
+}
+
+fn player_inventory_custom_name(stack: &Stack) -> Option<String> {
+    use horizon_protocol::item::{Component, component};
+    match stack.component(component::CUSTOM_NAME) {
+        Some(Component::Text(tag)) => match tag.get("text") {
+            Some(horizon_world::nbt::Tag::String(text)) => text.to_string().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn open_anvil_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<(), String> {
+    if let Some(chest) = player.open_chest {
+        close_invalid_chest_menu(writer, player, world, chest.container)?;
+    }
+    if player.crafting_table.is_some() {
+        close_crafting_table_menu(writer, player, Some(world), true)?;
+    }
+    if player.merchant.is_some() {
+        close_merchant_menu(writer, player, Some(world), true)?;
+    }
+    if player.furnace.is_some() {
+        close_furnace_menu(writer, player, Some(world), true)?;
+    }
+    if player.grindstone.is_some() {
+        close_grindstone_menu(writer, player, Some(world), true)?;
+    }
+    if player.anvil.is_some() {
+        close_anvil_menu(writer, player, Some(world), true)?;
+    }
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id("minecraft:anvil"))
+        .ok_or("built-in menu registry has no minecraft:anvil")?;
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 6,
+                menu: menu_type,
+                title: horizon_world::nbt::Tag::compound([(
+                    "translate",
+                    horizon_world::nbt::Tag::String("container.repair".into()),
+                )]),
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open anvil menu: {error}"))?;
+    let menu = OpenAnvilMenu {
+        container: 6,
+        pos,
+        state_id: 1,
+        inputs: [None, None],
+        name: String::new(),
+    };
+    player.anvil = Some(menu.clone());
+    send_anvil_state(writer, player, world, &menu)
+}
+
+fn send_anvil_state(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    menu: &OpenAnvilMenu,
+) -> Result<(), String> {
+    let result = anvil_result(world, menu);
+    let slots = vec![
+        menu.inputs[0].clone(),
+        menu.inputs[1].clone(),
+        result.as_ref().map(|(stack, _)| stack.clone()),
+    ];
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.chest_menu_packet(
+                menu.container,
+                menu.state_id,
+                &slots,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("sync anvil menu: {error}"))?;
+    writer
+        .send(
+            &play::Clientbound::ContainerSetData(play::ContainerSetData {
+                container: menu.container,
+                id: 0,
+                value: result.map_or(0, |(_, cost)| cost) as i16,
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("sync anvil cost: {error}"))
+}
+
+fn close_anvil_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+    notify_client: bool,
+) -> Result<(), String> {
+    let Some(menu) = player.anvil.take() else {
+        return Ok(());
+    };
+    if notify_client {
+        writer
+            .send(
+                &play::Clientbound::ContainerClose(play::ContainerClose {
+                    container: menu.container,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("close anvil menu: {error}"))?;
+    }
+    if let Some(world) = world {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        for stack in menu.inputs.into_iter().flatten() {
+            let moved = player.inventory.insert_stack(&stack, max_stack(stack.item));
+            if moved < stack.count {
+                let mut overflow = stack.clone();
+                overflow.count -= moved;
+                world.item_entities.spawn(
+                    overflow,
+                    player.death_drop_position(),
+                    [0.0, 0.1, 0.0],
+                )?;
+            }
+        }
+        if let Some(stack) = player.inventory.return_carried_to_storage(max_stack) {
+            world
+                .item_entities
+                .spawn(stack, player.death_drop_position(), [0.0, 0.1, 0.0])?;
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after anvil close: {error}"))?;
+    }
+    Ok(())
+}
+
+fn process_anvil_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.anvil.take() else {
+        return Ok(());
+    };
+    if packet.state == menu.state_id {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        let result = anvil_result(world, &menu);
+        if packet.slot == 2 && result.is_some() {
+            let (stack, cost) = result.expect("checked");
+            let affordable = player.game_mode == 1 || player.experience_level >= cost;
+            let taken = affordable
+                && match packet.input {
+                    0 if player.inventory.carried_stack().is_none() => {
+                        player.inventory.set_carried(Some(stack));
+                        true
+                    }
+                    1 => {
+                        let moved = player.inventory.insert_stack(&stack, max_stack(stack.item));
+                        moved >= stack.count
+                    }
+                    _ => false,
+                };
+            if taken {
+                menu.inputs = [None, None];
+                menu.name = String::new();
+                if player.game_mode != 1 {
+                    player.experience_level -= cost;
+                    writer
+                        .send(
+                            &play::Clientbound::SetExperience(play::SetExperience {
+                                progress: player.experience_progress,
+                                level: player.experience_level,
+                                total: player.experience_total,
+                            })
+                            .encode(),
+                        )
+                        .map_err(|error| format!("sync experience after anvil: {error}"))?;
+                }
+                world.publish_named_sound(
+                    player.position,
+                    "minecraft:block.anvil.use",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        } else if packet.slot != 2 {
+            let mut slots = vec![menu.inputs[0].clone(), menu.inputs[1].clone(), None];
+            let changed = match packet.input {
+                0 => player.inventory.click_chest_menu(
+                    &mut slots,
+                    packet.slot,
+                    packet.button,
+                    packet.input,
+                    max_stack,
+                ),
+                1 if matches!(packet.button, 0 | 1) => {
+                    player
+                        .inventory
+                        .quick_move_chest_menu(&mut slots, packet.slot, max_stack)
+                }
+                _ => false,
+            };
+            if changed {
+                menu.inputs = [slots[0].take(), slots[1].take()];
+                menu.name = menu.inputs[0]
+                    .as_ref()
+                    .and_then(player_inventory_custom_name)
+                    .unwrap_or_default();
+            }
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.anvil = Some(menu.clone());
+    send_anvil_state(writer, player, world, &menu)
+}
+
 fn open_chest_menu(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -19432,6 +19824,25 @@ fn validate_open_menus(
             .sum::<f64>();
         if dist > 64.0 {
             close_grindstone_menu(writer, player, Some(world), true)?;
+        }
+    }
+    if let Some(menu) = &player.anvil {
+        let eye = [
+            player.position[0],
+            player.position[1] + player.eye_height(),
+            player.position[2],
+        ];
+        let dist = (0..3)
+            .map(|axis| {
+                let cell = f64::from([menu.pos.x, menu.pos.y, menu.pos.z][axis]);
+                (cell - eye[axis])
+                    .max(eye[axis] - cell - 1.0)
+                    .max(0.0)
+                    .powi(2)
+            })
+            .sum::<f64>();
+        if dist > 64.0 {
+            close_anvil_menu(writer, player, Some(world), true)?;
         }
     }
     if let Some(menu) = &player.merchant {

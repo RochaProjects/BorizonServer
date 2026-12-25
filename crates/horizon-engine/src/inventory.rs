@@ -1180,6 +1180,13 @@ impl PlayerInventory {
         Some(overflow)
     }
 
+    pub(crate) fn chest_is_elytra(&self, item_ids: &horizon_protocol::registry::Ids) -> bool {
+        self.slots[6]
+            .as_ref()
+            .and_then(|stack| item_ids.name(stack.item))
+            == Some("minecraft:elytra")
+    }
+
     pub(crate) fn feet_are_leather_boots(
         &self,
         item_ids: &horizon_protocol::registry::Ids,

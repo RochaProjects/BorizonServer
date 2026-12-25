@@ -8328,6 +8328,7 @@ struct PlayerSession {
     fishing_bobber: Option<i32>,
     bow_draw: Option<(i32, u64)>,
     blocking_since: Option<u64>,
+    fall_flying: bool,
     health: f32,
     health_state: Option<crate::survival::PlayerHealth>,
     last_player_attacker: Option<(String, u64)>,
@@ -8507,12 +8508,14 @@ enum PlayerPose {
     Crouching,
     Swimming,
     Sleeping,
+    FallFlying,
 }
 
 impl PlayerPose {
     fn network_id(self) -> i32 {
         match self {
             Self::Standing => 0,
+            Self::FallFlying => 1,
             Self::Sleeping => 2,
             Self::Swimming => 3,
             Self::Crouching => 5,
@@ -8523,7 +8526,7 @@ impl PlayerPose {
         match self {
             Self::Standing => 1.8,
             Self::Crouching => 1.5,
-            Self::Swimming | Self::Sleeping => 0.6,
+            Self::Swimming | Self::Sleeping | Self::FallFlying => 0.6,
         }
     }
 }
@@ -8533,7 +8536,7 @@ impl PlayerSession {
         f64::from(match self.pose {
             PlayerPose::Standing => 1.62_f32,
             PlayerPose::Crouching => 1.27_f32,
-            PlayerPose::Swimming | PlayerPose::Sleeping => 0.4_f32,
+            PlayerPose::Swimming | PlayerPose::Sleeping | PlayerPose::FallFlying => 0.4_f32,
         })
     }
     fn collision_height(&self) -> f64 {
@@ -8546,7 +8549,9 @@ impl PlayerSession {
     }
     fn update_pose_after_movement(&mut self, world: &PreparedPlayWorld) {
         let crouching = self.input_flags & 0x20 != 0;
-        let desired = if self.swimming {
+        let desired = if self.fall_flying && !self.on_ground {
+            PlayerPose::FallFlying
+        } else if self.swimming {
             PlayerPose::Swimming
         } else if crouching {
             PlayerPose::Crouching
@@ -8629,6 +8634,7 @@ impl PlayerSession {
             fishing_bobber: None,
             bow_draw: None,
             blocking_since: None,
+            fall_flying: false,
             health: 20.0,
             health_state: None,
             last_player_attacker: None,
@@ -8772,6 +8778,15 @@ impl PlayerSession {
     /// Mirrors the server's `tickFloating`: a player may not remain in open
     /// air without flight permission, levitation, or fall-flying support.
     fn tick_floating(&mut self) -> bool {
+        if self.on_ground {
+            self.fall_flying = false;
+        }
+        if self.fall_flying {
+            self.client_is_floating = false;
+            self.above_ground_ticks = 0;
+            self.fall_distance = 0.0;
+            return false;
+        }
         if self.client_is_floating
             && !matches!(self.game_mode, 1 | 3)
             && self
@@ -15127,6 +15142,16 @@ fn process_play_packet(
                 0 => player.sleeping = false,
                 1 => player.sprinting = true,
                 2 => player.sprinting = false,
+                // Start fall flying (elytra) while airborne.
+                6 => {
+                    if let Some(world) = world
+                        && !player.on_ground
+                        && player.inventory.chest_is_elytra(&world.resources.item_ids)
+                    {
+                        player.fall_flying = true;
+                        player.pose = PlayerPose::FallFlying;
+                    }
+                }
                 // Riding jump released with charge 0..=100 (action 3);
                 // action 4 starts the charge and needs no server state.
                 3 => {

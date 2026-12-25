@@ -10038,6 +10038,82 @@ struct AdvancementEventContext<'a> {
     item: Option<&'a str>,
     position: [f64; 3],
     biome: Option<&'a str>,
+    /// Structure ids whose pieces' bounding boxes contain the player
+    /// (vanilla `LocationPredicate.structures`).
+    structures: &'a [String],
+}
+
+/// Structure ids containing `pos`, the vanilla way: the player
+/// chunk's `structures.References` name the start chunks, and each
+/// start's piece bounding boxes (`Children[].BB`) decide containment.
+/// The player chunk's own starts are included too.
+fn structures_at(world: &PreparedPlayWorld, pos: BlockPos) -> Vec<String> {
+    use horizon_world::nbt::Tag;
+    let runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(dimension) = runtime.dimension("minecraft:overworld") else {
+        return Vec::new();
+    };
+    let contains = |start: &Tag| -> bool {
+        let Some(Tag::List(children)) = start.get("Children") else {
+            return false;
+        };
+        children.iter().any(|child| {
+            let Some(Tag::IntArray(bb)) = child.get("BB") else {
+                return false;
+            };
+            bb.len() == 6
+                && (bb[0]..=bb[3]).contains(&pos.x)
+                && (bb[1]..=bb[4]).contains(&pos.y)
+                && (bb[2]..=bb[5]).contains(&pos.z)
+        })
+    };
+    let mut found = Vec::new();
+    let Some(chunk) = dimension.retained_chunk_data(pos.chunk()) else {
+        return found;
+    };
+    let root = &chunk.root().tag;
+    if let Some(Tag::Compound(starts)) = root.get("structures").and_then(|s| s.get("starts")) {
+        for (id, start) in starts.iter() {
+            if contains(start) {
+                found.push(id.to_string_lossy());
+            }
+        }
+    }
+    if let Some(Tag::Compound(references)) =
+        root.get("structures").and_then(|s| s.get("References"))
+    {
+        for (id, packed) in references.iter() {
+            let Tag::LongArray(start_chunks) = packed else {
+                continue;
+            };
+            if found.iter().any(|known| known == &id.to_string_lossy()) {
+                continue;
+            }
+            for packed_pos in start_chunks {
+                let start_chunk = ChunkPos::unpack(*packed_pos);
+                if start_chunk == pos.chunk() {
+                    continue;
+                }
+                let Some(start_data) = dimension.retained_chunk_data(start_chunk) else {
+                    continue;
+                };
+                let start = start_data
+                    .root()
+                    .tag
+                    .get("structures")
+                    .and_then(|s| s.get("starts"))
+                    .and_then(|starts| starts.get(&id.to_string_lossy()));
+                if start.is_some_and(contains) {
+                    found.push(id.to_string_lossy());
+                    break;
+                }
+            }
+        }
+    }
+    found
 }
 
 /// A holder set (`"minecraft:x"`, `"#minecraft:tag"` or a list of
@@ -10075,8 +10151,8 @@ fn range_matches(value: &serde_json::Value, actual: f64) -> bool {
 }
 
 /// `LocationPredicate` over what the session knows: position ranges,
-/// dimension (the session is always in the overworld today) and
-/// biomes. Structures, block/fluid/light and sky checks are not
+/// dimension (the session is always in the overworld today), biomes
+/// and structures. Block/fluid/light and sky checks are not
 /// evaluated yet and do not grant rather than granting wrongly.
 fn location_predicate_matches(
     value: &serde_json::Value,
@@ -10105,6 +10181,10 @@ fn location_predicate_matches(
         "biomes" => context
             .biome
             .is_some_and(|biome| holder_set_matches(want, "worldgen/biome", biome, loot)),
+        "structures" => context
+            .structures
+            .iter()
+            .any(|structure| holder_set_matches(want, "worldgen/structure", structure, loot)),
         _ => false,
     })
 }
@@ -10287,6 +10367,18 @@ fn drain_advancement_triggers(
                     .and_then(|dimension| dimension.retained_chunk_data(pos.chunk()))
                     .and_then(|chunk| chunk.biome_at(pos))
             });
+    let structures = if location_due || !events.is_empty() {
+        structures_at(
+            world,
+            BlockPos::new(
+                player.position[0].floor() as i32,
+                player.position[1].floor() as i32,
+                player.position[2].floor() as i32,
+            ),
+        )
+    } else {
+        Vec::new()
+    };
     let loot = &world.resources.loot;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -10311,6 +10403,7 @@ fn drain_advancement_triggers(
                 item: None,
                 position: player.position,
                 biome: biome.as_ref().and_then(|biome| biome.as_deref()),
+                structures: &structures,
             };
             let matched = match trigger {
                 "minecraft:recipe_crafted" => crafted.iter().any(|(recipe_id, ingredients)| {
@@ -29520,6 +29613,7 @@ mod tests {
             item,
             position,
             biome,
+            structures: &[],
         }
     }
 
@@ -29596,10 +29690,19 @@ mod tests {
         assert!(advancement_conditions_match(&place, &here, &loot));
         let nether = serde_json::json!({"player": {"predicate": {"minecraft:location": {"dimension": "minecraft:the_nether"}}}});
         assert!(!advancement_conditions_match(&nether, &here, &loot));
-        // Structures and equipment/stepping-on are not evaluated yet:
-        // follow-the-ender-eye and powder-snow shapes do not grant.
+        // Structures match against the containing-structure list
+        // (follow-the-ender-eye shape); equipment/stepping-on are not
+        // evaluated yet (powder-snow shape does not grant).
         let structure = serde_json::json!({"player": {"predicate": {"minecraft:location": {"structures": "minecraft:stronghold"}}}});
         assert!(!advancement_conditions_match(&structure, &here, &loot));
+        let inside = ["minecraft:stronghold".to_owned()];
+        let mut in_stronghold = here;
+        in_stronghold.structures = &inside;
+        assert!(advancement_conditions_match(
+            &structure,
+            &in_stronghold,
+            &loot
+        ));
         let powder = serde_json::json!({"player": {"predicate": {"minecraft:equipment": {"feet": {"items": "minecraft:leather_boots"}}, "minecraft:stepping_on": {"block": {"blocks": "minecraft:powder_snow"}}}}});
         assert!(!advancement_conditions_match(&powder, &here, &loot));
     }

@@ -8694,6 +8694,9 @@ struct PlayerSession {
     advancements_done: std::collections::HashMap<String, Vec<String>>,
     /// Queued advancement trigger events: (trigger, entity kind, item).
     pending_advancement_triggers: Vec<(&'static str, Option<String>, Option<String>)>,
+    /// Queued `recipe_crafted` events: (recipe id, ingredient item ids
+    /// per grid slot, `minecraft:air` for an empty slot).
+    pending_recipe_crafted: Vec<(String, Vec<String>)>,
     experience_pickup_delay: u8,
     input_flags: u8,
     sprinting: bool,
@@ -9099,6 +9102,7 @@ impl PlayerSession {
             known_recipes: BTreeSet::new(),
             advancements_done: std::collections::HashMap::new(),
             pending_advancement_triggers: Vec::new(),
+            pending_recipe_crafted: Vec::new(),
             recipes_to_display: BTreeSet::new(),
             experience_pickup_delay: 0,
             input_flags: 0,
@@ -9852,16 +9856,110 @@ fn refresh_advancement_triggers(
         .map_err(|error| format!("send advancement progress: {error}"))
 }
 
+/// What a trigger event carries into condition matching: the other
+/// entity/block kind, the item involved, and where the player stands.
+#[derive(Clone, Copy)]
+struct AdvancementEventContext<'a> {
+    entity_kind: Option<&'a str>,
+    item: Option<&'a str>,
+    position: [f64; 3],
+    biome: Option<&'a str>,
+}
+
+/// A holder set (`"minecraft:x"`, `"#minecraft:tag"` or a list of
+/// either) against one id. Tags resolve through the loaded tag data;
+/// a registry whose tags are not loaded (recipes) never matches a tag.
+fn holder_set_matches(
+    value: &serde_json::Value,
+    registry: &str,
+    id: &str,
+    loot: &horizon_world::loot::LootData,
+) -> bool {
+    match value {
+        serde_json::Value::String(single) => match single.strip_prefix('#') {
+            Some(tag) => loot.in_tag(registry, tag, id),
+            None => single == id,
+        },
+        serde_json::Value::Array(list) => list
+            .iter()
+            .any(|entry| holder_set_matches(entry, registry, id, loot)),
+        _ => false,
+    }
+}
+
+/// `MinMaxBounds.Doubles`: a bare number is exact, an object bounds.
+fn range_matches(value: &serde_json::Value, actual: f64) -> bool {
+    match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::Number(exact) => exact.as_f64() == Some(actual),
+        serde_json::Value::Object(_) => {
+            value["min"].as_f64().is_none_or(|min| actual >= min)
+                && value["max"].as_f64().is_none_or(|max| actual <= max)
+        }
+        _ => false,
+    }
+}
+
+/// `LocationPredicate` over what the session knows: position ranges,
+/// dimension (the session is always in the overworld today) and
+/// biomes. Structures, block/fluid/light and sky checks are not
+/// evaluated yet and do not grant rather than granting wrongly.
+fn location_predicate_matches(
+    value: &serde_json::Value,
+    context: &AdvancementEventContext<'_>,
+    loot: &horizon_world::loot::LootData,
+) -> bool {
+    let Some(fields) = value.as_object() else {
+        return value.is_null();
+    };
+    fields.iter().all(|(key, want)| match key.as_str() {
+        "position" => {
+            let Some(position) = want.as_object() else {
+                return false;
+            };
+            position.iter().all(|(axis, range)| {
+                let actual = match axis.as_str() {
+                    "x" => context.position[0],
+                    "y" => context.position[1],
+                    "z" => context.position[2],
+                    _ => return false,
+                };
+                range_matches(range, actual)
+            })
+        }
+        "dimension" => want.as_str() == Some("minecraft:overworld"),
+        "biomes" => context
+            .biome
+            .is_some_and(|biome| holder_set_matches(want, "worldgen/biome", biome, loot)),
+        _ => false,
+    })
+}
+
+/// The `player` condition: an entity-properties predicate over the
+/// player. Only the `minecraft:location` sub-predicate is evaluated;
+/// equipment/stepping-on/flags and friends do not grant yet.
+fn player_condition_matches(
+    value: &serde_json::Value,
+    context: &AdvancementEventContext<'_>,
+    loot: &horizon_world::loot::LootData,
+) -> bool {
+    let Some(predicate) = value["predicate"].as_object() else {
+        return false;
+    };
+    predicate.iter().all(|(name, want)| {
+        name == "minecraft:location" && location_predicate_matches(want, context, loot)
+    })
+}
+
 /// Whether one criterion's conditions match a queued trigger event.
 /// Supported shapes: no conditions, entity/child `entity_type`
-/// predicates, item predicates and player location Y bounds. Anything
-/// richer (components, tags, damage predicates...) does not grant yet
-/// rather than granting wrongly.
+/// predicates, item predicates, block id lists and the player
+/// location predicate above. Anything richer (components, damage
+/// predicates...) does not grant yet rather than granting wrongly.
 fn advancement_conditions_match(
     conditions: &serde_json::Value,
-    entity_kind: Option<&str>,
-    item: Option<&str>,
-    player_y: f64,
+    context: &AdvancementEventContext<'_>,
+    loot: &horizon_world::loot::LootData,
 ) -> bool {
     let Some(conditions) = conditions.as_object() else {
         return conditions.is_null();
@@ -9873,17 +9971,10 @@ fn advancement_conditions_match(
                     return false;
                 };
                 predicate.iter().all(|(name, want)| {
-                    if name != "minecraft:entity_type" {
-                        return false;
-                    }
-                    let wanted: Vec<&str> = match want {
-                        serde_json::Value::String(single) => vec![single.as_str()],
-                        serde_json::Value::Array(list) => {
-                            list.iter().filter_map(|v| v.as_str()).collect()
-                        }
-                        _ => Vec::new(),
-                    };
-                    entity_kind.is_some_and(|kind| wanted.contains(&kind))
+                    name == "minecraft:entity_type"
+                        && context
+                            .entity_kind
+                            .is_some_and(|kind| holder_set_matches(want, "entity_type", kind, loot))
                 })
             }
             "item" => {
@@ -9891,47 +9982,21 @@ fn advancement_conditions_match(
                     return false;
                 };
                 predicate.iter().all(|(name, want)| {
-                    if name != "items" {
-                        return false;
-                    }
-                    let wanted: Vec<&str> = match want {
-                        serde_json::Value::String(single) => vec![single.as_str()],
-                        serde_json::Value::Array(list) => {
-                            list.iter().filter_map(|v| v.as_str()).collect()
-                        }
-                        _ => Vec::new(),
-                    };
-                    item.is_some_and(|item| wanted.contains(&item))
+                    name == "items"
+                        && context
+                            .item
+                            .is_some_and(|item| holder_set_matches(want, "item", item, loot))
                 })
             }
             "block" => {
-                let wanted: Vec<&str> = match &value["blocks"] {
-                    serde_json::Value::String(single) => vec![single.as_str()],
-                    serde_json::Value::Array(list) => {
-                        list.iter().filter_map(|v| v.as_str()).collect()
-                    }
-                    _ => Vec::new(),
-                };
-                !wanted.is_empty()
-                    && entity_kind.is_some_and(|kind| wanted.contains(&kind))
+                context
+                    .entity_kind
+                    .is_some_and(|kind| holder_set_matches(&value["blocks"], "block", kind, loot))
                     && value
                         .as_object()
                         .is_some_and(|fields| fields.keys().all(|key| key == "blocks"))
             }
-            "player" => {
-                let Some(predicate) = value["predicate"].as_object() else {
-                    return false;
-                };
-                predicate.iter().all(|(name, want)| {
-                    if name != "minecraft:location" {
-                        return false;
-                    }
-                    let y = &want["position"]["y"];
-                    let min_ok = y["min"].as_f64().is_none_or(|min| player_y >= min);
-                    let max_ok = y["max"].as_f64().is_none_or(|max| player_y <= max);
-                    min_ok && max_ok && (y["min"].is_number() || y["max"].is_number())
-                })
-            }
+            "player" => player_condition_matches(value, context, loot),
             _ => false,
         };
         if !matched {
@@ -9941,8 +10006,72 @@ fn advancement_conditions_match(
     true
 }
 
+/// `RecipeCraftedTrigger.TriggerInstance.matches`: the recipe holder
+/// set, each ingredient predicate taking a different grid stack (an
+/// empty slot is air), and the player condition. Ingredient
+/// predicates beyond plain `items` do not grant yet.
+fn recipe_crafted_conditions_match(
+    conditions: &serde_json::Value,
+    recipe_id: &str,
+    ingredients: &[String],
+    context: &AdvancementEventContext<'_>,
+    loot: &horizon_world::loot::LootData,
+) -> bool {
+    let Some(conditions) = conditions.as_object() else {
+        return conditions.is_null();
+    };
+    for (key, value) in conditions {
+        let matched = match key.as_str() {
+            "recipes" => holder_set_matches(value, "recipe", recipe_id, loot),
+            "ingredients" => {
+                let Some(predicates) = value.as_array() else {
+                    return false;
+                };
+                let mut remaining: Vec<&str> = ingredients.iter().map(String::as_str).collect();
+                predicates.iter().all(|predicate| {
+                    let Some(fields) = predicate.as_object() else {
+                        return false;
+                    };
+                    if !fields.keys().all(|key| key == "items") {
+                        return false;
+                    }
+                    let Some(index) = remaining.iter().position(|item| {
+                        fields
+                            .get("items")
+                            .is_none_or(|want| holder_set_matches(want, "item", item, loot))
+                    }) else {
+                        return false;
+                    };
+                    remaining.remove(index);
+                    true
+                })
+            }
+            "player" => player_condition_matches(value, context, loot),
+            _ => false,
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+/// Ingredient item ids of a crafting grid, air for empty slots: what
+/// `recipe_crafted` ingredient predicates test against.
+fn grid_ingredient_names(world: &PreparedPlayWorld, grid: &[Option<Stack>]) -> Vec<String> {
+    grid.iter()
+        .map(|slot| {
+            slot.as_ref()
+                .and_then(|stack| world.resources.item_ids.name(stack.item))
+                .unwrap_or("minecraft:air")
+                .to_owned()
+        })
+        .collect()
+}
+
 /// Grant criteria for queued trigger events (kill, trade, tame,
-/// consume, sleep, ride) and sync the progress delta.
+/// consume, sleep, ride, recipe crafted) plus the once-a-second
+/// `location` check, and sync the progress delta.
 fn drain_advancement_triggers(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -9951,10 +10080,31 @@ fn drain_advancement_triggers(
     player
         .pending_advancement_triggers
         .extend(world.player_broadcast.take_triggers(player.entity_id));
-    if player.pending_advancement_triggers.is_empty() {
+    // Vanilla `LocationTrigger` fires every 20 ticks.
+    let location_due = player.server_tick.is_multiple_of(20);
+    if player.pending_advancement_triggers.is_empty()
+        && player.pending_recipe_crafted.is_empty()
+        && !location_due
+    {
         return Ok(());
     }
     let events = std::mem::take(&mut player.pending_advancement_triggers);
+    let crafted = std::mem::take(&mut player.pending_recipe_crafted);
+    let biome = (location_due || !events.is_empty() || !crafted.is_empty()).then(|| {
+        let pos = BlockPos::new(
+            player.position[0].floor() as i32,
+            player.position[1].floor() as i32,
+            player.position[2].floor() as i32,
+        );
+        world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .dimension("minecraft:overworld")
+            .and_then(|dimension| dimension.retained_chunk_data(pos.chunk()))
+            .and_then(|chunk| chunk.biome_at(pos))
+    });
+    let loot = &world.resources.loot;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
@@ -9973,15 +10123,39 @@ fn drain_advancement_triggers(
             let Some(trigger) = criterion["trigger"].as_str() else {
                 continue;
             };
-            let matched = events.iter().any(|(event_trigger, kind, item)| {
-                *event_trigger == trigger
-                    && advancement_conditions_match(
+            let context = AdvancementEventContext {
+                entity_kind: None,
+                item: None,
+                position: player.position,
+                biome: biome.as_ref().and_then(|biome| biome.as_deref()),
+            };
+            let matched = match trigger {
+                "minecraft:recipe_crafted" => crafted.iter().any(|(recipe_id, ingredients)| {
+                    recipe_crafted_conditions_match(
                         &criterion["conditions"],
-                        kind.as_deref(),
-                        item.as_deref(),
-                        player.position[1],
+                        recipe_id,
+                        ingredients,
+                        &context,
+                        loot,
                     )
-            });
+                }),
+                "minecraft:location" => {
+                    location_due
+                        && advancement_conditions_match(&criterion["conditions"], &context, loot)
+                }
+                _ => events.iter().any(|(event_trigger, kind, item)| {
+                    *event_trigger == trigger
+                        && advancement_conditions_match(
+                            &criterion["conditions"],
+                            &AdvancementEventContext {
+                                entity_kind: kind.as_deref(),
+                                item: item.as_deref(),
+                                ..context
+                            },
+                            loot,
+                        )
+                }),
+            };
             if matched {
                 done.push(name.clone());
                 granted.push((name.clone(), Some(now)));
@@ -15758,14 +15932,17 @@ fn process_play_packet(
             if packet.state == player.inventory.state_id() {
                 let overflow = if packet.slot == 0 && packet.input == 0 && packet.button == 0 {
                     world.and_then(|world| {
-                        let (result, consumed, remainders) = crate::crafting::player_recipe(
-                            world.resources.loot.crafting_recipes(),
-                            &player.inventory.crafting_grid(),
-                            2,
-                            2,
-                            &world.resources.item_ids,
-                            &world.resources.loot,
-                        )?;
+                        let grid = player.inventory.crafting_grid();
+                        let (recipe_id, result, consumed, remainders) =
+                            crate::crafting::player_recipe(
+                                world.resources.loot.crafting_recipes(),
+                                &grid,
+                                2,
+                                2,
+                                &world.resources.item_ids,
+                                &world.resources.loot,
+                            )?;
+                        let ingredients = grid_ingredient_names(world, &grid);
                         let max_stack = world
                             .resources
                             .item_ids
@@ -15784,17 +15961,15 @@ fn process_play_packet(
                                 (slot, stack, max_stack)
                             })
                             .collect::<Vec<_>>();
-                        player.inventory.take_crafting_result(
-                            result,
-                            &consumed,
-                            max_stack,
-                            &remainders,
-                        )
+                        player
+                            .inventory
+                            .take_crafting_result(result, &consumed, max_stack, &remainders)
+                            .map(|overflow| (overflow, recipe_id, ingredients))
                     })
                 } else {
                     None
                 };
-                if let Some(overflow) = &overflow
+                if let Some((overflow, _, _)) = &overflow
                     && let Some(world) = world
                 {
                     for stack in overflow {
@@ -15806,6 +15981,9 @@ fn process_play_packet(
                     }
                 }
                 let crafted = overflow.is_some();
+                if let Some((_, recipe_id, ingredients)) = overflow {
+                    player.pending_recipe_crafted.push((recipe_id, ingredients));
+                }
                 if packet.slot != 0 {
                     player.inventory.click_storage(
                         packet.slot,
@@ -16182,7 +16360,7 @@ fn refresh_player_crafting_result(player: &mut PlayerSession, world: Option<&Pre
             &world.resources.item_ids,
             &world.resources.loot,
         )
-        .map(|(result, _, _)| result)
+        .map(|(_, result, _, _)| result)
     });
     player.inventory.set_crafting_result(result);
 }
@@ -20364,7 +20542,13 @@ fn process_enchanting_button(
     send_enchanting_state(writer, player, world, &menu)
 }
 
-fn smithing_result(world: &PreparedPlayWorld, inputs: &[Option<Stack>; 3]) -> Option<Stack> {
+/// The smithing recipe a take would craft (its id, for
+/// `recipe_crafted`) and the result stack. Only the netherite
+/// upgrade is modelled; trim recipes are a later slice.
+fn smithing_result(
+    world: &PreparedPlayWorld,
+    inputs: &[Option<Stack>; 3],
+) -> Option<(String, Stack)> {
     let template = inputs[0].as_ref()?;
     let base = inputs[1].as_ref()?;
     let addition = inputs[2].as_ref()?;
@@ -20383,7 +20567,8 @@ fn smithing_result(world: &PreparedPlayWorld, inputs: &[Option<Stack>; 3]) -> Op
     result.added = base.added.clone();
     result.removed = base.removed.clone();
     result.wire = Default::default();
-    Some(result)
+    let piece = upgraded.strip_prefix("minecraft:netherite_")?;
+    Some((format!("minecraft:netherite_{piece}_smithing"), result))
 }
 
 fn open_smithing_menu(
@@ -20448,7 +20633,7 @@ fn send_smithing_state(
     world: &PreparedPlayWorld,
     menu: &OpenSmithingMenu,
 ) -> Result<(), String> {
-    let result = smithing_result(world, &menu.inputs);
+    let result = smithing_result(world, &menu.inputs).map(|(_, stack)| stack);
     let slots = vec![
         menu.inputs[0].clone(),
         menu.inputs[1].clone(),
@@ -20542,9 +20727,11 @@ fn process_smithing_click(
                 .map(|name| world.resources.loot.max_stack(name))
                 .unwrap_or(64)
         };
-        let result = smithing_result(world, &menu.inputs).map(|stack| (stack, 0));
+        let result =
+            smithing_result(world, &menu.inputs).map(|(recipe_id, stack)| (recipe_id, stack, 0));
         if packet.slot == 3 && result.is_some() {
-            let (stack, xp) = result.expect("checked");
+            let (recipe_id, stack, xp) = result.expect("checked");
+            let ingredients = grid_ingredient_names(world, &menu.inputs);
             let taken = match packet.input {
                 0 if player.inventory.carried_stack().is_none() => {
                     player.inventory.set_carried(Some(stack));
@@ -20557,6 +20744,7 @@ fn process_smithing_click(
                 _ => false,
             };
             if taken {
+                player.pending_recipe_crafted.push((recipe_id, ingredients));
                 menu.inputs = [None, None, None];
                 if xp > 0 {
                     let mut random = world
@@ -22488,7 +22676,7 @@ fn tick_dispensers(world: &PreparedPlayWorld) {
 fn crafter_result(
     world: &PreparedPlayWorld,
     grid: &[Option<Stack>],
-) -> Option<(Stack, Vec<usize>, Vec<(usize, Stack)>)> {
+) -> Option<(String, Stack, Vec<usize>, Vec<(usize, Stack)>)> {
     let mut cells = [None, None, None, None, None, None, None, None, None];
     for (index, stack) in grid.iter().enumerate().take(9) {
         cells[index] = stack.clone();
@@ -22553,7 +22741,7 @@ fn send_crafter_state(
         .into_iter()
         .take(9)
         .collect();
-    slots.push(crafter_result(world, &slots).map(|(result, _, _)| result));
+    slots.push(crafter_result(world, &slots).map(|(_, result, _, _)| result));
     writer
         .send(
             &play::Clientbound::ContainerSetContent(player.inventory.chest_menu_packet(
@@ -22633,7 +22821,7 @@ fn process_crafter_click(
                 .unwrap_or(64)
         };
         if packet.slot == 9 {
-            if let Some((result, consumed, remainders)) = crafter_result(world, &slots) {
+            if let Some((_, result, consumed, remainders)) = crafter_result(world, &slots) {
                 let taken = match packet.input {
                     0 if player.inventory.carried_stack().is_none() => {
                         player.inventory.set_carried(Some(result));
@@ -22995,7 +23183,7 @@ fn crafting_table_result(
         &world.resources.item_ids,
         &world.resources.loot,
     )
-    .map(|(result, _, _)| result)
+    .map(|(_, result, _, _)| result)
 }
 
 fn process_place_recipe(
@@ -23174,16 +23362,19 @@ fn process_crafting_table_click(
             // while the whole output fits in player storage and the recipe
             // remains valid. Bound the loop by the maximum vanilla grid stack.
             for _ in 0..128 {
-                let Some((result, consumed, remainders)) = crate::crafting::player_recipe(
-                    world.resources.loot.crafting_recipes(),
-                    &menu.grid,
-                    3,
-                    3,
-                    &world.resources.item_ids,
-                    &world.resources.loot,
-                ) else {
+                let Some((recipe_id, result, consumed, remainders)) =
+                    crate::crafting::player_recipe(
+                        world.resources.loot.crafting_recipes(),
+                        &menu.grid,
+                        3,
+                        3,
+                        &world.resources.item_ids,
+                        &world.resources.loot,
+                    )
+                else {
                     break;
                 };
+                let ingredients = grid_ingredient_names(world, &menu.grid);
                 let result_limit = world
                     .resources
                     .item_ids
@@ -23211,10 +23402,11 @@ fn process_crafting_table_click(
                 ) else {
                     break;
                 };
+                player.pending_recipe_crafted.push((recipe_id, ingredients));
                 overflow.extend(drops);
             }
         } else if packet.slot == 0 && packet.input == 0 && packet.button == 0 {
-            if let Some((result, consumed, remainders)) = crate::crafting::player_recipe(
+            if let Some((recipe_id, result, consumed, remainders)) = crate::crafting::player_recipe(
                 world.resources.loot.crafting_recipes(),
                 &menu.grid,
                 3,
@@ -23222,6 +23414,7 @@ fn process_crafting_table_click(
                 &world.resources.item_ids,
                 &world.resources.loot,
             ) {
+                let ingredients = grid_ingredient_names(world, &menu.grid);
                 let result_limit = world
                     .resources
                     .item_ids
@@ -23247,6 +23440,7 @@ fn process_crafting_table_click(
                     result_limit,
                     &remainders,
                 ) {
+                    player.pending_recipe_crafted.push((recipe_id, ingredients));
                     overflow.extend(drops);
                 }
             }
@@ -27923,54 +28117,221 @@ mod tests {
         );
     }
 
-    #[test]
+    /// Loot data with just the tags the advancement tests name.
+    fn advancement_test_loot() -> horizon_world::loot::LootData {
+        let root =
+            std::env::temp_dir().join(format!("horizon-advancement-loot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = [
+            ("items.json", "{}"),
+            (
+                "data/minecraft/tags/item/decorated_pot_sherds.json",
+                r#"{"values": ["minecraft:archer_pottery_sherd", "minecraft:arms_up_pottery_sherd"]}"#,
+            ),
+            (
+                "data/minecraft/tags/worldgen/biome/is_jungle.json",
+                r#"{"values": ["minecraft:jungle", "minecraft:bamboo_jungle"]}"#,
+            ),
+        ];
+        for (name, text) in files {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let loot =
+            horizon_world::loot::LootData::load(&root, &horizon_world::loot::PackOverlay::NONE)
+                .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        loot
+    }
+
+    fn advancement_context<'a>(
+        entity_kind: Option<&'a str>,
+        item: Option<&'a str>,
+        position: [f64; 3],
+        biome: Option<&'a str>,
+    ) -> AdvancementEventContext<'a> {
+        AdvancementEventContext {
+            entity_kind,
+            item,
+            position,
+            biome,
+        }
+    }
+
     #[test]
     fn advancement_conditions_match_supported_shapes_only() {
+        let loot = advancement_test_loot();
+        let at = |kind, item, y| advancement_context(kind, item, [0.0, y, 0.0], None);
         let entity = serde_json::json!({"entity": {"predicate": {"minecraft:entity_type": "minecraft:zombie"}}});
         assert!(advancement_conditions_match(
             &entity,
-            Some("minecraft:zombie"),
-            None,
-            64.0
+            &at(Some("minecraft:zombie"), None, 64.0),
+            &loot
         ));
         assert!(!advancement_conditions_match(
             &entity,
-            Some("minecraft:blaze"),
-            None,
-            64.0
+            &at(Some("minecraft:blaze"), None, 64.0),
+            &loot
         ));
         // Component predicates (cat variants) do not grant yet.
         let variant = serde_json::json!({"entity": {"predicate": {"minecraft:components": {"minecraft:cat/variant": "minecraft:black"}}}});
         assert!(!advancement_conditions_match(
             &variant,
-            Some("minecraft:cat"),
-            None,
-            64.0
+            &at(Some("minecraft:cat"), None, 64.0),
+            &loot
         ));
         let item = serde_json::json!({"item": {"items": ["minecraft:apple", "minecraft:bread"]}});
         assert!(advancement_conditions_match(
             &item,
-            None,
-            Some("minecraft:bread"),
-            64.0
+            &at(None, Some("minecraft:bread"), 64.0),
+            &loot
         ));
         assert!(!advancement_conditions_match(
             &item,
-            None,
-            Some("minecraft:beef"),
-            64.0
+            &at(None, Some("minecraft:beef"), 64.0),
+            &loot
         ));
-        let height = serde_json::json!({"player": {"predicate": {"minecraft:location": {"position": {"y": {"min": 319.0}}}}}});
-        assert!(advancement_conditions_match(&height, None, None, 320.0));
-        assert!(!advancement_conditions_match(&height, None, None, 64.0));
+        // Trade at world height: the player location Y bound.
+        let height = serde_json::json!({"player": {"type": "minecraft:entity_properties", "entity": "this", "predicate": {"minecraft:location": {"position": {"y": {"min": 319.0}}}}}});
+        assert!(advancement_conditions_match(
+            &height,
+            &at(None, None, 320.0),
+            &loot
+        ));
+        assert!(!advancement_conditions_match(
+            &height,
+            &at(None, None, 64.0),
+            &loot
+        ));
         assert!(advancement_conditions_match(
             &serde_json::Value::Null,
-            None,
-            None,
-            64.0
+            &at(None, None, 64.0),
+            &loot
         ));
     }
 
+    #[test]
+    fn location_conditions_match_biome_position_and_dimension_only() {
+        let loot = advancement_test_loot();
+        let here = advancement_context(None, None, [10.5, 70.0, -3.5], Some("minecraft:jungle"));
+        // Adventuring Time shape: one biome per criterion.
+        let biome = serde_json::json!({"player": {"type": "minecraft:entity_properties", "entity": "this", "predicate": {"minecraft:location": {"biomes": "minecraft:jungle"}}}});
+        assert!(advancement_conditions_match(&biome, &here, &loot));
+        let elsewhere =
+            advancement_context(None, None, [10.5, 70.0, -3.5], Some("minecraft:plains"));
+        assert!(!advancement_conditions_match(&biome, &elsewhere, &loot));
+        // Biome tags resolve through the loaded tag data.
+        let tagged = serde_json::json!({"player": {"predicate": {"minecraft:location": {"biomes": "#minecraft:is_jungle"}}}});
+        assert!(advancement_conditions_match(&tagged, &here, &loot));
+        // Unknown biome (chunk not retained) never grants a biome check.
+        let unknown = advancement_context(None, None, [10.5, 70.0, -3.5], None);
+        assert!(!advancement_conditions_match(&biome, &unknown, &loot));
+        // Position ranges on every axis plus the dimension.
+        let place = serde_json::json!({"player": {"predicate": {"minecraft:location": {"position": {"x": {"min": 10.0, "max": 11.0}, "z": {"max": -3.0}}, "dimension": "minecraft:overworld"}}}});
+        assert!(advancement_conditions_match(&place, &here, &loot));
+        let nether = serde_json::json!({"player": {"predicate": {"minecraft:location": {"dimension": "minecraft:the_nether"}}}});
+        assert!(!advancement_conditions_match(&nether, &here, &loot));
+        // Structures and equipment/stepping-on are not evaluated yet:
+        // follow-the-ender-eye and powder-snow shapes do not grant.
+        let structure = serde_json::json!({"player": {"predicate": {"minecraft:location": {"structures": "minecraft:stronghold"}}}});
+        assert!(!advancement_conditions_match(&structure, &here, &loot));
+        let powder = serde_json::json!({"player": {"predicate": {"minecraft:equipment": {"feet": {"items": "minecraft:leather_boots"}}, "minecraft:stepping_on": {"block": {"blocks": "minecraft:powder_snow"}}}}});
+        assert!(!advancement_conditions_match(&powder, &here, &loot));
+    }
+
+    #[test]
+    fn recipe_crafted_conditions_match_recipe_and_distinct_ingredients() {
+        let loot = advancement_test_loot();
+        let here = advancement_context(None, None, [0.0, 64.0, 0.0], None);
+        // Decorated pot shape: the recipe plus four sherd-tag stacks.
+        let pot = serde_json::json!({
+            "recipes": "minecraft:decorated_pot",
+            "ingredients": [
+                {"items": "#minecraft:decorated_pot_sherds"},
+                {"items": "#minecraft:decorated_pot_sherds"},
+                {"items": "#minecraft:decorated_pot_sherds"},
+                {"items": "#minecraft:decorated_pot_sherds"}
+            ]
+        });
+        let sherds: Vec<String> = [
+            "minecraft:air",
+            "minecraft:archer_pottery_sherd",
+            "minecraft:air",
+            "minecraft:arms_up_pottery_sherd",
+            "minecraft:air",
+            "minecraft:archer_pottery_sherd",
+            "minecraft:air",
+            "minecraft:arms_up_pottery_sherd",
+            "minecraft:air",
+        ]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+        assert!(recipe_crafted_conditions_match(
+            &pot,
+            "minecraft:decorated_pot",
+            &sherds,
+            &here,
+            &loot
+        ));
+        // One brick among the sherds (the simple pot) does not count.
+        let mut with_brick = sherds.clone();
+        with_brick[7] = "minecraft:brick".to_owned();
+        assert!(!recipe_crafted_conditions_match(
+            &pot,
+            "minecraft:decorated_pot",
+            &with_brick,
+            &here,
+            &loot
+        ));
+        // The right ingredients under another recipe do not count.
+        assert!(!recipe_crafted_conditions_match(
+            &pot,
+            "minecraft:decorated_pot_simple",
+            &sherds,
+            &here,
+            &loot
+        ));
+        // Trim shape: recipe only, any ingredients.
+        let trim = serde_json::json!({"recipes": "minecraft:dune_armor_trim_smithing_template_smithing_trim"});
+        assert!(recipe_crafted_conditions_match(
+            &trim,
+            "minecraft:dune_armor_trim_smithing_template_smithing_trim",
+            &sherds,
+            &here,
+            &loot
+        ));
+        assert!(!recipe_crafted_conditions_match(
+            &trim,
+            "minecraft:rib_armor_trim_smithing_template_smithing_trim",
+            &sherds,
+            &here,
+            &loot
+        ));
+        // Each ingredient predicate takes a different stack.
+        let two_apples = serde_json::json!({"ingredients": [{"items": "minecraft:apple"}, {"items": "minecraft:apple"}]});
+        assert!(!recipe_crafted_conditions_match(
+            &two_apples,
+            "minecraft:anything",
+            &["minecraft:apple".to_owned(), "minecraft:air".to_owned()],
+            &here,
+            &loot
+        ));
+        // Richer ingredient predicates do not grant yet.
+        let counted =
+            serde_json::json!({"ingredients": [{"items": "minecraft:apple", "count": {"min": 2}}]});
+        assert!(!recipe_crafted_conditions_match(
+            &counted,
+            "minecraft:anything",
+            &["minecraft:apple".to_owned()],
+            &here,
+            &loot
+        ));
+    }
+
+    #[test]
+    #[test]
     #[test]
     #[test]
     fn explosion_exposure_is_blocked_by_a_wall() {

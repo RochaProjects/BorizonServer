@@ -500,6 +500,23 @@ impl ChunkData {
             .position(|s| s.get("Y") == Some(&Tag::Byte(section_y))))
     }
 
+    /// Stored biome id at `block` (`Level.getBiome` over the saved quart
+    /// palette, 4x4x4 cells per section). `None` when the section or its
+    /// `biomes` palette is absent or malformed; never generates anything.
+    pub fn biome_at(&self, block: BlockPos) -> Option<String> {
+        let index = self.section_index(block).ok()??;
+        let Tag::List(sections) = self.root.tag.get("sections").unwrap() else {
+            unreachable!()
+        };
+        let palette = PalettedContainer::from_nbt(sections[index].get("biomes")?, 64, 1).ok()?;
+        let quart =
+            (((block.y >> 2) & 3) << 4) | (((block.z >> 2) & 3) << 2) | ((block.x >> 2) & 3);
+        let Tag::String(name) = palette.get(quart as usize).ok()? else {
+            return None;
+        };
+        name.to_string().ok()
+    }
+
     pub fn block(&self, block: BlockPos) -> io::Result<Option<BlockState>> {
         let Some(index) = self.section_index(block)? else {
             return Ok(None);
@@ -954,6 +971,50 @@ mod tests {
             other => panic!("data is {other:?}"),
         };
         (entries, words)
+    }
+
+    #[test]
+    fn biome_at_reads_the_saved_quart_palette() {
+        // Two biomes: plains everywhere except the quart cell holding
+        // block (8, 68, 4) in section Y=4, which is desert.
+        let mut palette =
+            PalettedContainer::uniform(Tag::String("minecraft:plains".into()), 64, 1).unwrap();
+        let quart = (((68 >> 2) & 3) << 4) | (((4 >> 2) & 3) << 2) | ((8 >> 2) & 3);
+        palette
+            .set(quart as usize, Tag::String("minecraft:desert".into()))
+            .unwrap();
+        let root = NamedTag {
+            name: Default::default(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(DATA_VERSION)),
+                ("xPos", Tag::Int(0)),
+                ("zPos", Tag::Int(0)),
+                (
+                    "sections",
+                    Tag::List(vec![Tag::compound([
+                        ("Y", Tag::Byte(4)),
+                        ("biomes", palette.to_nbt()),
+                    ])]),
+                ),
+            ]),
+        };
+        let chunk = ChunkData::new(root).unwrap();
+        assert_eq!(
+            chunk.biome_at(BlockPos::new(8, 68, 4)).as_deref(),
+            Some("minecraft:desert")
+        );
+        // Same quart cell, other block inside it.
+        assert_eq!(
+            chunk.biome_at(BlockPos::new(11, 71, 7)).as_deref(),
+            Some("minecraft:desert")
+        );
+        assert_eq!(
+            chunk.biome_at(BlockPos::new(0, 64, 0)).as_deref(),
+            Some("minecraft:plains")
+        );
+        // No section there / outside the chunk: no biome, no panic.
+        assert_eq!(chunk.biome_at(BlockPos::new(0, 0, 0)), None);
+        assert_eq!(chunk.biome_at(BlockPos::new(64, 68, 4)), None);
     }
 
     /// `PalettedContainer.pack` re-encodes the cells into a fresh palette, so a

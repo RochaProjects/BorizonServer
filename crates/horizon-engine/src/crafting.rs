@@ -478,6 +478,8 @@ fn ingredient_display(ingredient: &Value, item_ids: &Ids) -> Option<SlotDisplay>
     }
 }
 
+/// The matching crafting recipe: its id (what `recipe_crafted`
+/// criteria name), the result stack, consumed grid slots and remainders.
 pub(crate) fn player_recipe(
     recipes: &[(String, Value)],
     grid: &[Option<Stack>],
@@ -485,11 +487,11 @@ pub(crate) fn player_recipe(
     height: usize,
     item_ids: &Ids,
     loot: &LootData,
-) -> Option<(Stack, Vec<usize>, Vec<(usize, Stack)>)> {
+) -> Option<(String, Stack, Vec<usize>, Vec<(usize, Stack)>)> {
     if width == 0 || height == 0 || width > 3 || height > 3 || grid.len() != width * height {
         return None;
     }
-    recipes.iter().find_map(|(_, recipe)| {
+    recipes.iter().find_map(|(recipe_id, recipe)| {
         if recipe.get("neoforge:conditions").is_some() {
             return None;
         }
@@ -513,6 +515,7 @@ pub(crate) fn player_recipe(
                             ) {
                                 let consumed = occupied(grid);
                                 return Some((
+                                    recipe_id.clone(),
                                     result.clone(),
                                     consumed.clone(),
                                     remainders(grid, &consumed, item_ids, loot),
@@ -536,6 +539,7 @@ pub(crate) fn player_recipe(
                 let mut used = vec![false; slots.len()];
                 if shapeless_match(ingredients, &names, loot, 0, &mut used) {
                     Some((
+                        recipe_id.clone(),
                         result,
                         slots.clone(),
                         remainders(grid, &slots, item_ids, loot),

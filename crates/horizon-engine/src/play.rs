@@ -2733,6 +2733,7 @@ impl PlayServer {
             if changes_made {
                 let changes = runtime.take_block_changes();
                 let events = runtime.take_level_events();
+
                 world.publish_block_changes(changes)?;
                 world.publish_level_events(events)?;
             }
@@ -8333,6 +8334,7 @@ struct PlayerSession {
     crafting_table: Option<OpenCraftingTable>,
     merchant: Option<OpenMerchant>,
     furnace: Option<OpenFurnaceMenu>,
+    grindstone: Option<OpenGrindstoneMenu>,
     fishing_bobber: Option<i32>,
     bow_draw: Option<(i32, u64)>,
     blocking_since: Option<u64>,
@@ -8416,6 +8418,14 @@ struct OpenFurnaceMenu {
     container: i32,
     pos: BlockPos,
     state_id: i32,
+}
+
+#[derive(Clone, Debug)]
+struct OpenGrindstoneMenu {
+    container: i32,
+    pos: BlockPos,
+    state_id: i32,
+    inputs: [Option<Stack>; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -8647,6 +8657,7 @@ impl PlayerSession {
             crafting_table: None,
             merchant: None,
             furnace: None,
+            grindstone: None,
             fishing_bobber: None,
             bow_draw: None,
             blocking_since: None,
@@ -12595,6 +12606,7 @@ fn handle_chat_command(
                                     runtime.take_level_events(),
                                 )
                             };
+
                             world.publish_block_changes(changes)?;
                             world.publish_level_events(events)?;
                             if changed {
@@ -15279,6 +15291,7 @@ fn process_play_packet(
                 && player.open_chest.is_none()
                 && player.crafting_table.is_none()
                 && player.furnace.is_none()
+                && player.grindstone.is_none()
                 && player.merchant.is_none() =>
         {
             if packet.state == player.inventory.state_id() {
@@ -15381,6 +15394,22 @@ fn process_play_packet(
                 .is_some_and(|menu| menu.container == packet.container) =>
         {
             close_furnace_menu(writer, player, world, false)?;
+        }
+        play::Serverbound::ContainerClick(packet)
+            if player
+                .grindstone
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_grindstone_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .grindstone
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            close_grindstone_menu(writer, player, world, false)?;
         }
         play::Serverbound::ContainerClose(packet)
             if player
@@ -17273,6 +17302,24 @@ fn process_use_item_on(
         .then_some(*pos)
     });
 
+    let grindstone_to_open = events.iter().find_map(|(dimension, event)| {
+        let horizon_world::level::LevelEvent::Player {
+            pos,
+            state,
+            effect: horizon_world::level::PlayerEffect::OpenMenu,
+        } = event
+        else {
+            return None;
+        };
+        (dimension == "minecraft:overworld"
+            && world
+                .resources
+                .registry
+                .state(*state)
+                .is_some_and(|block| block.name == "minecraft:grindstone"))
+        .then_some(*pos)
+    });
+
     world.publish_block_changes(changes)?;
     world.publish_level_events(events)?;
     if let Some(pos) = chest_to_open {
@@ -17280,6 +17327,9 @@ fn process_use_item_on(
     }
     if let Some(pos) = furnace_to_open {
         open_furnace_menu(writer, player, world, pos)?;
+    }
+    if let Some(pos) = grindstone_to_open {
+        open_grindstone_menu(writer, player, world, pos)?;
     }
     if let Some(pos) = crafting_table_to_open {
         open_crafting_table_menu(writer, player, world, pos)?;
@@ -17295,7 +17345,10 @@ fn process_use_item_on(
 }
 
 fn is_chest_block(name: &str) -> bool {
-    name == "minecraft:chest" || name == "minecraft:trapped_chest" || name.ends_with("copper_chest")
+    name == "minecraft:chest"
+        || name == "minecraft:trapped_chest"
+        || name == "minecraft:barrel"
+        || name.ends_with("copper_chest")
 }
 
 fn nbt_int(tag: &horizon_world::nbt::Tag, key: &str) -> Option<i32> {
@@ -18391,6 +18444,267 @@ fn tick_furnaces(world: &PreparedPlayWorld) {
     }
 }
 
+fn grindstone_result(
+    world: &PreparedPlayWorld,
+    inputs: &[Option<Stack>; 2],
+) -> Option<(Stack, i32)> {
+    use horizon_protocol::item::{Component, component};
+    let present: Vec<&Stack> = inputs.iter().flatten().collect();
+    if present.is_empty() {
+        return None;
+    }
+    let enchantment_levels = |stack: &Stack| -> i32 {
+        [component::ENCHANTMENTS, component::STORED_ENCHANTMENTS]
+            .iter()
+            .filter_map(|kind| match stack.component(*kind) {
+                Some(Component::Enchantments(list)) => {
+                    Some(list.iter().map(|(_, level)| *level).sum::<i32>())
+                }
+                _ => None,
+            })
+            .sum()
+    };
+    let levels: i32 = present.iter().map(|stack| enchantment_levels(stack)).sum();
+    let mut result = present[0].clone();
+    if present.len() == 2 {
+        if present[0].item != present[1].item {
+            return None;
+        }
+        // Repair merge (approximate vanilla durability bonus).
+        let damage = (present[0].damage() + present[1].damage()) / 2;
+        result.added.retain(|(kind, _)| *kind != component::DAMAGE);
+        if damage > 0 {
+            result
+                .added
+                .push((component::DAMAGE, Component::Int(damage)));
+        }
+        result.removed.retain(|kind| *kind != component::DAMAGE);
+    } else if levels == 0 {
+        return None;
+    }
+    if world.resources.item_ids.name(result.item) == Some("minecraft:enchanted_book") {
+        if let Some(book) = item_stack_by_name(world, "minecraft:book", 1) {
+            result = book;
+        }
+    } else {
+        result.added.retain(|(kind, _)| {
+            *kind != component::ENCHANTMENTS && *kind != component::STORED_ENCHANTMENTS
+        });
+        for kind in [component::ENCHANTMENTS, component::STORED_ENCHANTMENTS] {
+            if !result.removed.contains(&kind) {
+                result.removed.push(kind);
+            }
+        }
+    }
+    result.count = 1;
+    result.wire = Default::default();
+    Some((result, levels * 5))
+}
+
+fn open_grindstone_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<(), String> {
+    if let Some(chest) = player.open_chest {
+        close_invalid_chest_menu(writer, player, world, chest.container)?;
+    }
+    if player.crafting_table.is_some() {
+        close_crafting_table_menu(writer, player, Some(world), true)?;
+    }
+    if player.merchant.is_some() {
+        close_merchant_menu(writer, player, Some(world), true)?;
+    }
+    if player.furnace.is_some() {
+        close_furnace_menu(writer, player, Some(world), true)?;
+    }
+    if player.grindstone.is_some() {
+        close_grindstone_menu(writer, player, Some(world), true)?;
+    }
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id("minecraft:grindstone"))
+        .ok_or("built-in menu registry has no minecraft:grindstone")?;
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 5,
+                menu: menu_type,
+                title: horizon_world::nbt::Tag::compound([(
+                    "translate",
+                    horizon_world::nbt::Tag::String("container.grindstone_title".into()),
+                )]),
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open grindstone menu: {error}"))?;
+    let menu = OpenGrindstoneMenu {
+        container: 5,
+        pos,
+        state_id: 1,
+        inputs: [None, None],
+    };
+    player.grindstone = Some(menu.clone());
+    send_grindstone_state(writer, player, world, &menu)
+}
+
+fn send_grindstone_state(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    menu: &OpenGrindstoneMenu,
+) -> Result<(), String> {
+    let result = grindstone_result(world, &menu.inputs).map(|(stack, _)| stack);
+    let slots = vec![menu.inputs[0].clone(), menu.inputs[1].clone(), result];
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.chest_menu_packet(
+                menu.container,
+                menu.state_id,
+                &slots,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("sync grindstone menu: {error}"))
+}
+
+fn close_grindstone_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+    notify_client: bool,
+) -> Result<(), String> {
+    let Some(menu) = player.grindstone.take() else {
+        return Ok(());
+    };
+    if notify_client {
+        writer
+            .send(
+                &play::Clientbound::ContainerClose(play::ContainerClose {
+                    container: menu.container,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("close grindstone menu: {error}"))?;
+    }
+    if let Some(world) = world {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        for stack in menu.inputs.into_iter().flatten() {
+            let moved = player.inventory.insert_stack(&stack, max_stack(stack.item));
+            if moved < stack.count {
+                let mut overflow = stack.clone();
+                overflow.count -= moved;
+                world.item_entities.spawn(
+                    overflow,
+                    player.death_drop_position(),
+                    [0.0, 0.1, 0.0],
+                )?;
+            }
+        }
+        if let Some(stack) = player.inventory.return_carried_to_storage(max_stack) {
+            world
+                .item_entities
+                .spawn(stack, player.death_drop_position(), [0.0, 0.1, 0.0])?;
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after grindstone close: {error}"))?;
+    }
+    Ok(())
+}
+
+fn process_grindstone_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.grindstone.take() else {
+        return Ok(());
+    };
+    if packet.state == menu.state_id {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        let result = grindstone_result(world, &menu.inputs);
+        if packet.slot == 2 && result.is_some() {
+            let (stack, xp) = result.expect("checked");
+            let taken = match packet.input {
+                0 if player.inventory.carried_stack().is_none() => {
+                    player.inventory.set_carried(Some(stack));
+                    true
+                }
+                1 => {
+                    let moved = player.inventory.insert_stack(&stack, max_stack(stack.item));
+                    moved >= stack.count
+                }
+                _ => false,
+            };
+            if taken {
+                menu.inputs = [None, None];
+                if xp > 0 {
+                    let mut random = world
+                        .loot_random
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    world
+                        .experience_orbs
+                        .spawn_reward(xp as u32, player.position, &mut *random)?;
+                }
+                world.publish_named_sound(
+                    player.position,
+                    "minecraft:block.grindstone.use",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        } else if packet.slot != 2 {
+            let mut slots = vec![menu.inputs[0].clone(), menu.inputs[1].clone(), None];
+            let changed = match packet.input {
+                0 => player.inventory.click_chest_menu(
+                    &mut slots,
+                    packet.slot,
+                    packet.button,
+                    packet.input,
+                    max_stack,
+                ),
+                1 if matches!(packet.button, 0 | 1) => {
+                    player
+                        .inventory
+                        .quick_move_chest_menu(&mut slots, packet.slot, max_stack)
+                }
+                _ => false,
+            };
+            if changed {
+                menu.inputs = [slots[0].take(), slots[1].take()];
+            }
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.grindstone = Some(menu.clone());
+    send_grindstone_state(writer, player, world, &menu)
+}
+
 fn open_chest_menu(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -18414,9 +18728,22 @@ fn open_chest_menu(
         .and_then(|ids| ids.id(menu_name))
         .ok_or_else(|| format!("built-in menu registry has no {menu_name}"))?;
     let slots = load_chest_menu_slots(world, positions, part_count)?;
+    let is_barrel = {
+        let runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        runtime
+            .dimension("minecraft:overworld")
+            .map(|dimension| dimension.resident().level().block_state(pos))
+            .and_then(|state| world.resources.registry.state(state))
+            .is_some_and(|block| block.name == "minecraft:barrel")
+    };
     let title = Tag::compound([(
         "translate",
-        Tag::String(JavaString::from(if part_count == 2 {
+        Tag::String(JavaString::from(if is_barrel {
+            "container.barrel"
+        } else if part_count == 2 {
             "container.chestDouble"
         } else {
             "container.chest"
@@ -19086,6 +19413,25 @@ fn validate_open_menus(
             close_furnace_menu(writer, player, Some(world), true)?;
         } else if player.server_tick % 10 == 0 {
             send_furnace_state(writer, player, world, menu)?;
+        }
+    }
+    if let Some(menu) = &player.grindstone {
+        let eye = [
+            player.position[0],
+            player.position[1] + player.eye_height(),
+            player.position[2],
+        ];
+        let dist = (0..3)
+            .map(|axis| {
+                let cell = f64::from([menu.pos.x, menu.pos.y, menu.pos.z][axis]);
+                (cell - eye[axis])
+                    .max(eye[axis] - cell - 1.0)
+                    .max(0.0)
+                    .powi(2)
+            })
+            .sum::<f64>();
+        if dist > 64.0 {
+            close_grindstone_menu(writer, player, Some(world), true)?;
         }
     }
     if let Some(menu) = &player.merchant {

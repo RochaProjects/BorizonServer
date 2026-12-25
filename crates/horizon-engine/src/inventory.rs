@@ -187,6 +187,10 @@ impl PlayerInventory {
         self.carried.as_ref()
     }
 
+    pub(crate) fn set_carried(&mut self, stack: Option<Stack>) {
+        self.carried = stack;
+    }
+
     pub(crate) fn chest_menu_packet(
         &self,
         container: i32,

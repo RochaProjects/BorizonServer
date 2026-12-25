@@ -9619,7 +9619,7 @@ fn serve_until_disconnect_with_player_data(
                     .name(stack.item)
                     .map(|name| world.resources.loot.max_stack(name))
                     .unwrap_or(64);
-                let inserted = player.inventory.insert_stack(&stack, max_stack);
+                let inserted = player.inventory.add_stack(&stack, max_stack);
                 stack.count -= inserted;
                 if stack.count > 0 {
                     world.item_entities.spawn_with_pickup_delay(
@@ -9642,7 +9642,7 @@ fn serve_until_disconnect_with_player_data(
                 .name(stack.item)
                 .map(|name| world.resources.loot.max_stack(name))
                 .unwrap_or(64);
-            let inserted = player.inventory.insert_stack(&stack, max_stack);
+            let inserted = player.inventory.add_stack(&stack, max_stack);
             stack.count -= inserted;
             if stack.count > 0 {
                 world.item_entities.spawn_with_pickup_delay(
@@ -11425,7 +11425,7 @@ fn process_mob_interact(
             }
             if let Some(milk) = item_stack_by_name(world, "minecraft:milk_bucket", 1) {
                 let max_stack = world.resources.loot.max_stack("minecraft:milk_bucket");
-                player.inventory.insert_stack(&milk, max_stack);
+                player.inventory.add_stack(&milk, max_stack);
             }
             sync_inventory = true;
             world.publish_mob_sound(&mob.kind, mob.position, "milk")?;
@@ -11561,7 +11561,7 @@ fn process_mob_interact(
             }
             if let Some(stew) = item_stack_by_name(world, "minecraft:mushroom_stew", 1) {
                 let max_stack = world.resources.loot.max_stack("minecraft:mushroom_stew");
-                player.inventory.insert_stack(&stew, max_stack);
+                player.inventory.add_stack(&stew, max_stack);
             }
             sync_inventory = true;
             world.publish_mob_sound(&mob.kind, mob.position, "milk")?;
@@ -11572,7 +11572,7 @@ fn process_mob_interact(
             }
             if let Some(milk) = item_stack_by_name(world, "minecraft:milk_bucket", 1) {
                 let max_stack = world.resources.loot.max_stack("minecraft:milk_bucket");
-                player.inventory.insert_stack(&milk, max_stack);
+                player.inventory.add_stack(&milk, max_stack);
             }
             sync_inventory = true;
             world.publish_mob_sound(&mob.kind, mob.position, "milk")?;
@@ -11593,7 +11593,7 @@ fn process_mob_interact(
             }
             if let Some(bucket) = item_stack_by_name(world, &bucket_item, 1) {
                 let max_stack = world.resources.loot.max_stack(&bucket_item);
-                player.inventory.insert_stack(&bucket, max_stack);
+                player.inventory.add_stack(&bucket, max_stack);
             }
             sync_inventory = true;
             world.mob_entities.remove(target_id);
@@ -11633,7 +11633,7 @@ fn process_mob_interact(
         ("minecraft:armadillo", "minecraft:brush") => {
             if let Some(stack) = item_stack_by_name(world, "minecraft:armadillo_scute", 1) {
                 let max_stack = world.resources.loot.max_stack("minecraft:armadillo_scute");
-                player.inventory.insert_stack(&stack, max_stack);
+                player.inventory.add_stack(&stack, max_stack);
             }
             sync_inventory = true;
             world.publish_named_sound(
@@ -12311,7 +12311,7 @@ fn apply_pending_player_attacks(
             PendingPlayerAction::GiveItem(item, count) => {
                 if let Some(stack) = item_stack_by_name(world, &item, count) {
                     let max_stack = world.resources.loot.max_stack(&item);
-                    player.inventory.insert_stack(&stack, max_stack);
+                    player.inventory.add_stack(&stack, max_stack);
                     writer
                         .send(
                             &play::Clientbound::ContainerSetContent(
@@ -13004,7 +13004,7 @@ fn handle_chat_command(
                                         item_stack_by_name(world, &item, count)
                                     {
                                         let max_stack = world.resources.loot.max_stack(&item);
-                                        player.inventory.insert_stack(&stack, max_stack);
+                                        player.inventory.add_stack(&stack, max_stack);
                                         writer
                                             .send(
                                                 &play::Clientbound::ContainerSetContent(
@@ -13059,7 +13059,7 @@ fn handle_chat_command(
                             Ok(stack) => {
                                 let max_stack = world.resources.loot.max_stack(&item);
                                 let inserted =
-                                    player.inventory.insert_stack(&stack, max_stack);
+                                    player.inventory.add_stack(&stack, max_stack);
                                 writer
                                     .send(
                                         &play::Clientbound::ContainerSetContent(
@@ -14526,7 +14526,7 @@ fn handle_chat_command(
                 };
                 if let Some(stack) = item_stack_by_name(world, item, count) {
                     let max_stack = world.resources.loot.max_stack(item);
-                    player.inventory.insert_stack(&stack, max_stack);
+                    player.inventory.add_stack(&stack, max_stack);
                     writer
                         .send(
                             &play::Clientbound::ContainerSetContent(
@@ -17327,7 +17327,7 @@ fn finish_food_use(
                 let max_stack = remainder_name
                     .map(|name| world.resources.loot.max_stack(name))
                     .unwrap_or(64);
-                let accepted = player.inventory.insert_stack(&remainder, max_stack);
+                let accepted = player.inventory.add_stack(&remainder, max_stack);
                 remainder.count -= accepted;
                 if remainder.count > 0 {
                     let velocity = {
@@ -24502,7 +24502,7 @@ fn close_crafting_table_menu(
                 .name(stack.item)
                 .map(|name| world.resources.loot.max_stack(name))
                 .unwrap_or(64);
-            let inserted = player.inventory.insert_stack(&stack, max_stack);
+            let inserted = player.inventory.add_stack(&stack, max_stack);
             stack.count -= inserted;
             if stack.count > 0 {
                 world.item_entities.spawn(

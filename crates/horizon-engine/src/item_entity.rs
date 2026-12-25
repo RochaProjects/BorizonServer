@@ -477,7 +477,7 @@ impl ItemEntityStore {
             if distance_squared > 1.0 {
                 continue;
             }
-            let moved = inventory.insert_stack(&item.stack, max_stack(&item.stack));
+            let moved = inventory.add_stack(&item.stack, max_stack(&item.stack));
             if moved <= 0 {
                 continue;
             }
@@ -549,7 +549,8 @@ mod tests {
             }]
         );
         assert!(store.all().is_empty());
-        assert_eq!(inventory.content_packet().items[9], Some(Stack::new(4, 3)));
+        // Pickup uses vanilla Inventory.add storage order: hotbar first.
+        assert_eq!(inventory.content_packet().items[36], Some(Stack::new(4, 3)));
     }
 
     #[test]

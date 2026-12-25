@@ -481,7 +481,7 @@ impl PlayerInventory {
                 existing.count += remainder.count;
                 continue;
             }
-            let inserted = inventory_next.insert_stack(remainder, *limit);
+            let inserted = inventory_next.add_stack(remainder, *limit);
             if inserted < remainder.count {
                 overflow.push(Stack {
                     count: remainder.count - inserted,
@@ -571,7 +571,7 @@ impl PlayerInventory {
                 existing.count += remainder.count;
                 continue;
             }
-            let inserted = self.insert_stack(remainder, *remainder_limit);
+            let inserted = self.add_stack(remainder, *remainder_limit);
             if inserted < remainder.count {
                 overflow.push(Stack {
                     count: remainder.count - inserted,
@@ -707,7 +707,7 @@ impl PlayerInventory {
         let mut overflow = Vec::new();
         for cost in costs.iter_mut() {
             if let Some(stack) = cost.take() {
-                let inserted = self.insert_stack(&stack, max_stack(stack.item));
+                let inserted = self.add_stack(&stack, max_stack(stack.item));
                 if inserted < stack.count {
                     overflow.push(Stack {
                         count: stack.count - inserted,
@@ -903,7 +903,7 @@ impl PlayerInventory {
     ) -> Option<Stack> {
         let stack = self.carried.take()?;
         let limit = max_stack(stack.item);
-        let moved = self.insert_stack(&stack, limit);
+        let moved = self.add_stack(&stack, limit);
         if moved >= stack.count {
             None
         } else {
@@ -1177,7 +1177,7 @@ impl PlayerInventory {
                 existing.count += remainder.count;
                 continue;
             }
-            let inserted = self.insert_stack(remainder, *max_stack);
+            let inserted = self.add_stack(remainder, *max_stack);
             if inserted < remainder.count {
                 let mut leftover = remainder.clone();
                 leftover.count -= inserted;
@@ -1700,11 +1700,31 @@ impl PlayerInventory {
         removed
     }
 
+    /// Shift-click order (`AbstractContainerMenu.moveItemStackTo` into
+    /// the player range): main inventory menu slots first, then hotbar.
     pub(crate) fn insert_stack(&mut self, stack: &Stack, max_stack: i32) -> i32 {
+        self.insert_stack_ordered(stack, max_stack, false)
+    }
+
+    /// Vanilla `Inventory.add` order (give, item pickup,
+    /// `placeItemBackInInventory` remainders/returns): storage order,
+    /// hotbar menu slots first, then main inventory.
+    pub(crate) fn add_stack(&mut self, stack: &Stack, max_stack: i32) -> i32 {
+        self.insert_stack_ordered(stack, max_stack, true)
+    }
+
+    fn insert_stack_ordered(&mut self, stack: &Stack, max_stack: i32, storage: bool) -> i32 {
         let limit = max_stack.max(1);
         let mut remaining = stack.count.max(0);
-        for slot in &mut self.slots[9..45] {
-            let Some(existing) = slot else { continue };
+        let order: Vec<usize> = if storage {
+            (36..45).chain(9..36).collect()
+        } else {
+            (9..45).collect()
+        };
+        for &index in &order {
+            let Some(existing) = &mut self.slots[index] else {
+                continue;
+            };
             if existing.item != stack.item
                 || existing.added != stack.added
                 || existing.removed != stack.removed
@@ -1719,14 +1739,14 @@ impl PlayerInventory {
                 return stack.count.max(0);
             }
         }
-        for slot in &mut self.slots[9..45] {
-            if slot.is_some() {
+        for &index in &order {
+            if self.slots[index].is_some() {
                 continue;
             }
             let moved = limit.min(remaining);
             let mut inserted = stack.clone();
             inserted.count = moved;
-            *slot = Some(inserted);
+            self.slots[index] = Some(inserted);
             remaining -= moved;
             if remaining == 0 {
                 break;
@@ -2041,12 +2061,20 @@ mod tests {
 
     #[test]
     fn pickup_insert_merges_matching_stacks_then_uses_empty_slots() {
+        // Vanilla Inventory.add: merge scan and free-slot scan both run
+        // in storage order (hotbar menu slots 36..45 before main 9..36),
+        // so a fresh give/pickup lands in the hotbar, not main storage.
+        let mut inventory = PlayerInventory::default();
+        assert_eq!(inventory.add_stack(&Stack::new(4, 2), 64), 2);
+        assert_eq!(inventory.slots[36].as_ref().unwrap().count, 2);
+        assert!(inventory.slots[9].is_none());
+
         let mut inventory = PlayerInventory::default();
         inventory.slots[9] = Some(Stack::new(4, 60));
         let incoming = Stack::new(4, 8);
-        assert_eq!(inventory.insert_stack(&incoming, 64), 8);
+        assert_eq!(inventory.add_stack(&incoming, 64), 8);
         assert_eq!(inventory.slots[9].as_ref().unwrap().count, 64);
-        assert_eq!(inventory.slots[10].as_ref().unwrap().count, 4);
+        assert_eq!(inventory.slots[36].as_ref().unwrap().count, 4);
 
         let mut full = PlayerInventory::default();
         for slot in &mut full.slots[9..PLAYER_MENU_SLOTS] {

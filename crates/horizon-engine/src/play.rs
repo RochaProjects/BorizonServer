@@ -8378,6 +8378,7 @@ struct PlayerSession {
     smithing: Option<OpenSmithingMenu>,
     container: Option<OpenContainerMenu>,
     brewing: Option<OpenBrewingMenu>,
+    stonecutter: Option<OpenStonecutterMenu>,
     ender_items: Vec<Option<Stack>>,
     fishing_bobber: Option<i32>,
     bow_draw: Option<(i32, u64)>,
@@ -8511,6 +8512,15 @@ struct OpenBrewingMenu {
     container: i32,
     pos: BlockPos,
     state_id: i32,
+}
+
+#[derive(Clone, Debug)]
+struct OpenStonecutterMenu {
+    container: i32,
+    pos: BlockPos,
+    state_id: i32,
+    input: Option<Stack>,
+    selected: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -8748,6 +8758,7 @@ impl PlayerSession {
             smithing: None,
             container: None,
             brewing: None,
+            stonecutter: None,
             ender_items: vec![None; 27],
             fishing_bobber: None,
             bow_draw: None,
@@ -15390,6 +15401,7 @@ fn process_play_packet(
                 && player.smithing.is_none()
                 && player.container.is_none()
                 && player.brewing.is_none()
+                && player.stonecutter.is_none()
                 && player.merchant.is_none() =>
         {
             if packet.state == player.inventory.state_id() {
@@ -15584,6 +15596,37 @@ fn process_play_packet(
                 .is_some_and(|menu| menu.container == packet.container) =>
         {
             close_brewing_menu(writer, player, world, false)?;
+        }
+        play::Serverbound::ContainerClick(packet)
+            if player
+                .stonecutter
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_stonecutter_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .stonecutter
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            close_stonecutter_menu(writer, player, world, false)?;
+        }
+        play::Serverbound::ContainerButtonClick(packet)
+            if player
+                .stonecutter
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            if let Some(menu) = player.stonecutter.as_mut() {
+                menu.selected = usize::try_from(packet.button).unwrap_or(0);
+                menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+                let menu = menu.clone();
+                if let Some(world) = world {
+                    send_stonecutter_state(writer, player, world, &menu)?;
+                }
+            }
         }
         play::Serverbound::ContainerButtonClick(packet) => {
             process_enchanting_button(writer, player, packet, world)?;
@@ -17513,6 +17556,23 @@ fn process_use_item_on(
         .then_some(*pos)
     });
 
+    let stonecutter_to_open = events.iter().find_map(|(dimension, event)| {
+        let horizon_world::level::LevelEvent::Player {
+            pos,
+            state,
+            effect: horizon_world::level::PlayerEffect::OpenMenu,
+        } = event
+        else {
+            return None;
+        };
+        (dimension == "minecraft:overworld"
+            && world
+                .resources
+                .registry
+                .state(*state)
+                .is_some_and(|block| block.name == "minecraft:stonecutter"))
+        .then_some(*pos)
+    });
     let brewing_to_open = events.iter().find_map(|(dimension, event)| {
         let horizon_world::level::LevelEvent::Player {
             pos,
@@ -17646,6 +17706,9 @@ fn process_use_item_on(
     }
     if let Some(pos) = brewing_to_open {
         open_brewing_menu(writer, player, world, pos)?;
+    }
+    if let Some(pos) = stonecutter_to_open {
+        open_stonecutter_menu(writer, player, world, pos)?;
     }
     if let Some(pos) = crafting_table_to_open {
         open_crafting_table_menu(writer, player, world, pos)?;
@@ -20875,6 +20938,214 @@ fn potion_effect_for_stack(
     Some((effect, duration, amplifier))
 }
 
+fn stonecutter_result(world: &PreparedPlayWorld, menu: &OpenStonecutterMenu) -> Option<Stack> {
+    let input = menu.input.as_ref()?;
+    let results = crate::crafting::stonecutting_results(
+        world.resources.loot.crafting_recipes(),
+        input.item,
+        &world.resources.item_ids,
+        &world.resources.loot,
+    );
+    results.get(menu.selected).cloned()
+}
+
+fn open_stonecutter_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<(), String> {
+    if player.container.is_some() {
+        close_container_menu(writer, player, Some(world), true)?;
+    }
+    if player.brewing.is_some() {
+        close_brewing_menu(writer, player, Some(world), true)?;
+    }
+    if player.stonecutter.is_some() {
+        close_stonecutter_menu(writer, player, Some(world), true)?;
+    }
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id("minecraft:stonecutter"))
+        .ok_or("built-in menu registry has no minecraft:stonecutter")?;
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 11,
+                menu: menu_type,
+                title: horizon_world::nbt::Tag::compound([(
+                    "translate",
+                    horizon_world::nbt::Tag::String("container.stonecutter".into()),
+                )]),
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open stonecutter menu: {error}"))?;
+    let menu = OpenStonecutterMenu {
+        container: 11,
+        pos,
+        state_id: 1,
+        input: None,
+        selected: 0,
+    };
+    player.stonecutter = Some(menu.clone());
+    send_stonecutter_state(writer, player, world, &menu)
+}
+
+fn send_stonecutter_state(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    menu: &OpenStonecutterMenu,
+) -> Result<(), String> {
+    let slots = vec![menu.input.clone(), stonecutter_result(world, menu)];
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.chest_menu_packet(
+                menu.container,
+                menu.state_id,
+                &slots,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("sync stonecutter menu: {error}"))
+}
+
+fn close_stonecutter_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+    notify_client: bool,
+) -> Result<(), String> {
+    let Some(menu) = player.stonecutter.take() else {
+        return Ok(());
+    };
+    if notify_client {
+        writer
+            .send(
+                &play::Clientbound::ContainerClose(play::ContainerClose {
+                    container: menu.container,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("close stonecutter menu: {error}"))?;
+    }
+    if let Some(world) = world {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        if let Some(stack) = menu.input {
+            let moved = player.inventory.insert_stack(&stack, max_stack(stack.item));
+            if moved < stack.count {
+                let mut overflow = stack.clone();
+                overflow.count -= moved;
+                world.item_entities.spawn(
+                    overflow,
+                    player.death_drop_position(),
+                    [0.0, 0.1, 0.0],
+                )?;
+            }
+        }
+        if let Some(stack) = player.inventory.return_carried_to_storage(max_stack) {
+            world
+                .item_entities
+                .spawn(stack, player.death_drop_position(), [0.0, 0.1, 0.0])?;
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after stonecutter close: {error}"))?;
+    }
+    Ok(())
+}
+
+fn process_stonecutter_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.stonecutter.take() else {
+        return Ok(());
+    };
+    if packet.state == menu.state_id {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        if packet.slot == 1 {
+            if let Some(result) = stonecutter_result(world, &menu) {
+                let taken = match packet.input {
+                    0 if player.inventory.carried_stack().is_none() => {
+                        player.inventory.set_carried(Some(result));
+                        true
+                    }
+                    1 => {
+                        let moved = player
+                            .inventory
+                            .insert_stack(&result, max_stack(result.item));
+                        moved >= result.count
+                    }
+                    _ => false,
+                };
+                if taken {
+                    if let Some(input) = menu.input.as_mut() {
+                        input.count -= 1;
+                        if input.count <= 0 {
+                            menu.input = None;
+                        }
+                    }
+                    world.publish_named_sound(
+                        player.position,
+                        "minecraft:ui.stonecutter.take_result",
+                        1.0,
+                        1.0,
+                    )?;
+                }
+            }
+        } else {
+            let mut slots = vec![menu.input.clone(), None];
+            let changed = match packet.input {
+                0 => player.inventory.click_chest_menu(
+                    &mut slots,
+                    packet.slot,
+                    packet.button,
+                    packet.input,
+                    max_stack,
+                ),
+                1 if matches!(packet.button, 0 | 1) => {
+                    player
+                        .inventory
+                        .quick_move_chest_menu(&mut slots, packet.slot, max_stack)
+                }
+                _ => false,
+            };
+            if changed {
+                menu.input = slots[0].take();
+                menu.selected = 0;
+            }
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.stonecutter = Some(menu.clone());
+    send_stonecutter_state(writer, player, world, &menu)
+}
+
 fn open_chest_menu(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -21699,6 +21970,25 @@ fn validate_open_menus(
             close_brewing_menu(writer, player, Some(world), true)?;
         } else if player.server_tick % 10 == 0 {
             send_brewing_state(writer, player, world, menu)?;
+        }
+    }
+    if let Some(menu) = &player.stonecutter {
+        let eye = [
+            player.position[0],
+            player.position[1] + player.eye_height(),
+            player.position[2],
+        ];
+        let dist = (0..3)
+            .map(|axis| {
+                let cell = f64::from([menu.pos.x, menu.pos.y, menu.pos.z][axis]);
+                (cell - eye[axis])
+                    .max(eye[axis] - cell - 1.0)
+                    .max(0.0)
+                    .powi(2)
+            })
+            .sum::<f64>();
+        if dist > 64.0 {
+            close_stonecutter_menu(writer, player, Some(world), true)?;
         }
     }
     if let Some(menu) = &player.merchant {

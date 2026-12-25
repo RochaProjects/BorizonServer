@@ -757,3 +757,28 @@ pub(crate) fn cooking_recipe(
     }
     None
 }
+
+/// Stonecutting results for one ingredient item id, in recipe order.
+pub(crate) fn stonecutting_results(
+    recipes: &[(String, Value)],
+    ingredient: i32,
+    item_ids: &Ids,
+    loot: &LootData,
+) -> Vec<Stack> {
+    let mut results = Vec::new();
+    for (_, recipe) in recipes {
+        if recipe["type"].as_str() != Some("minecraft:stonecutting") {
+            continue;
+        }
+        let Some(ids) = ingredient_ids(&recipe["ingredient"], item_ids, loot) else {
+            continue;
+        };
+        if !ids.contains(&ingredient) {
+            continue;
+        }
+        if let Some(result) = recipe_stack(&recipe["result"], item_ids) {
+            results.push(result);
+        }
+    }
+    results
+}

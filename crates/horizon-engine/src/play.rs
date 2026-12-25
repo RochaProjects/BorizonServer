@@ -3136,6 +3136,13 @@ impl PlayServer {
             })
             .map(|mob| mob.position)
             .collect();
+        let adult_positions: Vec<(String, [f64; 3])> = world
+            .mob_entities
+            .all()
+            .iter()
+            .filter(|mob| !mob.baby)
+            .map(|mob| (mob.kind.clone(), mob.position))
+            .collect();
         let all_players = world.player_broadcast.all();
         let fall_events = world.mob_entities.tick(
             |mob| {
@@ -3357,6 +3364,75 @@ impl PlayServer {
                             }),
                             yaw: (-dx).atan2(dz).to_degrees() as f32,
                         });
+                    }
+                    // Tempt: a passive follows a player holding its
+                    // breeding food within 10 blocks.
+                    if let Some(player) = mob_targets.iter().find(|player| {
+                        let held = player
+                            .equipment
+                            .iter()
+                            .find(|(slot, _)| *slot == 0)
+                            .and_then(|(_, stack)| stack.as_ref())
+                            .and_then(|stack| world.resources.item_ids.name(stack.item));
+                        held.is_some_and(|item| is_breeding_food(&mob.kind, item))
+                    }) {
+                        let dx = player.position[0] - mob.position[0];
+                        let dz = player.position[2] - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        if horizontal > 2.5 && horizontal < 10.0 {
+                            let speed = world
+                                .resources
+                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                                .unwrap_or(0.25)
+                                / 2.5;
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                                vertical_velocity: None,
+                                jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
+                        if horizontal <= 2.5 {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
+                    }
+                    // Baby follows the nearest adult of its kind.
+                    if mob.baby
+                        && let Some(parent) = adult_positions
+                            .iter()
+                            .filter(|(kind, _)| *kind == mob.kind)
+                            .min_by(|a, b| {
+                                let da = (a.1[0] - mob.position[0]).powi(2)
+                                    + (a.1[2] - mob.position[2]).powi(2);
+                                let db = (b.1[0] - mob.position[0]).powi(2)
+                                    + (b.1[2] - mob.position[2]).powi(2);
+                                da.total_cmp(&db)
+                            })
+                    {
+                        let dx = parent.1[0] - mob.position[0];
+                        let dz = parent.1[2] - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        if horizontal > 3.0 && horizontal < 16.0 {
+                            let speed = world
+                                .resources
+                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                                .unwrap_or(0.25)
+                                / 2.0;
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                                vertical_velocity: None,
+                                jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
+                        if horizontal <= 3.0 {
+                            return None;
+                        }
                     }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. Goals and
@@ -21972,6 +22048,40 @@ fn tick_beacons(world: &PreparedPlayWorld) {
             }
         }
     }
+}
+
+fn is_breeding_food(kind: &str, item: &str) -> bool {
+    matches!(
+        (kind, item),
+        (
+            "minecraft:cow" | "minecraft:mooshroom" | "minecraft:sheep" | "minecraft:goat",
+            "minecraft:wheat"
+        ) | (
+            "minecraft:pig",
+            "minecraft:carrot" | "minecraft:potato" | "minecraft:beetroot"
+        ) | (
+            "minecraft:chicken",
+            "minecraft:wheat_seeds"
+                | "minecraft:beetroot_seeds"
+                | "minecraft:melon_seeds"
+                | "minecraft:pumpkin_seeds"
+        ) | (
+            "minecraft:horse" | "minecraft:donkey" | "minecraft:mule",
+            "minecraft:apple" | "minecraft:golden_carrot"
+        ) | ("minecraft:wolf", "minecraft:bone")
+            | (
+                "minecraft:cat" | "minecraft:ocelot",
+                "minecraft:cod" | "minecraft:salmon"
+            )
+            | (
+                "minecraft:rabbit",
+                "minecraft:carrot" | "minecraft:dandelion"
+            )
+            | ("minecraft:llama", "minecraft:hay_block")
+            | ("minecraft:panda", "minecraft:bamboo")
+            | ("minecraft:fox", "minecraft:sweet_berries")
+            | ("minecraft:turtle", "minecraft:seagrass")
+    )
 }
 
 fn open_chest_menu(

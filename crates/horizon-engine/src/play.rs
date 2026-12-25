@@ -140,6 +140,8 @@ pub(crate) struct PreparedPlayWorld {
     furnaces: Mutex<HashMap<[i32; 3], (i32, i32, i32)>>,
     /// Brewing stand progress by position: (brew ticks, fuel brews).
     brewing_stands: Mutex<HashMap<[i32; 3], (i32, i32)>>,
+    /// Beacon powers by position: (primary, secondary) effect ids.
+    beacons: Mutex<HashMap<[i32; 3], (Option<i32>, Option<i32>)>>,
 }
 
 /// Custom boss bar (`/bossbar`); shown to every session while visible
@@ -5860,6 +5862,9 @@ impl PlayServer {
             tick_hoppers(world);
             tick_brewing(world);
         }
+        if runtime.game_time().rem_euclid(80) == 0 {
+            tick_beacons(world);
+        }
         // Mob spawners: every second, scan around survival players
         // for spawner blocks; a spawner with a player within 16
         // blocks counts down its Delay and spawns up to 4 of its
@@ -6636,6 +6641,7 @@ impl PreparedPlayWorld {
             spawner_delays: Mutex::new(HashMap::new()),
             furnaces: Mutex::new(HashMap::new()),
             brewing_stands: Mutex::new(HashMap::new()),
+            beacons: Mutex::new(HashMap::new()),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -8379,6 +8385,7 @@ struct PlayerSession {
     container: Option<OpenContainerMenu>,
     brewing: Option<OpenBrewingMenu>,
     loom: Option<OpenLoomMenu>,
+    beacon: Option<OpenBeaconMenu>,
     stonecutter: Option<OpenStonecutterMenu>,
     ender_items: Vec<Option<Stack>>,
     fishing_bobber: Option<i32>,
@@ -8531,6 +8538,14 @@ struct OpenLoomMenu {
     state_id: i32,
     inputs: [Option<Stack>; 3],
     selected: usize,
+}
+
+#[derive(Clone, Debug)]
+struct OpenBeaconMenu {
+    container: i32,
+    pos: BlockPos,
+    state_id: i32,
+    payment: Option<Stack>,
 }
 
 #[derive(Clone, Debug)]
@@ -8769,6 +8784,7 @@ impl PlayerSession {
             container: None,
             brewing: None,
             loom: None,
+            beacon: None,
             stonecutter: None,
             ender_items: vec![None; 27],
             fishing_bobber: None,
@@ -15413,6 +15429,7 @@ fn process_play_packet(
                 && player.container.is_none()
                 && player.brewing.is_none()
                 && player.loom.is_none()
+                && player.beacon.is_none()
                 && player.stonecutter.is_none()
                 && player.merchant.is_none() =>
         {
@@ -15673,6 +15690,25 @@ fn process_play_packet(
         }
         play::Serverbound::ContainerButtonClick(packet) => {
             process_enchanting_button(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClick(packet)
+            if player
+                .beacon
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_beacon_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .beacon
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            close_beacon_menu(writer, player, world, false)?;
+        }
+        play::Serverbound::SetBeacon(packet) => {
+            process_set_beacon(writer, player, packet, world)?;
         }
         play::Serverbound::RenameItem(packet) => {
             if let Some(menu) = player.anvil.as_mut() {
@@ -17599,6 +17635,23 @@ fn process_use_item_on(
         .then_some(*pos)
     });
 
+    let beacon_to_open = events.iter().find_map(|(dimension, event)| {
+        let horizon_world::level::LevelEvent::Player {
+            pos,
+            state,
+            effect: horizon_world::level::PlayerEffect::OpenMenu,
+        } = event
+        else {
+            return None;
+        };
+        (dimension == "minecraft:overworld"
+            && world
+                .resources
+                .registry
+                .state(*state)
+                .is_some_and(|block| block.name == "minecraft:beacon"))
+        .then_some(*pos)
+    });
     let stonecutter_to_open = events.iter().find_map(|(dimension, event)| {
         let horizon_world::level::LevelEvent::Player {
             pos,
@@ -17769,6 +17822,9 @@ fn process_use_item_on(
     }
     if let Some(pos) = loom_to_open {
         open_loom_menu(writer, player, world, pos)?;
+    }
+    if let Some(pos) = beacon_to_open {
+        open_beacon_menu(writer, player, world, pos)?;
     }
     if let Some(pos) = stonecutter_to_open {
         open_stonecutter_menu(writer, player, world, pos)?;
@@ -21524,6 +21580,340 @@ fn process_loom_click(
     send_loom_state(writer, player, world, &menu)
 }
 
+fn beacon_pyramid_level(world: &PreparedPlayWorld, pos: BlockPos) -> i32 {
+    let runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(dimension) = runtime.dimension("minecraft:overworld") else {
+        return 0;
+    };
+    let level = dimension.resident().level();
+    let mut layers = 0;
+    for layer in 1..=4i32 {
+        let mut full = true;
+        for dx in -layer..=layer {
+            for dz in -layer..=layer {
+                let cell = BlockPos::new(pos.x + dx, pos.y - layer, pos.z + dz);
+                let state = level.block_state(cell);
+                let ok = world.resources.registry.state(state).is_some_and(|block| {
+                    matches!(
+                        block.name.as_str(),
+                        "minecraft:iron_block"
+                            | "minecraft:gold_block"
+                            | "minecraft:diamond_block"
+                            | "minecraft:emerald_block"
+                            | "minecraft:netherite_block"
+                    )
+                });
+                if !ok {
+                    full = false;
+                }
+            }
+        }
+        if !full {
+            break;
+        }
+        layers = layer;
+    }
+    layers
+}
+
+fn open_beacon_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<(), String> {
+    if player.container.is_some() {
+        close_container_menu(writer, player, Some(world), true)?;
+    }
+    if player.beacon.is_some() {
+        close_beacon_menu(writer, player, Some(world), true)?;
+    }
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id("minecraft:beacon"))
+        .ok_or("built-in menu registry has no minecraft:beacon")?;
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 13,
+                menu: menu_type,
+                title: horizon_world::nbt::Tag::compound([(
+                    "translate",
+                    horizon_world::nbt::Tag::String("container.beacon".into()),
+                )]),
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open beacon menu: {error}"))?;
+    let menu = OpenBeaconMenu {
+        container: 13,
+        pos,
+        state_id: 1,
+        payment: None,
+    };
+    player.beacon = Some(menu.clone());
+    send_beacon_state(writer, player, world, &menu)
+}
+
+fn send_beacon_state(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    menu: &OpenBeaconMenu,
+) -> Result<(), String> {
+    let slots = vec![menu.payment.clone()];
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.chest_menu_packet(
+                menu.container,
+                menu.state_id,
+                &slots,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("sync beacon menu: {error}"))?;
+    let level = beacon_pyramid_level(world, menu.pos);
+    let (primary, secondary) = world
+        .beacons
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&[menu.pos.x, menu.pos.y, menu.pos.z])
+        .copied()
+        .unwrap_or((None, None));
+    for (id, value) in [
+        (0, level),
+        (1, primary.unwrap_or(0)),
+        (2, secondary.unwrap_or(0)),
+    ] {
+        writer
+            .send(
+                &play::Clientbound::ContainerSetData(play::ContainerSetData {
+                    container: menu.container,
+                    id,
+                    value: value as i16,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("sync beacon data: {error}"))?;
+    }
+    Ok(())
+}
+
+fn close_beacon_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+    notify_client: bool,
+) -> Result<(), String> {
+    let Some(menu) = player.beacon.take() else {
+        return Ok(());
+    };
+    if notify_client {
+        writer
+            .send(
+                &play::Clientbound::ContainerClose(play::ContainerClose {
+                    container: menu.container,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("close beacon menu: {error}"))?;
+    }
+    if let Some(world) = world {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        if let Some(stack) = menu.payment {
+            let moved = player.inventory.insert_stack(&stack, max_stack(stack.item));
+            if moved < stack.count {
+                let mut overflow = stack.clone();
+                overflow.count -= moved;
+                world.item_entities.spawn(
+                    overflow,
+                    player.death_drop_position(),
+                    [0.0, 0.1, 0.0],
+                )?;
+            }
+        }
+        if let Some(stack) = player.inventory.return_carried_to_storage(max_stack) {
+            world
+                .item_entities
+                .spawn(stack, player.death_drop_position(), [0.0, 0.1, 0.0])?;
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after beacon close: {error}"))?;
+    }
+    Ok(())
+}
+
+fn process_beacon_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.beacon.take() else {
+        return Ok(());
+    };
+    if packet.state == menu.state_id {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        let mut slots = vec![menu.payment.clone()];
+        let changed = match packet.input {
+            0 => player.inventory.click_chest_menu(
+                &mut slots,
+                packet.slot,
+                packet.button,
+                packet.input,
+                max_stack,
+            ),
+            1 if matches!(packet.button, 0 | 1) => {
+                player
+                    .inventory
+                    .quick_move_chest_menu(&mut slots, packet.slot, max_stack)
+            }
+            _ => false,
+        };
+        if changed {
+            menu.payment = slots[0].take();
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.beacon = Some(menu.clone());
+    send_beacon_state(writer, player, world, &menu)
+}
+
+fn process_set_beacon(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::SetBeacon,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.beacon.take() else {
+        return Ok(());
+    };
+    let level = beacon_pyramid_level(world, menu.pos);
+    let payment_ok = menu.payment.as_ref().is_some_and(|stack| {
+        matches!(
+            world.resources.item_ids.name(stack.item),
+            Some(
+                "minecraft:iron_ingot"
+                    | "minecraft:gold_ingot"
+                    | "minecraft:diamond"
+                    | "minecraft:emerald"
+                    | "minecraft:netherite_ingot"
+            )
+        )
+    });
+    if level > 0 && payment_ok {
+        if let Some(payment) = menu.payment.as_mut() {
+            payment.count -= 1;
+            if payment.count <= 0 {
+                menu.payment = None;
+            }
+        }
+        world
+            .beacons
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                [menu.pos.x, menu.pos.y, menu.pos.z],
+                (packet.primary, packet.secondary),
+            );
+        world.publish_named_sound(
+            player.position,
+            "minecraft:block.beacon.power_select",
+            1.0,
+            1.0,
+        )?;
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.beacon = Some(menu.clone());
+    send_beacon_state(writer, player, world, &menu)
+}
+
+/// Beacon effects refresh: every 4 seconds, players in range get
+/// the selected powers (secondary regeneration or primary level II).
+fn tick_beacons(world: &PreparedPlayWorld) {
+    let beacons: Vec<([i32; 3], (Option<i32>, Option<i32>))> = world
+        .beacons
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .map(|(pos, powers)| (*pos, *powers))
+        .collect();
+    for (pos, (primary, secondary)) in beacons {
+        let block = BlockPos::new(pos[0], pos[1], pos[2]);
+        if block_name_at(world, block).as_deref() != Some("minecraft:beacon") {
+            world
+                .beacons
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&pos);
+            continue;
+        }
+        let level = beacon_pyramid_level(world, block);
+        if level == 0 {
+            continue;
+        }
+        let range = f64::from(10 + level * 10);
+        let duration = 160 + level * 40;
+        let regeneration_id = world.resources.mob_effect_ids.id("minecraft:regeneration");
+        for player in world.player_broadcast.all() {
+            let dist = (0..3)
+                .map(|axis| (player.position[axis] - f64::from(pos[axis])).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            if dist > range {
+                continue;
+            }
+            if let Some(primary) = primary
+                && let Some(name) = world.resources.mob_effect_ids.name(primary)
+            {
+                let amplifier = i32::from(secondary == Some(primary));
+                world
+                    .player_broadcast
+                    .queue_effect(player.entity_id, name, duration, amplifier, 0);
+            }
+            if let Some(secondary) = secondary
+                && Some(secondary) == regeneration_id
+            {
+                world.player_broadcast.queue_effect(
+                    player.entity_id,
+                    "minecraft:regeneration",
+                    duration,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+}
+
 fn open_chest_menu(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -22386,6 +22776,25 @@ fn validate_open_menus(
             .sum::<f64>();
         if dist > 64.0 {
             close_loom_menu(writer, player, Some(world), true)?;
+        }
+    }
+    if let Some(menu) = &player.beacon {
+        let eye = [
+            player.position[0],
+            player.position[1] + player.eye_height(),
+            player.position[2],
+        ];
+        let dist = (0..3)
+            .map(|axis| {
+                let cell = f64::from([menu.pos.x, menu.pos.y, menu.pos.z][axis]);
+                (cell - eye[axis])
+                    .max(eye[axis] - cell - 1.0)
+                    .max(0.0)
+                    .powi(2)
+            })
+            .sum::<f64>();
+        if dist > 64.0 {
+            close_beacon_menu(writer, player, Some(world), true)?;
         }
     }
     if let Some(menu) = &player.merchant {

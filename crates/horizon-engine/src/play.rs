@@ -8336,6 +8336,7 @@ struct PlayerSession {
     furnace: Option<OpenFurnaceMenu>,
     grindstone: Option<OpenGrindstoneMenu>,
     anvil: Option<OpenAnvilMenu>,
+    enchanting: Option<OpenEnchantingMenu>,
     fishing_bobber: Option<i32>,
     bow_draw: Option<(i32, u64)>,
     blocking_since: Option<u64>,
@@ -8436,6 +8437,15 @@ struct OpenAnvilMenu {
     state_id: i32,
     inputs: [Option<Stack>; 2],
     name: String,
+}
+
+#[derive(Clone, Debug)]
+struct OpenEnchantingMenu {
+    container: i32,
+    pos: BlockPos,
+    state_id: i32,
+    inputs: [Option<Stack>; 2],
+    seed: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -8669,6 +8679,7 @@ impl PlayerSession {
             furnace: None,
             grindstone: None,
             anvil: None,
+            enchanting: None,
             fishing_bobber: None,
             bow_draw: None,
             blocking_since: None,
@@ -15304,6 +15315,7 @@ fn process_play_packet(
                 && player.furnace.is_none()
                 && player.grindstone.is_none()
                 && player.anvil.is_none()
+                && player.enchanting.is_none()
                 && player.merchant.is_none() =>
         {
             if packet.state == player.inventory.state_id() {
@@ -15438,6 +15450,25 @@ fn process_play_packet(
                 .is_some_and(|menu| menu.container == packet.container) =>
         {
             close_anvil_menu(writer, player, world, false)?;
+        }
+        play::Serverbound::ContainerClick(packet)
+            if player
+                .enchanting
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_enchanting_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .enchanting
+                .as_ref()
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            close_enchanting_menu(writer, player, world, false)?;
+        }
+        play::Serverbound::ContainerButtonClick(packet) => {
+            process_enchanting_button(writer, player, packet, world)?;
         }
         play::Serverbound::RenameItem(packet) => {
             if let Some(menu) = player.anvil.as_mut() {
@@ -17357,6 +17388,23 @@ fn process_use_item_on(
         .then_some(*pos)
     });
 
+    let enchanting_to_open = events.iter().find_map(|(dimension, event)| {
+        let horizon_world::level::LevelEvent::Player {
+            pos,
+            state,
+            effect: horizon_world::level::PlayerEffect::OpenMenu,
+        } = event
+        else {
+            return None;
+        };
+        (dimension == "minecraft:overworld"
+            && world
+                .resources
+                .registry
+                .state(*state)
+                .is_some_and(|block| block.name == "minecraft:enchanting_table"))
+        .then_some(*pos)
+    });
     let anvil_to_open = events.iter().find_map(|(dimension, event)| {
         let horizon_world::level::LevelEvent::Player {
             pos,
@@ -17389,6 +17437,9 @@ fn process_use_item_on(
     }
     if let Some(pos) = anvil_to_open {
         open_anvil_menu(writer, player, world, pos)?;
+    }
+    if let Some(pos) = enchanting_to_open {
+        open_enchanting_menu(writer, player, world, pos)?;
     }
     if let Some(pos) = crafting_table_to_open {
         open_crafting_table_menu(writer, player, world, pos)?;
@@ -19097,6 +19148,426 @@ fn process_anvil_click(
     send_anvil_state(writer, player, world, &menu)
 }
 
+/// Enchantment offers for the table: (enchantment name, level, cost)
+/// per slot, deterministic from the menu seed and item. Pools are by
+/// item family; costs scale with nearby bookshelves (max 15).
+fn enchanting_offers(
+    world: &PreparedPlayWorld,
+    menu: &OpenEnchantingMenu,
+) -> [Option<(&'static str, i32, i32)>; 3] {
+    let Some(item) = menu.inputs[0].as_ref() else {
+        return [None, None, None];
+    };
+    let Some(name) = world.resources.item_ids.name(item.item) else {
+        return [None, None, None];
+    };
+    let pool: &[&'static str] = if name.ends_with("_sword") {
+        &[
+            "minecraft:sharpness",
+            "minecraft:unbreaking",
+            "minecraft:looting",
+            "minecraft:fire_aspect",
+            "minecraft:knockback",
+        ]
+    } else if name.ends_with("_pickaxe") || name.ends_with("_axe") || name.ends_with("_shovel") {
+        &[
+            "minecraft:efficiency",
+            "minecraft:unbreaking",
+            "minecraft:fortune",
+            "minecraft:silk_touch",
+        ]
+    } else if name.ends_with("_helmet") {
+        &[
+            "minecraft:protection",
+            "minecraft:respiration",
+            "minecraft:aqua_affinity",
+            "minecraft:unbreaking",
+        ]
+    } else if name.ends_with("_chestplate") || name.ends_with("_leggings") {
+        &[
+            "minecraft:protection",
+            "minecraft:fire_protection",
+            "minecraft:blast_protection",
+            "minecraft:unbreaking",
+        ]
+    } else if name.ends_with("_boots") {
+        &[
+            "minecraft:protection",
+            "minecraft:feather_falling",
+            "minecraft:depth_strider",
+            "minecraft:unbreaking",
+        ]
+    } else if name == "minecraft:bow" {
+        &[
+            "minecraft:power",
+            "minecraft:unbreaking",
+            "minecraft:flame",
+            "minecraft:punch",
+        ]
+    } else if name == "minecraft:book" {
+        &[
+            "minecraft:sharpness",
+            "minecraft:protection",
+            "minecraft:efficiency",
+            "minecraft:unbreaking",
+            "minecraft:fortune",
+        ]
+    } else {
+        return [None, None, None];
+    };
+    // Bookshelves in the vanilla 5x5 ring, two layers.
+    let shelves = {
+        let runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut count = 0;
+        if let Some(dimension) = runtime.dimension("minecraft:overworld") {
+            let level = dimension.resident().level();
+            for dy in 0..=1 {
+                for dx in -2i32..=2 {
+                    for dz in -2i32..=2 {
+                        if dx.abs() != 2 && dz.abs() != 2 {
+                            continue;
+                        }
+                        let pos = BlockPos::new(menu.pos.x + dx, menu.pos.y + dy, menu.pos.z + dz);
+                        let state = level.block_state(pos);
+                        if world
+                            .resources
+                            .registry
+                            .state(state)
+                            .is_some_and(|block| block.name == "minecraft:bookshelf")
+                        {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        count.min(15)
+    };
+    let max_cost = 8 + shelves * 22 / 15;
+    let mut offers = [None, None, None];
+    for slot in 0..3 {
+        let hash = (menu.seed as u32)
+            .wrapping_mul(31)
+            .wrapping_add((slot as u32).wrapping_mul(2654435761))
+            .wrapping_add(item.item as u32);
+        let enchantment = pool[(hash as usize) % pool.len()];
+        let cost = match slot {
+            0 => (max_cost / 3).max(1),
+            1 => (max_cost * 2 / 3).max(2),
+            _ => max_cost.max(3),
+        };
+        let level = (1 + (hash >> 8) % 3).min(3) as i32;
+        offers[slot] = Some((enchantment, level, cost));
+    }
+    offers
+}
+
+fn open_enchanting_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<(), String> {
+    if let Some(chest) = player.open_chest {
+        close_invalid_chest_menu(writer, player, world, chest.container)?;
+    }
+    if player.crafting_table.is_some() {
+        close_crafting_table_menu(writer, player, Some(world), true)?;
+    }
+    if player.merchant.is_some() {
+        close_merchant_menu(writer, player, Some(world), true)?;
+    }
+    if player.furnace.is_some() {
+        close_furnace_menu(writer, player, Some(world), true)?;
+    }
+    if player.grindstone.is_some() {
+        close_grindstone_menu(writer, player, Some(world), true)?;
+    }
+    if player.anvil.is_some() {
+        close_anvil_menu(writer, player, Some(world), true)?;
+    }
+    if player.enchanting.is_some() {
+        close_enchanting_menu(writer, player, Some(world), true)?;
+    }
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id("minecraft:enchantment"))
+        .ok_or("built-in menu registry has no minecraft:enchantment")?;
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 7,
+                menu: menu_type,
+                title: horizon_world::nbt::Tag::compound([(
+                    "translate",
+                    horizon_world::nbt::Tag::String("container.enchant".into()),
+                )]),
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open enchanting menu: {error}"))?;
+    let menu = OpenEnchantingMenu {
+        container: 7,
+        pos,
+        state_id: 1,
+        inputs: [None, None],
+        seed: (player.server_tick as i32)
+            .wrapping_mul(1103515245)
+            .wrapping_add(12345),
+    };
+    player.enchanting = Some(menu.clone());
+    send_enchanting_state(writer, player, world, &menu)
+}
+
+fn send_enchanting_state(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    menu: &OpenEnchantingMenu,
+) -> Result<(), String> {
+    let slots = vec![menu.inputs[0].clone(), menu.inputs[1].clone()];
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.chest_menu_packet(
+                menu.container,
+                menu.state_id,
+                &slots,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("sync enchanting menu: {error}"))?;
+    let offers = enchanting_offers(world, menu);
+    let mut data: Vec<(i16, i32)> = Vec::new();
+    for slot in 0..3 {
+        data.push((slot as i16, offers[slot].map_or(0, |(_, _, cost)| cost)));
+    }
+    data.push((3, menu.seed));
+    for slot in 0..3 {
+        let id = offers[slot]
+            .and_then(|(name, _, _)| {
+                world
+                    .resources
+                    .dynamic_registries
+                    .id("minecraft:enchantment", name)
+            })
+            .unwrap_or(-1);
+        data.push((4 + slot as i16, id));
+    }
+    for slot in 0..3 {
+        data.push((
+            7 + slot as i16,
+            offers[slot].map_or(0, |(_, level, _)| level),
+        ));
+    }
+    for (id, value) in data {
+        writer
+            .send(
+                &play::Clientbound::ContainerSetData(play::ContainerSetData {
+                    container: menu.container,
+                    id,
+                    value: value.clamp(-32768, 32767) as i16,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("sync enchanting offers: {error}"))?;
+    }
+    Ok(())
+}
+
+fn close_enchanting_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+    notify_client: bool,
+) -> Result<(), String> {
+    let Some(menu) = player.enchanting.take() else {
+        return Ok(());
+    };
+    if notify_client {
+        writer
+            .send(
+                &play::Clientbound::ContainerClose(play::ContainerClose {
+                    container: menu.container,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("close enchanting menu: {error}"))?;
+    }
+    if let Some(world) = world {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        for stack in menu.inputs.into_iter().flatten() {
+            let moved = player.inventory.insert_stack(&stack, max_stack(stack.item));
+            if moved < stack.count {
+                let mut overflow = stack.clone();
+                overflow.count -= moved;
+                world.item_entities.spawn(
+                    overflow,
+                    player.death_drop_position(),
+                    [0.0, 0.1, 0.0],
+                )?;
+            }
+        }
+        if let Some(stack) = player.inventory.return_carried_to_storage(max_stack) {
+            world
+                .item_entities
+                .spawn(stack, player.death_drop_position(), [0.0, 0.1, 0.0])?;
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after enchanting close: {error}"))?;
+    }
+    Ok(())
+}
+
+fn process_enchanting_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.enchanting.take() else {
+        return Ok(());
+    };
+    if packet.state == menu.state_id {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        let mut slots = vec![menu.inputs[0].clone(), menu.inputs[1].clone()];
+        let changed = match packet.input {
+            0 => player.inventory.click_chest_menu(
+                &mut slots,
+                packet.slot,
+                packet.button,
+                packet.input,
+                max_stack,
+            ),
+            1 if matches!(packet.button, 0 | 1) => {
+                player
+                    .inventory
+                    .quick_move_chest_menu(&mut slots, packet.slot, max_stack)
+            }
+            _ => false,
+        };
+        if changed {
+            menu.inputs = [slots[0].take(), slots[1].take()];
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.enchanting = Some(menu.clone());
+    send_enchanting_state(writer, player, world, &menu)
+}
+
+fn process_enchanting_button(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerButtonClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.enchanting.take() else {
+        return Ok(());
+    };
+    if packet.container == menu.container && (0..3).contains(&packet.button) {
+        let offers = enchanting_offers(world, &menu);
+        if let Some((name, level, cost)) = offers[packet.button as usize] {
+            let lapis_cost = packet.button + 1;
+            let lapis_ok = menu.inputs[1].as_ref().is_some_and(|stack| {
+                world.resources.item_ids.name(stack.item) == Some("minecraft:lapis_lazuli")
+                    && stack.count >= lapis_cost
+            });
+            let affordable = player.game_mode == 1 || (player.experience_level >= cost && lapis_ok);
+            if affordable {
+                if player.game_mode != 1 {
+                    player.experience_level -= lapis_cost;
+                    if let Some(lapis) = menu.inputs[1].as_mut() {
+                        lapis.count -= lapis_cost;
+                        if lapis.count <= 0 {
+                            menu.inputs[1] = None;
+                        }
+                    }
+                    writer
+                        .send(
+                            &play::Clientbound::SetExperience(play::SetExperience {
+                                progress: player.experience_progress,
+                                level: player.experience_level,
+                                total: player.experience_total,
+                            })
+                            .encode(),
+                        )
+                        .map_err(|error| format!("sync experience after enchanting: {error}"))?;
+                }
+                if let Some(item) = menu.inputs[0].as_mut()
+                    && let Some(id) = world
+                        .resources
+                        .dynamic_registries
+                        .id("minecraft:enchantment", name)
+                {
+                    use horizon_protocol::item::{Component, component};
+                    let is_book =
+                        world.resources.item_ids.name(item.item) == Some("minecraft:book");
+                    let kind = if is_book {
+                        component::STORED_ENCHANTMENTS
+                    } else {
+                        component::ENCHANTMENTS
+                    };
+                    let mut enchantments = match item.component(kind) {
+                        Some(Component::Enchantments(list)) => list.clone(),
+                        _ => Vec::new(),
+                    };
+                    enchantments.retain(|(existing, _)| *existing != id);
+                    enchantments.push((id, level));
+                    item.added.retain(|(existing, _)| *existing != kind);
+                    item.added
+                        .push((kind, Component::Enchantments(enchantments)));
+                    item.removed.retain(|existing| *existing != kind);
+                    item.wire = Default::default();
+                    if is_book
+                        && let Some(book) = item_stack_by_name(world, "minecraft:enchanted_book", 1)
+                    {
+                        let components = item.added.clone();
+                        *item = book;
+                        item.added = components;
+                    }
+                }
+                menu.seed = menu.seed.wrapping_mul(1103515245).wrapping_add(12345);
+                world.publish_named_sound(
+                    player.position,
+                    "minecraft:block.enchantment_table.use",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.enchanting = Some(menu.clone());
+    send_enchanting_state(writer, player, world, &menu)
+}
+
 fn open_chest_menu(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -19843,6 +20314,25 @@ fn validate_open_menus(
             .sum::<f64>();
         if dist > 64.0 {
             close_anvil_menu(writer, player, Some(world), true)?;
+        }
+    }
+    if let Some(menu) = &player.enchanting {
+        let eye = [
+            player.position[0],
+            player.position[1] + player.eye_height(),
+            player.position[2],
+        ];
+        let dist = (0..3)
+            .map(|axis| {
+                let cell = f64::from([menu.pos.x, menu.pos.y, menu.pos.z][axis]);
+                (cell - eye[axis])
+                    .max(eye[axis] - cell - 1.0)
+                    .max(0.0)
+                    .powi(2)
+            })
+            .sum::<f64>();
+        if dist > 64.0 {
+            close_enchanting_menu(writer, player, Some(world), true)?;
         }
     }
     if let Some(menu) = &player.merchant {

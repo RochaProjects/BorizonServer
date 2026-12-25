@@ -730,3 +730,30 @@ fn shapeless_match(
     }
     false
 }
+
+/// Cooking recipe (smelting/blasting/smoking/campfire) for one
+/// ingredient item id: result stack, cooking time and experience.
+pub(crate) fn cooking_recipe(
+    recipes: &[(String, Value)],
+    recipe_type: &str,
+    ingredient: i32,
+    item_ids: &Ids,
+    loot: &LootData,
+) -> Option<(Stack, i32, f32)> {
+    for (_, recipe) in recipes {
+        if recipe["type"].as_str() != Some(recipe_type) {
+            continue;
+        }
+        let Some(ids) = ingredient_ids(&recipe["ingredient"], item_ids, loot) else {
+            continue;
+        };
+        if !ids.contains(&ingredient) {
+            continue;
+        }
+        let result = recipe_stack(&recipe["result"], item_ids)?;
+        let cooking_time = recipe["cookingtime"].as_i64().unwrap_or(200) as i32;
+        let experience = recipe["experience"].as_f64().unwrap_or(0.0) as f32;
+        return Some((result, cooking_time.max(1), experience));
+    }
+    None
+}

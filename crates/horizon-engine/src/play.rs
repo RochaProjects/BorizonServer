@@ -135,6 +135,9 @@ pub(crate) struct PreparedPlayWorld {
     /// Mob spawner countdowns by block position (ticks until next
     /// spawn attempt); seeded from the block entity Delay on sight.
     spawner_delays: Mutex<HashMap<[i32; 3], i32>>,
+    /// Furnace burn/cook progress by block position:
+    /// (burn remaining, burn total, cook progress).
+    furnaces: Mutex<HashMap<[i32; 3], (i32, i32, i32)>>,
 }
 
 /// Custom boss bar (`/bossbar`); shown to every session while visible
@@ -5821,6 +5824,9 @@ impl PlayServer {
                 }
             }
         }
+        if runtime.game_time().rem_euclid(20) == 0 {
+            tick_furnaces(world);
+        }
         // Mob spawners: every second, scan around survival players
         // for spawner blocks; a spawner with a player within 16
         // blocks counts down its Delay and spawns up to 4 of its
@@ -6595,6 +6601,7 @@ impl PreparedPlayWorld {
             bossbars: Mutex::new(std::collections::HashMap::new()),
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
+            furnaces: Mutex::new(HashMap::new()),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -8325,6 +8332,7 @@ struct PlayerSession {
     open_chest: Option<OpenChestMenu>,
     crafting_table: Option<OpenCraftingTable>,
     merchant: Option<OpenMerchant>,
+    furnace: Option<OpenFurnaceMenu>,
     fishing_bobber: Option<i32>,
     bow_draw: Option<(i32, u64)>,
     blocking_since: Option<u64>,
@@ -8400,6 +8408,13 @@ struct OpenMerchant {
     villager_id: i32,
     costs: [Option<Stack>; 2],
     selected: Option<usize>,
+    state_id: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OpenFurnaceMenu {
+    container: i32,
+    pos: BlockPos,
     state_id: i32,
 }
 
@@ -8631,6 +8646,7 @@ impl PlayerSession {
             open_chest: None,
             crafting_table: None,
             merchant: None,
+            furnace: None,
             fishing_bobber: None,
             bow_draw: None,
             blocking_since: None,
@@ -15262,6 +15278,7 @@ fn process_play_packet(
             if packet.container == 0
                 && player.open_chest.is_none()
                 && player.crafting_table.is_none()
+                && player.furnace.is_none()
                 && player.merchant.is_none() =>
         {
             if packet.state == player.inventory.state_id() {
@@ -15350,6 +15367,20 @@ fn process_play_packet(
                 .is_some_and(|menu| menu.container == packet.container) =>
         {
             process_chest_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClick(packet)
+            if player
+                .furnace
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_furnace_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .furnace
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            close_furnace_menu(writer, player, world, false)?;
         }
         play::Serverbound::ContainerClose(packet)
             if player
@@ -17223,10 +17254,32 @@ fn process_use_item_on(
         }
     }
 
+    let furnace_to_open = events.iter().find_map(|(dimension, event)| {
+        let horizon_world::level::LevelEvent::Player {
+            pos,
+            state,
+            effect: horizon_world::level::PlayerEffect::OpenMenu,
+        } = event
+        else {
+            return None;
+        };
+        (dimension == "minecraft:overworld"
+            && world.resources.registry.state(*state).is_some_and(|block| {
+                matches!(
+                    block.name.as_str(),
+                    "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
+                )
+            }))
+        .then_some(*pos)
+    });
+
     world.publish_block_changes(changes)?;
     world.publish_level_events(events)?;
     if let Some(pos) = chest_to_open {
         open_chest_menu(writer, player, world, pos)?;
+    }
+    if let Some(pos) = furnace_to_open {
+        open_furnace_menu(writer, player, world, pos)?;
     }
     if let Some(pos) = crafting_table_to_open {
         open_crafting_table_menu(writer, player, world, pos)?;
@@ -17889,6 +17942,453 @@ fn process_merchant_click(
     menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
     player.merchant = Some(menu.clone());
     send_merchant_state(writer, player, world, &menu)
+}
+
+fn furnace_kind(world: &PreparedPlayWorld, pos: BlockPos) -> Option<&'static str> {
+    let runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let state = runtime
+        .dimension("minecraft:overworld")?
+        .resident()
+        .level()
+        .block_state(pos);
+    match world.resources.registry.state(state)?.name.as_str() {
+        "minecraft:furnace" => Some("minecraft:furnace"),
+        "minecraft:blast_furnace" => Some("minecraft:blast_furnace"),
+        "minecraft:smoker" => Some("minecraft:smoker"),
+        _ => None,
+    }
+}
+
+fn load_furnace_slots(
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<Vec<Option<Stack>>, String> {
+    let slots = load_chest_menu_slots(world, [pos, pos], 1)?;
+    Ok(slots.into_iter().take(3).collect())
+}
+
+fn save_furnace_slots(
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+    slots: &[Option<Stack>],
+) -> Result<(), String> {
+    use horizon_world::nbt::{Compound, JavaString, Tag};
+    let mut runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let dimension = runtime
+        .dimension_mut("minecraft:overworld")
+        .ok_or("the Play Overworld is not registered")?;
+    let chunk = dimension
+        .retained_chunk_data(pos.chunk())
+        .ok_or("furnace chunk is not retained")?;
+    let mut block_entity = read_chest_block_entity(&chunk.root().tag, pos).unwrap_or_else(|| {
+        let mut fields = Compound::new();
+        let state = dimension.resident().level().block_state(pos);
+        let name = world
+            .resources
+            .registry
+            .state(state)
+            .map(|block| block.name.clone())
+            .unwrap_or_else(|| "minecraft:furnace".to_owned());
+        fields.insert(
+            JavaString::from("id"),
+            Tag::String(JavaString::from(name.as_str())),
+        );
+        fields.insert(JavaString::from("x"), Tag::Int(pos.x));
+        fields.insert(JavaString::from("y"), Tag::Int(pos.y));
+        fields.insert(JavaString::from("z"), Tag::Int(pos.z));
+        fields
+    });
+    let mut items = Vec::new();
+    for (slot, stack) in slots.iter().enumerate().take(3) {
+        let Some(stack) = stack.as_ref().filter(|stack| stack.count > 0) else {
+            continue;
+        };
+        let mut saved = world
+            .resources
+            .saved_item_nbt
+            .write(stack)
+            .map_err(|error| format!("encode furnace slot {slot}: {error}"))?;
+        let Tag::Compound(fields) = &mut saved else {
+            return Err("item stack encoder returned a non-compound furnace item".into());
+        };
+        fields.insert(JavaString::from("Slot"), Tag::Byte(slot as i8));
+        items.push(saved);
+    }
+    block_entity.insert(JavaString::from("Items"), Tag::List(items));
+    dimension
+        .update_block_entities(pos.chunk(), [(pos, Some(block_entity))])
+        .map_err(|error| format!("store furnace inventory in chunk NBT: {error}"))
+}
+
+fn open_furnace_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    pos: BlockPos,
+) -> Result<(), String> {
+    if let Some(chest) = player.open_chest {
+        close_invalid_chest_menu(writer, player, world, chest.container)?;
+    }
+    if player.crafting_table.is_some() {
+        close_crafting_table_menu(writer, player, Some(world), true)?;
+    }
+    if player.merchant.is_some() {
+        close_merchant_menu(writer, player, Some(world), true)?;
+    }
+    if player.furnace.is_some() {
+        close_furnace_menu(writer, player, Some(world), true)?;
+    }
+    let Some(kind) = furnace_kind(world, pos) else {
+        return Ok(());
+    };
+    let menu_type = world
+        .resources
+        .builtin_registries
+        .get("minecraft:menu")
+        .and_then(|ids| ids.id(kind))
+        .ok_or_else(|| format!("built-in menu registry has no {kind}"))?;
+    let title_key = match kind {
+        "minecraft:blast_furnace" => "container.blast_furnace",
+        "minecraft:smoker" => "container.smoker",
+        _ => "container.furnace",
+    };
+    writer
+        .send(
+            &play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 4,
+                menu: menu_type,
+                title: horizon_world::nbt::Tag::compound([(
+                    "translate",
+                    horizon_world::nbt::Tag::String(title_key.into()),
+                )]),
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open furnace menu: {error}"))?;
+    world
+        .furnaces
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry([pos.x, pos.y, pos.z])
+        .or_insert((0, 0, 0));
+    let menu = OpenFurnaceMenu {
+        container: 4,
+        pos,
+        state_id: 1,
+    };
+    player.furnace = Some(menu);
+    send_furnace_state(writer, player, world, menu)
+}
+
+fn send_furnace_state(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    menu: OpenFurnaceMenu,
+) -> Result<(), String> {
+    let slots = load_furnace_slots(world, menu.pos)?;
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.chest_menu_packet(
+                menu.container,
+                menu.state_id,
+                &slots,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("sync furnace menu: {error}"))?;
+    let (burn, burn_total, cook) = world
+        .furnaces
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&[menu.pos.x, menu.pos.y, menu.pos.z])
+        .copied()
+        .unwrap_or((0, 0, 0));
+    let cook_total = slots[0]
+        .as_ref()
+        .and_then(|input| {
+            let recipe_type = match furnace_kind(world, menu.pos) {
+                Some("minecraft:blast_furnace") => "minecraft:blasting",
+                Some("minecraft:smoker") => "minecraft:smoking",
+                _ => "minecraft:smelting",
+            };
+            crate::crafting::cooking_recipe(
+                world.resources.loot.crafting_recipes(),
+                recipe_type,
+                input.item,
+                &world.resources.item_ids,
+                &world.resources.loot,
+            )
+        })
+        .map_or(200, |(_, time, _)| time);
+    for (id, value) in [(0, burn), (1, burn_total), (2, cook), (3, cook_total)] {
+        writer
+            .send(
+                &play::Clientbound::ContainerSetData(play::ContainerSetData {
+                    container: menu.container,
+                    id,
+                    value: value.clamp(0, i32::from(i16::MAX)) as i16,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("sync furnace progress: {error}"))?;
+    }
+    Ok(())
+}
+
+fn close_furnace_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+    notify_client: bool,
+) -> Result<(), String> {
+    let Some(menu) = player.furnace.take() else {
+        return Ok(());
+    };
+    if notify_client {
+        writer
+            .send(
+                &play::Clientbound::ContainerClose(play::ContainerClose {
+                    container: menu.container,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("close furnace menu: {error}"))?;
+    }
+    if let Some(world) = world {
+        if let Some(stack) = player.inventory.return_carried_to_storage(|item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        }) {
+            world
+                .item_entities
+                .spawn(stack, player.death_drop_position(), [0.0, 0.1, 0.0])?;
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after furnace close: {error}"))?;
+    }
+    Ok(())
+}
+
+fn process_furnace_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.furnace else {
+        return Ok(());
+    };
+    let mut slots = load_furnace_slots(world, menu.pos)?;
+    if packet.state == menu.state_id {
+        let max_stack = |item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        // The result slot is take-only.
+        let placing_in_result =
+            packet.slot == 2 && packet.input == 0 && player.inventory.carried_stack().is_some();
+        let changed = if placing_in_result {
+            false
+        } else {
+            match packet.input {
+                0 => player.inventory.click_chest_menu(
+                    &mut slots,
+                    packet.slot,
+                    packet.button,
+                    packet.input,
+                    max_stack,
+                ),
+                1 if matches!(packet.button, 0 | 1) => {
+                    player
+                        .inventory
+                        .quick_move_chest_menu(&mut slots, packet.slot, max_stack)
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            save_furnace_slots(world, menu.pos, &slots)?;
+            world
+                .furnaces
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .entry([menu.pos.x, menu.pos.y, menu.pos.z])
+                .or_insert((0, 0, 0));
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.furnace = Some(menu);
+    send_furnace_state(writer, player, world, menu)
+}
+
+/// Vanilla fuel burn times (ticks) for common fuels.
+fn fuel_burn_time(name: &str) -> i32 {
+    match name {
+        "minecraft:coal" | "minecraft:charcoal" => 1600,
+        "minecraft:coal_block" => 16000,
+        "minecraft:lava_bucket" => 20000,
+        "minecraft:blaze_rod" => 2400,
+        "minecraft:stick" => 100,
+        "minecraft:dried_kelp_block" => 4000,
+        _ if name.ends_with("_planks")
+            || name.ends_with("_log")
+            || name.ends_with("_wood")
+            || name.ends_with("_stem")
+            || name.ends_with("_hyphae")
+            || name.ends_with("_slab")
+            || name.ends_with("_stairs")
+            || name.ends_with("_fence")
+            || name.ends_with("_door")
+            || name.ends_with("_trapdoor")
+            || name.ends_with("_sign")
+            || name.ends_with("_boat")
+            || name.ends_with("_raft")
+            || name.ends_with("_sapling")
+            || name.ends_with("_button")
+            || name.ends_with("_pressure_plate")
+            || name.ends_with("_wool")
+            || name.ends_with("_carpet")
+            || name.starts_with("minecraft:wooden_") =>
+        {
+            300
+        }
+        _ => 0,
+    }
+}
+
+/// Advance every known furnace by one second of game time.
+fn tick_furnaces(world: &PreparedPlayWorld) {
+    let positions: Vec<[i32; 3]> = world
+        .furnaces
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .keys()
+        .copied()
+        .collect();
+    for key in positions {
+        let pos = BlockPos::new(key[0], key[1], key[2]);
+        let Some(kind) = furnace_kind(world, pos) else {
+            world
+                .furnaces
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&key);
+            continue;
+        };
+        let recipe_type = match kind {
+            "minecraft:blast_furnace" => "minecraft:blasting",
+            "minecraft:smoker" => "minecraft:smoking",
+            _ => "minecraft:smelting",
+        };
+        let Ok(mut slots) = load_furnace_slots(world, pos) else {
+            continue;
+        };
+        let recipe = slots[0].as_ref().and_then(|input| {
+            crate::crafting::cooking_recipe(
+                world.resources.loot.crafting_recipes(),
+                recipe_type,
+                input.item,
+                &world.resources.item_ids,
+                &world.resources.loot,
+            )
+        });
+        let can_smelt = recipe.as_ref().is_some_and(|(result, _, _)| {
+            slots[2].as_ref().is_none_or(|output| {
+                output.item == result.item
+                    && output.count + result.count
+                        <= world
+                            .resources
+                            .item_ids
+                            .name(result.item)
+                            .map(|name| world.resources.loot.max_stack(name))
+                            .unwrap_or(64)
+            })
+        });
+        let mut state = world
+            .furnaces
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+            .copied()
+            .unwrap_or((0, 0, 0));
+        let mut changed = false;
+        for _ in 0..20 {
+            if state.0 <= 0 && can_smelt {
+                if let Some(fuel) = slots[1].as_mut() {
+                    let burn = world
+                        .resources
+                        .item_ids
+                        .name(fuel.item)
+                        .map_or(0, fuel_burn_time);
+                    if burn > 0 {
+                        state.0 = burn;
+                        state.1 = burn;
+                        fuel.count -= 1;
+                        if fuel.count <= 0 {
+                            slots[1] = None;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            if state.0 > 0 {
+                state.0 -= 1;
+                if can_smelt {
+                    state.2 += 1;
+                    if let Some((result, cooking_time, _)) = &recipe
+                        && state.2 >= *cooking_time
+                    {
+                        state.2 = 0;
+                        if let Some(input) = slots[0].as_mut() {
+                            input.count -= 1;
+                            if input.count <= 0 {
+                                slots[0] = None;
+                            }
+                        }
+                        match slots[2].as_mut() {
+                            Some(output) => output.count += result.count,
+                            None => slots[2] = Some(result.clone()),
+                        }
+                        changed = true;
+                        break;
+                    }
+                } else {
+                    state.2 = (state.2 - 2).max(0);
+                }
+            } else {
+                state.2 = (state.2 - 2).max(0);
+            }
+        }
+        if changed {
+            let _ = save_furnace_slots(world, pos, &slots);
+        }
+        world
+            .furnaces
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key, state);
+    }
 }
 
 fn open_chest_menu(
@@ -18566,6 +19066,27 @@ fn validate_open_menus(
         .is_some_and(|menu| !crafting_table_is_valid(player, world, menu.position))
     {
         close_crafting_table_menu(writer, player, Some(world), true)?;
+    }
+    if let Some(menu) = player.furnace {
+        let eye = [
+            player.position[0],
+            player.position[1] + player.eye_height(),
+            player.position[2],
+        ];
+        let dist = (0..3)
+            .map(|axis| {
+                let cell = f64::from([menu.pos.x, menu.pos.y, menu.pos.z][axis]);
+                (cell - eye[axis])
+                    .max(eye[axis] - cell - 1.0)
+                    .max(0.0)
+                    .powi(2)
+            })
+            .sum::<f64>();
+        if dist > 64.0 {
+            close_furnace_menu(writer, player, Some(world), true)?;
+        } else if player.server_tick % 10 == 0 {
+            send_furnace_state(writer, player, world, menu)?;
+        }
     }
     if let Some(menu) = &player.merchant {
         let valid = world.mob_entities.get(menu.villager_id).is_some_and(|mob| {
@@ -23938,6 +24459,7 @@ mod tests {
             bossbars: Mutex::new(std::collections::HashMap::new()),
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
+            furnaces: Mutex::new(HashMap::new()),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

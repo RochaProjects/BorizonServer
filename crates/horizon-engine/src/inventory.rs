@@ -183,6 +183,10 @@ impl PlayerInventory {
         }
     }
 
+    pub(crate) fn carried_stack(&self) -> Option<&Stack> {
+        self.carried.as_ref()
+    }
+
     pub(crate) fn chest_menu_packet(
         &self,
         container: i32,

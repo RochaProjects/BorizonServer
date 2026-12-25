@@ -13121,7 +13121,7 @@ fn handle_chat_command(
     let name = args.first().copied().unwrap_or_default();
     let content = match name {
         "help" | "?" => {
-            "Available commands: /help, /list, /time, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect, /enchant, /setblock, /fill, /clone, /msg, /say, /me, /spawnpoint, /setworldspawn, /worldborder, /attribute, /data, /locate, /scoreboard, /team, /item, /loot, /execute, /title, /kick"
+            "Available commands: /help, /list, /time, /seed, /difficulty, /gamerule, /summon, /gamemode, /defaultgamemode, /tp, /kill, /give, /clear, /xp, /effect, /enchant, /setblock, /fill, /clone, /msg, /say, /me, /spawnpoint, /setworldspawn, /worldborder, /attribute, /data, /locate, /scoreboard, /team, /item, /loot, /execute, /title, /kick, /weather, /playsound, /datapack, /bossbar, /advancement, /recipe, /damage, /forceload, /spreadplayers, /rotate, /trigger, /random, /op, /deop, /ban, /pardon, /whitelist"
                 .to_string()
         }
         "summon" => {
@@ -30329,7 +30329,7 @@ mod tests {
         for (command, expected) in [
             (
                 "help",
-                "Available commands: /help, /list, /time, /seed, /difficulty, /gamerule, /summon, /gamemode, /tp, /kill, /give, /clear, /xp, /effect, /enchant, /setblock, /fill, /clone, /msg, /say, /me, /spawnpoint, /setworldspawn, /worldborder, /attribute, /data, /locate, /scoreboard, /team, /item, /loot, /execute, /title, /kick",
+                "Available commands: /help, /list, /time, /seed, /difficulty, /gamerule, /summon, /gamemode, /defaultgamemode, /tp, /kill, /give, /clear, /xp, /effect, /enchant, /setblock, /fill, /clone, /msg, /say, /me, /spawnpoint, /setworldspawn, /worldborder, /attribute, /data, /locate, /scoreboard, /team, /item, /loot, /execute, /title, /kick, /weather, /playsound, /datapack, /bossbar, /advancement, /recipe, /damage, /forceload, /spreadplayers, /rotate, /trigger, /random, /op, /deop, /ban, /pardon, /whitelist",
             ),
             (
                 "gamerule advance_time",

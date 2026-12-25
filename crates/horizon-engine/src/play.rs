@@ -6230,16 +6230,14 @@ impl PlayServer {
                 }
             }
         }
-        if runtime.game_time().rem_euclid(20) == 0 {
-            tick_furnaces(world);
-            tick_hoppers(world);
-            tick_brewing(world);
-            tick_dispensers(world);
-            tick_crafters(world);
-        }
-        if runtime.game_time().rem_euclid(80) == 0 {
-            tick_beacons(world);
-        }
+        // Station ticks lock `world.runtime` themselves (furnace_kind,
+        // load/save slots, scans), so they must not run while this
+        // tick holds the runtime guard: std Mutex is not reentrant
+        // and the tick thread deadlocked (any known furnace, or any
+        // online player for the hopper/dispenser/crafter scans).
+        // Capture the schedule here, run them after `drop(runtime)`.
+        let tick_stations = runtime.game_time().rem_euclid(20) == 0;
+        let tick_beacon = runtime.game_time().rem_euclid(80) == 0;
         // Mob spawners: every second, scan around survival players
         // for spawner blocks; a spawner with a player within 16
         // blocks counts down its Delay and spawns up to 4 of its
@@ -6761,6 +6759,16 @@ impl PlayServer {
         drop(runtime);
         world.publish_block_changes(changes)?;
         world.publish_level_events(events)?;
+        if tick_stations {
+            tick_furnaces(world);
+            tick_hoppers(world);
+            tick_brewing(world);
+            tick_dispensers(world);
+            tick_crafters(world);
+        }
+        if tick_beacon {
+            tick_beacons(world);
+        }
         for (kind, position, width) in deferred_mob_loot {
             spawn_mob_death_loot(world, &kind, position, width, false)?;
         }
@@ -19528,7 +19536,7 @@ fn send_furnace_state(
                 _ => "minecraft:smelting",
             };
             crate::crafting::cooking_recipe(
-                world.resources.loot.crafting_recipes(),
+                world.resources.loot.station_recipes(),
                 recipe_type,
                 input.item,
                 &world.resources.item_ids,
@@ -19761,7 +19769,7 @@ fn tick_furnaces(world: &PreparedPlayWorld) {
         };
         let recipe = slots[0].as_ref().and_then(|input| {
             crate::crafting::cooking_recipe(
-                world.resources.loot.crafting_recipes(),
+                world.resources.loot.station_recipes(),
                 recipe_type,
                 input.item,
                 &world.resources.item_ids,
@@ -22100,7 +22108,7 @@ fn potion_effect_for_stack(
 fn stonecutter_result(world: &PreparedPlayWorld, menu: &OpenStonecutterMenu) -> Option<Stack> {
     let input = menu.input.as_ref()?;
     let results = crate::crafting::stonecutting_results(
-        world.resources.loot.crafting_recipes(),
+        world.resources.loot.station_recipes(),
         input.item,
         &world.resources.item_ids,
         &world.resources.loot,
@@ -28598,6 +28606,95 @@ mod tests {
         );
         // Non-furnace blocks never gain a lit variant.
         assert_eq!(furnace_lit_state(&registry, BlockStateId(6), true), None);
+    }
+
+    #[test]
+    fn shared_tick_with_known_furnace_smelt_without_deadlock() {
+        // Regression: station ticks ran inside tick_shared_world while
+        // it held the runtime Mutex, and furnace_kind/load/save slots
+        // lock the same non-reentrant Mutex, so the first tick with a
+        // known furnace (game_time % 20 == 0) deadlocked the tick
+        // thread. Run the ticks on a side thread so a regression
+        // fails fast on timeout instead of hanging the suite, and
+        // prove the furnace actually smelts (200 cooking ticks).
+        let Some(resources_path) = std::env::var_os("BORIZON_SERVER_RESOURCES") else {
+            eprintln!("skipped: set BORIZON_SERVER_RESOURCES to run the furnace tick regression");
+            return;
+        };
+        let resources = Arc::new(
+            crate::resources::load(std::path::Path::new(&resources_path))
+                .expect("load official 26.3 server resources"),
+        );
+        let root = test_world_root();
+        let world = Arc::new(
+            PreparedPlayWorld::build(resources, 0, &root)
+                .expect("build the official-resource PLAY world"),
+        );
+        let pos = BlockPos::new(
+            world.spawn[0].floor() as i32 + 2,
+            world.spawn[1].floor() as i32,
+            world.spawn[2].floor() as i32,
+        );
+        let furnace = world
+            .resources
+            .registry
+            .default_state("minecraft:furnace")
+            .expect("vanilla furnace state");
+        assert!(
+            set_world_block_state(&world, pos, furnace).is_some(),
+            "furnace placed in resident level"
+        );
+        assert_eq!(furnace_kind(&world, pos), Some("minecraft:furnace"));
+        let slots = vec![
+            item_stack_by_name(&world, "minecraft:raw_iron", 1),
+            item_stack_by_name(&world, "minecraft:coal", 1),
+            None,
+        ];
+        assert!(slots[0].is_some() && slots[1].is_some());
+        assert!(
+            crate::crafting::cooking_recipe(
+                world.resources.loot.station_recipes(),
+                "minecraft:smelting",
+                slots[0].as_ref().unwrap().item,
+                &world.resources.item_ids,
+                &world.resources.loot,
+            )
+            .is_some(),
+            "raw iron has a smelting recipe"
+        );
+        assert!(fuel_burn_time("minecraft:coal") > 0);
+        save_furnace_slots(&world, pos, &slots).expect("seed furnace slots");
+        world
+            .furnaces
+            .lock()
+            .unwrap()
+            .insert([pos.x, pos.y, pos.z], (0, 0, 0, 0));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let ticking = Arc::clone(&world);
+        std::thread::spawn(move || {
+            let mut result = Ok(());
+            for _ in 0..220 {
+                result = PlayServer::tick_shared_world(&ticking, false);
+                if result.is_err() {
+                    break;
+                }
+            }
+            let _ = sender.send(result);
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(120))
+            .expect("shared tick with a known furnace must not deadlock")
+            .expect("tick the shared world with a known furnace");
+        let slots = load_furnace_slots(&world, pos).expect("reload furnace slots");
+        assert!(slots[0].is_none(), "raw iron consumed: {slots:?}");
+        let output = slots[2].as_ref().expect("smelted output present");
+        assert_eq!(
+            world.resources.item_ids.name(output.item),
+            Some("minecraft:iron_ingot")
+        );
+        assert_eq!(output.count, 1);
+        drop(world);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -223,6 +223,11 @@ pub struct LootData {
     smelting: Vec<(Value, String, i32)>,
     /// Native crafting recipes retained in deterministic identifier order.
     crafting: Vec<(String, Value)>,
+    /// Station recipes (cooking + stonecutting) in identifier order.
+    /// Kept apart from `crafting`: recipe-book display ids are
+    /// positional over the crafting list, and cooking/stonecutting
+    /// lookups over that list never matched (it filters crafting_*).
+    station: Vec<(String, Value)>,
     /// Advancement data used by server triggers (not UI/rendering data).
     advancements: Vec<(String, Value)>,
 }
@@ -1159,6 +1164,21 @@ impl LootData {
                 .then(|| ((*id).clone(), recipe.clone()))
             })
             .collect();
+        let station = ids
+            .iter()
+            .filter_map(|id| {
+                let recipe = &recipes[*id];
+                matches!(
+                    recipe["type"].as_str().unwrap_or_default(),
+                    "minecraft:smelting"
+                        | "minecraft:blasting"
+                        | "minecraft:smoking"
+                        | "minecraft:campfire_cooking"
+                        | "minecraft:stonecutting"
+                )
+                .then(|| ((*id).clone(), recipe.clone()))
+            })
+            .collect();
         let mut advancements = HashMap::new();
         load_kind(&all, "advancement", &mut advancements)?;
         overlay_map(overlay, "advancement", &mut advancements);
@@ -1190,12 +1210,18 @@ impl LootData {
             tags,
             smelting,
             crafting,
+            station,
             advancements,
         })
     }
     /// Server-side shaped and shapeless crafting recipes, including overlays.
     pub fn crafting_recipes(&self) -> &[(String, Value)] {
         &self.crafting
+    }
+    /// Cooking (smelting/blasting/smoking/campfire) and stonecutting
+    /// recipes for station lookups.
+    pub fn station_recipes(&self) -> &[(String, Value)] {
+        &self.station
     }
     /// Advancement definitions in deterministic resource-id order.
     pub fn advancements(&self) -> &[(String, Value)] {

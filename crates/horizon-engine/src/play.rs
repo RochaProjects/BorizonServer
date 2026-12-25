@@ -3103,7 +3103,7 @@ impl PlayServer {
             |mob| {
                 let definition = crate::mob_entity::definition(&mob.kind)?;
                 // Ridden mount: the rider's MoveVehicle drives it.
-                if mob.rider.is_some() {
+                if !mob.passengers.is_empty() {
                     return Some(crate::mob_entity::MobSteer {
                         velocity: [0.0, 0.0],
                         jump_velocity: None,
@@ -10208,7 +10208,7 @@ fn process_mob_interact(
     if held.is_none()
         && is_mountable(&mob.kind)
         && mob.saddled
-        && mob.rider.is_none()
+        && mob.passengers.len() < crate::mob_entity::MobEntityStore::seat_capacity(&mob.kind)
         && player.riding.is_none()
         && !mob.baby
     {
@@ -10238,7 +10238,7 @@ fn process_mob_interact(
         }
         if world
             .mob_entities
-            .set_rider(target_id, Some(player.entity_id))
+            .add_passenger(target_id, player.entity_id)
         {
             player.riding = Some(target_id);
             player.position = [
@@ -10250,14 +10250,23 @@ fn process_mob_interact(
                 .send(
                     &play::Clientbound::SetPassengers(play::SetPassengers {
                         vehicle: target_id,
-                        passengers: vec![player.entity_id],
+                        passengers: world
+                            .mob_entities
+                            .get(target_id)
+                            .map(|mob| mob.passengers)
+                            .unwrap_or_else(|| vec![player.entity_id]),
                     })
                     .encode(),
                 )
                 .map_err(|error| format!("send mount passengers: {error}"))?;
-            player
-                .known_passengers
-                .insert(target_id, vec![player.entity_id]);
+            player.known_passengers.insert(
+                target_id,
+                world
+                    .mob_entities
+                    .get(target_id)
+                    .map(|mob| mob.passengers)
+                    .unwrap_or_default(),
+            );
             player.pending_advancement_triggers.push((
                 "minecraft:started_riding",
                 Some(mob.kind.clone()),
@@ -14735,7 +14744,9 @@ fn process_play_packet(
                 && let Some(vehicle) = player.riding.take()
                 && let Some(world) = world
             {
-                world.mob_entities.set_rider(vehicle, None);
+                world
+                    .mob_entities
+                    .remove_passenger(vehicle, player.entity_id);
                 if let Some(mob) = world.mob_entities.get(vehicle) {
                     player.position = [
                         mob.position[0] + mob.width,
@@ -14747,7 +14758,11 @@ fn process_play_packet(
                     .send(
                         &play::Clientbound::SetPassengers(play::SetPassengers {
                             vehicle,
-                            passengers: Vec::new(),
+                            passengers: world
+                                .mob_entities
+                                .get(vehicle)
+                                .map(|mob| mob.passengers)
+                                .unwrap_or_default(),
                         })
                         .encode(),
                     )
@@ -14762,13 +14777,29 @@ fn process_play_packet(
             // The rider drives its mount; accept sane steps only.
             if let (Some(vehicle), Some(world)) = (player.riding, world)
                 && let Some(mob) = world.mob_entities.get(vehicle)
-                && mob.rider == Some(player.entity_id)
+                && mob.passengers.first() == Some(&player.entity_id)
             {
                 let step = (0..3)
                     .map(|axis| (packet.position[axis] - mob.position[axis]).powi(2))
                     .sum::<f64>()
                     .sqrt();
-                if step <= 32.0 && packet.position.iter().all(|value| value.is_finite()) {
+                // Pig/strider only steer toward the direction item
+                // (carrot / warped fungus on a stick); without it the
+                // mount wanders and rider steps are capped to a walk.
+                let steering_item = match mob.kind.as_str() {
+                    "minecraft:pig" => Some("minecraft:carrot_on_a_stick"),
+                    "minecraft:strider" => Some("minecraft:warped_fungus_on_a_stick"),
+                    _ => None,
+                };
+                let directed = steering_item.is_none_or(|item| {
+                    player
+                        .inventory
+                        .hotbar(player.selected_slot)
+                        .and_then(|stack| world.resources.item_ids.name(stack.item))
+                        == Some(item)
+                });
+                let max_step = if directed { 32.0 } else { 0.35 };
+                if step <= max_step && packet.position.iter().all(|value| value.is_finite()) {
                     world.mob_entities.move_vehicle(
                         vehicle,
                         packet.position,
@@ -14818,6 +14849,30 @@ fn process_play_packet(
                 0 => player.sleeping = false,
                 1 => player.sprinting = true,
                 2 => player.sprinting = false,
+                // Riding jump released with charge 0..=100 (action 3);
+                // action 4 starts the charge and needs no server state.
+                3 => {
+                    if let (Some(vehicle), Some(world)) = (player.riding, world)
+                        && let Some(mob) = world.mob_entities.get(vehicle)
+                        && mob.passengers.first() == Some(&player.entity_id)
+                    {
+                        let jump_strength = world
+                            .resources
+                            .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
+                            .unwrap_or(0.5);
+                        if world
+                            .mob_entities
+                            .mount_jump(vehicle, packet.data, jump_strength)
+                        {
+                            world.publish_named_sound(
+                                mob.position,
+                                "minecraft:entity.horse.jump",
+                                0.4,
+                                1.0,
+                            )?;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -19400,7 +19455,7 @@ fn sync_mob_entities(
                     )
                     .map_err(|error| format!("send mob saddle: {error}"))?;
             }
-            let passengers: Vec<i32> = mob.rider.into_iter().collect();
+            let passengers: Vec<i32> = mob.passengers.clone();
             if player.known_passengers.get(&mob.id) != Some(&passengers)
                 && (!passengers.is_empty() || player.known_passengers.contains_key(&mob.id))
             {
@@ -19479,17 +19534,19 @@ fn sync_mob_entities(
                 )
                 .map_err(|error| format!("send mob equipment: {error}"))?;
         }
-        if let Some(rider) = mob.rider {
+        if !mob.passengers.is_empty() {
             writer
                 .send(
                     &play::Clientbound::SetPassengers(play::SetPassengers {
                         vehicle: mob.id,
-                        passengers: vec![rider],
+                        passengers: mob.passengers.clone(),
                     })
                     .encode(),
                 )
                 .map_err(|error| format!("send mob passengers: {error}"))?;
-            player.known_passengers.insert(mob.id, vec![rider]);
+            player
+                .known_passengers
+                .insert(mob.id, mob.passengers.clone());
         }
         player.known_mob_entities.insert(mob.id, mob);
     }

@@ -802,7 +802,7 @@ mod tests {
             trade_uses: Vec::new(),
             trade_restock_day: -1,
             saddled: false,
-            rider: None,
+            passengers: Vec::new(),
             last_seen_pos: None,
             last_seen_tick: 0,
         };

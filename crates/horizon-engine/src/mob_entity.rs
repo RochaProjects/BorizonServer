@@ -1632,8 +1632,9 @@ pub(crate) struct MobEntity {
     pub(crate) trade_restock_day: i64,
     /// Saddle equipped (mountable families); persisted.
     pub(crate) saddled: bool,
-    /// Player entity ID riding this mob, if any (runtime only).
-    pub(crate) rider: Option<i32>,
+    /// Player entity IDs riding this mob, driver first (runtime only).
+    /// Camel carries two; every other mount one.
+    pub(crate) passengers: Vec<i32>,
     /// Last position a hostile actually saw its target (senses memory);
     /// steering investigates it briefly after line of sight breaks.
     pub(crate) last_seen_pos: Option<[f64; 3]>,
@@ -1794,7 +1795,7 @@ impl MobEntityStore {
                 trade_uses: Vec::new(),
                 trade_restock_day: -1,
                 saddled: false,
-                rider: None,
+                passengers: Vec::new(),
                 last_seen_pos: None,
                 last_seen_tick: 0,
                 wool_regrow_at: 0,
@@ -1885,7 +1886,7 @@ impl MobEntityStore {
                 trade_uses: Vec::new(),
                 trade_restock_day: -1,
                 saddled: false,
-                rider: None,
+                passengers: Vec::new(),
                 last_seen_pos: None,
                 last_seen_tick: 0,
                 wool_regrow_at: 0,
@@ -2258,18 +2259,31 @@ impl MobEntityStore {
         }
     }
 
-    /// Claim the rider seat; fails when another player already rides.
-    pub(crate) fn set_rider(&self, id: i32, rider: Option<i32>) -> bool {
+    /// Seat capacity: camel two, other mounts one.
+    pub(crate) fn seat_capacity(kind: &str) -> usize {
+        if kind == "minecraft:camel" { 2 } else { 1 }
+    }
+
+    /// Claim a seat (driver first); fails when full or already aboard.
+    pub(crate) fn add_passenger(&self, id: i32, rider: i32) -> bool {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         match store.mobs.get_mut(&id) {
-            Some(mob) if rider.is_none() || mob.rider.is_none() || mob.rider == rider => {
-                mob.rider = rider;
-                if rider.is_some() {
-                    mob.velocity = [0.0; 3];
-                }
+            Some(mob)
+                if mob.passengers.len() < Self::seat_capacity(&mob.kind)
+                    && !mob.passengers.contains(&rider) =>
+            {
+                mob.passengers.push(rider);
+                mob.velocity = [0.0; 3];
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(crate) fn remove_passenger(&self, id: i32, rider: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.passengers.retain(|passenger| *passenger != rider);
         }
     }
 
@@ -2277,9 +2291,24 @@ impl MobEntityStore {
     pub(crate) fn clear_rider(&self, rider: i32) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         for mob in store.mobs.values_mut() {
-            if mob.rider == Some(rider) {
-                mob.rider = None;
+            mob.passengers.retain(|passenger| *passenger != rider);
+        }
+    }
+
+    /// Charged horse jump: vertical impulse scaled by the charge
+    /// (0..=100) and the mount's jump strength; only from the ground.
+    pub(crate) fn mount_jump(&self, id: i32, charge: i32, jump_strength: f64) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        match store.mobs.get_mut(&id) {
+            Some(mob) if mob.on_ground && !mob.passengers.is_empty() => {
+                let scale = f64::from(charge.clamp(0, 100)) / 100.0;
+                // Vanilla jump velocity is jump_strength at full
+                // charge, with a floor so a tap still hops.
+                mob.velocity[1] = jump_strength * (0.4 + 0.6 * scale);
+                mob.on_ground = false;
+                true
             }
+            _ => false,
         }
     }
 
@@ -3041,14 +3070,26 @@ mod tests {
         let store = MobEntityStore::default();
         let horse = definition("minecraft:horse").expect("horse definition");
         let id = store.spawn(horse, [0.5, 64.0, 0.5], 0.0, 20.0).unwrap();
-        assert!(store.set_rider(id, Some(7)));
-        assert!(!store.set_rider(id, Some(8)));
+        assert!(store.add_passenger(id, 7));
+        assert!(!store.add_passenger(id, 8));
         store.move_vehicle(id, [3.5, 64.0, 0.5], 90.0, true);
         let mob = store.get(id).unwrap();
         assert_eq!(mob.position, [3.5, 64.0, 0.5]);
-        assert_eq!(mob.rider, Some(7));
+        assert_eq!(mob.passengers, vec![7]);
         store.clear_rider(7);
-        assert_eq!(store.get(id).unwrap().rider, None);
-        assert!(store.set_rider(id, Some(8)));
+        assert!(store.get(id).unwrap().passengers.is_empty());
+        assert!(store.add_passenger(id, 8));
+        // Camel takes a second passenger; charged jump needs ground.
+        let camel = definition("minecraft:camel").expect("camel definition");
+        let camel_id = store.spawn(camel, [0.5, 64.0, 0.5], 0.0, 32.0).unwrap();
+        assert!(store.add_passenger(camel_id, 7));
+        assert!(store.add_passenger(camel_id, 8));
+        assert!(!store.add_passenger(camel_id, 9));
+        store.remove_passenger(camel_id, 7);
+        assert_eq!(store.get(camel_id).unwrap().passengers, vec![8]);
+        assert!(!store.mount_jump(camel_id, 100, 0.5), "airborne spawn");
+        store.move_vehicle(camel_id, [0.5, 64.0, 0.5], 0.0, true);
+        assert!(store.mount_jump(camel_id, 100, 0.5));
+        assert_eq!(store.get(camel_id).unwrap().velocity[1], 0.5);
     }
 }

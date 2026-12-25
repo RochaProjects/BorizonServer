@@ -1298,6 +1298,11 @@ enum PublishedLevelEvent {
         amount: i32,
         position: [f64; 3],
     },
+    EntityLink {
+        source: i32,
+        dest: i32,
+        position: [f64; 3],
+    },
 }
 
 #[derive(Default)]
@@ -3364,6 +3369,44 @@ impl PlayServer {
                             }),
                             yaw: (-dx).atan2(dz).to_degrees() as f32,
                         });
+                    }
+                    // Leashed mob follows its holder; the lead breaks
+                    // past 10 blocks and drops as an item.
+                    if let Some(holder_id) = mob.leashed_to {
+                        if let Some(holder) = mob_targets
+                            .iter()
+                            .find(|player| player.entity_id == holder_id)
+                        {
+                            let dx = holder.position[0] - mob.position[0];
+                            let dz = holder.position[2] - mob.position[2];
+                            let horizontal = (dx * dx + dz * dz).sqrt();
+                            if horizontal > 10.0 {
+                                world.mob_entities.set_leashed_to(mob.id, None);
+                                let _ = world.publish_entity_link(mob.id, 0, mob.position);
+                                if let Some(stack) = item_stack_by_name(world, "minecraft:lead", 1)
+                                {
+                                    let _ = world.item_entities.spawn(
+                                        stack,
+                                        mob.position,
+                                        [0.0, 0.2, 0.0],
+                                    );
+                                }
+                            } else if horizontal > 2.0 {
+                                let speed = world
+                                    .resources
+                                    .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                                    .unwrap_or(0.25)
+                                    / 1.8;
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                                    vertical_velocity: None,
+                                    jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            } else {
+                                return None;
+                            }
+                        }
                     }
                     // Tempt: a passive follows a player holding its
                     // breeding food within 10 blocks.
@@ -8166,6 +8209,25 @@ impl PreparedPlayWorld {
             )
     }
 
+    fn publish_entity_link(
+        &self,
+        source: i32,
+        dest: i32,
+        position: [f64; 3],
+    ) -> Result<(), String> {
+        self.level_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append(
+                "minecraft:overworld".into(),
+                PublishedLevelEvent::EntityLink {
+                    source,
+                    dest,
+                    position,
+                },
+            )
+    }
+
     /// Mob hurt/death/ambient sound (`entity.<kind>.<event>`), hostile or
     /// neutral source by definition. Unknown sound names are skipped.
     fn publish_mob_sound(&self, kind: &str, position: [f64; 3], event: &str) -> Result<(), String> {
@@ -11049,6 +11111,16 @@ fn process_mob_interact(
                 1.0,
                 1.0,
             )?;
+        }
+        (_, "minecraft:lead") if mob.leashed_to.is_none() => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world
+                .mob_entities
+                .set_leashed_to(target_id, Some(player.entity_id));
+            world.publish_entity_link(target_id, player.entity_id, mob.position)?;
         }
         (_, "minecraft:name_tag") => {
             if let Some(name) = player.inventory.held_custom_name(player.selected_slot) {
@@ -24179,6 +24251,14 @@ fn send_pending_level_events(
                     )
                     .map_err(|error| format!("send PLAY take item animation: {error}"))?;
             }
+            PublishedLevelEvent::EntityLink { source, dest, .. } => {
+                writer
+                    .send(
+                        &play::Clientbound::SetEntityLink(play::SetEntityLink { source, dest })
+                            .encode(),
+                    )
+                    .map_err(|error| format!("send PLAY entity link: {error}"))?;
+            }
             PublishedLevelEvent::EntityStatus {
                 entity_id, event, ..
             } => {
@@ -24544,7 +24624,8 @@ fn event_pos(event: &PublishedLevelEvent) -> [i32; 3] {
         PublishedLevelEvent::PlayerSound { position, .. }
         | PublishedLevelEvent::ItemParticle { position, .. }
         | PublishedLevelEvent::EntityStatus { position, .. }
-        | PublishedLevelEvent::TakeItem { position, .. } => {
+        | PublishedLevelEvent::TakeItem { position, .. }
+        | PublishedLevelEvent::EntityLink { position, .. } => {
             position.map(|value| value.floor() as i32)
         }
         PublishedLevelEvent::GameEvent { .. } => [0, 0, 0],
@@ -24560,7 +24641,8 @@ fn event_location(event: &PublishedLevelEvent) -> [f64; 3] {
         PublishedLevelEvent::PlayerSound { position, .. }
         | PublishedLevelEvent::ItemParticle { position, .. }
         | PublishedLevelEvent::EntityStatus { position, .. }
-        | PublishedLevelEvent::TakeItem { position, .. } => *position,
+        | PublishedLevelEvent::TakeItem { position, .. }
+        | PublishedLevelEvent::EntityLink { position, .. } => *position,
         PublishedLevelEvent::GameEvent { .. } => [0.0, 0.0, 0.0],
     }
 }

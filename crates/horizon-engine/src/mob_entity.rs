@@ -1701,6 +1701,7 @@ pub(crate) struct MobEntity {
     /// Age tick until which a fed adult is in love mode (breeding).
     pub(crate) love_until: u64,
     pub(crate) love_caused_by: Option<i32>,
+    pub(crate) leashed_to: Option<i32>,
     pub(crate) baby: bool,
     /// Feet in water this tick (set by the shared tick pre-pass).
     pub(crate) in_water: bool,
@@ -1896,6 +1897,7 @@ impl MobEntityStore {
                 frightened_until: 0,
                 love_until: 0,
                 love_caused_by: None,
+                leashed_to: None,
                 baby: false,
                 in_water: false,
                 air: 300,
@@ -1988,6 +1990,7 @@ impl MobEntityStore {
                 frightened_until: 0,
                 love_until: 0,
                 love_caused_by: None,
+                leashed_to: None,
                 baby: false,
                 in_water: false,
                 air: 300,
@@ -2187,6 +2190,13 @@ impl MobEntityStore {
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.love_until = 0;
             mob.love_caused_by = None;
+        }
+    }
+
+    pub(crate) fn set_leashed_to(&self, id: i32, holder: Option<i32>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.leashed_to = holder;
         }
     }
 

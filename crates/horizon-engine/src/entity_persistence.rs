@@ -778,6 +778,7 @@ mod tests {
             frightened_until: 0,
             love_until: 0,
             love_caused_by: None,
+            leashed_to: None,
             baby: false,
             in_water: false,
             air: 300,

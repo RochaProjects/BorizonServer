@@ -202,7 +202,8 @@ impl ProjectileEntityStore {
                     "minecraft:snowball"
                     | "minecraft:egg"
                     | "minecraft:ender_pearl"
-                    | "minecraft:experience_bottle" => 0.03,
+                    | "minecraft:experience_bottle"
+                    | "minecraft:fishing_bobber" => 0.03,
                     _ => 0.05,
                 };
             }

@@ -8325,6 +8325,7 @@ struct PlayerSession {
     open_chest: Option<OpenChestMenu>,
     crafting_table: Option<OpenCraftingTable>,
     merchant: Option<OpenMerchant>,
+    fishing_bobber: Option<i32>,
     health: f32,
     health_state: Option<crate::survival::PlayerHealth>,
     last_player_attacker: Option<(String, u64)>,
@@ -8623,6 +8624,7 @@ impl PlayerSession {
             open_chest: None,
             crafting_table: None,
             merchant: None,
+            fishing_bobber: None,
             health: 20.0,
             health_state: None,
             last_player_attacker: None,
@@ -15720,6 +15722,91 @@ fn start_food_use(
         send_player_use_flags(writer, player.entity_id, None)?;
         return Ok(());
     };
+    // Fishing rod: cast a bobber, use again to reel. A bite is
+    // ready after ~5 seconds in this slice (vanilla waits 5-30s and
+    // checks open water; recorded approximation).
+    if world.resources.item_ids.name(stack.item) == Some("minecraft:fishing_rod") {
+        if let Some(bobber_id) = player.fishing_bobber.take() {
+            let bobber = world
+                .projectile_entities
+                .all()
+                .into_iter()
+                .find(|projectile| projectile.id == bobber_id);
+            world.projectile_entities.remove(bobber_id);
+            if let Some(bobber) = bobber
+                && bobber.age_ticks >= 100
+            {
+                let roll = {
+                    let mut random = world
+                        .loot_random
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    random.next_double()
+                };
+                let loot = match roll {
+                    r if r < 0.51 => "minecraft:cod",
+                    r if r < 0.72 => "minecraft:salmon",
+                    r if r < 0.74 => "minecraft:tropical_fish",
+                    r if r < 0.85 => "minecraft:pufferfish",
+                    r if r < 0.90 => "minecraft:nautilus_shell",
+                    r if r < 0.93 => "minecraft:name_tag",
+                    r if r < 0.96 => "minecraft:saddle",
+                    _ => "minecraft:leather_boots",
+                };
+                if let Some(stack) = item_stack_by_name(world, loot, 1) {
+                    let toward = [
+                        (player.position[0] - bobber.position[0]) * 0.1,
+                        0.3,
+                        (player.position[2] - bobber.position[2]) * 0.1,
+                    ];
+                    world.item_entities.spawn(stack, bobber.position, toward)?;
+                }
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let reward = 1 + (random.next_double() * 6.0) as u32;
+                world
+                    .experience_orbs
+                    .spawn_reward(reward, player.position, &mut *random)?;
+                world.publish_named_sound(
+                    bobber.position,
+                    "minecraft:entity.fishing_bobber.splash",
+                    0.5,
+                    1.0,
+                )?;
+            }
+        } else {
+            let yaw = f64::from(player.yaw).to_radians();
+            let pitch = f64::from(player.pitch).to_radians();
+            let speed = 1.5;
+            let bobber_id = world.projectile_entities.spawn(
+                "minecraft:fishing_bobber",
+                [
+                    player.position[0],
+                    player.position[1] + player.eye_height() - 0.1,
+                    player.position[2],
+                ],
+                [
+                    -yaw.sin() * pitch.cos() * speed,
+                    -pitch.sin() * speed,
+                    yaw.cos() * pitch.cos() * speed,
+                ],
+                0.0,
+                player.entity_id,
+                None,
+            )?;
+            player.fishing_bobber = Some(bobber_id);
+            world.publish_named_sound(
+                player.position,
+                "minecraft:entity.fishing_bobber.throw",
+                0.5,
+                1.0,
+            )?;
+        }
+        send_player_use_flags(writer, player.entity_id, None)?;
+        return Ok(());
+    }
     // Throwable items: snowball/egg/ender pearl/experience bottle.
     if let Some(item_name) = world.resources.item_ids.name(stack.item)
         && let Some((kind, speed)) = match item_name {

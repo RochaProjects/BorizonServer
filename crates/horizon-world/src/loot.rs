@@ -1152,7 +1152,9 @@ impl LootData {
                 let recipe = &recipes[*id];
                 matches!(
                     recipe["type"].as_str().unwrap_or_default(),
-                    "minecraft:crafting_shaped" | "minecraft:crafting_shapeless"
+                    "minecraft:crafting_shaped"
+                        | "minecraft:crafting_shapeless"
+                        | "minecraft:crafting_decorated_pot"
                 )
                 .then(|| ((*id).clone(), recipe.clone()))
             })

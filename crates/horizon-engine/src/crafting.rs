@@ -1,7 +1,8 @@
 //! Server-authoritative shaped and shapeless crafting from vanilla recipes.
 
 use horizon_protocol::{
-    item::Stack,
+    buf::Writer,
+    item::{Component, Stack, component},
     packets::recipes::{HolderSet, RecipeBookEntry, RecipeDisplay, SlotDisplay},
     registry::{Builtin, Ids},
 };
@@ -34,8 +35,16 @@ pub(crate) fn recipe_book_entries(
         if recipe.get("neoforge:conditions").is_some() {
             continue;
         }
-        let Some(result) = recipe_stack(&recipe["result"], item_ids) else {
-            continue;
+        let result = if recipe["type"].as_str() == Some("minecraft:crafting_decorated_pot") {
+            let Some(pot) = item_ids.id("minecraft:decorated_pot") else {
+                continue;
+            };
+            Stack::new(pot, 1)
+        } else {
+            let Some(result) = recipe_stack(&recipe["result"], item_ids) else {
+                continue;
+            };
+            result
         };
         let (display, category) = match recipe["type"].as_str() {
             Some("minecraft:crafting_shaped") => {
@@ -92,6 +101,29 @@ pub(crate) fn recipe_book_entries(
                 }
                 (
                     RecipeDisplay::Shapeless {
+                        ingredients,
+                        result: SlotDisplay::ItemStack(result),
+                        station: SlotDisplay::Item(station_id),
+                    },
+                    crafting_category_id(recipe, categories),
+                )
+            }
+            Some("minecraft:crafting_decorated_pot") => {
+                let Some(brick) = item_ids.id("minecraft:brick") else {
+                    continue;
+                };
+                let side = SlotDisplay::Composite(vec![
+                    SlotDisplay::Tag(HolderSet::Tag("minecraft:decorated_pot_sherds".to_owned())),
+                    SlotDisplay::Item(brick),
+                ]);
+                let mut ingredients = vec![SlotDisplay::Empty; 9];
+                for slot in [1, 3, 5, 7] {
+                    ingredients[slot] = side.clone();
+                }
+                (
+                    RecipeDisplay::Shaped {
+                        width: 3,
+                        height: 3,
                         ingredients,
                         result: SlotDisplay::ItemStack(result),
                         station: SlotDisplay::Item(station_id),
@@ -170,6 +202,19 @@ pub(crate) fn placement_for_display(
             }
             for (slot, ingredient) in ingredients.iter().enumerate() {
                 grid[slot] = Some(ingredient_ids(ingredient, item_ids, loot)?);
+            }
+        }
+        "minecraft:crafting_decorated_pot" => {
+            if width != 3 || height != 3 {
+                return None;
+            }
+            let side = ingredient_ids(
+                &serde_json::json!(["#minecraft:decorated_pot_sherds", "minecraft:brick"]),
+                item_ids,
+                loot,
+            )?;
+            for slot in [1, 3, 5, 7] {
+                grid[slot] = Some(side.clone());
             }
         }
         _ => return None,
@@ -368,9 +413,14 @@ fn count_matches(condition: &Value, count: i32) -> bool {
 }
 
 fn recipe_book_supported(recipe: &Value, item_ids: &Ids) -> bool {
-    if recipe.get("neoforge:conditions").is_some()
-        || recipe_stack(&recipe["result"], item_ids).is_none()
-    {
+    if recipe.get("neoforge:conditions").is_some() {
+        return false;
+    }
+    if recipe["type"].as_str() == Some("minecraft:crafting_decorated_pot") {
+        return item_ids.id("minecraft:decorated_pot").is_some()
+            && item_ids.id("minecraft:brick").is_some();
+    }
+    if recipe_stack(&recipe["result"], item_ids).is_none() {
         return false;
     }
     match recipe["type"].as_str() {
@@ -495,6 +545,9 @@ pub(crate) fn player_recipe(
         if recipe.get("neoforge:conditions").is_some() {
             return None;
         }
+        if recipe["type"].as_str() == Some("minecraft:crafting_decorated_pot") {
+            return decorated_pot_recipe(recipe_id, grid, width, height, item_ids, loot);
+        }
         let result = recipe_stack(&recipe["result"], item_ids)?;
         match recipe["type"].as_str()? {
             "minecraft:crafting_shaped" => {
@@ -551,6 +604,58 @@ pub(crate) fn player_recipe(
             _ => None,
         }
     })
+}
+
+/// Vanilla `DecoratedPotRecipe`: a 3x3 cross of pottery sherds and/or
+/// bricks (corners and centre empty) yields a decorated pot whose
+/// `pot_decorations` sides are back (top), left, right and front
+/// (bottom); a brick side is undecorated. An all-brick pot carries no
+/// component. Sherd stack components are not preserved (sherds carry
+/// none in vanilla).
+fn decorated_pot_recipe(
+    recipe_id: &str,
+    grid: &[Option<Stack>],
+    width: usize,
+    height: usize,
+    item_ids: &Ids,
+    loot: &LootData,
+) -> Option<(String, Stack, Vec<usize>, Vec<(usize, Stack)>)> {
+    if width != 3 || height != 3 {
+        return None;
+    }
+    if [0, 2, 4, 6, 8]
+        .iter()
+        .any(|slot| grid[*slot].as_ref().is_some_and(|stack| stack.count > 0))
+    {
+        return None;
+    }
+    let sides = [1, 3, 5, 7];
+    let mut writer = Writer::new();
+    let mut decorated = false;
+    for slot in sides {
+        let stack = grid[slot].as_ref().filter(|stack| stack.count > 0)?;
+        let name = item_ids.name(stack.item)?;
+        if name == "minecraft:brick" {
+            writer.bool(false);
+        } else if loot.in_tag("item", "minecraft:decorated_pot_sherds", name) {
+            decorated = true;
+            writer.bool(true);
+            // ItemStackTemplate: item, count, added and removed counts.
+            writer.varint(stack.item);
+            writer.varint(1);
+            writer.varint(0);
+            writer.varint(0);
+        } else {
+            return None;
+        }
+    }
+    let mut result = Stack::new(item_ids.id("minecraft:decorated_pot")?, 1);
+    if decorated {
+        result
+            .added
+            .push((component::POT_DECORATIONS, Component::Raw(writer.data)));
+    }
+    Some((recipe_id.to_owned(), result, sides.to_vec(), Vec::new()))
 }
 
 fn remainders(
@@ -785,4 +890,113 @@ pub(crate) fn stonecutting_results(
         }
     }
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loot() -> LootData {
+        let root =
+            std::env::temp_dir().join(format!("horizon-decorated-pot-loot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tag = root.join("data/minecraft/tags/item/decorated_pot_sherds.json");
+        std::fs::create_dir_all(tag.parent().unwrap()).unwrap();
+        std::fs::write(root.join("items.json"), "{}").unwrap();
+        std::fs::write(
+            tag,
+            r#"{"values": ["minecraft:archer_pottery_sherd", "minecraft:arms_up_pottery_sherd", "minecraft:blade_pottery_sherd", "minecraft:brewer_pottery_sherd"]}"#,
+        )
+        .unwrap();
+        let loot = LootData::load(&root, &horizon_world::loot::PackOverlay::NONE).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        loot
+    }
+
+    #[test]
+    fn decorated_pot_cross_yields_pot_with_sides_in_order() {
+        let names = [
+            "minecraft:air",
+            "minecraft:brick",
+            "minecraft:archer_pottery_sherd",
+            "minecraft:arms_up_pottery_sherd",
+            "minecraft:blade_pottery_sherd",
+            "minecraft:brewer_pottery_sherd",
+            "minecraft:decorated_pot",
+            "minecraft:stone",
+        ];
+        let item_ids = Ids::from_names(names.iter().map(|name| name.to_string()).collect());
+        let recipes = vec![(
+            "minecraft:decorated_pot".to_owned(),
+            serde_json::json!({"type": "minecraft:crafting_decorated_pot", "category": "misc"}),
+        )];
+        let loot = loot();
+        let stack = |name: &str| Some(Stack::new(item_ids.id(name).unwrap(), 1));
+        // Back archer, left brick, right blade, front brewer.
+        let grid = vec![
+            None,
+            stack("minecraft:archer_pottery_sherd"),
+            None,
+            stack("minecraft:brick"),
+            None,
+            stack("minecraft:blade_pottery_sherd"),
+            None,
+            stack("minecraft:brewer_pottery_sherd"),
+            None,
+        ];
+        let (recipe_id, result, consumed, remainders) =
+            player_recipe(&recipes, &grid, 3, 3, &item_ids, &loot).expect("decorated pot");
+        // The id the vanilla recipe_crafted criterion names.
+        assert_eq!(recipe_id, "minecraft:decorated_pot");
+        assert_eq!(result.item, item_ids.id("minecraft:decorated_pot").unwrap());
+        assert_eq!(consumed, [1, 3, 5, 7]);
+        assert!(remainders.is_empty());
+        // pot_decorations: back/left/right/front optional templates,
+        // the brick side undecorated.
+        let side = |name: &str| {
+            let mut bytes = vec![1];
+            bytes.push(item_ids.id(name).unwrap() as u8);
+            bytes.extend([1, 0, 0]);
+            bytes
+        };
+        let mut expected = side("minecraft:archer_pottery_sherd");
+        expected.push(0);
+        expected.extend(side("minecraft:blade_pottery_sherd"));
+        expected.extend(side("minecraft:brewer_pottery_sherd"));
+        assert_eq!(
+            result.component(component::POT_DECORATIONS),
+            Some(&Component::Raw(expected))
+        );
+
+        // Four sherds (the advancement shape) and four bricks both craft;
+        // the all-brick pot carries no component.
+        for name in ["minecraft:arms_up_pottery_sherd", "minecraft:brick"] {
+            let mut grid = vec![None; 9];
+            for slot in [1, 3, 5, 7] {
+                grid[slot] = stack(name);
+            }
+            let (_, result, _, _) =
+                player_recipe(&recipes, &grid, 3, 3, &item_ids, &loot).expect(name);
+            assert_eq!(
+                result.component(component::POT_DECORATIONS).is_some(),
+                name != "minecraft:brick"
+            );
+        }
+
+        // A filled corner or centre, a non-sherd side and the 2x2 grid
+        // do not craft.
+        let mut grid = vec![None; 9];
+        for slot in [0, 1, 3, 5, 7] {
+            grid[slot] = stack("minecraft:brick");
+        }
+        assert!(player_recipe(&recipes, &grid, 3, 3, &item_ids, &loot).is_none());
+        let mut grid = vec![None; 9];
+        for slot in [1, 3, 5] {
+            grid[slot] = stack("minecraft:brick");
+        }
+        grid[7] = stack("minecraft:stone");
+        assert!(player_recipe(&recipes, &grid, 3, 3, &item_ids, &loot).is_none());
+        let grid = vec![stack("minecraft:brick"); 4];
+        assert!(player_recipe(&recipes, &grid, 2, 2, &item_ids, &loot).is_none());
+    }
 }

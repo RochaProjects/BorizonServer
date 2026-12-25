@@ -2069,6 +2069,9 @@ struct PlayerBroadcast {
     pending_effects: Mutex<HashMap<i32, VecDeque<(String, i32, i32, u8)>>>,
     /// Selector-command actions applied by the target's own session.
     pending_actions: Mutex<HashMap<i32, VecDeque<PendingPlayerAction>>>,
+    /// Advancement triggers queued by shared ticks (bred_animals):
+    /// (trigger, entity kind, item).
+    pending_triggers: Mutex<HashMap<i32, VecDeque<(&'static str, Option<String>, Option<String>)>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -2231,6 +2234,30 @@ impl PlayerBroadcast {
 
     fn take_effects(&self, entity_id: i32) -> Vec<(String, i32, i32, u8)> {
         self.pending_effects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&entity_id)
+            .map(VecDeque::into)
+            .unwrap_or_default()
+    }
+
+    fn queue_trigger(
+        &self,
+        entity_id: i32,
+        trigger: &'static str,
+        kind: Option<String>,
+        item: Option<String>,
+    ) {
+        self.pending_triggers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(entity_id)
+            .or_default()
+            .push_back((trigger, kind, item));
+    }
+
+    fn take_triggers(&self, entity_id: i32) -> Vec<(&'static str, Option<String>, Option<String>)> {
+        self.pending_triggers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&entity_id)
@@ -4970,6 +4997,14 @@ impl PlayServer {
                 {
                     paired.push(first.id);
                     paired.push(partner.id);
+                    if let Some(caused_by) = first.love_caused_by.or(partner.love_caused_by) {
+                        world.player_broadcast.queue_trigger(
+                            caused_by,
+                            "minecraft:bred_animals",
+                            Some(first.kind.clone()),
+                            None,
+                        );
+                    }
                     world.mob_entities.clear_love(first.id);
                     world.mob_entities.clear_love(partner.id);
                     let position = [
@@ -9000,6 +9035,7 @@ fn serve_until_disconnect(
         player_name,
         uuid,
         0,
+        vec![None; 27],
         PlayerInventory::default(),
         20.0,
         horizon_world::food::FoodData::default(),
@@ -9612,6 +9648,20 @@ fn advancement_conditions_match(
                     item.is_some_and(|item| wanted.contains(&item))
                 })
             }
+            "block" => {
+                let wanted: Vec<&str> = match &value["blocks"] {
+                    serde_json::Value::String(single) => vec![single.as_str()],
+                    serde_json::Value::Array(list) => {
+                        list.iter().filter_map(|v| v.as_str()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                !wanted.is_empty()
+                    && entity_kind.is_some_and(|kind| wanted.contains(&kind))
+                    && value
+                        .as_object()
+                        .is_some_and(|fields| fields.keys().all(|key| key == "blocks"))
+            }
             "player" => {
                 let Some(predicate) = value["predicate"].as_object() else {
                     return false;
@@ -9642,6 +9692,9 @@ fn drain_advancement_triggers(
     player: &mut PlayerSession,
     world: &PreparedPlayWorld,
 ) -> Result<(), String> {
+    player
+        .pending_advancement_triggers
+        .extend(world.player_broadcast.take_triggers(player.entity_id));
     if player.pending_advancement_triggers.is_empty() {
         return Ok(());
     }
@@ -11092,7 +11145,9 @@ fn process_mob_interact(
                 sync_inventory = true;
             }
             world.mob_entities.heal(target_id, 4.0);
-            world.mob_entities.set_love(target_id);
+            world
+                .mob_entities
+                .set_love(target_id, Some(player.entity_id));
             world.publish_mob_sound(&mob.kind, mob.position, "ambient")?;
         }
         _ => return Ok(()),
@@ -17495,6 +17550,11 @@ fn process_use_item_on(
             );
             if matches!(outcome, PlaceOutcome::Placed { .. }) {
                 placed = true;
+                player.pending_advancement_triggers.push((
+                    "minecraft:placed_block",
+                    Some(item.to_owned()),
+                    Some(item.to_owned()),
+                ));
                 if player.game_mode != 1 {
                     player
                         .inventory
@@ -28169,6 +28229,8 @@ mod tests {
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
             furnaces: Mutex::new(HashMap::new()),
+            brewing_stands: Mutex::new(HashMap::new()),
+            beacons: Mutex::new(HashMap::new()),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

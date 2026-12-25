@@ -831,6 +831,7 @@ mod tests {
             &BTreeSet::new(),
             &BTreeSet::new(),
             &Default::default(),
+            &[],
         )
         .unwrap();
 
@@ -883,6 +884,7 @@ mod tests {
             &BTreeSet::new(),
             &BTreeSet::new(),
             &Default::default(),
+            &[],
         )
         .unwrap();
 

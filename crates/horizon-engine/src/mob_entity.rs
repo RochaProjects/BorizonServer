@@ -1700,6 +1700,7 @@ pub(crate) struct MobEntity {
     pub(crate) frightened_until: u64,
     /// Age tick until which a fed adult is in love mode (breeding).
     pub(crate) love_until: u64,
+    pub(crate) love_caused_by: Option<i32>,
     pub(crate) baby: bool,
     /// Feet in water this tick (set by the shared tick pre-pass).
     pub(crate) in_water: bool,
@@ -1894,6 +1895,7 @@ impl MobEntityStore {
                 aggro: false,
                 frightened_until: 0,
                 love_until: 0,
+                love_caused_by: None,
                 baby: false,
                 in_water: false,
                 air: 300,
@@ -1985,6 +1987,7 @@ impl MobEntityStore {
                 aggro: false,
                 frightened_until: 0,
                 love_until: 0,
+                love_caused_by: None,
                 baby: false,
                 in_water: false,
                 air: 300,
@@ -2169,12 +2172,13 @@ impl MobEntityStore {
         Some(mob.health)
     }
 
-    pub(crate) fn set_love(&self, id: i32) {
+    pub(crate) fn set_love(&self, id: i32, caused_by: Option<i32>) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id)
             && !mob.baby
         {
             mob.love_until = mob.age_ticks + 600;
+            mob.love_caused_by = caused_by;
         }
     }
 
@@ -2182,6 +2186,7 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.love_until = 0;
+            mob.love_caused_by = None;
         }
     }
 

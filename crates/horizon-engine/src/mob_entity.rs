@@ -390,14 +390,14 @@ pub(crate) const MAGMA_CUBE: MobDefinition = MobDefinition {
 
 /// Sulfur cube (26.3, sulfur caves): slime-family hopper. Archetype/
 /// content mechanics (absorbed block) are not modelled yet; geometry
-/// and health fallback mirror the medium slime, attributes.json
-/// carries its real defaults.
+/// mirrors the medium slime, health fallback is its real
+/// attributes.json default (20).
 pub(crate) const SULFUR_CUBE: MobDefinition = MobDefinition {
     kind: "minecraft:sulfur_cube",
     width: 1.04,
     height: 1.04,
     step_height: 0.6,
-    max_health: 4.0,
+    max_health: 20.0,
     xp_reward: (2, 2),
     hostile: true,
     burns_in_daylight: false,

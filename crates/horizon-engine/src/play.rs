@@ -4663,6 +4663,18 @@ impl PlayServer {
                             &mob_targets,
                             projectile.position,
                             radius,
+                            &|cell| {
+                                let level = resident.level();
+                                let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                                level.is_loaded(pos)
+                                    && world
+                                        .resources
+                                        .behaviours
+                                        .facts(level.block_state(pos))
+                                        .flags
+                                        & state_flags::FULL_COLLISION
+                                        != 0
+                            },
                             &mut deferred_mob_loot,
                         )?;
                     }
@@ -4704,6 +4716,18 @@ impl PlayServer {
                         &mob_targets,
                         projectile.position,
                         radius,
+                        &|cell| {
+                            let level = resident.level();
+                            let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                            level.is_loaded(pos)
+                                && world
+                                    .resources
+                                    .behaviours
+                                    .facts(level.block_state(pos))
+                                    .flags
+                                    & state_flags::FULL_COLLISION
+                                    != 0
+                        },
                         &mut deferred_mob_loot,
                     )?;
                 }
@@ -5824,9 +5848,9 @@ impl PlayServer {
         // Creeper fuse and explosion: swell while a target is inside 3
         // blocks, wind down when it leaves, explode at max swell. Block
         // destruction honours `mob_griefing`; damage falls off with
-        // distance. Raycast exposure and per-block blast resistance are
-        // the full explosion extraction — this slice uses hardness as the
-        // resistance proxy and full exposure, and says so.
+        // distance and raycast exposure over the target box. Per-block
+        // blast resistance is still hardness as proxy, and says so.
+        let mut explosion_doomed: Vec<BlockPos> = Vec::new();
         for mob in world.mob_entities.all() {
             if !crate::mob_entity::definition(&mob.kind)
                 .is_some_and(|definition| definition.explodes)
@@ -5854,12 +5878,51 @@ impl PlayServer {
                     )?;
                     let radius = crate::mob_entity::CREEPER_EXPLOSION_RADIUS
                         * if mob.powered { 2.0 } else { 1.0 };
+                    // Snapshot solid cells for exposure raycasts; the
+                    // block-destruction below needs the mutable borrow.
+                    let solid_cells: HashSet<[i32; 3]> = {
+                        let level = resident.level();
+                        let reach = (radius * 2.0).ceil() as i32 + 1;
+                        let center = [
+                            mob.position[0].floor() as i32,
+                            mob.position[1].floor() as i32,
+                            mob.position[2].floor() as i32,
+                        ];
+                        let mut cells = HashSet::new();
+                        for dx in -reach..=reach {
+                            for dy in -reach..=reach {
+                                for dz in -reach..=reach {
+                                    let pos = BlockPos::new(
+                                        center[0] + dx,
+                                        center[1] + dy,
+                                        center[2] + dz,
+                                    );
+                                    if level.is_loaded(pos)
+                                        && world
+                                            .resources
+                                            .behaviours
+                                            .facts(level.block_state(pos))
+                                            .flags
+                                            & state_flags::FULL_COLLISION
+                                            != 0
+                                    {
+                                        cells.insert([pos.x, pos.y, pos.z]);
+                                    }
+                                }
+                            }
+                        }
+                        cells
+                    };
                     for player in &mob_targets {
                         let distance = (0..3)
                             .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
                             .sum::<f64>()
                             .sqrt();
-                        let damage = explosion_damage(radius, distance);
+                        let exposure =
+                            explosion_exposure(mob.position, player.position, 0.6, 1.8, &|cell| {
+                                solid_cells.contains(&cell)
+                            });
+                        let damage = explosion_damage(radius, distance, exposure);
                         if damage > 0.0 {
                             let dx = player.position[0] - mob.position[0];
                             let dz = player.position[2] - mob.position[2];
@@ -5884,7 +5947,14 @@ impl PlayServer {
                         if other.kind == "minecraft:creeper" && distance <= radius {
                             world.mob_entities.ignite_creeper(other.id);
                         }
-                        let damage = explosion_damage(radius, distance);
+                        let exposure = explosion_exposure(
+                            mob.position,
+                            other.position,
+                            other.width,
+                            other.height,
+                            &|cell| solid_cells.contains(&cell),
+                        );
+                        let damage = explosion_damage(radius, distance, exposure);
                         if damage > 0.0
                             && let Some(outcome) =
                                 world.mob_entities.hurt(other.id, damage, [0.0; 3])
@@ -5948,15 +6018,18 @@ impl PlayServer {
                                 }
                             }
                         }
-                        let resident_mut = runtime
-                            .dimension_mut("minecraft:overworld")
-                            .expect("the PLAY Overworld is registered")
-                            .resident_mut();
-                        for pos in doomed {
-                            resident_mut.destroy_block(&world.resources.behaviours, pos, false);
-                        }
+                        explosion_doomed.extend(doomed);
                     }
                 }
+            }
+        }
+        if !explosion_doomed.is_empty() {
+            let resident_mut = runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the PLAY Overworld is registered")
+                .resident_mut();
+            for pos in explosion_doomed {
+                resident_mut.destroy_block(&world.resources.behaviours, pos, false);
             }
         }
         let changes = runtime.take_block_changes();
@@ -10748,14 +10821,45 @@ fn spawn_mob_death_loot(
 /// Ground search for a natural monster spawn: the highest solid block in
 /// the column window with two open blocks above it and raw brightness at
 /// most 7 at feet level (vanilla monster darkness, simplified).
-/// Vanilla explosion damage at `distance` from the centre, full exposure:
-/// impact falls linearly to zero at twice the radius.
-fn explosion_damage(radius: f64, distance: f64) -> f32 {
-    let impact = 1.0 - distance / (2.0 * radius);
+/// Vanilla explosion damage at `distance` from the centre: impact
+/// falls linearly to zero at twice the radius, scaled by the exposed
+/// fraction of the target (`getSeenPercent`).
+fn explosion_damage(radius: f64, distance: f64, exposure: f64) -> f32 {
+    let impact = (1.0 - distance / (2.0 * radius)) * exposure.clamp(0.0, 1.0);
     if impact <= 0.0 {
         return 0.0;
     }
     (((impact * impact + impact) / 2.0) * 7.0 * 2.0 * radius + 1.0) as f32
+}
+
+/// Exposed fraction of an entity box to an explosion centre: sample
+/// points across the box (vanilla `getSeenPercent` grid, simplified to
+/// 3x3x3) and raycast each to the centre through full-collision cells.
+fn explosion_exposure(
+    center: [f64; 3],
+    position: [f64; 3],
+    width: f64,
+    height: f64,
+    is_solid: &dyn Fn([i32; 3]) -> bool,
+) -> f64 {
+    let mut seen = 0;
+    let mut total = 0;
+    for fx in [-0.5, 0.0, 0.5] {
+        for fy in [0.05, 0.5, 0.95] {
+            for fz in [-0.5, 0.0, 0.5] {
+                total += 1;
+                let sample = [
+                    position[0] + fx * width,
+                    position[1] + fy * height,
+                    position[2] + fz * width,
+                ];
+                if has_line_of_sight(sample, center, |cell| is_solid(cell)) {
+                    seen += 1;
+                }
+            }
+        }
+    }
+    f64::from(seen) / f64::from(total)
 }
 
 /// Line of sight between two eye points: sampled every quarter block,
@@ -19421,6 +19525,7 @@ fn explode_at(
     targets: &[BroadcastedPlayer],
     position: [f64; 3],
     radius: f64,
+    is_solid: &dyn Fn([i32; 3]) -> bool,
     deferred_mob_loot: &mut Vec<(String, [f64; 3], f64)>,
 ) -> Result<(), String> {
     world.publish_named_sound(position, "minecraft:entity.generic.explode", 4.0, 0.7)?;
@@ -19429,7 +19534,8 @@ fn explode_at(
             .map(|axis| (player.position[axis] - position[axis]).powi(2))
             .sum::<f64>()
             .sqrt();
-        let damage = explosion_damage(radius, distance);
+        let exposure = explosion_exposure(position, player.position, 0.6, 1.8, is_solid);
+        let damage = explosion_damage(radius, distance, exposure);
         if damage > 0.0 {
             let dx = player.position[0] - position[0];
             let dz = player.position[2] - position[2];
@@ -19442,7 +19548,11 @@ fn explode_at(
                     damage_name: "minecraft:explosion",
                     attacker_name: None,
                     effect: None,
-                    knockback: [dx / horizontal * 0.8, 0.4, dz / horizontal * 0.8],
+                    knockback: [
+                        dx / horizontal * 0.8 * exposure,
+                        0.4 * exposure,
+                        dz / horizontal * 0.8 * exposure,
+                    ],
                 },
             );
         }
@@ -19452,7 +19562,8 @@ fn explode_at(
             .map(|axis| (mob.position[axis] - position[axis]).powi(2))
             .sum::<f64>()
             .sqrt();
-        let damage = explosion_damage(radius, distance);
+        let exposure = explosion_exposure(position, mob.position, mob.width, mob.height, is_solid);
+        let damage = explosion_damage(radius, distance, exposure);
         if damage > 0.0
             && let Some(outcome) = world.mob_entities.hurt(mob.id, damage, [0.0; 3])
         {
@@ -22052,11 +22163,34 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn explosion_exposure_is_blocked_by_a_wall() {
+        let center = [0.5, 65.0, 0.5];
+        let target = [4.5, 64.0, 0.5];
+        assert_eq!(
+            explosion_exposure(center, target, 0.6, 1.8, &|_| false),
+            1.0
+        );
+        // A full wall at x=2 between centre and target hides the box.
+        assert_eq!(
+            explosion_exposure(center, target, 0.6, 1.8, &|cell| cell[0] == 2),
+            0.0
+        );
+        // Half-height wall leaves the top samples exposed.
+        let partial = explosion_exposure(center, target, 0.6, 1.8, &|cell| {
+            cell[0] == 2 && cell[1] <= 64
+        });
+        assert!(partial > 0.0 && partial < 1.0, "partial={partial}");
+    }
+
+    #[test]
     fn explosion_damage_falls_to_zero_at_twice_the_radius() {
-        assert!(explosion_damage(3.0, 0.0) > 40.0);
-        assert!(explosion_damage(3.0, 3.0) < explosion_damage(3.0, 0.0));
-        assert_eq!(explosion_damage(3.0, 6.0), 0.0);
-        assert_eq!(explosion_damage(3.0, 9.0), 0.0);
+        assert!(explosion_damage(3.0, 0.0, 1.0) > 40.0);
+        assert!(explosion_damage(3.0, 3.0, 1.0) < explosion_damage(3.0, 0.0, 1.0));
+        assert_eq!(explosion_damage(3.0, 6.0, 1.0), 0.0);
+        assert_eq!(explosion_damage(3.0, 9.0, 1.0), 0.0);
+        assert_eq!(explosion_damage(3.0, 0.0, 0.0), 0.0);
+        assert!(explosion_damage(3.0, 1.0, 0.5) < explosion_damage(3.0, 1.0, 1.0));
     }
 
     #[test]

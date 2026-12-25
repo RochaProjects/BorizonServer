@@ -2950,7 +2950,13 @@ impl PlayServer {
                         .map(|axis| (target.position[axis] - mob.position[axis]).powi(2))
                         .sum::<f64>()
                         .sqrt();
-                    if distance <= 4.0 || mob.aggro || mob_sees_player(&mob, target) {
+                    // Detection range scales with the target's
+                    // visibility (sneaking/invisible); a provoked
+                    // mob keeps its target regardless.
+                    let detected = mob.aggro
+                        || (distance <= follow_range * visibility_percent(target)
+                            && (distance <= 4.0 || mob_sees_player(&mob, target)));
+                    if detected {
                         world
                             .mob_entities
                             .remember_target(mob.id, target.position, mob.age_ticks);
@@ -3494,8 +3500,8 @@ impl PlayServer {
                     // threat behind a wall is ignored. Steering is the
                     // existing straight-line flee with a jump when
                     // blocked; the vanilla random retreat destination
-                    // with an A* path and visibility-percent range
-                    // scaling (sneaking/invisible) are later slices.
+                    // with an A* path is a later slice; the radius
+                    // scales with the player's visibility percent.
                     if matches!(mob.kind.as_str(), "minecraft:ocelot" | "minecraft:rabbit") {
                         let trusting = mob.owner.is_some();
                         let mut threat: Option<([f64; 3], AvoidGoal)> = None;
@@ -3521,8 +3527,9 @@ impl PlayServer {
                                         .sum::<f64>();
                                     (distance_squared, player)
                                 })
-                                .filter(|(distance_squared, _)| {
-                                    *distance_squared <= goal.radius * goal.radius
+                                .filter(|(distance_squared, player)| {
+                                    let radius = goal.radius * visibility_percent(player);
+                                    *distance_squared <= radius * radius
                                 })
                                 .filter(|(_, player)| mob_sees_player(mob, player))
                                 .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -3688,14 +3695,16 @@ impl PlayServer {
                     .map(|axis| (target.position[axis] - mob.position[axis]).powi(2))
                     .sum::<f64>()
                     .sqrt();
-                let effective =
-                    if target_distance <= 4.0 || mob.aggro || mob_sees_player(mob, target) {
-                        target.position
-                    } else if mob.age_ticks.saturating_sub(mob.last_seen_tick) < 100 {
-                        mob.last_seen_pos?
-                    } else {
-                        return None;
-                    };
+                let effective = if mob.aggro
+                    || (target_distance <= follow_range * visibility_percent(target)
+                        && (target_distance <= 4.0 || mob_sees_player(mob, target)))
+                {
+                    target.position
+                } else if mob.age_ticks.saturating_sub(mob.last_seen_tick) < 100 {
+                    mob.last_seen_pos?
+                } else {
+                    return None;
+                };
                 let dx = effective[0] - mob.position[0];
                 let dz = effective[2] - mob.position[2];
                 let horizontal = (dx * dx + dz * dz).sqrt();
@@ -9156,6 +9165,11 @@ impl PlayerSession {
         i8::from(self.fire_ticks > 0)
             | (i8::from(self.input_flags & 0x20 != 0) << 1)
             | (i8::from(self.sprinting) << 3)
+            | (i8::from(
+                self.active_effects
+                    .values()
+                    .any(|effect| effect.name == "minecraft:invisibility"),
+            ) << 5)
     }
     fn update_pose_after_movement(&mut self, world: &PreparedPlayWorld) {
         let crouching = self.input_flags & 0x20 != 0;
@@ -12104,6 +12118,31 @@ enum AvoidThreat {
 /// wolves (10) and monsters (4). The killer bunny variant flees
 /// nothing in vanilla; variants are not modelled yet, so a summoned
 /// rabbit always flees.
+/// Vanilla `LivingEntity.getVisibilityPercent`: sneaking scales
+/// detection range by 0.8; invisibility by `0.7 * armor_cover`
+/// (cover floored at 0.1, so 0.07 bare and 0.7 in full armor).
+/// Armor cover is the equipped armor-piece fraction.
+fn visibility_percent(player: &BroadcastedPlayer) -> f64 {
+    let mut percent = 1.0;
+    if player.pose == PlayerPose::Crouching {
+        percent *= 0.8;
+    }
+    if player
+        .effects
+        .iter()
+        .any(|effect| effect.name == "minecraft:invisibility")
+    {
+        let armor_pieces = player
+            .equipment
+            .iter()
+            .filter(|(slot, stack)| (2..=5).contains(slot) && stack.is_some())
+            .count();
+        let cover = (armor_pieces as f64 / 4.0).max(0.1);
+        percent *= 0.7 * cover;
+    }
+    percent
+}
+
 fn avoid_goal(kind: &str, threat: AvoidThreat, trusting: bool) -> Option<AvoidGoal> {
     match (kind, threat) {
         ("minecraft:ocelot", AvoidThreat::Player) if !trusting => Some(AvoidGoal {
@@ -30027,6 +30066,48 @@ mod tests {
         assert!(avoid_velocity(mob, [0.5, 67.0, 0.5], ocelot, 0.3).is_none());
         let rabbit = avoid_goal("minecraft:rabbit", AvoidThreat::Player, false).unwrap();
         assert!(avoid_velocity(mob, [8.5, 72.0, 0.5], rabbit, 0.3).is_none());
+    }
+
+    #[test]
+    fn visibility_percent_scales_sneaking_and_invisibility() {
+        let mut player = BroadcastedPlayer {
+            entity_id: 1,
+            uuid: 1,
+            name: "Probe".into(),
+            position: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: true,
+            game_mode: 0,
+            shared_flags: 0,
+            frozen_ticks: 0,
+            pose: PlayerPose::Standing,
+            effects: Vec::new(),
+            equipment: Vec::new(),
+            using_hand: None,
+            sleeping: false,
+            experience_level: 0,
+            experience_total: 0,
+        };
+        assert_eq!(visibility_percent(&player), 1.0);
+        player.pose = PlayerPose::Crouching;
+        assert!((visibility_percent(&player) - 0.8).abs() < 1e-9);
+        player.pose = PlayerPose::Standing;
+        player.effects.push(ActiveStatusEffect {
+            id: 14,
+            name: "minecraft:invisibility".into(),
+            duration: 100,
+            amplifier: 0,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+            hidden: None,
+        });
+        // Bare invisible: 0.7 * 0.1 floor cover.
+        assert!((visibility_percent(&player) - 0.07).abs() < 1e-9);
+        // Full armor invisible: 0.7.
+        player.equipment = (2..=5).map(|slot| (slot, Some(Stack::new(1, 1)))).collect();
+        assert!((visibility_percent(&player) - 0.7).abs() < 1e-9);
     }
 
     #[test]

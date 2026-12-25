@@ -6548,6 +6548,115 @@ impl PlayServer {
                 }
             }
         }
+        // Natural ambient/water spawning: datapack categories beyond
+        // monster/creature. Ambient (bats) needs a dark air cell;
+        // water categories need a water cell. Vanilla caps: ambient
+        // 15, water_creature 5, water_ambient 20,
+        // underground_water_creature 5, axolotls 5 per player.
+        // No built-in fallback pool: without datapack lists these
+        // categories simply do not spawn.
+        if runtime.game_time().rem_euclid(400) == 200 && runtime.game_rules().bool("spawn_mobs") {
+            let players: Vec<_> = world
+                .player_broadcast
+                .all()
+                .into_iter()
+                .filter(|player| matches!(player.game_mode, 0 | 2))
+                .collect();
+            if !players.is_empty() {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                for (category, cap, water) in [
+                    ("ambient", 15, false),
+                    ("water_creature", 5, true),
+                    ("water_ambient", 20, true),
+                    ("underground_water_creature", 5, true),
+                    ("axolotls", 5, true),
+                ] {
+                    let count = world
+                        .mob_entities
+                        .all()
+                        .iter()
+                        .filter(|mob| {
+                            world.resources.biome_spawns.values().any(|categories| {
+                                categories.get(category).is_some_and(|list| {
+                                    list.iter().any(|entry| entry.kind == mob.kind)
+                                })
+                            })
+                        })
+                        .count();
+                    if count >= cap * players.len() {
+                        continue;
+                    }
+                    for player in &players {
+                        for _ in 0..4 {
+                            let angle = random.next_double() * std::f64::consts::TAU;
+                            let distance = 24.0 + random.next_double() * 8.0;
+                            let x = (player.position[0] + angle.sin() * distance).floor() as i32;
+                            let z = (player.position[2] + angle.cos() * distance).floor() as i32;
+                            let level = resident.level();
+                            // Scan the column around the player for a
+                            // suitable cell: water for water categories,
+                            // dark open air for ambient.
+                            let mut spot = None;
+                            for y in (player.position[1].floor() as i32 - 16)
+                                ..=(player.position[1].floor() as i32 + 8)
+                            {
+                                let pos = BlockPos::new(x, y, z);
+                                if !level.is_loaded(pos) {
+                                    continue;
+                                }
+                                let name = world
+                                    .resources
+                                    .registry
+                                    .state(level.block_state(pos))
+                                    .map(|block| block.name.as_str())
+                                    .unwrap_or("");
+                                let suitable = if water {
+                                    name == "minecraft:water"
+                                } else {
+                                    (name == "minecraft:air" || name == "minecraft:cave_air")
+                                        && (level.sky_light(pos) - level.sky_darken())
+                                            .max(level.block_light(pos))
+                                            <= 4
+                                };
+                                if suitable {
+                                    spot = Some(y);
+                                    break;
+                                }
+                            }
+                            let Some(y) = spot else { continue };
+                            let biome = level.biome_name(BlockPos::new(x, y, z)).unwrap_or("");
+                            let Some((definition, pack)) =
+                                pick_biome_spawn(world, biome, category, &[], &mut random)
+                            else {
+                                continue;
+                            };
+                            let max_health = world
+                                .resources
+                                .entity_attribute_default(definition.kind, "minecraft:max_health")
+                                .map(|value| value as f32)
+                                .filter(|value| value.is_finite() && *value > 0.0)
+                                .unwrap_or(definition.max_health);
+                            for member in 0..pack {
+                                world.mob_entities.spawn(
+                                    definition,
+                                    [
+                                        f64::from(x) + 0.5 + f64::from(member as i32 % 2) * 1.5,
+                                        f64::from(y),
+                                        f64::from(z) + 0.5 + f64::from(member as i32 / 2) * 1.5,
+                                    ],
+                                    (random.next_double() * 360.0) as f32,
+                                    max_health,
+                                )?;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         // Creeper fuse and explosion: swell while a target is inside 3
         // blocks, wind down when it leaves, explode at max swell. Block
         // destruction honours `mob_griefing`; damage falls off with

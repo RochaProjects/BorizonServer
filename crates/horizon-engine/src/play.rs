@@ -10285,8 +10285,10 @@ fn process_mob_interact(
     }
     // Villager trading: right-click opens the merchant menu (name tag
     // still renames, like vanilla).
-    if mob.kind == "minecraft:villager"
-        && !mob.baby
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:villager" | "minecraft:wandering_trader"
+    ) && !mob.baby
         && held.as_deref() != Some("minecraft:name_tag")
     {
         return open_merchant_menu(writer, player, world, &mob);
@@ -16820,20 +16822,24 @@ fn world_day(world: &PreparedPlayWorld) -> i64 {
         .div_euclid(24_000)
 }
 
+fn offers_for_mob(mob: &MobEntity) -> Vec<crate::mob_entity::TradeOffer> {
+    if mob.kind == "minecraft:wandering_trader" {
+        return crate::mob_entity::wandering_trader_offers();
+    }
+    let profession = mob
+        .villager_profession
+        .clone()
+        .unwrap_or_else(|| crate::mob_entity::villager_profession_for(mob.uuid).to_owned());
+    crate::mob_entity::villager_offers(&profession, mob.villager_level)
+}
+
 fn merchant_offers_packet(
     world: &PreparedPlayWorld,
     container: i32,
     mob: &MobEntity,
 ) -> Option<play::MerchantOffers> {
-    let profession = mob
-        .villager_profession
-        .clone()
-        .unwrap_or_else(|| crate::mob_entity::villager_profession_for(mob.uuid).to_owned());
     let mut offers = Vec::new();
-    for (index, offer) in crate::mob_entity::villager_offers(&profession, mob.villager_level)
-        .into_iter()
-        .enumerate()
-    {
+    for (index, offer) in offers_for_mob(mob).into_iter().enumerate() {
         let cost =
             |item: (&str, i32)| {
                 world.resources.item_ids.id(item.0).map(|id| {
@@ -16860,13 +16866,18 @@ fn merchant_offers_packet(
             demand: 0,
         });
     }
+    let trader = mob.kind == "minecraft:wandering_trader";
     Some(play::MerchantOffers {
         container,
         offers,
-        level: i32::from(mob.villager_level),
-        xp: mob.villager_xp,
-        show_progress: true,
-        can_restock: true,
+        level: if trader {
+            1
+        } else {
+            i32::from(mob.villager_level)
+        },
+        xp: if trader { 0 } else { mob.villager_xp },
+        show_progress: !trader,
+        can_restock: !trader,
     })
 }
 
@@ -16878,11 +16889,7 @@ fn merchant_result(
     menu: &OpenMerchant,
     mob: &MobEntity,
 ) -> Option<(usize, crate::mob_entity::TradeOffer, Stack)> {
-    let profession = mob
-        .villager_profession
-        .clone()
-        .unwrap_or_else(|| crate::mob_entity::villager_profession_for(mob.uuid).to_owned());
-    let offers = crate::mob_entity::villager_offers(&profession, mob.villager_level);
+    let offers = offers_for_mob(mob);
     let satisfies = |slot: &Option<Stack>, want: Option<(&str, i32)>| match (slot, want) {
         (_, None) => true,
         (Some(stack), Some((name, count))) => {
@@ -16946,7 +16953,9 @@ fn open_merchant_menu(
     if player.merchant.is_some() {
         close_merchant_menu(writer, player, Some(world), true)?;
     }
-    world.mob_entities.restock_trades(mob.id, world_day(world));
+    if mob.kind == "minecraft:villager" {
+        world.mob_entities.restock_trades(mob.id, world_day(world));
+    }
     let Some(mob) = world.mob_entities.get(mob.id) else {
         return Ok(());
     };
@@ -16963,7 +16972,14 @@ fn open_merchant_menu(
         )]),
         None => horizon_world::nbt::Tag::compound([(
             "translate",
-            horizon_world::nbt::Tag::String("entity.minecraft.villager".into()),
+            horizon_world::nbt::Tag::String(
+                if mob.kind == "minecraft:wandering_trader" {
+                    "entity.minecraft.wandering_trader"
+                } else {
+                    "entity.minecraft.villager"
+                }
+                .into(),
+            ),
         )]),
     };
     writer
@@ -17061,11 +17077,7 @@ fn process_select_trade(
     let Some(mob) = world.mob_entities.get(menu.villager_id) else {
         return close_merchant_menu(writer, player, Some(world), true);
     };
-    let profession = mob
-        .villager_profession
-        .clone()
-        .unwrap_or_else(|| crate::mob_entity::villager_profession_for(mob.uuid).to_owned());
-    let offers = crate::mob_entity::villager_offers(&profession, mob.villager_level);
+    let offers = offers_for_mob(&mob);
     let Ok(index) = usize::try_from(index) else {
         return Ok(());
     };
@@ -17196,7 +17208,11 @@ fn process_merchant_click(
             if traded {
                 world.publish_named_sound(
                     mob.position,
-                    "minecraft:entity.villager.trade",
+                    if mob.kind == "minecraft:wandering_trader" {
+                        "minecraft:entity.wandering_trader.trade"
+                    } else {
+                        "minecraft:entity.villager.trade"
+                    },
                     1.0,
                     1.0,
                 )?;

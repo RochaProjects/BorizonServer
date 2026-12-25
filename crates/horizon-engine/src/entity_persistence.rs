@@ -447,20 +447,24 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
             ]),
         );
         put(&mut tag, "Xp", Tag::Int(mob.villager_xp.clamp(0, 250)));
-        if !mob.trade_uses.is_empty() {
-            // Vanilla Offers shape; only uses are modelled, the offer
-            // list itself is rebuilt from profession/level on open.
-            let recipes = mob
-                .trade_uses
-                .iter()
-                .map(|uses| Tag::compound([("uses", Tag::Int(*uses))]))
-                .collect();
-            put(
-                &mut tag,
-                "Offers",
-                Tag::compound([("Recipes", Tag::List(recipes))]),
-            );
-        }
+    }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:villager" | "minecraft:wandering_trader"
+    ) && !mob.trade_uses.is_empty()
+    {
+        // Vanilla Offers shape; only uses are modelled, the offer
+        // list itself is rebuilt from profession/level on open.
+        let recipes = mob
+            .trade_uses
+            .iter()
+            .map(|uses| Tag::compound([("uses", Tag::Int(*uses))]))
+            .collect();
+        put(
+            &mut tag,
+            "Offers",
+            Tag::compound([("Recipes", Tag::List(recipes))]),
+        );
     }
     if mob.saddled {
         put(&mut tag, "Saddled", Tag::Byte(1));

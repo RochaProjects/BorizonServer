@@ -1540,6 +1540,44 @@ pub(crate) fn villager_offers(profession: &str, level: u8) -> Vec<TradeOffer> {
     all.into_iter().take(unlocked).collect()
 }
 
+/// Wandering trader offers (emerald for exotic goods, vanilla shape).
+pub(crate) fn wandering_trader_offers() -> Vec<TradeOffer> {
+    use offer as o;
+    let e = "minecraft:emerald";
+    vec![
+        o((e, 1), ("minecraft:fern", 1), 12, 1),
+        o((e, 1), ("minecraft:glowstone", 1), 12, 1),
+        o((e, 1), ("minecraft:kelp", 1), 12, 1),
+        o((e, 1), ("minecraft:sea_pickle", 1), 12, 1),
+        o((e, 3), ("minecraft:nautilus_shell", 1), 12, 1),
+        o((e, 5), ("minecraft:blue_ice", 1), 12, 1),
+        o((e, 1), ("minecraft:pumpkin", 1), 4, 1),
+        o((e, 1), ("minecraft:packed_ice", 1), 6, 1),
+        o((e, 2), ("minecraft:podzol", 3), 12, 1),
+        o((e, 1), ("minecraft:acacia_sapling", 1), 8, 1),
+        o((e, 1), ("minecraft:birch_sapling", 1), 8, 1),
+        o((e, 1), ("minecraft:dark_oak_sapling", 1), 8, 1),
+        o((e, 1), ("minecraft:jungle_sapling", 1), 8, 1),
+        o((e, 1), ("minecraft:oak_sapling", 1), 8, 1),
+        o((e, 1), ("minecraft:spruce_sapling", 1), 8, 1),
+        o((e, 1), ("minecraft:allium", 1), 12, 1),
+        o((e, 1), ("minecraft:azure_bluet", 1), 12, 1),
+        o((e, 1), ("minecraft:cornflower", 1), 12, 1),
+        o((e, 1), ("minecraft:lily_of_the_valley", 1), 12, 1),
+        o((e, 1), ("minecraft:orange_tulip", 1), 12, 1),
+        o((e, 1), ("minecraft:oxeye_daisy", 1), 12, 1),
+        o((e, 1), ("minecraft:pink_tulip", 1), 12, 1),
+        o((e, 1), ("minecraft:poppy", 1), 12, 1),
+        o((e, 1), ("minecraft:red_tulip", 1), 12, 1),
+        o((e, 1), ("minecraft:white_tulip", 1), 12, 1),
+        o((e, 1), ("minecraft:dandelion", 1), 12, 1),
+        o((e, 1), ("minecraft:pointed_dripstone", 1), 8, 1),
+        o((e, 1), ("minecraft:rooted_dirt", 2), 12, 1),
+        o((e, 1), ("minecraft:moss_block", 2), 12, 1),
+        o((e, 2), ("minecraft:dripstone_block", 1), 12, 1),
+    ]
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MobEntity {
     pub(crate) id: i32,

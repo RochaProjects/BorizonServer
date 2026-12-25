@@ -8029,6 +8029,8 @@ struct PlayerSession {
     known_recipes: BTreeSet<String>,
     recipes_to_display: BTreeSet<String>,
     advancements_done: std::collections::HashMap<String, Vec<String>>,
+    /// Queued advancement trigger events: (trigger, entity kind, item).
+    pending_advancement_triggers: Vec<(&'static str, Option<String>, Option<String>)>,
     experience_pickup_delay: u8,
     input_flags: u8,
     sprinting: bool,
@@ -8324,6 +8326,7 @@ impl PlayerSession {
             recipe_book_settings: [(false, false); 4],
             known_recipes: BTreeSet::new(),
             advancements_done: std::collections::HashMap::new(),
+            pending_advancement_triggers: Vec::new(),
             recipes_to_display: BTreeSet::new(),
             experience_pickup_delay: 0,
             input_flags: 0,
@@ -8831,6 +8834,7 @@ fn run_play_session(
             }
             if let Some(world) = world {
                 validate_open_menus(writer, player, world)?;
+                drain_advancement_triggers(writer, player, world)?;
             }
             advance_player_mining(writer, player, world)?;
             apply_pending_player_attacks(writer, player, world)?;
@@ -9062,6 +9066,150 @@ fn refresh_advancement_triggers(
             .encode(),
         )
         .map_err(|error| format!("send advancement progress: {error}"))
+}
+
+/// Whether one criterion's conditions match a queued trigger event.
+/// Supported shapes: no conditions, entity/child `entity_type`
+/// predicates, item predicates and player location Y bounds. Anything
+/// richer (components, tags, damage predicates...) does not grant yet
+/// rather than granting wrongly.
+fn advancement_conditions_match(
+    conditions: &serde_json::Value,
+    entity_kind: Option<&str>,
+    item: Option<&str>,
+    player_y: f64,
+) -> bool {
+    let Some(conditions) = conditions.as_object() else {
+        return conditions.is_null();
+    };
+    for (key, value) in conditions {
+        let matched = match key.as_str() {
+            "entity" | "child" | "parent" | "partner" => {
+                let Some(predicate) = value["predicate"].as_object() else {
+                    return false;
+                };
+                predicate.iter().all(|(name, want)| {
+                    if name != "minecraft:entity_type" {
+                        return false;
+                    }
+                    let wanted: Vec<&str> = match want {
+                        serde_json::Value::String(single) => vec![single.as_str()],
+                        serde_json::Value::Array(list) => {
+                            list.iter().filter_map(|v| v.as_str()).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    entity_kind.is_some_and(|kind| wanted.contains(&kind))
+                })
+            }
+            "item" => {
+                let Some(predicate) = value.as_object() else {
+                    return false;
+                };
+                predicate.iter().all(|(name, want)| {
+                    if name != "items" {
+                        return false;
+                    }
+                    let wanted: Vec<&str> = match want {
+                        serde_json::Value::String(single) => vec![single.as_str()],
+                        serde_json::Value::Array(list) => {
+                            list.iter().filter_map(|v| v.as_str()).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    item.is_some_and(|item| wanted.contains(&item))
+                })
+            }
+            "player" => {
+                let Some(predicate) = value["predicate"].as_object() else {
+                    return false;
+                };
+                predicate.iter().all(|(name, want)| {
+                    if name != "minecraft:location" {
+                        return false;
+                    }
+                    let y = &want["position"]["y"];
+                    let min_ok = y["min"].as_f64().is_none_or(|min| player_y >= min);
+                    let max_ok = y["max"].as_f64().is_none_or(|max| player_y <= max);
+                    min_ok && max_ok && (y["min"].is_number() || y["max"].is_number())
+                })
+            }
+            _ => false,
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+/// Grant criteria for queued trigger events (kill, trade, tame,
+/// consume, sleep, ride) and sync the progress delta.
+fn drain_advancement_triggers(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    if player.pending_advancement_triggers.is_empty() {
+        return Ok(());
+    }
+    let events = std::mem::take(&mut player.pending_advancement_triggers);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+    let mut progress = Vec::new();
+    for (id, definition) in world.resources.loot.advancements() {
+        let Some(criteria) = definition["criteria"].as_object() else {
+            continue;
+        };
+        let done = player.advancements_done.entry(id.clone()).or_default();
+        let mut granted = Vec::new();
+        for (name, criterion) in criteria {
+            if done.contains(name) {
+                continue;
+            }
+            let Some(trigger) = criterion["trigger"].as_str() else {
+                continue;
+            };
+            let matched = events.iter().any(|(event_trigger, kind, item)| {
+                *event_trigger == trigger
+                    && advancement_conditions_match(
+                        &criterion["conditions"],
+                        kind.as_deref(),
+                        item.as_deref(),
+                        player.position[1],
+                    )
+            });
+            if matched {
+                done.push(name.clone());
+                granted.push((name.clone(), Some(now)));
+            }
+        }
+        if done.is_empty() {
+            player.advancements_done.remove(id);
+        }
+        if !granted.is_empty() {
+            progress.push((id.clone(), granted));
+        }
+    }
+    if progress.is_empty() {
+        return Ok(());
+    }
+    writer
+        .send(
+            &play::Clientbound::UpdateAdvancements(
+                horizon_protocol::packets::play::UpdateAdvancements {
+                    reset: false,
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    progress,
+                    show: true,
+                },
+            )
+            .encode(),
+        )
+        .map_err(|error| format!("send advancement trigger progress: {error}"))
 }
 
 fn refresh_recipe_unlocks(
@@ -9701,6 +9849,11 @@ fn process_player_attack(
         );
     }
     if outcome.died {
+        attacker.pending_advancement_triggers.push((
+            "minecraft:player_killed_entity",
+            Some(mob.kind.clone()),
+            None,
+        ));
         spawn_mob_death_loot(world, &mob.kind, outcome.position, mob.width, true)?;
         if mob.kind == "minecraft:ender_dragon"
             && let Some(stack) = item_stack_by_name(world, "minecraft:dragon_egg", 1)
@@ -10004,6 +10157,11 @@ fn process_mob_interact(
             }
             world.mob_entities.set_owner(target_id, player.name.clone());
             world.publish_entity_status(target_id, mob.position, 7)?;
+            player.pending_advancement_triggers.push((
+                "minecraft:tame_animal",
+                Some(mob.kind.clone()),
+                None,
+            ));
         }
         if world
             .mob_entities
@@ -10027,6 +10185,11 @@ fn process_mob_interact(
             player
                 .known_passengers
                 .insert(target_id, vec![player.entity_id]);
+            player.pending_advancement_triggers.push((
+                "minecraft:started_riding",
+                Some(mob.kind.clone()),
+                None,
+            ));
         }
         return Ok(());
     }
@@ -10303,6 +10466,11 @@ fn process_mob_interact(
             if roll < 1.0 / 3.0 {
                 world.mob_entities.set_owner(target_id, player.name.clone());
                 world.publish_entity_status(target_id, mob.position, 7)?;
+                player.pending_advancement_triggers.push((
+                    "minecraft:tame_animal",
+                    Some(mob.kind.clone()),
+                    None,
+                ));
             } else {
                 world.publish_entity_status(target_id, mob.position, 6)?;
             }
@@ -10325,6 +10493,11 @@ fn process_mob_interact(
             }
             world.mob_entities.set_owner(target_id, player.name.clone());
             world.publish_entity_status(target_id, mob.position, 7)?;
+            player.pending_advancement_triggers.push((
+                "minecraft:tame_animal",
+                Some(mob.kind.clone()),
+                None,
+            ));
         }
         ("minecraft:wolf", "minecraft:bone")
         | ("minecraft:cat", "minecraft:cod" | "minecraft:salmon")
@@ -10346,6 +10519,11 @@ fn process_mob_interact(
                 world.mob_entities.set_owner(target_id, player.name.clone());
                 world.mob_entities.heal(target_id, mob.max_health);
                 world.publish_entity_status(target_id, mob.position, 7)?;
+                player.pending_advancement_triggers.push((
+                    "minecraft:tame_animal",
+                    Some(mob.kind.clone()),
+                    None,
+                ));
             } else {
                 world.publish_entity_status(target_id, mob.position, 6)?;
             }
@@ -15178,6 +15356,11 @@ fn finish_food_use(
         return Ok(());
     }
     let held_count = held.count;
+    player.pending_advancement_triggers.push((
+        "minecraft:consume_item",
+        None,
+        world.resources.item_ids.name(item_id).map(str::to_owned),
+    ));
     emit_consumable_feedback(world, player, held.clone(), &food)?;
     if let (Some(nutrition), Some(saturation)) = (food.nutrition, food.saturation) {
         player.food.eat_properties(nutrition, saturation);
@@ -16216,6 +16399,11 @@ fn process_use_item_on(
                 };
                 if (12_542..23_460).contains(&daytime) {
                     player.sleeping = true;
+                    player.pending_advancement_triggers.push((
+                        "minecraft:slept_in_bed",
+                        None,
+                        None,
+                    ));
                 } else {
                     writer
                         .send(
@@ -16837,6 +17025,11 @@ fn process_merchant_click(
                     )?;
                 }
                 traded = true;
+                player.pending_advancement_triggers.push((
+                    "minecraft:villager_trade",
+                    Some(mob.kind.clone()),
+                    None,
+                ));
                 if packet.input == 0 {
                     break;
                 }
@@ -21808,6 +22001,54 @@ mod tests {
                 overlay: false,
             })
         );
+    }
+
+    #[test]
+    #[test]
+    fn advancement_conditions_match_supported_shapes_only() {
+        let entity = serde_json::json!({"entity": {"predicate": {"minecraft:entity_type": "minecraft:zombie"}}});
+        assert!(advancement_conditions_match(
+            &entity,
+            Some("minecraft:zombie"),
+            None,
+            64.0
+        ));
+        assert!(!advancement_conditions_match(
+            &entity,
+            Some("minecraft:blaze"),
+            None,
+            64.0
+        ));
+        // Component predicates (cat variants) do not grant yet.
+        let variant = serde_json::json!({"entity": {"predicate": {"minecraft:components": {"minecraft:cat/variant": "minecraft:black"}}}});
+        assert!(!advancement_conditions_match(
+            &variant,
+            Some("minecraft:cat"),
+            None,
+            64.0
+        ));
+        let item = serde_json::json!({"item": {"items": ["minecraft:apple", "minecraft:bread"]}});
+        assert!(advancement_conditions_match(
+            &item,
+            None,
+            Some("minecraft:bread"),
+            64.0
+        ));
+        assert!(!advancement_conditions_match(
+            &item,
+            None,
+            Some("minecraft:beef"),
+            64.0
+        ));
+        let height = serde_json::json!({"player": {"predicate": {"minecraft:location": {"position": {"y": {"min": 319.0}}}}}});
+        assert!(advancement_conditions_match(&height, None, None, 320.0));
+        assert!(!advancement_conditions_match(&height, None, None, 64.0));
+        assert!(advancement_conditions_match(
+            &serde_json::Value::Null,
+            None,
+            None,
+            64.0
+        ));
     }
 
     #[test]

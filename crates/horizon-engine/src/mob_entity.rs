@@ -1779,6 +1779,9 @@ pub(crate) struct MobEntity {
     pub(crate) sitting: bool,
     /// Sheep wool colour nibble (0 white, 14 red after wololo).
     pub(crate) wool_color: u8,
+    /// Rabbit variant id (`RabbitType`): 0-5 coats, 99 the killer
+    /// bunny (`Rabbit.Variant.EVIL`, confirmed in the official jar).
+    pub(crate) rabbit_variant: u8,
     /// Creeper lit by flint and steel: fuse runs regardless of target.
     pub(crate) ignited: bool,
     /// Block an enderman is carrying, by registry name.
@@ -1889,6 +1892,15 @@ impl Default for MobEntityStore {
     }
 }
 
+impl MobEntity {
+    /// The killer bunny (`Rabbit.Variant.EVIL`, id 99): hostile,
+    /// flees nothing. Only reachable through saved NBT today, like
+    /// vanilla (it never spawns naturally).
+    pub(crate) fn is_killer_bunny(&self) -> bool {
+        self.kind == "minecraft:rabbit" && self.rabbit_variant == 99
+    }
+}
+
 impl MobEntityStore {
     pub(crate) fn with_allocator(entity_ids: EntityIdAllocator) -> Self {
         Self {
@@ -1948,6 +1960,7 @@ impl MobEntityStore {
                 owner: None,
                 sitting: false,
                 wool_color: 0,
+                rabbit_variant: 0,
                 ignited: false,
                 carried_block: None,
                 water_ticks: 0,
@@ -2041,6 +2054,7 @@ impl MobEntityStore {
                 owner: None,
                 sitting: false,
                 wool_color: 0,
+                rabbit_variant: 0,
                 ignited: false,
                 carried_block: None,
                 water_ticks: 0,
@@ -2530,6 +2544,17 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.carried_block = block;
+        }
+    }
+
+    pub(crate) fn set_rabbit_variant(&self, id: i32, variant: u8) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.rabbit_variant = variant;
+            if mob.is_killer_bunny() {
+                // Vanilla `requiresCustomPersistence` for the evil variant.
+                mob.persistent = true;
+            }
         }
     }
 

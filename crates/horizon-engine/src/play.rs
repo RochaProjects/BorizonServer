@@ -1781,6 +1781,7 @@ fn load_runtime_entity_chunk(
                 owner,
                 sitting,
                 wool_color,
+                rabbit_variant,
                 custom_name,
                 villager_profession,
                 villager_level,
@@ -1802,6 +1803,9 @@ fn load_runtime_entity_chunk(
                         }
                         if wool_color != 0 {
                             stores.mob_entities.set_wool_color(id, wool_color);
+                        }
+                        if rabbit_variant != 0 {
+                            stores.mob_entities.set_rabbit_variant(id, rabbit_variant);
                         }
                         if let Some(name) = custom_name {
                             stores.mob_entities.set_custom_name(id, name);
@@ -3044,7 +3048,9 @@ impl PlayServer {
         // of sight is required, and the player radius scales with
         // the visibility percent.
         let avoid_threat = |mob: &MobEntity| -> Option<([f64; 3], AvoidGoal)> {
-            if !matches!(mob.kind.as_str(), "minecraft:ocelot" | "minecraft:rabbit") {
+            if !matches!(mob.kind.as_str(), "minecraft:ocelot" | "minecraft:rabbit")
+                || mob.is_killer_bunny()
+            {
                 return None;
             }
             let trusting = mob.owner.is_some();
@@ -3141,7 +3147,9 @@ impl PlayServer {
             // farther from the threat than the mob) and store the A*
             // path to it; steering follows the waypoints. No threat
             // clears the retreat path.
-            if matches!(mob.kind.as_str(), "minecraft:ocelot" | "minecraft:rabbit") {
+            if matches!(mob.kind.as_str(), "minecraft:ocelot" | "minecraft:rabbit")
+                && !mob.is_killer_bunny()
+            {
                 if mob.age_ticks % 10 == 0 {
                     match avoid_threat(&mob) {
                         None => {
@@ -3208,7 +3216,10 @@ impl PlayServer {
             let Some(definition) = crate::mob_entity::definition(&mob.kind) else {
                 continue;
             };
-            if !definition.hostile || definition.ranged || mob.age_ticks % 10 != 0 {
+            if (!definition.hostile && !mob.is_killer_bunny())
+                || definition.ranged
+                || mob.age_ticks % 10 != 0
+            {
                 continue;
             }
             let follow_range = world
@@ -3511,6 +3522,7 @@ impl PlayServer {
                         .is_none_or(|player| wearing_gold_armor(world, player)))
                     || (mob.kind == "minecraft:zombified_piglin" && !mob.aggro);
                 if (!definition.hostile
+                    && !mob.is_killer_bunny()
                     && !(mob.aggro
                         && matches!(mob.kind.as_str(), "minecraft:bee" | "minecraft:wolf")))
                     || spider_neutral
@@ -4068,12 +4080,13 @@ impl PlayServer {
         }
         for mob in world.mob_entities.all() {
             if mob.attack_cooldown > 0
-                || !crate::mob_entity::definition(&mob.kind).is_some_and(|definition| {
-                    definition.hostile
-                        && !definition.ranged
-                        && !definition.explodes
-                        && !definition.beam
-                })
+                || !(mob.is_killer_bunny()
+                    || crate::mob_entity::definition(&mob.kind).is_some_and(|definition| {
+                        definition.hostile
+                            && !definition.ranged
+                            && !definition.explodes
+                            && !definition.beam
+                    }))
                 || (crate::mob_entity::definition(&mob.kind)
                     .is_some_and(|definition| definition.neutral_until_provoked)
                     && !mob.aggro)
@@ -12580,9 +12593,9 @@ enum AvoidThreat {
 /// `OcelotAvoidEntityGoal(player, 16, 0.8, 1.33)`, disabled once the
 /// ocelot trusts a player (modelled here by `owner`), and
 /// `RabbitAvoidEntityGoal(class, maxDist, 2.2, 2.2)` for players (8),
-/// wolves (10) and monsters (4). The killer bunny variant flees
-/// nothing in vanilla; variants are not modelled yet, so a summoned
-/// rabbit always flees.
+/// wolves (10) and monsters (4). The killer bunny variant (99)
+/// flees nothing and hunts instead; it only arrives via saved NBT,
+/// like vanilla.
 /// Vanilla `LivingEntity.getVisibilityPercent`: sneaking scales
 /// detection range by 0.8; invisibility by `0.7 * armor_cover`
 /// (cover floored at 0.1, so 0.07 bare and 0.7 in full armor).

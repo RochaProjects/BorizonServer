@@ -44,6 +44,7 @@ pub(crate) enum RestoredEntity {
         owner: Option<String>,
         sitting: bool,
         wool_color: u8,
+        rabbit_variant: u8,
         custom_name: Option<String>,
         villager_profession: Option<String>,
         villager_level: u8,
@@ -297,6 +298,9 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 wool_color: number(tag.get("Color"))
                     .map(|value| value.clamp(0, 15) as u8)
                     .unwrap_or(0),
+                rabbit_variant: number(tag.get("RabbitType"))
+                    .map(|value| value.clamp(0, 255) as u8)
+                    .unwrap_or(0),
                 custom_name: match tag.get("CustomName") {
                     Some(Tag::String(name)) => name.to_string().ok(),
                     _ => None,
@@ -424,6 +428,13 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
     if mob.kind == "minecraft:sheep" {
         put(&mut tag, "Sheared", Tag::Byte(i8::from(mob.sheared)));
         put(&mut tag, "Color", Tag::Byte(mob.wool_color as i8));
+    }
+    if mob.kind == "minecraft:rabbit" {
+        put(
+            &mut tag,
+            "RabbitType",
+            Tag::Int(i32::from(mob.rabbit_variant)),
+        );
     }
     if let Some(name) = &mob.custom_name {
         put(&mut tag, "CustomName", Tag::String(name.as_str().into()));
@@ -798,6 +809,7 @@ mod tests {
             owner: None,
             sitting: false,
             wool_color: 0,
+            rabbit_variant: 0,
             ignited: false,
             carried_block: None,
             water_ticks: 0,

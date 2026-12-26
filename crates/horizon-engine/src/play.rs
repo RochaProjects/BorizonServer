@@ -3770,13 +3770,22 @@ impl PlayServer {
                         }
                     }
                     // Passive wander: a deterministic heading per mob per
-                    // 4-second phase, idle one phase in three. Goals and
-                    // pathfinding replace this in the E3 extraction.
+                    // 4-second phase, idle one phase in three. The idle
+                    // phase runs vanilla's look goals: LookAtPlayer
+                    // (nearest player within 8 blocks) else
+                    // RandomLookAround (a fresh heading per phase).
                     let phase = mob.age_ticks / 80;
                     let hash = mob.uuid.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(23)
                         ^ (phase as u128).wrapping_mul(0xbf58476d1ce4e5b9);
                     if hash % 3 == 0 {
-                        return None;
+                        let yaw = look_at_player_yaw(mob.position, &all_players)
+                            .unwrap_or_else(|| ((hash >> 16) % 360) as f32 - 180.0);
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            vertical_velocity: None,
+                            jump_velocity: None,
+                            yaw,
+                        });
                     }
                     let angle = (hash % 628) as f64 / 100.0;
                     let speed = world
@@ -7277,19 +7286,29 @@ impl PlayServer {
         self.world.max_players
     }
 
-    fn register_player(&self, uuid: u128, name: &str) -> Result<i32, String> {
+    fn register_player(&self, uuid: u128) -> Result<(i32, Option<i32>), String> {
         self.players
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .register(uuid, name, &self.entity_ids)
+            .register(uuid, &self.entity_ids)
     }
 
     pub(crate) fn initialize(&self, configured: ConfiguredConnection) -> Result<(), String> {
         let uuid = configured.profile.uuid;
-        let player_id = self.register_player(uuid, &configured.profile.name)?;
+        let (player_id, replaced) = self.register_player(uuid)?;
+        if let Some(old_id) = replaced {
+            // Vanilla `PlayerList.placeNewPlayer`: a duplicate login
+            // disconnects the old session ("You logged in from
+            // another location") instead of refusing the new one,
+            // so a half-open old socket cannot lock the player out.
+            self.world
+                .player_broadcast
+                .queue_kick(old_id, "You logged in from another location".to_owned());
+        }
         let _permit = PlayerPermit {
             players: &self.players,
             uuid,
+            entity_id: player_id,
         };
         self.world
             .initialize(configured, player_id, Arc::clone(&self.shutdown))
@@ -7301,27 +7320,26 @@ impl PlayerRegistry {
         self.by_uuid.len()
     }
 
+    /// Register a login, returning the new entity id and the id of
+    /// a replaced duplicate session the caller must disconnect.
     fn register(
         &mut self,
         uuid: u128,
-        name: &str,
         entity_ids: &EntityIdAllocator,
-    ) -> Result<i32, String> {
-        if self.by_uuid.contains_key(&uuid) {
-            return Err(format!("player {name} is already connected"));
-        }
-        if self.by_uuid.len() >= self.max_players {
+    ) -> Result<(i32, Option<i32>), String> {
+        if !self.by_uuid.contains_key(&uuid) && self.by_uuid.len() >= self.max_players {
             return Err("server is full".into());
         }
         let id = entity_ids.allocate()?;
-        self.by_uuid.insert(uuid, id);
-        Ok(id)
+        let replaced = self.by_uuid.insert(uuid, id);
+        Ok((id, replaced))
     }
 }
 
 struct PlayerPermit<'a> {
     players: &'a Mutex<PlayerRegistry>,
     uuid: u128,
+    entity_id: i32,
 }
 
 struct PlayerChunkAdmission<'a> {
@@ -7340,11 +7358,13 @@ impl Drop for PlayerChunkAdmission<'_> {
 
 impl Drop for PlayerPermit<'_> {
     fn drop(&mut self) {
-        self.players
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .by_uuid
-            .remove(&self.uuid);
+        // Only release our own registration: a duplicate login may
+        // have replaced it, and the old session ending must not
+        // unregister the new one.
+        let mut registry = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        if registry.by_uuid.get(&self.uuid) == Some(&self.entity_id) {
+            registry.by_uuid.remove(&self.uuid);
+        }
     }
 }
 
@@ -12796,6 +12816,22 @@ enum AvoidThreat {
 /// detection range by 0.8; invisibility by `0.7 * armor_cover`
 /// (cover floored at 0.1, so 0.07 bare and 0.7 in full armor).
 /// Armor cover is the equipped armor-piece fraction.
+/// Vanilla `LookAtPlayerGoal` (animals: 8-block look distance):
+/// yaw toward the nearest non-spectator player inside it, if any.
+fn look_at_player_yaw(position: [f64; 3], players: &[BroadcastedPlayer]) -> Option<f32> {
+    players
+        .iter()
+        .filter(|player| player.game_mode != 3)
+        .map(|player| {
+            let dx = player.position[0] - position[0];
+            let dz = player.position[2] - position[2];
+            (dx * dx + dz * dz, dx, dz)
+        })
+        .filter(|(distance_squared, _, _)| *distance_squared <= 64.0)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, dx, dz)| (-dx).atan2(dz).to_degrees() as f32)
+}
+
 fn visibility_percent(player: &BroadcastedPlayer) -> f64 {
     let mut percent = 1.0;
     if player.pose == PlayerPose::Crouching {
@@ -31296,6 +31332,80 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_login_replaces_old_session_registration() {
+        let ids = EntityIdAllocator::default();
+        let mut registry = PlayerRegistry {
+            by_uuid: HashMap::new(),
+            max_players: 1,
+        };
+        let (first, replaced) = registry.register(7, &ids).expect("first login");
+        assert_eq!(replaced, None);
+        // Server full for a different player, but the same uuid
+        // re-logging replaces (and reports) the old session.
+        assert!(registry.register(8, &ids).is_err());
+        let (second, replaced) = registry.register(7, &ids).expect("duplicate login");
+        assert_eq!(replaced, Some(first));
+        assert_ne!(second, first);
+        assert_eq!(registry.online(), 1);
+        // The old permit dropping must not unregister the new login.
+        let players = Mutex::new(registry);
+        drop(PlayerPermit {
+            players: &players,
+            uuid: 7,
+            entity_id: first,
+        });
+        assert_eq!(players.lock().unwrap().by_uuid.get(&7), Some(&second));
+        drop(PlayerPermit {
+            players: &players,
+            uuid: 7,
+            entity_id: second,
+        });
+        assert_eq!(players.lock().unwrap().online(), 0);
+    }
+
+    #[test]
+    fn look_at_player_yaw_faces_nearest_player_within_eight_blocks() {
+        let player_at = |position: [f64; 3], game_mode: i32| BroadcastedPlayer {
+            entity_id: 1,
+            uuid: 1,
+            name: "Probe".into(),
+            position,
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: true,
+            game_mode,
+            shared_flags: 0,
+            frozen_ticks: 0,
+            pose: PlayerPose::Standing,
+            effects: Vec::new(),
+            equipment: Vec::new(),
+            using_hand: None,
+            sleeping: false,
+            experience_level: 0,
+            experience_total: 0,
+        };
+        let mob = [0.5, 64.0, 0.5];
+        // Player due south (+z): yaw 0. Due east (+x): yaw -90.
+        assert_eq!(
+            look_at_player_yaw(mob, &[player_at([0.5, 64.0, 4.5], 0)]),
+            Some(0.0)
+        );
+        assert_eq!(
+            look_at_player_yaw(mob, &[player_at([4.5, 64.0, 0.5], 0)]),
+            Some(-90.0)
+        );
+        // Beyond 8 blocks, or only a spectator nearby: no look target.
+        assert_eq!(
+            look_at_player_yaw(mob, &[player_at([0.5, 64.0, 9.5], 0)]),
+            None
+        );
+        assert_eq!(
+            look_at_player_yaw(mob, &[player_at([0.5, 64.0, 4.5], 3)]),
+            None
+        );
+    }
+
+    #[test]
     fn visibility_percent_scales_sneaking_and_invisibility() {
         let mut player = BroadcastedPlayer {
             entity_id: 1,
@@ -33928,34 +34038,27 @@ mod tests {
     fn play_server_tracks_unique_player_admissions_and_release() {
         let entity_ids = EntityIdAllocator::default();
         let players = Mutex::new(PlayerRegistry::default());
-        let first_id = players
-            .lock()
-            .unwrap()
-            .register(11, "First", &entity_ids)
-            .unwrap();
+        let (first_id, replaced) = players.lock().unwrap().register(11, &entity_ids).unwrap();
+        assert_eq!(replaced, None);
         let permit = PlayerPermit {
             players: &players,
             uuid: 11,
+            entity_id: first_id,
         };
         assert_eq!(players.lock().unwrap().online(), 1);
-        assert!(
-            players
-                .lock()
-                .unwrap()
-                .register(11, "First", &entity_ids)
-                .is_err()
-        );
+        // Duplicate login replaces the old registration (vanilla
+        // disconnects the old session) instead of erroring.
+        let (relogin_id, replaced) = players.lock().unwrap().register(11, &entity_ids).unwrap();
+        assert_eq!(replaced, Some(first_id));
         assert_eq!(
-            players
-                .lock()
-                .unwrap()
-                .register(12, "Second", &entity_ids)
-                .unwrap(),
-            first_id + 1
+            players.lock().unwrap().register(12, &entity_ids).unwrap().0,
+            relogin_id + 1
         );
+        // The replaced session's permit must not unregister the
+        // relogin (or the second player).
         drop(permit);
-        assert_eq!(players.lock().unwrap().online(), 1);
-        assert!(!players.lock().unwrap().by_uuid.contains_key(&11));
+        assert_eq!(players.lock().unwrap().online(), 2);
+        assert_eq!(players.lock().unwrap().by_uuid.get(&11), Some(&relogin_id));
     }
 
     #[test]
@@ -33963,11 +34066,11 @@ mod tests {
         let mut players = PlayerRegistry::default();
         let entity_ids = EntityIdAllocator::default();
         for uuid in 0..20 {
-            players.register(uuid, "Player", &entity_ids).unwrap();
+            players.register(uuid, &entity_ids).unwrap();
         }
         assert_eq!(players.online(), 20);
         assert_eq!(
-            players.register(99, "Full", &entity_ids).unwrap_err(),
+            players.register(99, &entity_ids).unwrap_err(),
             "server is full"
         );
     }
@@ -33976,8 +34079,9 @@ mod tests {
     fn players_items_and_experience_orbs_share_global_entity_ids() {
         let entity_ids = EntityIdAllocator::default();
         let player_id = PlayerRegistry::default()
-            .register(1, "Player", &entity_ids)
-            .unwrap();
+            .register(1, &entity_ids)
+            .unwrap()
+            .0;
         let item_id = ItemEntityStore::with_allocator(entity_ids.clone())
             .spawn(horizon_protocol::item::Stack::new(1, 1), [0.0; 3], [0.0; 3])
             .unwrap();

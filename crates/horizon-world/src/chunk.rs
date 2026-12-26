@@ -517,6 +517,61 @@ impl ChunkData {
         name.to_string().ok()
     }
 
+    /// Stored (sky, block) light at `block` from the section's saved
+    /// `SkyLight`/`BlockLight` nibble layers. A section without a
+    /// sky layer inherits the top row of the nearest saved layer
+    /// above it (the chunk packet's rule), or full sky when there is
+    /// none; a missing block layer is darkness. This is the saved
+    /// light, not a relight: edits since generation are not in it.
+    pub fn light_at(&self, block: BlockPos) -> (i32, i32) {
+        let Ok(Some(index)) = self.section_index(block) else {
+            return (15, 0);
+        };
+        let Tag::List(sections) = self.root.tag.get("sections").unwrap() else {
+            unreachable!()
+        };
+        let nibble = |layer: &[u8], cell: usize| -> i32 {
+            let byte = layer.get(cell / 2).copied().unwrap_or(0);
+            i32::from(if cell % 2 == 0 {
+                byte & 0x0f
+            } else {
+                byte >> 4
+            })
+        };
+        let cell = (((block.y & 15) << 8) | ((block.z & 15) << 4) | (block.x & 15)) as usize;
+        let block_light = match sections[index].get("BlockLight") {
+            Some(Tag::ByteArray(layer)) if layer.len() == 2048 => nibble(layer, cell),
+            _ => 0,
+        };
+        let sky_light = match sections[index].get("SkyLight") {
+            Some(Tag::ByteArray(layer)) if layer.len() == 2048 => nibble(layer, cell),
+            _ => {
+                // Inherit the bottom row of the nearest sky layer
+                // above this section, else open sky.
+                let section_y = block.y >> 4;
+                let mut inherited = 15;
+                let mut nearest_above: Option<i32> = None;
+                for section in sections {
+                    let Some(Tag::Byte(y)) = section.get("Y") else {
+                        continue;
+                    };
+                    let y = i32::from(*y);
+                    if y <= section_y || nearest_above.is_some_and(|nearest| y >= nearest) {
+                        continue;
+                    }
+                    if let Some(Tag::ByteArray(layer)) = section.get("SkyLight")
+                        && layer.len() == 2048
+                    {
+                        nearest_above = Some(y);
+                        inherited = nibble(layer, cell & 0xff);
+                    }
+                }
+                inherited
+            }
+        };
+        (sky_light, block_light)
+    }
+
     pub fn block(&self, block: BlockPos) -> io::Result<Option<BlockState>> {
         let Some(index) = self.section_index(block)? else {
             return Ok(None);
@@ -1015,6 +1070,44 @@ mod tests {
         // No section there / outside the chunk: no biome, no panic.
         assert_eq!(chunk.biome_at(BlockPos::new(0, 0, 0)), None);
         assert_eq!(chunk.biome_at(BlockPos::new(64, 68, 4)), None);
+    }
+
+    #[test]
+    fn light_at_reads_saved_nibble_layers() {
+        // Section Y=0: sky 3 / block 12 at block (1, 2, 3), sky 15
+        // inherited above a section with no sky layer.
+        let cell = ((2 << 8) | (3 << 4) | 1) as usize;
+        let mut sky = vec![0u8; 2048];
+        sky[cell / 2] = 3 << 4;
+        let mut block = vec![0u8; 2048];
+        block[cell / 2] = 12 << 4;
+        let root = NamedTag {
+            name: Default::default(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(DATA_VERSION)),
+                ("xPos", Tag::Int(0)),
+                ("zPos", Tag::Int(0)),
+                (
+                    "sections",
+                    Tag::List(vec![
+                        Tag::compound([
+                            ("Y", Tag::Byte(0)),
+                            ("SkyLight", Tag::ByteArray(sky)),
+                            ("BlockLight", Tag::ByteArray(block)),
+                        ]),
+                        Tag::compound([("Y", Tag::Byte(1))]),
+                    ]),
+                ),
+            ]),
+        };
+        let chunk = ChunkData::new(root).unwrap();
+        assert_eq!(chunk.light_at(BlockPos::new(1, 2, 3)), (3, 12));
+        assert_eq!(chunk.light_at(BlockPos::new(0, 2, 3)), (0, 0));
+        // No sky layer in section 1: inherits section 0's bottom row
+        // only from above, so with nothing above it is open sky.
+        assert_eq!(chunk.light_at(BlockPos::new(1, 18, 3)), (15, 0));
+        // Outside the chunk / no section: open sky, no panic.
+        assert_eq!(chunk.light_at(BlockPos::new(64, 2, 3)), (15, 0));
     }
 
     /// `PalettedContainer.pack` re-encodes the cells into a fresh palette, so a

@@ -6233,8 +6233,11 @@ impl PlayServer {
                                         != 0
                             },
                             |pos| {
-                                (level.sky_light(pos) - level.sky_darken())
-                                    .max(level.block_light(pos))
+                                brightness_at(
+                                    runtime.dimension("minecraft:overworld"),
+                                    pos,
+                                    day_time,
+                                )
                             },
                         ) else {
                             continue;
@@ -6247,9 +6250,10 @@ impl PlayServer {
                         // Monster pool: exact datapack list for the
                         // biome when the bundle has it; the built-in
                         // pool below is only the no-data fallback.
-                        let biome = level
-                            .biome_name(BlockPos::new(x, ground_y + 1, z))
-                            .unwrap_or("");
+                        let biome = biome_name_at(
+                            runtime.dimension("minecraft:overworld"),
+                            BlockPos::new(x, ground_y + 1, z),
+                        );
                         let pool: &[(&str, u32)] =
                             if biome.contains("desert") || biome.contains("badlands") {
                                 &[
@@ -6310,7 +6314,7 @@ impl PlayServer {
                             world,
                             runtime.dimension("minecraft:overworld"),
                             BlockPos::new(x, ground_y + 1, z),
-                            biome,
+                            &biome,
                             "monster",
                             pool,
                             &mut random,
@@ -6332,19 +6336,19 @@ impl PlayServer {
                             ];
                             if !natural_spawn_cost_allows(
                                 world,
-                                biome,
+                                &biome,
                                 definition.kind,
                                 offset,
                                 &added_charges,
                                 |at| {
-                                    level
-                                        .biome_name(BlockPos::new(
+                                    biome_name_at(
+                                        runtime.dimension("minecraft:overworld"),
+                                        BlockPos::new(
                                             at[0].floor() as i32,
                                             at[1].floor() as i32,
                                             at[2].floor() as i32,
-                                        ))
-                                        .unwrap_or("")
-                                        .to_owned()
+                                        ),
+                                    )
                                 },
                             ) {
                                 continue;
@@ -6355,7 +6359,8 @@ impl PlayServer {
                                 (random.next_double() * 360.0) as f32,
                                 max_health,
                             )?;
-                            if let Some(cost) = world.resources.spawn_cost(biome, definition.kind) {
+                            if let Some(cost) = world.resources.spawn_cost(&biome, definition.kind)
+                            {
                                 added_charges.push((
                                     [
                                         offset[0].floor() as i32,
@@ -6590,15 +6595,19 @@ impl PlayServer {
                                         != 0
                             },
                             |pos| {
-                                (level.sky_light(pos) - level.sky_darken())
-                                    .max(level.block_light(pos))
+                                brightness_at(
+                                    runtime.dimension("minecraft:overworld"),
+                                    pos,
+                                    day_time,
+                                )
                             },
                         ) else {
                             continue;
                         };
-                        let biome = level
-                            .biome_name(BlockPos::new(x, ground_y + 1, z))
-                            .unwrap_or("");
+                        let biome = biome_name_at(
+                            runtime.dimension("minecraft:overworld"),
+                            BlockPos::new(x, ground_y + 1, z),
+                        );
                         let pool: &[(&str, u32)] =
                             if biome.contains("desert") || biome.contains("badlands") {
                                 &[("minecraft:rabbit", 10), ("minecraft:donkey", 2)]
@@ -6661,7 +6670,7 @@ impl PlayServer {
                             world,
                             runtime.dimension("minecraft:overworld"),
                             BlockPos::new(x, ground_y + 1, z),
-                            biome,
+                            &biome,
                             "creature",
                             pool,
                             &mut random,
@@ -6683,19 +6692,19 @@ impl PlayServer {
                             ];
                             if !natural_spawn_cost_allows(
                                 world,
-                                biome,
+                                &biome,
                                 definition.kind,
                                 offset,
                                 &added_charges,
                                 |at| {
-                                    level
-                                        .biome_name(BlockPos::new(
+                                    biome_name_at(
+                                        runtime.dimension("minecraft:overworld"),
+                                        BlockPos::new(
                                             at[0].floor() as i32,
                                             at[1].floor() as i32,
                                             at[2].floor() as i32,
-                                        ))
-                                        .unwrap_or("")
-                                        .to_owned()
+                                        ),
+                                    )
                                 },
                             ) {
                                 continue;
@@ -6706,7 +6715,8 @@ impl PlayServer {
                                 (random.next_double() * 360.0) as f32,
                                 max_health,
                             )?;
-                            if let Some(cost) = world.resources.spawn_cost(biome, definition.kind) {
+                            if let Some(cost) = world.resources.spawn_cost(&biome, definition.kind)
+                            {
                                 added_charges.push((
                                     [
                                         offset[0].floor() as i32,
@@ -6791,9 +6801,11 @@ impl PlayServer {
                                     name == "minecraft:water"
                                 } else {
                                     (name == "minecraft:air" || name == "minecraft:cave_air")
-                                        && (level.sky_light(pos) - level.sky_darken())
-                                            .max(level.block_light(pos))
-                                            <= 4
+                                        && brightness_at(
+                                            runtime.dimension("minecraft:overworld"),
+                                            pos,
+                                            day_time,
+                                        ) <= 4
                                 };
                                 if suitable {
                                     spot = Some(y);
@@ -6801,12 +6813,15 @@ impl PlayServer {
                                 }
                             }
                             let Some(y) = spot else { continue };
-                            let biome = level.biome_name(BlockPos::new(x, y, z)).unwrap_or("");
+                            let biome = biome_name_at(
+                                runtime.dimension("minecraft:overworld"),
+                                BlockPos::new(x, y, z),
+                            );
                             let Some((definition, pack)) = pick_natural_spawn(
                                 world,
                                 runtime.dimension("minecraft:overworld"),
                                 BlockPos::new(x, y, z),
-                                biome,
+                                &biome,
                                 category,
                                 &[],
                                 &mut random,
@@ -6828,19 +6843,19 @@ impl PlayServer {
                                 ];
                                 if !natural_spawn_cost_allows(
                                     world,
-                                    biome,
+                                    &biome,
                                     definition.kind,
                                     offset,
                                     &added_charges,
                                     |at| {
-                                        level
-                                            .biome_name(BlockPos::new(
+                                        biome_name_at(
+                                            runtime.dimension("minecraft:overworld"),
+                                            BlockPos::new(
                                                 at[0].floor() as i32,
                                                 at[1].floor() as i32,
                                                 at[2].floor() as i32,
-                                            ))
-                                            .unwrap_or("")
-                                            .to_owned()
+                                            ),
+                                        )
                                     },
                                 ) {
                                     continue;
@@ -6852,7 +6867,7 @@ impl PlayServer {
                                     max_health,
                                 )?;
                                 if let Some(cost) =
-                                    world.resources.spawn_cost(biome, definition.kind)
+                                    world.resources.spawn_cost(&biome, definition.kind)
                                 {
                                     added_charges.push((
                                         [
@@ -12878,6 +12893,46 @@ fn natural_spawn_cost_allows(
         cost.charge,
         cost.energy_budget,
     )
+}
+
+/// Biome id at `pos` from the retained chunk's saved quart palette
+/// (`ChunkData::biome_at`, the same source the location trigger
+/// uses). The resident level carries no biome data, so its
+/// `LevelAccess::biome_name` is always `None`; spawning must not use
+/// it or every biome list silently falls back to the built-in pools
+/// and ambient/water categories never spawn.
+fn biome_name_at(
+    dimension: Option<&horizon_world::world_runtime::WorldDimension<'_>>,
+    pos: BlockPos,
+) -> String {
+    dimension
+        .and_then(|dimension| dimension.retained_chunk_data(pos.chunk()))
+        .and_then(|chunk| chunk.biome_at(pos))
+        .unwrap_or_default()
+}
+
+/// Vanilla `Level.getSkyDarken` approximation from the day clock:
+/// 0 through the day, rising to 11 at midnight (sun-height curve).
+fn sky_darken(day_time: i64) -> i32 {
+    let t = day_time.rem_euclid(24_000) as f64;
+    let sun = 0.5 + 0.5 * ((t - 6_000.0) / 24_000.0 * std::f64::consts::TAU).cos();
+    ((1.0 - sun.clamp(0.0, 1.0)) * 11.0).round() as i32
+}
+
+/// Raw brightness at `pos` from the retained chunk's saved light
+/// layers. The resident level carries no light data (its
+/// `LevelAccess` defaults are sky 15 / darken 0 everywhere), so
+/// spawning must not read brightness from it or monsters and ambient
+/// mobs can never pass their light rules and passives always do.
+fn brightness_at(
+    dimension: Option<&horizon_world::world_runtime::WorldDimension<'_>>,
+    pos: BlockPos,
+    day_time: i64,
+) -> i32 {
+    let (sky, block) = dimension
+        .and_then(|dimension| dimension.retained_chunk_data(pos.chunk()))
+        .map_or((15, 0), |chunk| chunk.light_at(pos));
+    (sky - sky_darken(day_time)).max(block)
 }
 
 /// Weighted natural-spawn pick for a biome/category. The exact
@@ -26110,6 +26165,19 @@ fn destroy_player_block(
             .dimension("minecraft:overworld")
             .and_then(|dimension| dimension.active_chunk_data(pos.chunk()))
             .and_then(|chunk| read_chest_block_entity(&chunk.root().tag, pos));
+        // Biome per loot sample offset, read from the retained
+        // chunk palette before the resident borrow (the resident
+        // level itself carries no biome data).
+        let sample_biomes: HashMap<[i32; 3], Option<String>> = (-1..=1)
+            .flat_map(|dx| (-1..=1).flat_map(move |dy| (-1..=1).map(move |dz| [dx, dy, dz])))
+            .map(|offset| {
+                let biome = biome_name_at(
+                    runtime.dimension("minecraft:overworld"),
+                    pos.offset(offset[0], offset[1], offset[2]),
+                );
+                (offset, (!biome.is_empty()).then_some(biome))
+            })
+            .collect();
         let resident = runtime
             .dimension_mut("minecraft:overworld")
             .expect("the Play Overworld is registered")
@@ -26145,7 +26213,7 @@ fn destroy_player_block(
                                 .iter()
                                 .map(|(key, value)| (key.clone(), value.clone()))
                                 .collect(),
-                            biome: resident.level().biome_name(sample_pos).map(str::to_owned),
+                            biome: sample_biomes.get(&offset).cloned().flatten(),
                         },
                     );
                 }
@@ -30660,6 +30728,15 @@ mod tests {
         assert!(spawn_potential_allows(&two, [0, 64, 0], 0.7, 0.15));
         let three = [([9, 64, 0], 0.7), ([-9, 64, 0], 0.7), ([0, 64, 9], 0.7)];
         assert!(!spawn_potential_allows(&three, [0, 64, 0], 0.7, 0.15));
+    }
+
+    #[test]
+    fn sky_darken_follows_the_day_clock() {
+        assert_eq!(sky_darken(6_000), 0);
+        assert_eq!(sky_darken(0), 6); // sunrise
+        assert_eq!(sky_darken(12_000), 6);
+        assert_eq!(sky_darken(18_000), 11);
+        assert_eq!(sky_darken(24_000 + 18_000), 11);
     }
 
     #[test]

@@ -127,6 +127,137 @@ pub(crate) struct ServerResources {
     /// `worldgen/structures.json`; an override replaces the biome
     /// list inside the structure (empty list spawns nothing).
     pub(crate) structure_spawn_overrides: HashMap<String, HashMap<String, StructureSpawnOverride>>,
+    /// Datapack sulfur cube archetype definitions
+    /// (`data/<namespace>/sulfur_cube_archetype/<name>.json`), keyed by
+    /// full id; empty when the bundle predates the export.
+    pub(crate) sulfur_archetypes: HashMap<String, SulfurArchetype>,
+}
+
+/// One `sulfur_cube_archetype` definition: attribute modifiers,
+/// buoyancy, optional explosion/contact damage, knockback powers and
+/// hit/push sounds, exactly as the datapack declares them.
+// Fields beyond explosion/contact are parsed from the datapack but
+// not applied to movement/sound yet (see coverage matrix).
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SulfurArchetype {
+    pub(crate) attribute_modifiers: Vec<(String, f64, String)>,
+    pub(crate) buoyant: bool,
+    pub(crate) explosion: Option<SulfurExplosion>,
+    pub(crate) contact_damage: Option<SulfurContactDamage>,
+    pub(crate) knockback_horizontal: f64,
+    pub(crate) knockback_vertical: f64,
+    pub(crate) hit_sound: Option<String>,
+    pub(crate) push_sound: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SulfurExplosion {
+    pub(crate) fuse: i32,
+    pub(crate) power: f64,
+    pub(crate) causes_fire: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct SulfurContactDamage {
+    pub(crate) amount: f32,
+    pub(crate) damage_type: String,
+    pub(crate) attribute_to_source: bool,
+}
+
+/// Parse one archetype definition JSON value.
+fn parse_sulfur_archetype(value: &serde_json::Value) -> SulfurArchetype {
+    let attribute_modifiers = value["attribute_modifiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            Some((
+                entry["attribute"].as_str()?.to_owned(),
+                entry["amount"].as_f64()?,
+                entry["operation"]
+                    .as_str()
+                    .unwrap_or("add_value")
+                    .to_owned(),
+            ))
+        })
+        .collect();
+    let explosion = value
+        .get("explosion")
+        .filter(|v| v.is_object())
+        .map(|v| SulfurExplosion {
+            fuse: v["fuse"].as_i64().unwrap_or(120) as i32,
+            power: v["power"].as_f64().unwrap_or(3.0),
+            causes_fire: v["causes_fire"].as_bool().unwrap_or(false),
+        });
+    let contact_damage = value
+        .get("contact_damage")
+        .filter(|v| v.is_object())
+        .and_then(|v| {
+            // `amount` is a FloatProvider: a bare number in vanilla.
+            let amount = v["amount"].as_f64().or_else(|| {
+                let min = v["amount"]["min_inclusive"].as_f64()?;
+                let max = v["amount"]["max_inclusive"].as_f64()?;
+                Some((min + max) / 2.0)
+            })?;
+            Some(SulfurContactDamage {
+                amount: amount as f32,
+                damage_type: v["damage_type"].as_str()?.to_owned(),
+                attribute_to_source: v["attribute_to_source"].as_bool().unwrap_or(false),
+            })
+        });
+    SulfurArchetype {
+        attribute_modifiers,
+        buoyant: value["buoyant"].as_bool().unwrap_or(false),
+        explosion,
+        contact_damage,
+        knockback_horizontal: value["knockback_modifiers"]["horizontal_power"]
+            .as_f64()
+            .unwrap_or(0.4125),
+        knockback_vertical: value["knockback_modifiers"]["vertical_power"]
+            .as_f64()
+            .unwrap_or(0.09),
+        hit_sound: value["sound_settings"]["hit_sound"]
+            .as_str()
+            .map(str::to_owned),
+        push_sound: value["sound_settings"]["push_sound"]
+            .as_str()
+            .map(str::to_owned),
+    }
+}
+
+/// Load every `data/<namespace>/sulfur_cube_archetype/<name>.json`
+/// in the bundle, keyed by `<namespace>:<name>`.
+fn load_sulfur_archetypes(root: &Path) -> HashMap<String, SulfurArchetype> {
+    let mut archetypes = HashMap::new();
+    let Ok(namespaces) = fs::read_dir(root.join("data")) else {
+        return archetypes;
+    };
+    for namespace in namespaces.flatten() {
+        let dir = namespace.path().join("sulfur_cube_archetype");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let namespace = namespace.file_name().to_string_lossy().into_owned();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if let Ok(value) = horizon_world::json_file::read(&path) {
+                archetypes.insert(
+                    format!("{namespace}:{name}"),
+                    parse_sulfur_archetype(&value),
+                );
+            }
+        }
+    }
+    archetypes
 }
 
 /// One structure `spawn_overrides` entry: `bounding_box` is `full`
@@ -623,6 +754,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         biome_spawns,
         biome_spawn_costs,
         structure_spawn_overrides,
+        sulfur_archetypes: load_sulfur_archetypes(root),
     })
 }
 
@@ -763,6 +895,16 @@ impl ServerResources {
         category: &str,
     ) -> Option<&StructureSpawnOverride> {
         self.structure_spawn_overrides.get(structure)?.get(category)
+    }
+
+    /// Datapack sulfur cube archetype definition by short name
+    /// (`hot`) or full id (`minecraft:hot`), if the bundle has it.
+    pub(crate) fn sulfur_archetype(&self, name: &str) -> Option<&SulfurArchetype> {
+        if name.contains(':') {
+            self.sulfur_archetypes.get(name)
+        } else {
+            self.sulfur_archetypes.get(&format!("minecraft:{name}"))
+        }
     }
 
     pub(crate) fn mob_effect_name(&self, id: i32) -> Option<&str> {
@@ -1178,5 +1320,34 @@ mod landing_definition_tests {
         );
         assert!(!overrides["minecraft:swamp_hut"]["monster"].full_box);
         assert!(!overrides.contains_key("minecraft:igloo"));
+    }
+
+    #[test]
+    fn sulfur_archetype_parses_explosion_contact_and_modifiers() {
+        let explosive = parse_sulfur_archetype(&serde_json::json!({
+            "attribute_modifiers": [
+                {"amount": 0.5, "attribute": "minecraft:bounciness",
+                 "id": "minecraft:explosive_add_bounciness", "operation": "add_value"}
+            ],
+            "buoyant": true,
+            "explosion": {"causes_fire": false, "fuse": 120, "power": 3},
+            "items": "#minecraft:sulfur_cube_archetype/explosive",
+            "knockback_modifiers": {"horizontal_power": 0.4125, "vertical_power": 0.09},
+            "sound_settings": {"hit_sound": "minecraft:entity.sulfur_cube.explosive.hit"}
+        }));
+        assert!(explosive.buoyant);
+        let explosion = explosive.explosion.expect("explosion data");
+        assert_eq!((explosion.fuse, explosion.power), (120, 3.0));
+        assert!(!explosion.causes_fire);
+        assert_eq!(explosive.attribute_modifiers.len(), 1);
+        assert_eq!(explosive.knockback_horizontal, 0.4125);
+        let hot = parse_sulfur_archetype(&serde_json::json!({
+            "contact_damage": {"amount": 1.0, "attribute_to_source": false,
+                               "damage_type": "minecraft:sulfur_cube_hot"}
+        }));
+        let contact = hot.contact_damage.expect("contact damage");
+        assert_eq!(contact.amount, 1.0);
+        assert_eq!(contact.damage_type, "minecraft:sulfur_cube_hot");
+        assert!(hot.explosion.is_none());
     }
 }

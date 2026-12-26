@@ -829,6 +829,7 @@ mod tests {
             wool_color: 0,
             rabbit_variant: 0,
             sulfur_content: None,
+            sulfur_fuse: 0,
             ignited: false,
             carried_block: None,
             water_ticks: 0,

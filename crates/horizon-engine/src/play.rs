@@ -2118,7 +2118,7 @@ struct PendingPlayerAttack {
     damage: f32,
     source_yaw: f32,
     /// Damage type id: `minecraft:player_attack` or `minecraft:mob_attack`.
-    damage_name: &'static str,
+    damage_name: std::borrow::Cow<'static, str>,
     /// Set only for player attackers (death-message attribution).
     attacker_name: Option<String>,
     /// Signature status effect carried by the hit (husk hunger, stray
@@ -4163,7 +4163,7 @@ impl PlayServer {
                 PendingPlayerAttack {
                     damage,
                     source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
-                    damage_name: "minecraft:mob_attack",
+                    damage_name: "minecraft:mob_attack".into(),
                     attacker_name: None,
                     effect: crate::mob_entity::melee_signature_effect(
                         &mob.kind,
@@ -4177,10 +4177,11 @@ impl PlayServer {
                 },
             );
         }
-        // Sulfur cube `hot` archetype contact damage (datapack
-        // `contact_damage`: 1.0 `minecraft:sulfur_cube_hot`, not
-        // attributed to the cube): a survival player touching a cube
-        // that absorbed a hot block takes it once a second.
+        // Sulfur cube archetype contact damage from the datapack
+        // definitions (`contact_damage`: vanilla `hot` is 1.0
+        // `minecraft:sulfur_cube_hot`, not attributed to the cube):
+        // a survival player touching a cube whose absorbed block
+        // matches a contact archetype takes it once a second.
         for mob in world.mob_entities.all() {
             if mob.kind != "minecraft:sulfur_cube" || mob.age_ticks % 20 != 0 {
                 continue;
@@ -4188,7 +4189,12 @@ impl PlayServer {
             let Some(content) = &mob.sulfur_content else {
                 continue;
             };
-            if !sulfur_cube_archetypes(&world.resources.loot, content).contains(&"hot") {
+            let contacts: Vec<_> = sulfur_cube_archetypes(&world.resources.loot, content)
+                .into_iter()
+                .filter_map(|name| world.resources.sulfur_archetype(name))
+                .filter_map(|archetype| archetype.contact_damage.clone())
+                .collect();
+            if contacts.is_empty() {
                 continue;
             }
             let Some(target) = nearest_target(mob.position, 1.4) else {
@@ -4197,17 +4203,19 @@ impl PlayServer {
             let dx = target.position[0] - mob.position[0];
             let dz = target.position[2] - mob.position[2];
             let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
-            world.player_broadcast.queue_attack(
-                target.entity_id,
-                PendingPlayerAttack {
-                    damage: 1.0,
-                    source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
-                    damage_name: "minecraft:sulfur_cube_hot",
-                    attacker_name: None,
-                    effect: None,
-                    knockback: [dx / horizontal * 0.2, 0.2, dz / horizontal * 0.2],
-                },
-            );
+            for contact in contacts {
+                world.player_broadcast.queue_attack(
+                    target.entity_id,
+                    PendingPlayerAttack {
+                        damage: contact.amount,
+                        source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
+                        damage_name: contact.damage_type.into(),
+                        attacker_name: None,
+                        effect: None,
+                        knockback: [dx / horizontal * 0.2, 0.2, dz / horizontal * 0.2],
+                    },
+                );
+            }
         }
         // Iron golems melee hostile mobs in reach (never creepers).
         for golem in world.mob_entities.all() {
@@ -4327,7 +4335,7 @@ impl PlayServer {
                             PendingPlayerAttack {
                                 damage,
                                 source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
-                                damage_name: "minecraft:mob_attack",
+                                damage_name: "minecraft:mob_attack".into(),
                                 attacker_name: None,
                                 effect: None,
                                 knockback: [0.0; 3],
@@ -4844,7 +4852,7 @@ impl PlayServer {
                         PendingPlayerAttack {
                             damage: 0.0,
                             source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
-                            damage_name: "minecraft:mob_attack",
+                            damage_name: "minecraft:mob_attack".into(),
                             attacker_name: None,
                             effect: None,
                             knockback: [dx / horizontal * 1.5, 0.5, dz / horizontal * 1.5],
@@ -4935,7 +4943,7 @@ impl PlayServer {
                         PendingPlayerAttack {
                             damage: 10.0,
                             source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
-                            damage_name: "minecraft:sonic_boom",
+                            damage_name: "minecraft:sonic_boom".into(),
                             attacker_name: None,
                             effect: None,
                             knockback: {
@@ -5000,7 +5008,7 @@ impl PlayServer {
                             PendingPlayerAttack {
                                 damage: magic,
                                 source_yaw,
-                                damage_name: "minecraft:indirect_magic",
+                                damage_name: "minecraft:indirect_magic".into(),
                                 attacker_name: None,
                                 effect: None,
                                 knockback: [0.0; 3],
@@ -5015,7 +5023,7 @@ impl PlayServer {
                             PendingPlayerAttack {
                                 damage,
                                 source_yaw,
-                                damage_name: "minecraft:mob_attack",
+                                damage_name: "minecraft:mob_attack".into(),
                                 attacker_name: None,
                                 effect: None,
                                 knockback: [0.0; 3],
@@ -5113,7 +5121,7 @@ impl PlayServer {
                         PendingPlayerAttack {
                             damage: 5.0,
                             source_yaw: projectile.yaw,
-                            damage_name: "minecraft:ender_pearl",
+                            damage_name: "minecraft:ender_pearl".into(),
                             attacker_name: None,
                             effect: None,
                             knockback: [0.0; 3],
@@ -5210,7 +5218,7 @@ impl PlayServer {
                                 PendingPlayerAttack {
                                     damage: projectile.damage,
                                     source_yaw: player.yaw,
-                                    damage_name: "minecraft:indirect_magic",
+                                    damage_name: "minecraft:indirect_magic".into(),
                                     attacker_name: None,
                                     effect: None,
                                     knockback: [0.0; 3],
@@ -5247,7 +5255,8 @@ impl PlayServer {
                                 "minecraft:wind_charge" => "minecraft:wind_charge",
                                 "minecraft:trident" => "minecraft:trident",
                                 _ => "minecraft:arrow",
-                            },
+                            }
+                            .into(),
                             attacker_name: None,
                             effect: projectile.effect,
                             knockback: [0.0; 3],
@@ -5694,7 +5703,7 @@ impl PlayServer {
                                 PendingPlayerAttack {
                                     damage: 5.0,
                                     source_yaw: player.yaw,
-                                    damage_name: "minecraft:lightning_bolt",
+                                    damage_name: "minecraft:lightning_bolt".into(),
                                     attacker_name: None,
                                     effect: None,
                                     knockback: [0.0; 3],
@@ -6068,7 +6077,7 @@ impl PlayServer {
                             PendingPlayerAttack {
                                 damage: 1.0,
                                 source_yaw: player.yaw,
-                                damage_name: "minecraft:mob_attack",
+                                damage_name: "minecraft:mob_attack".into(),
                                 attacker_name: None,
                                 effect: None,
                                 knockback: [0.0; 3],
@@ -7027,7 +7036,7 @@ impl PlayServer {
                                 PendingPlayerAttack {
                                     damage,
                                     source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
-                                    damage_name: "minecraft:explosion",
+                                    damage_name: "minecraft:explosion".into(),
                                     attacker_name: None,
                                     effect: None,
                                     knockback: [0.0; 3],
@@ -7115,6 +7124,97 @@ impl PlayServer {
                             }
                         }
                         explosion_doomed.extend(doomed);
+                    }
+                }
+            }
+        }
+        // Sulfur cube explosion archetype (datapack `explosion`:
+        // fuse/power/causes_fire): vanilla primes on a powered
+        // position, fire damage or explosion damage (`primeTime`,
+        // short random fuse for explosions) and explodes when the
+        // fuse runs out, gated by `tnt_explodes`, block destruction
+        // only under `mob_griefing`. Powered-position priming waits
+        // for a signal query the tick can call; fire/explosion
+        // priming is wired here and in `explode_at`.
+        if runtime.game_rules().bool("tnt_explodes") {
+            for mob in world.mob_entities.all() {
+                if mob.kind != "minecraft:sulfur_cube" {
+                    continue;
+                }
+                let Some(content) = &mob.sulfur_content else {
+                    continue;
+                };
+                let Some(explosion) = sulfur_cube_archetypes(&world.resources.loot, content)
+                    .into_iter()
+                    .filter_map(|name| world.resources.sulfur_archetype(name))
+                    .find_map(|archetype| archetype.explosion)
+                else {
+                    continue;
+                };
+                if mob.sulfur_fuse == 0 && mob.fire_ticks > 0 {
+                    world.mob_entities.prime_sulfur(mob.id, explosion.fuse);
+                    continue;
+                }
+                if mob.sulfur_fuse > 0 && world.mob_entities.tick_sulfur_fuse(mob.id) {
+                    world.mob_entities.remove(mob.id);
+                    world
+                        .entity_chunks_to_save
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(entity_chunk(mob.position));
+                    explode_at(
+                        world,
+                        &mob_targets,
+                        mob.position,
+                        explosion.power,
+                        &|cell| {
+                            let level = resident.level();
+                            let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                            level.is_loaded(pos)
+                                && world
+                                    .resources
+                                    .behaviours
+                                    .facts(level.block_state(pos))
+                                    .flags
+                                    & state_flags::FULL_COLLISION
+                                    != 0
+                        },
+                        &mut deferred_mob_loot,
+                    )?;
+                    if runtime.game_rules().bool("mob_griefing") {
+                        let center = [
+                            mob.position[0].floor() as i32,
+                            mob.position[1].floor() as i32,
+                            mob.position[2].floor() as i32,
+                        ];
+                        let reach = explosion.power.ceil() as i32;
+                        let level = resident.level();
+                        for dx in -reach..=reach {
+                            for dy in -reach..=reach {
+                                for dz in -reach..=reach {
+                                    let pos = BlockPos::new(
+                                        center[0] + dx,
+                                        center[1] + dy,
+                                        center[2] + dz,
+                                    );
+                                    if !level.is_loaded(pos) {
+                                        continue;
+                                    }
+                                    let dist = ((dx * dx + dy * dy + dz * dz) as f64).sqrt();
+                                    let hardness = world
+                                        .resources
+                                        .behaviours
+                                        .facts(level.block_state(pos))
+                                        .hardness;
+                                    if hardness >= 0.0
+                                        && dist
+                                            <= explosion.power * (1.0 - f64::from(hardness) / 12.0)
+                                    {
+                                        explosion_doomed.push(pos);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -11560,7 +11660,7 @@ fn process_player_attack(
             PendingPlayerAttack {
                 damage: damage as f32,
                 source_yaw,
-                damage_name: "minecraft:player_attack",
+                damage_name: "minecraft:player_attack".into(),
                 attacker_name: Some(attacker.name.clone()),
                 effect: None,
                 knockback: [0.0; 3],
@@ -11630,7 +11730,7 @@ fn process_player_attack(
             PendingPlayerAttack {
                 damage: 2.0,
                 source_yaw: attacker.yaw,
-                damage_name: "minecraft:thorns",
+                damage_name: "minecraft:thorns".into(),
                 attacker_name: None,
                 effect: None,
                 knockback: [0.0; 3],
@@ -13035,9 +13135,11 @@ fn brightness_at(
 /// Sulfur cube archetypes from the datapack item tags
 /// (`data/minecraft/tags/item/sulfur_cube_archetype/<name>` in the
 /// bundle): an absorbed item can match several archetypes, and
-/// vanilla combines their modifiers. The archetype definitions
-/// themselves (attribute/contact/explosion data) are not exported
-/// in the bundle yet, so only the resolution is modelled here.
+/// vanilla combines their modifiers. The definitions themselves
+/// (`data/minecraft/sulfur_cube_archetype/<name>.json`) are parsed
+/// into `ServerResources::sulfur_archetypes`; contact damage and
+/// explosion read them, attribute modifiers/buoyancy/knockback
+/// powers are parsed but not applied to movement yet.
 const SULFUR_CUBE_ARCHETYPES: [&str; 12] = [
     "bouncy",
     "explosive",
@@ -13339,7 +13441,7 @@ fn apply_pending_player_attacks(
             .blocking_since
             .is_some_and(|since| player.server_tick.saturating_sub(since) >= 5)
             && matches!(
-                attack.damage_name,
+                attack.damage_name.as_ref(),
                 "minecraft:mob_attack"
                     | "minecraft:player_attack"
                     | "minecraft:arrow"
@@ -13360,7 +13462,7 @@ fn apply_pending_player_attacks(
                 2 => horizon_world::food::Difficulty::Normal,
                 _ => horizon_world::food::Difficulty::Hard,
             },
-            attack.damage_name,
+            &attack.damage_name,
             attack.damage,
         )?;
         if player.health < health_before {
@@ -13698,6 +13800,22 @@ fn parse_block_coords(args: &[&str], origin: [f64; 3]) -> Option<Vec<i32>> {
         .collect()
 }
 
+/// Vanilla `LocateCommand.showLocateResult`: biome results show the
+/// found y, structure (and poi) results show `~` — a structure start
+/// has no meaningful y (the generator reports 0), and printing it
+/// sent players teleporting underground.
+fn locate_answer(kind: &str, searching: &str, found: [i32; 3], origin: [i32; 3]) -> String {
+    let [x, y, z] = found;
+    let distance = ((x - origin[0]) as f64)
+        .hypot((z - origin[2]) as f64)
+        .floor() as i64;
+    if kind == "biome" {
+        format!("The nearest {searching} is at [{x}, {y}, {z}] ({distance} blocks away)")
+    } else {
+        format!("The nearest {searching} is at [{x}, ~, {z}] ({distance} blocks away)")
+    }
+}
+
 fn handle_chat_command(
     writer: &mut horizon_protocol::connection::ConnWriter,
     command: &str,
@@ -13830,7 +13948,7 @@ fn handle_chat_command(
                                     PendingPlayerAttack {
                                         damage: f32::MAX / 4.0,
                                         source_yaw: player.yaw,
-                                        damage_name: "minecraft:generic_kill",
+                                        damage_name: "minecraft:generic_kill".into(),
                                         attacker_name: None,
                                         effect: None,
                                 knockback: [0.0; 3],
@@ -15016,14 +15134,8 @@ fn handle_chat_command(
                                         )
                                     };
                                     let answer = match found {
-                                        Some((_, [x, y, z])) => {
-                                            let distance = ((x - origin[0]) as f64)
-                                                .hypot((z - origin[2]) as f64)
-                                                .floor()
-                                                as i64;
-                                            format!(
-                                                "The nearest {searching} is at [{x}, {y}, {z}] ({distance} blocks away)"
-                                            )
+                                        Some((_, found)) => {
+                                            locate_answer(&kind, &searching, found, origin)
                                         }
                                         None => {
                                             format!("Could not find {kind} {searching}")
@@ -16139,7 +16251,7 @@ fn handle_chat_command(
                             PendingPlayerAttack {
                                 damage: amount,
                                 source_yaw: player.yaw,
-                                damage_name: "minecraft:generic",
+                                damage_name: "minecraft:generic".into(),
                                 attacker_name: None,
                                 effect: None,
                                 knockback: [0.0; 3],
@@ -27604,7 +27716,7 @@ fn explode_at(
                 PendingPlayerAttack {
                     damage,
                     source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
-                    damage_name: "minecraft:explosion",
+                    damage_name: "minecraft:explosion".into(),
                     attacker_name: None,
                     effect: None,
                     knockback: [
@@ -27633,6 +27745,18 @@ fn explode_at(
             )?;
             if outcome.died {
                 deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+            } else if mob.kind == "minecraft:sulfur_cube"
+                && let Some(content) = &mob.sulfur_content
+                && let Some(explosion) = sulfur_cube_archetypes(&world.resources.loot, content)
+                    .into_iter()
+                    .filter_map(|name| world.resources.sulfur_archetype(name))
+                    .find_map(|archetype| archetype.explosion)
+            {
+                // Vanilla `primeTime(true)`: explosion damage primes
+                // with `PrimedTnt.getRandomShortFuse` (fuse/8 plus a
+                // random quarter); the midpoint stands in here.
+                let short = explosion.fuse / 8 + (explosion.fuse / 4).max(1) / 2;
+                world.mob_entities.prime_sulfur(mob.id, short.max(1));
             }
         }
     }
@@ -30920,6 +31044,23 @@ mod tests {
         assert!(spawn_potential_allows(&two, [0, 64, 0], 0.7, 0.15));
         let three = [([9, 64, 0], 0.7), ([-9, 64, 0], 0.7), ([0, 64, 9], 0.7)];
         assert!(!spawn_potential_allows(&three, [0, 64, 0], 0.7, 0.15));
+    }
+
+    #[test]
+    fn locate_answer_hides_structure_y_like_vanilla() {
+        assert_eq!(
+            locate_answer(
+                "structure",
+                "minecraft:stronghold",
+                [-544, 0, 1552],
+                [-544, 3, 1552]
+            ),
+            "The nearest minecraft:stronghold is at [-544, ~, 1552] (0 blocks away)"
+        );
+        assert_eq!(
+            locate_answer("biome", "minecraft:plains", [10, 64, -20], [0, 64, 0]),
+            "The nearest minecraft:plains is at [10, 64, -20] (22 blocks away)"
+        );
     }
 
     #[test]

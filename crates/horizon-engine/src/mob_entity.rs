@@ -1785,6 +1785,9 @@ pub(crate) struct MobEntity {
     /// Block item a sulfur cube has absorbed (its BODY equipment in
     /// vanilla); the archetype derives from the item's datapack tags.
     pub(crate) sulfur_content: Option<String>,
+    /// Sulfur cube explosion fuse ticks remaining; 0 = not primed
+    /// (vanilla `fuse`, set by `primeTime` from the archetype data).
+    pub(crate) sulfur_fuse: i32,
     /// Creeper lit by flint and steel: fuse runs regardless of target.
     pub(crate) ignited: bool,
     /// Block an enderman is carrying, by registry name.
@@ -1965,6 +1968,7 @@ impl MobEntityStore {
                 wool_color: 0,
                 rabbit_variant: 0,
                 sulfur_content: None,
+                sulfur_fuse: 0,
                 ignited: false,
                 carried_block: None,
                 water_ticks: 0,
@@ -2060,6 +2064,7 @@ impl MobEntityStore {
                 wool_color: 0,
                 rabbit_variant: 0,
                 sulfur_content: None,
+                sulfur_fuse: 0,
                 ignited: false,
                 carried_block: None,
                 water_ticks: 0,
@@ -2567,7 +2572,38 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.sulfur_content = content;
+            if mob.sulfur_content.is_none() {
+                mob.sulfur_fuse = 0;
+            }
         }
+    }
+
+    /// Vanilla `SulfurCube.primeTime`: start the explosion fuse
+    /// unless already primed. Returns true when this call primed it.
+    pub(crate) fn prime_sulfur(&self, id: i32, fuse: i32) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return false;
+        };
+        if mob.sulfur_fuse > 0 || fuse <= 0 {
+            return false;
+        }
+        mob.sulfur_fuse = fuse;
+        true
+    }
+
+    /// Vanilla `SulfurCube.tickFuse`: count a primed fuse down one
+    /// tick; true on the tick it reaches zero and must explode.
+    pub(crate) fn tick_sulfur_fuse(&self, id: i32) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return false;
+        };
+        if mob.sulfur_fuse <= 0 {
+            return false;
+        }
+        mob.sulfur_fuse -= 1;
+        mob.sulfur_fuse == 0
     }
 
     pub(crate) fn set_wool_color(&self, id: i32, color: u8) {

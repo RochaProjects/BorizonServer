@@ -3024,10 +3024,187 @@ impl PlayServer {
                 }
             }
         }
+        let mob_positions: Vec<(String, [f64; 3], bool)> = world
+            .mob_entities
+            .all()
+            .iter()
+            .map(|mob| {
+                let hostile = crate::mob_entity::definition(&mob.kind)
+                    .is_some_and(|definition| definition.hostile);
+                (mob.kind.clone(), mob.position, hostile)
+            })
+            .collect();
+        // AvoidEntityGoal threat lookup, shared by the retreat-path
+        // pre-pass and steering: an untrusting ocelot flees players
+        // inside 16 blocks; a rabbit flees players inside 8, wolves
+        // inside 10 and monsters inside 4 (that goal order).
+        // `mob_targets` already excludes Peaceful and
+        // creative/spectator players, a player holding the mob's
+        // breeding food does not scare it (tempt wins anyway), line
+        // of sight is required, and the player radius scales with
+        // the visibility percent.
+        let avoid_threat = |mob: &MobEntity| -> Option<([f64; 3], AvoidGoal)> {
+            if !matches!(mob.kind.as_str(), "minecraft:ocelot" | "minecraft:rabbit") {
+                return None;
+            }
+            let trusting = mob.owner.is_some();
+            if let Some(goal) = avoid_goal(&mob.kind, AvoidThreat::Player, trusting) {
+                let threat = mob_targets
+                    .iter()
+                    .filter(|player| {
+                        let held = player
+                            .equipment
+                            .iter()
+                            .find(|(slot, _)| *slot == 0)
+                            .and_then(|(_, stack)| stack.as_ref())
+                            .and_then(|stack| world.resources.item_ids.name(stack.item));
+                        !held.is_some_and(|item| is_breeding_food(&mob.kind, item))
+                    })
+                    .map(|player| {
+                        let distance_squared = (0..3)
+                            .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                            .sum::<f64>();
+                        (distance_squared, player)
+                    })
+                    .filter(|(distance_squared, player)| {
+                        let radius = goal.radius * visibility_percent(player);
+                        *distance_squared <= radius * radius
+                    })
+                    .filter(|(_, player)| mob_sees_player(mob, player))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, player)| (player.position, goal));
+                if threat.is_some() {
+                    return threat;
+                }
+            }
+            if mob.kind == "minecraft:rabbit" {
+                for wanted in [AvoidThreat::Wolf, AvoidThreat::Monster] {
+                    let Some(goal) = avoid_goal(&mob.kind, wanted, trusting) else {
+                        continue;
+                    };
+                    let threat = mob_positions
+                        .iter()
+                        .filter(|(kind, position, hostile)| {
+                            *position != mob.position
+                                && match wanted {
+                                    AvoidThreat::Wolf => kind == "minecraft:wolf",
+                                    AvoidThreat::Monster => *hostile,
+                                    AvoidThreat::Player => false,
+                                }
+                        })
+                        .map(|(_, position, _)| {
+                            let distance_squared = (0..3)
+                                .map(|axis| (position[axis] - mob.position[axis]).powi(2))
+                                .sum::<f64>();
+                            (distance_squared, *position)
+                        })
+                        .filter(|(distance_squared, _)| {
+                            *distance_squared <= goal.radius * goal.radius
+                        })
+                        .filter(|(_, position)| {
+                            has_line_of_sight(
+                                [
+                                    mob.position[0],
+                                    mob.position[1] + mob.height * 0.85,
+                                    mob.position[2],
+                                ],
+                                [position[0], position[1] + 0.5, position[2]],
+                                |cell| {
+                                    let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                                    resident.level().is_loaded(pos)
+                                        && world
+                                            .resources
+                                            .behaviours
+                                            .facts(resident.level().block_state(pos))
+                                            .flags
+                                            & state_flags::FULL_COLLISION
+                                            != 0
+                                },
+                            )
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map(|(_, position)| (position, goal));
+                    if threat.is_some() {
+                        return threat;
+                    }
+                }
+            }
+            None
+        };
         // Pathfinding pre-pass (outside the store lock the tick holds):
         // hostile chasers refresh an A* path to their target twice a
         // second; steering follows waypoints when a path exists.
         for mob in world.mob_entities.all() {
+            // AvoidEntityGoal retreat: twice a second, pick a random
+            // destination away from the threat (vanilla
+            // `getPosAway(mob, 16, 7, threat)`, destination strictly
+            // farther from the threat than the mob) and store the A*
+            // path to it; steering follows the waypoints. No threat
+            // clears the retreat path.
+            if matches!(mob.kind.as_str(), "minecraft:ocelot" | "minecraft:rabbit") {
+                if mob.age_ticks % 10 == 0 {
+                    match avoid_threat(&mob) {
+                        None => {
+                            if !mob.path.is_empty() {
+                                world.mob_entities.set_path(mob.id, Vec::new());
+                            }
+                        }
+                        Some((threat_position, _)) => {
+                            use horizon_core::random::RandomSource as _;
+                            let start = [
+                                mob.position[0].floor() as i32,
+                                mob.position[1].floor() as i32,
+                                mob.position[2].floor() as i32,
+                            ];
+                            let mob_distance_squared = (0..3)
+                                .map(|axis| (mob.position[axis] - threat_position[axis]).powi(2))
+                                .sum::<f64>();
+                            let mut random = world
+                                .loot_random
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            for _ in 0..6 {
+                                let angle_offset = (random.next_double() - 0.5) * 2.0;
+                                let distance = 10.0 + random.next_double() * 6.0;
+                                let destination = retreat_destination(
+                                    mob.position,
+                                    threat_position,
+                                    angle_offset,
+                                    distance,
+                                );
+                                let destination_distance_squared = (0..3)
+                                    .map(|axis| (destination[axis] - threat_position[axis]).powi(2))
+                                    .sum::<f64>();
+                                if destination_distance_squared <= mob_distance_squared {
+                                    continue;
+                                }
+                                let goal = [
+                                    destination[0].floor() as i32,
+                                    destination[1].floor() as i32,
+                                    destination[2].floor() as i32,
+                                ];
+                                let level = resident.level();
+                                let path = find_mob_path(start, goal, |cell| {
+                                    let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                                    level.is_loaded(pos)
+                                        && world
+                                            .resources
+                                            .behaviours
+                                            .facts(level.block_state(pos))
+                                            .flags
+                                            & state_flags::FULL_COLLISION
+                                            != 0
+                                });
+                                if let Some(path) = path.filter(|path| path.len() > 1) {
+                                    world.mob_entities.set_path(mob.id, path);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(definition) = crate::mob_entity::definition(&mob.kind) else {
                 continue;
             };
@@ -3188,16 +3365,6 @@ impl PlayServer {
         // Every mob with its hostility, for passive AvoidEntityGoal
         // threats (a rabbit flees wolves and monsters, creeper included,
         // so this is not the golem's non-exploding hostile list).
-        let mob_positions: Vec<(String, [f64; 3], bool)> = world
-            .mob_entities
-            .all()
-            .iter()
-            .map(|mob| {
-                let hostile = crate::mob_entity::definition(&mob.kind)
-                    .is_some_and(|definition| definition.hostile);
-                (mob.kind.clone(), mob.position, hostile)
-            })
-            .collect();
         let all_players = world.player_broadcast.all();
         let fall_events = world.mob_entities.tick(
             |mob| {
@@ -3495,128 +3662,55 @@ impl PlayServer {
                         }
                     }
                     // AvoidEntityGoal, below panic/tempt in vanilla
-                    // priority: an untrusting ocelot flees players inside
-                    // 16 blocks; a rabbit flees players inside 8, wolves
-                    // inside 10 and monsters inside 4 (that goal order).
-                    // `mob_targets` already excludes Peaceful and
-                    // creative/spectator players, a player holding the
-                    // mob's breeding food does not scare it (tempt above
-                    // wins anyway), and line of sight is required, so a
-                    // threat behind a wall is ignored. Steering is the
-                    // existing straight-line flee with a jump when
-                    // blocked; the vanilla random retreat destination
-                    // with an A* path is a later slice; the radius
-                    // scales with the player's visibility percent.
-                    if matches!(mob.kind.as_str(), "minecraft:ocelot" | "minecraft:rabbit") {
-                        let trusting = mob.owner.is_some();
-                        let mut threat: Option<([f64; 3], AvoidGoal)> = None;
-                        if let Some(goal) = avoid_goal(&mob.kind, AvoidThreat::Player, trusting) {
-                            threat = mob_targets
-                                .iter()
-                                .filter(|player| {
-                                    let held = player
-                                        .equipment
-                                        .iter()
-                                        .find(|(slot, _)| *slot == 0)
-                                        .and_then(|(_, stack)| stack.as_ref())
-                                        .and_then(|stack| {
-                                            world.resources.item_ids.name(stack.item)
-                                        });
-                                    !held.is_some_and(|item| is_breeding_food(&mob.kind, item))
-                                })
-                                .map(|player| {
-                                    let distance_squared = (0..3)
-                                        .map(|axis| {
-                                            (player.position[axis] - mob.position[axis]).powi(2)
-                                        })
-                                        .sum::<f64>();
-                                    (distance_squared, player)
-                                })
-                                .filter(|(distance_squared, player)| {
-                                    let radius = goal.radius * visibility_percent(player);
-                                    *distance_squared <= radius * radius
-                                })
-                                .filter(|(_, player)| mob_sees_player(mob, player))
-                                .min_by(|a, b| a.0.total_cmp(&b.0))
-                                .map(|(_, player)| (player.position, goal));
-                        }
-                        if threat.is_none() && mob.kind == "minecraft:rabbit" {
-                            for wanted in [AvoidThreat::Wolf, AvoidThreat::Monster] {
-                                let Some(goal) = avoid_goal(&mob.kind, wanted, trusting) else {
-                                    continue;
-                                };
-                                threat = mob_positions
-                                    .iter()
-                                    .filter(|(kind, position, hostile)| {
-                                        *position != mob.position
-                                            && match wanted {
-                                                AvoidThreat::Wolf => kind == "minecraft:wolf",
-                                                AvoidThreat::Monster => *hostile,
-                                                AvoidThreat::Player => false,
-                                            }
+                    // priority. Steering follows the retreat path's
+                    // waypoints when the pre-pass found one (vanilla
+                    // navigation to the random away destination);
+                    // without a path it falls back to straight-line
+                    // fleeing with a jump when blocked.
+                    if let Some((threat_position, goal)) = avoid_threat(mob) {
+                        let movement_speed = world
+                            .resources
+                            .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                            .unwrap_or(0.3);
+                        let waypoint = mob
+                            .path
+                            .iter()
+                            .map(|cell| (f64::from(cell[0]) + 0.5, f64::from(cell[2]) + 0.5))
+                            .find(|(x, z)| {
+                                (x - mob.position[0]).powi(2) + (z - mob.position[2]).powi(2) > 0.36
+                            });
+                        let velocity = match waypoint {
+                            Some((aim_x, aim_z)) => {
+                                let distance_squared = (0..3)
+                                    .map(|axis| {
+                                        (mob.position[axis] - threat_position[axis]).powi(2)
                                     })
-                                    .map(|(_, position, _)| {
-                                        let distance_squared = (0..3)
-                                            .map(|axis| {
-                                                (position[axis] - mob.position[axis]).powi(2)
-                                            })
-                                            .sum::<f64>();
-                                        (distance_squared, *position)
-                                    })
-                                    .filter(|(distance_squared, _)| {
-                                        *distance_squared <= goal.radius * goal.radius
-                                    })
-                                    .filter(|(_, position)| {
-                                        has_line_of_sight(
-                                            [
-                                                mob.position[0],
-                                                mob.position[1] + mob.height * 0.85,
-                                                mob.position[2],
-                                            ],
-                                            [position[0], position[1] + 0.5, position[2]],
-                                            |cell| {
-                                                let pos = BlockPos::new(cell[0], cell[1], cell[2]);
-                                                resident.level().is_loaded(pos)
-                                                    && world
-                                                        .resources
-                                                        .behaviours
-                                                        .facts(resident.level().block_state(pos))
-                                                        .flags
-                                                        & state_flags::FULL_COLLISION
-                                                        != 0
-                                            },
-                                        )
-                                    })
-                                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                                    .map(|(_, position)| (position, goal));
-                                if threat.is_some() {
-                                    break;
-                                }
+                                    .sum::<f64>();
+                                let speed = avoid_speed(goal, distance_squared, movement_speed);
+                                let dx = aim_x - mob.position[0];
+                                let dz = aim_z - mob.position[2];
+                                let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                                Some([dx / horizontal * speed, dz / horizontal * speed])
                             }
-                        }
-                        if let Some((threat_position, goal)) = threat {
-                            let movement_speed = world
-                                .resources
-                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
-                                .unwrap_or(0.3);
-                            if let Some(velocity) =
+                            None => {
                                 avoid_velocity(mob.position, threat_position, goal, movement_speed)
-                            {
-                                return Some(crate::mob_entity::MobSteer {
-                                    velocity,
-                                    vertical_velocity: mob.in_water.then_some(0.04),
-                                    jump_velocity: mob.blocked_horizontal.then(|| {
-                                        world
-                                            .resources
-                                            .entity_attribute_default(
-                                                &mob.kind,
-                                                "minecraft:jump_strength",
-                                            )
-                                            .unwrap_or(0.42)
-                                    }),
-                                    yaw: (-velocity[0]).atan2(velocity[1]).to_degrees() as f32,
-                                });
                             }
+                        };
+                        if let Some(velocity) = velocity {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity,
+                                vertical_velocity: mob.in_water.then_some(0.04),
+                                jump_velocity: mob.blocked_horizontal.then(|| {
+                                    world
+                                        .resources
+                                        .entity_attribute_default(
+                                            &mob.kind,
+                                            "minecraft:jump_strength",
+                                        )
+                                        .unwrap_or(0.42)
+                                }),
+                                yaw: (-velocity[0]).atan2(velocity[1]).to_degrees() as f32,
+                            });
                         }
                     }
                     // Baby follows the nearest adult of its kind.
@@ -12550,13 +12644,48 @@ fn avoid_velocity(
     if horizontal <= 0.001 {
         return None;
     }
+    let speed = avoid_speed(goal, distance_squared, movement_speed);
+    Some([dx / horizontal * speed, dz / horizontal * speed])
+}
+
+/// Avoid steering speed at this tick's scale: half the
+/// `movement_speed` attribute times the vanilla modifier, sprint
+/// inside 7 blocks (`distanceToSqr < 49`) and walk beyond it.
+fn avoid_speed(goal: AvoidGoal, distance_squared: f64, movement_speed: f64) -> f64 {
     let modifier = if distance_squared < 49.0 {
         goal.sprint_modifier
     } else {
         goal.walk_modifier
     };
-    let speed = movement_speed / 2.0 * modifier;
-    Some([dx / horizontal * speed, dz / horizontal * speed])
+    movement_speed / 2.0 * modifier
+}
+
+/// Retreat destination for AvoidEntityGoal: `distance` blocks from
+/// the mob in the direction away from the threat, rotated by
+/// `angle_offset` radians. Vanilla `DefaultRandomPos.getPosAway`
+/// samples a random offset within 16 horizontal / 7 vertical and
+/// rejects destinations not farther from the threat than the mob;
+/// the caller applies that rejection and requires an A* path.
+fn retreat_destination(
+    mob_position: [f64; 3],
+    threat_position: [f64; 3],
+    angle_offset: f64,
+    distance: f64,
+) -> [f64; 3] {
+    let dx = mob_position[0] - threat_position[0];
+    let dz = mob_position[2] - threat_position[2];
+    let horizontal = (dx * dx + dz * dz).sqrt();
+    let (away_x, away_z) = if horizontal <= 0.001 {
+        (1.0, 0.0)
+    } else {
+        (dx / horizontal, dz / horizontal)
+    };
+    let (sin, cos) = angle_offset.sin_cos();
+    [
+        mob_position[0] + (away_x * cos - away_z * sin) * distance,
+        mob_position[1],
+        mob_position[2] + (away_x * sin + away_z * cos) * distance,
+    ]
 }
 
 /// Line of sight between two eye points: sampled every quarter block,
@@ -30531,6 +30660,28 @@ mod tests {
         assert!(spawn_potential_allows(&two, [0, 64, 0], 0.7, 0.15));
         let three = [([9, 64, 0], 0.7), ([-9, 64, 0], 0.7), ([0, 64, 9], 0.7)];
         assert!(!spawn_potential_allows(&three, [0, 64, 0], 0.7, 0.15));
+    }
+
+    #[test]
+    fn retreat_destination_moves_away_from_threat() {
+        let mob = [10.5, 64.0, 0.5];
+        let threat = [0.5, 64.0, 0.5];
+        // Straight away: 16 blocks further along +x.
+        let dest = retreat_destination(mob, threat, 0.0, 16.0);
+        assert_eq!(dest, [26.5, 64.0, 0.5]);
+        // Rotated destinations stay at the sampled distance and, for
+        // offsets the pre-pass samples (|offset| <= 1 rad), farther
+        // from the threat than the mob.
+        for offset in [-1.0, -0.5, 0.5, 1.0] {
+            let dest = retreat_destination(mob, threat, offset, 12.0);
+            let from_mob = ((dest[0] - mob[0]).powi(2) + (dest[2] - mob[2]).powi(2)).sqrt();
+            assert!((from_mob - 12.0).abs() < 1e-9);
+            let from_threat = (dest[0] - threat[0]).powi(2) + (dest[2] - threat[2]).powi(2);
+            assert!(from_threat > 100.0);
+        }
+        // Threat exactly overhead still yields a destination.
+        let dest = retreat_destination(mob, mob, 0.0, 10.0);
+        assert_eq!(dest, [20.5, 64.0, 0.5]);
     }
 
     #[test]

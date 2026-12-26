@@ -4170,6 +4170,38 @@ impl PlayServer {
                 },
             );
         }
+        // Sulfur cube `hot` archetype contact damage (datapack
+        // `contact_damage`: 1.0 `minecraft:sulfur_cube_hot`, not
+        // attributed to the cube): a survival player touching a cube
+        // that absorbed a hot block takes it once a second.
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:sulfur_cube" || mob.age_ticks % 20 != 0 {
+                continue;
+            }
+            let Some(content) = &mob.sulfur_content else {
+                continue;
+            };
+            if !sulfur_cube_archetypes(&world.resources.loot, content).contains(&"hot") {
+                continue;
+            }
+            let Some(target) = nearest_target(mob.position, 1.4) else {
+                continue;
+            };
+            let dx = target.position[0] - mob.position[0];
+            let dz = target.position[2] - mob.position[2];
+            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+            world.player_broadcast.queue_attack(
+                target.entity_id,
+                PendingPlayerAttack {
+                    damage: 1.0,
+                    source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
+                    damage_name: "minecraft:sulfur_cube_hot",
+                    attacker_name: None,
+                    effect: None,
+                    knockback: [dx / horizontal * 0.2, 0.2, dz / horizontal * 0.2],
+                },
+            );
+        }
         // Iron golems melee hostile mobs in reach (never creepers).
         for golem in world.mob_entities.all() {
             if golem.attack_cooldown > 0

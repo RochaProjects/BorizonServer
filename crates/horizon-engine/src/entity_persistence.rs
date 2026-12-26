@@ -45,6 +45,7 @@ pub(crate) enum RestoredEntity {
         sitting: bool,
         wool_color: u8,
         rabbit_variant: u8,
+        sulfur_content: Option<String>,
         custom_name: Option<String>,
         villager_profession: Option<String>,
         villager_level: u8,
@@ -301,6 +302,13 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 rabbit_variant: number(tag.get("RabbitType"))
                     .map(|value| value.clamp(0, 255) as u8)
                     .unwrap_or(0),
+                sulfur_content: match tag
+                    .get("absorbedBlockItemStack")
+                    .and_then(|stack| stack.get("id"))
+                {
+                    Some(Tag::String(name)) => name.to_string().ok(),
+                    _ => None,
+                },
                 custom_name: match tag.get("CustomName") {
                     Some(Tag::String(name)) => name.to_string().ok(),
                     _ => None,
@@ -434,6 +442,16 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
             &mut tag,
             "RabbitType",
             Tag::Int(i32::from(mob.rabbit_variant)),
+        );
+    }
+    if let Some(content) = &mob.sulfur_content {
+        put(
+            &mut tag,
+            "absorbedBlockItemStack",
+            Tag::compound([
+                ("id", Tag::String(content.as_str().into())),
+                ("count", Tag::Int(1)),
+            ]),
         );
     }
     if let Some(name) = &mob.custom_name {
@@ -810,6 +828,7 @@ mod tests {
             sitting: false,
             wool_color: 0,
             rabbit_variant: 0,
+            sulfur_content: None,
             ignited: false,
             carried_block: None,
             water_ticks: 0,

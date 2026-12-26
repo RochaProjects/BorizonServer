@@ -1782,6 +1782,7 @@ fn load_runtime_entity_chunk(
                 sitting,
                 wool_color,
                 rabbit_variant,
+                sulfur_content,
                 custom_name,
                 villager_profession,
                 villager_level,
@@ -1806,6 +1807,9 @@ fn load_runtime_entity_chunk(
                         }
                         if rabbit_variant != 0 {
                             stores.mob_entities.set_rabbit_variant(id, rabbit_variant);
+                        }
+                        if sulfur_content.is_some() {
+                            stores.mob_entities.set_sulfur_content(id, sulfur_content);
                         }
                         if let Some(name) = custom_name {
                             stores.mob_entities.set_custom_name(id, name);
@@ -12309,6 +12313,45 @@ fn process_mob_interact(
                 world.publish_entity_status(target_id, mob.position, 6)?;
             }
         }
+        ("minecraft:sulfur_cube", item)
+            if mob.sulfur_content.is_none()
+                && !sulfur_cube_archetypes(&world.resources.loot, item).is_empty() =>
+        {
+            // Absorb a swallowable block item (vanilla BODY equipment);
+            // the archetype derives from the item's datapack tags.
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world
+                .mob_entities
+                .set_sulfur_content(target_id, Some(item.to_owned()));
+            world.publish_named_sound(
+                mob.position,
+                "minecraft:entity.sulfur_cube.absorb",
+                1.0,
+                1.0,
+            )?;
+        }
+        ("minecraft:sulfur_cube", "minecraft:shears") if mob.sulfur_content.is_some() => {
+            // Shearing ejects the absorbed block.
+            if let Some(content) = &mob.sulfur_content
+                && let Some(stack) = item_stack_by_name(world, content, 1)
+            {
+                world.item_entities.spawn(
+                    stack,
+                    [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
+                    [0.0, 0.2, 0.0],
+                )?;
+            }
+            world.mob_entities.set_sulfur_content(target_id, None);
+            world.publish_named_sound(
+                mob.position,
+                "minecraft:entity.sulfur_cube.eject",
+                1.0,
+                1.0,
+            )?;
+        }
         ("minecraft:sheep", "minecraft:shears") if world.mob_entities.try_shear(target_id) => {
             let wool_count = {
                 let mut random = world
@@ -12946,6 +12989,40 @@ fn brightness_at(
         .and_then(|dimension| dimension.retained_chunk_data(pos.chunk()))
         .map_or((15, 0), |chunk| chunk.light_at(pos));
     (sky - sky_darken(day_time)).max(block)
+}
+
+/// Sulfur cube archetypes from the datapack item tags
+/// (`data/minecraft/tags/item/sulfur_cube_archetype/<name>` in the
+/// bundle): an absorbed item can match several archetypes, and
+/// vanilla combines their modifiers. The archetype definitions
+/// themselves (attribute/contact/explosion data) are not exported
+/// in the bundle yet, so only the resolution is modelled here.
+const SULFUR_CUBE_ARCHETYPES: [&str; 12] = [
+    "bouncy",
+    "explosive",
+    "fast_flat",
+    "fast_sliding",
+    "high_resistance",
+    "hot",
+    "light",
+    "regular",
+    "slow_bouncy",
+    "slow_flat",
+    "slow_sliding",
+    "sticky",
+];
+
+fn sulfur_cube_archetypes(loot: &horizon_world::loot::LootData, item: &str) -> Vec<&'static str> {
+    SULFUR_CUBE_ARCHETYPES
+        .into_iter()
+        .filter(|archetype| {
+            loot.in_tag(
+                "item",
+                &format!("minecraft:sulfur_cube_archetype/{archetype}"),
+                item,
+            )
+        })
+        .collect()
 }
 
 /// Weighted natural-spawn pick for a biome/category. The exact
@@ -27278,6 +27355,22 @@ fn sync_mob_entities(
                     )
                     .map_err(|error| format!("send mob saddle: {error}"))?;
             }
+            if previous.sulfur_content != mob.sulfur_content {
+                let stack = mob
+                    .sulfur_content
+                    .as_deref()
+                    .and_then(|content| item_stack_by_name(world, content, 1));
+                writer
+                    .send(
+                        &play::Clientbound::SetEquipment(play::SetEquipment {
+                            id: mob.id,
+                            // EquipmentSlot.BODY ordinal.
+                            slots: vec![(6, stack)],
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send sulfur cube content: {error}"))?;
+            }
             let passengers: Vec<i32> = mob.passengers.clone();
             if player.known_passengers.get(&mob.id) != Some(&passengers)
                 && (!passengers.is_empty() || player.known_passengers.contains_key(&mob.id))
@@ -27348,6 +27441,12 @@ fn sync_mob_entities(
         {
             // EquipmentSlot.SADDLE ordinal.
             slots.push((7, Some(stack)));
+        }
+        if let Some(content) = &mob.sulfur_content
+            && let Some(stack) = item_stack_by_name(world, content, 1)
+        {
+            // EquipmentSlot.BODY ordinal: the absorbed block.
+            slots.push((6, Some(stack)));
         }
         if !slots.is_empty() {
             writer

@@ -388,7 +388,7 @@ pub(crate) const MAGMA_CUBE: MobDefinition = MobDefinition {
     beam: false,
 };
 
-/// Sulfur cube (26.3, sulfur caves): slime-family hopper. Archetype/
+/// Sulfur cube (26.3, sulfur caves): slime-family hopper. Absorbed-block content and archetype resolution are modelled; archetype effects (modifiers/contact/explosion) are not yet. Archetype/
 /// content mechanics (absorbed block) are not modelled yet; geometry
 /// mirrors the medium slime, health fallback is its real
 /// attributes.json default (20).
@@ -1782,6 +1782,9 @@ pub(crate) struct MobEntity {
     /// Rabbit variant id (`RabbitType`): 0-5 coats, 99 the killer
     /// bunny (`Rabbit.Variant.EVIL`, confirmed in the official jar).
     pub(crate) rabbit_variant: u8,
+    /// Block item a sulfur cube has absorbed (its BODY equipment in
+    /// vanilla); the archetype derives from the item's datapack tags.
+    pub(crate) sulfur_content: Option<String>,
     /// Creeper lit by flint and steel: fuse runs regardless of target.
     pub(crate) ignited: bool,
     /// Block an enderman is carrying, by registry name.
@@ -1961,6 +1964,7 @@ impl MobEntityStore {
                 sitting: false,
                 wool_color: 0,
                 rabbit_variant: 0,
+                sulfur_content: None,
                 ignited: false,
                 carried_block: None,
                 water_ticks: 0,
@@ -2055,6 +2059,7 @@ impl MobEntityStore {
                 sitting: false,
                 wool_color: 0,
                 rabbit_variant: 0,
+                sulfur_content: None,
                 ignited: false,
                 carried_block: None,
                 water_ticks: 0,
@@ -2555,6 +2560,13 @@ impl MobEntityStore {
                 // Vanilla `requiresCustomPersistence` for the evil variant.
                 mob.persistent = true;
             }
+        }
+    }
+
+    pub(crate) fn set_sulfur_content(&self, id: i32, content: Option<String>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.sulfur_content = content;
         }
     }
 

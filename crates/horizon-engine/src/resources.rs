@@ -123,6 +123,18 @@ pub(crate) struct ServerResources {
     /// potential-energy gate vanilla applies in soul sand valley and
     /// warped forest.
     pub(crate) biome_spawn_costs: HashMap<String, HashMap<String, SpawnCost>>,
+    /// Datapack `spawn_overrides` per structure/category from
+    /// `worldgen/structures.json`; an override replaces the biome
+    /// list inside the structure (empty list spawns nothing).
+    pub(crate) structure_spawn_overrides: HashMap<String, HashMap<String, StructureSpawnOverride>>,
+}
+
+/// One structure `spawn_overrides` entry: `bounding_box` is `full`
+/// (whole structure box) or `piece` (inside one piece).
+#[derive(Clone, Debug)]
+pub(crate) struct StructureSpawnOverride {
+    pub(crate) full_box: bool,
+    pub(crate) spawns: Vec<BiomeSpawn>,
 }
 
 /// One `spawn_costs` entry: point charge and the energy budget a new
@@ -141,6 +153,77 @@ pub(crate) struct BiomeSpawn {
     pub(crate) weight: u32,
     pub(crate) min_count: u32,
     pub(crate) max_count: u32,
+}
+
+/// One weighted spawn entry (`type`/`weight`/`count`), shared by
+/// biome lists and structure overrides. Count is a bare number or a
+/// uniform range object.
+fn parse_spawn_entry(entry: &serde_json::Value) -> Option<BiomeSpawn> {
+    let kind = entry["type"].as_str()?;
+    let weight = entry["weight"].as_u64().unwrap_or(0) as u32;
+    if weight == 0 {
+        return None;
+    }
+    let (min_count, max_count) = match &entry["count"] {
+        serde_json::Value::Number(count) => {
+            let count = count.as_u64().unwrap_or(1) as u32;
+            (count, count)
+        }
+        count => (
+            count["min_inclusive"].as_u64().unwrap_or(1) as u32,
+            count["max_inclusive"].as_u64().unwrap_or(1) as u32,
+        ),
+    };
+    Some(BiomeSpawn {
+        kind: kind.to_owned(),
+        weight,
+        min_count: min_count.max(1),
+        max_count: max_count.max(min_count.max(1)),
+    })
+}
+
+/// Parse `worldgen/structures.json` (structure name -> JSON string)
+/// into the `spawn_overrides` table. Structures without overrides
+/// are absent; a category present with an empty spawn list is kept,
+/// because vanilla spawns nothing of that category inside.
+fn parse_structure_spawn_overrides(
+    value: &serde_json::Value,
+) -> HashMap<String, HashMap<String, StructureSpawnOverride>> {
+    let mut structures = HashMap::new();
+    let Some(entries) = value.as_object() else {
+        return structures;
+    };
+    for (structure, encoded) in entries {
+        let Some(text) = encoded.as_str() else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) else {
+            continue;
+        };
+        let Some(categories) = parsed["spawn_overrides"].as_object() else {
+            continue;
+        };
+        if categories.is_empty() {
+            continue;
+        }
+        let mut by_category = HashMap::new();
+        for (category, override_entry) in categories {
+            by_category.insert(
+                category.clone(),
+                StructureSpawnOverride {
+                    full_box: override_entry["bounding_box"].as_str() == Some("full"),
+                    spawns: override_entry["spawns"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(parse_spawn_entry)
+                        .collect(),
+                },
+            );
+        }
+        structures.insert(structure.clone(), by_category);
+    }
+    structures
 }
 
 /// Parse `worldgen/biomes.json` (biome name -> JSON string) into the
@@ -197,31 +280,12 @@ fn parse_biome_spawns(
         }
         let mut by_category = HashMap::new();
         for (category, list) in categories {
-            let mut spawns = Vec::new();
-            for entry in list.as_array().into_iter().flatten() {
-                let Some(kind) = entry["type"].as_str() else {
-                    continue;
-                };
-                let weight = entry["weight"].as_u64().unwrap_or(0) as u32;
-                let (min_count, max_count) = match &entry["count"] {
-                    serde_json::Value::Number(count) => {
-                        let count = count.as_u64().unwrap_or(1) as u32;
-                        (count, count)
-                    }
-                    count => (
-                        count["min_inclusive"].as_u64().unwrap_or(1) as u32,
-                        count["max_inclusive"].as_u64().unwrap_or(1) as u32,
-                    ),
-                };
-                if weight > 0 {
-                    spawns.push(BiomeSpawn {
-                        kind: kind.to_owned(),
-                        weight,
-                        min_count: min_count.max(1),
-                        max_count: max_count.max(min_count.max(1)),
-                    });
-                }
-            }
+            let spawns = list
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(parse_spawn_entry)
+                .collect();
             by_category.insert(category.clone(), spawns);
         }
         biomes.insert(biome.clone(), by_category);
@@ -520,6 +584,10 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         horizon_world::json_file::read(&root.join("worldgen/biomes.json"))
             .map(|value| parse_biome_spawns(&value))
             .unwrap_or_default();
+    let structure_spawn_overrides =
+        horizon_world::json_file::read(&root.join("worldgen/structures.json"))
+            .map(|value| parse_structure_spawn_overrides(&value))
+            .unwrap_or_default();
     Ok(ServerResources {
         registry,
         behaviours,
@@ -554,6 +622,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         light_occlusion,
         biome_spawns,
         biome_spawn_costs,
+        structure_spawn_overrides,
     })
 }
 
@@ -685,6 +754,15 @@ impl ServerResources {
     /// Datapack spawn cost for a kind in a biome, if any.
     pub(crate) fn spawn_cost(&self, biome: &str, kind: &str) -> Option<SpawnCost> {
         self.biome_spawn_costs.get(biome)?.get(kind).copied()
+    }
+
+    /// Datapack spawn override for a structure/category, if any.
+    pub(crate) fn structure_spawn_override(
+        &self,
+        structure: &str,
+        category: &str,
+    ) -> Option<&StructureSpawnOverride> {
+        self.structure_spawn_overrides.get(structure)?.get(category)
     }
 
     pub(crate) fn mob_effect_name(&self, id: i32) -> Option<&str> {
@@ -1056,5 +1134,49 @@ mod landing_definition_tests {
         // a biome without the attribute is absent entirely.
         assert!(spawns["minecraft:plains"]["creature"].is_empty());
         assert!(!spawns.contains_key("minecraft:the_void"));
+    }
+
+    #[test]
+    fn structure_spawn_overrides_parse_bounding_box_and_empty_lists() {
+        let monument = serde_json::json!({
+            "spawn_overrides": {
+                "monster": {"bounding_box": "full", "spawns": [
+                    {"type": "minecraft:guardian", "weight": 1,
+                     "count": {"type": "minecraft:uniform",
+                               "min_inclusive": 2, "max_inclusive": 4}}
+                ]},
+                "axolotls": {"bounding_box": "full", "spawns": []}
+            }
+        })
+        .to_string();
+        let hut = serde_json::json!({
+            "spawn_overrides": {
+                "monster": {"bounding_box": "piece", "spawns": [
+                    {"type": "minecraft:witch", "weight": 1, "count": 1}
+                ]}
+            }
+        })
+        .to_string();
+        let value = serde_json::json!({
+            "minecraft:monument": monument,
+            "minecraft:swamp_hut": hut,
+            "minecraft:igloo": "{\"spawn_overrides\": {}}",
+        });
+        let overrides = parse_structure_spawn_overrides(&value);
+        let monster = &overrides["minecraft:monument"]["monster"];
+        assert!(monster.full_box);
+        assert_eq!(monster.spawns[0].kind, "minecraft:guardian");
+        assert_eq!(
+            (monster.spawns[0].min_count, monster.spawns[0].max_count),
+            (2, 4)
+        );
+        // Empty override list is kept: nothing spawns inside.
+        assert!(
+            overrides["minecraft:monument"]["axolotls"]
+                .spawns
+                .is_empty()
+        );
+        assert!(!overrides["minecraft:swamp_hut"]["monster"].full_box);
+        assert!(!overrides.contains_key("minecraft:igloo"));
     }
 }

@@ -6077,8 +6077,8 @@ impl PlayServer {
         // Natural monster spawning: every second, each survival
         // player gets a few attempts at a dark, solid-ground spot
         // 24-32 blocks away, under the vanilla monster cap, picking
-        // from the exact datapack biome list. Structure spawns are
-        // still pending.
+        // from the exact datapack biome list, with structure spawn
+        // overrides replacing it inside structures.
         if runtime.game_time().rem_euclid(20) == 0
             && world.difficulty() > 0
             && runtime.game_rules().bool("spawn_mobs")
@@ -6212,9 +6212,15 @@ impl PlayServer {
                                     ("minecraft:slime", 5),
                                 ]
                             };
-                        let Some((definition, pack)) =
-                            pick_biome_spawn(world, biome, "monster", pool, &mut random)
-                        else {
+                        let Some((definition, pack)) = pick_natural_spawn(
+                            world,
+                            runtime.dimension("minecraft:overworld"),
+                            BlockPos::new(x, ground_y + 1, z),
+                            biome,
+                            "monster",
+                            pool,
+                            &mut random,
+                        ) else {
                             continue;
                         };
                         let max_health = world
@@ -6557,9 +6563,15 @@ impl PlayServer {
                                     ("minecraft:llama", 2),
                                 ]
                             };
-                        let Some((definition, pack)) =
-                            pick_biome_spawn(world, biome, "creature", pool, &mut random)
-                        else {
+                        let Some((definition, pack)) = pick_natural_spawn(
+                            world,
+                            runtime.dimension("minecraft:overworld"),
+                            BlockPos::new(x, ground_y + 1, z),
+                            biome,
+                            "creature",
+                            pool,
+                            &mut random,
+                        ) else {
                             continue;
                         };
                         let max_health = world
@@ -6696,9 +6708,15 @@ impl PlayServer {
                             }
                             let Some(y) = spot else { continue };
                             let biome = level.biome_name(BlockPos::new(x, y, z)).unwrap_or("");
-                            let Some((definition, pack)) =
-                                pick_biome_spawn(world, biome, category, &[], &mut random)
-                            else {
+                            let Some((definition, pack)) = pick_natural_spawn(
+                                world,
+                                runtime.dimension("minecraft:overworld"),
+                                BlockPos::new(x, y, z),
+                                biome,
+                                category,
+                                &[],
+                                &mut random,
+                            ) else {
                                 continue;
                             };
                             let max_health = world
@@ -10279,7 +10297,6 @@ struct AdvancementEventContext<'a> {
 /// start's piece bounding boxes (`Children[].BB`) decide containment.
 /// The player chunk's own starts are included too.
 fn structures_at(world: &PreparedPlayWorld, pos: BlockPos) -> Vec<String> {
-    use horizon_world::nbt::Tag;
     let runtime = world
         .runtime
         .lock()
@@ -10287,19 +10304,59 @@ fn structures_at(world: &PreparedPlayWorld, pos: BlockPos) -> Vec<String> {
     let Some(dimension) = runtime.dimension("minecraft:overworld") else {
         return Vec::new();
     };
-    let contains = |start: &Tag| -> bool {
+    structures_at_in(dimension, pos)
+        .into_iter()
+        .filter(|(_, in_piece, _)| *in_piece)
+        .map(|(id, _, _)| id)
+        .collect()
+}
+
+/// Structures whose box contains `pos`, as (id, inside a piece box,
+/// inside the whole-structure box). The full box is the union of the
+/// piece boxes, matching `StructureStart.getBoundingBox`. Takes the
+/// dimension directly so tick code already holding the runtime lock
+/// does not reacquire it.
+fn structures_at_in(
+    dimension: &horizon_world::world_runtime::WorldDimension<'_>,
+    pos: BlockPos,
+) -> Vec<(String, bool, bool)> {
+    use horizon_world::nbt::Tag;
+    let contains = |start: &Tag| -> (bool, bool) {
         let Some(Tag::List(children)) = start.get("Children") else {
-            return false;
+            return (false, false);
         };
-        children.iter().any(|child| {
+        let mut in_piece = false;
+        let mut union: Option<[i32; 6]> = None;
+        for child in children {
             let Some(Tag::IntArray(bb)) = child.get("BB") else {
-                return false;
+                continue;
             };
-            bb.len() == 6
-                && (bb[0]..=bb[3]).contains(&pos.x)
+            if bb.len() != 6 {
+                continue;
+            }
+            if (bb[0]..=bb[3]).contains(&pos.x)
                 && (bb[1]..=bb[4]).contains(&pos.y)
                 && (bb[2]..=bb[5]).contains(&pos.z)
-        })
+            {
+                in_piece = true;
+            }
+            union = Some(match union {
+                None => [bb[0], bb[1], bb[2], bb[3], bb[4], bb[5]],
+                Some(mut current) => {
+                    for axis in 0..3 {
+                        current[axis] = current[axis].min(bb[axis]);
+                        current[axis + 3] = current[axis + 3].max(bb[axis + 3]);
+                    }
+                    current
+                }
+            });
+        }
+        let in_full = union.is_some_and(|bb| {
+            (bb[0]..=bb[3]).contains(&pos.x)
+                && (bb[1]..=bb[4]).contains(&pos.y)
+                && (bb[2]..=bb[5]).contains(&pos.z)
+        });
+        (in_piece, in_full)
     };
     let mut found = Vec::new();
     let Some(chunk) = dimension.retained_chunk_data(pos.chunk()) else {
@@ -10308,8 +10365,9 @@ fn structures_at(world: &PreparedPlayWorld, pos: BlockPos) -> Vec<String> {
     let root = &chunk.root().tag;
     if let Some(Tag::Compound(starts)) = root.get("structures").and_then(|s| s.get("starts")) {
         for (id, start) in starts.iter() {
-            if contains(start) {
-                found.push(id.to_string_lossy());
+            let (in_piece, in_full) = contains(start);
+            if in_piece || in_full {
+                found.push((id.to_string_lossy(), in_piece, in_full));
             }
         }
     }
@@ -10320,7 +10378,10 @@ fn structures_at(world: &PreparedPlayWorld, pos: BlockPos) -> Vec<String> {
             let Tag::LongArray(start_chunks) = packed else {
                 continue;
             };
-            if found.iter().any(|known| known == &id.to_string_lossy()) {
+            if found
+                .iter()
+                .any(|(known, _, _)| known == &id.to_string_lossy())
+            {
                 continue;
             }
             for packed_pos in start_chunks {
@@ -10337,8 +10398,10 @@ fn structures_at(world: &PreparedPlayWorld, pos: BlockPos) -> Vec<String> {
                     .get("structures")
                     .and_then(|s| s.get("starts"))
                     .and_then(|starts| starts.get(&id.to_string_lossy()));
-                if start.is_some_and(contains) {
-                    found.push(id.to_string_lossy());
+                if let Some((in_piece, in_full)) = start.map(contains)
+                    && (in_piece || in_full)
+                {
+                    found.push((id.to_string_lossy(), in_piece, in_full));
                     break;
                 }
             }
@@ -12695,46 +12758,76 @@ fn natural_spawn_cost_allows(
 /// without spawn data. Kinds with no mob definition yet are skipped
 /// and the remaining weights renormalize. Pack size rolls inside the
 /// entry's datapack count range (fallback: 1-4).
-fn pick_biome_spawn(
+fn pick_natural_spawn(
     world: &PreparedPlayWorld,
+    dimension: Option<&horizon_world::world_runtime::WorldDimension<'_>>,
+    pos: BlockPos,
     biome: &str,
     category: &str,
     fallback: &[(&str, u32)],
     random: &mut LegacyRandom,
 ) -> Option<(crate::mob_entity::MobDefinition, usize)> {
-    use horizon_core::random::RandomSource as _;
-    let entries: Vec<(&str, u32, u32, u32)> =
-        match world.resources.biome_spawn_list(biome, category) {
-            Some(list) => list
+    // Structure spawn overrides replace the biome list inside the
+    // structure (vanilla `NaturalSpawner.mobsAt`): monument guardians,
+    // outpost pillagers, swamp-hut witch/cat, and empty lists in
+    // ancient city/trial chambers that spawn nothing at all.
+    if let Some(dimension) = dimension {
+        for (structure, in_piece, in_full) in structures_at_in(dimension, pos) {
+            if let Some(spawn_override) = world
+                .resources
+                .structure_spawn_override(&structure, category)
+                && if spawn_override.full_box {
+                    in_full
+                } else {
+                    in_piece
+                }
+            {
+                return pick_from_entries(&spawn_override.spawns, random);
+            }
+        }
+    }
+    match world.resources.biome_spawn_list(biome, category) {
+        Some(list) => pick_from_entries(list, random),
+        None => {
+            let entries: Vec<crate::resources::BiomeSpawn> = fallback
                 .iter()
-                .filter(|entry| crate::mob_entity::definition(&entry.kind).is_some())
-                .map(|entry| {
-                    (
-                        entry.kind.as_str(),
-                        entry.weight,
-                        entry.min_count,
-                        entry.max_count,
-                    )
+                .map(|(kind, weight)| crate::resources::BiomeSpawn {
+                    kind: (*kind).to_owned(),
+                    weight: *weight,
+                    min_count: 1,
+                    max_count: 4,
                 })
-                .collect(),
-            None => fallback
-                .iter()
-                .map(|(kind, weight)| (*kind, *weight, 1, 4))
-                .collect(),
-        };
-    let total: u32 = entries.iter().map(|(_, weight, _, _)| weight).sum();
+                .collect();
+            pick_from_entries(&entries, random)
+        }
+    }
+}
+
+/// Weighted pick from one spawn list; kinds with no mob definition
+/// yet are skipped and the remaining weights renormalize. Pack size
+/// rolls inside the entry's datapack count range.
+fn pick_from_entries(
+    list: &[crate::resources::BiomeSpawn],
+    random: &mut LegacyRandom,
+) -> Option<(crate::mob_entity::MobDefinition, usize)> {
+    use horizon_core::random::RandomSource as _;
+    let entries: Vec<&crate::resources::BiomeSpawn> = list
+        .iter()
+        .filter(|entry| crate::mob_entity::definition(&entry.kind).is_some())
+        .collect();
+    let total: u32 = entries.iter().map(|entry| entry.weight).sum();
     if total == 0 {
         return None;
     }
     let mut roll = (random.next_double() * f64::from(total)) as u32;
-    for (kind, weight, min_count, max_count) in entries {
-        if roll < weight {
-            let definition = crate::mob_entity::definition(kind)?;
-            let span = max_count.saturating_sub(min_count) + 1;
-            let pack = min_count + (random.next_double() * f64::from(span)) as u32;
+    for entry in entries {
+        if roll < entry.weight {
+            let definition = crate::mob_entity::definition(&entry.kind)?;
+            let span = entry.max_count.saturating_sub(entry.min_count) + 1;
+            let pack = entry.min_count + (random.next_double() * f64::from(span)) as u32;
             return Some((definition, pack.max(1) as usize));
         }
-        roll -= weight;
+        roll -= entry.weight;
     }
     None
 }

@@ -323,3 +323,66 @@ impl Codec<Commands> for Commands {
         w.varint(v.root);
     }
 }
+
+/// `ServerboundCommandSuggestionPacket`: transaction id + the
+/// partial command line the client wants completions for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandSuggestionRequest {
+    pub id: i32,
+    pub command: String,
+}
+impl Codec<CommandSuggestionRequest> for CommandSuggestionRequest {
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self {
+            id: r.varint()?,
+            command: r.string(32500)?,
+        })
+    }
+    fn write(v: &CommandSuggestionRequest, w: &mut Writer) {
+        w.varint(v.id);
+        w.string(&v.command);
+    }
+}
+
+/// `ClientboundCommandSuggestionsPacket`: id, replacement range
+/// (start/length in the command line) and suggestion texts.
+/// Tooltips are always absent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandSuggestions {
+    pub id: i32,
+    pub start: i32,
+    pub length: i32,
+    pub suggestions: Vec<String>,
+}
+impl Codec<CommandSuggestions> for CommandSuggestions {
+    fn read(r: &mut Reader) -> Result<Self> {
+        let id = r.varint()?;
+        let start = r.varint()?;
+        let length = r.varint()?;
+        let n = r.count(1024)?;
+        let mut suggestions = Vec::with_capacity(n);
+        for _ in 0..n {
+            suggestions.push(r.string(32500)?);
+            if r.bool()? {
+                // Optional tooltip component (NBT): skip one tag.
+                r.nbt()?;
+            }
+        }
+        Ok(Self {
+            id,
+            start,
+            length,
+            suggestions,
+        })
+    }
+    fn write(v: &CommandSuggestions, w: &mut Writer) {
+        w.varint(v.id);
+        w.varint(v.start);
+        w.varint(v.length);
+        w.varint(v.suggestions.len() as i32);
+        for suggestion in &v.suggestions {
+            w.string(suggestion);
+            w.bool(false);
+        }
+    }
+}

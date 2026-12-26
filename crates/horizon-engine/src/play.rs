@@ -14041,10 +14041,49 @@ fn command_tree() -> play::Commands {
             name: "args".to_owned(),
             // brigadier:string (id 5), StringType 2 = greedy phrase.
             parser: Some((5, vec![2])),
-            suggestions: None,
+            suggestions: Some("minecraft:ask_server".to_owned()),
         });
     }
     play::Commands { nodes, root: 0 }
+}
+
+/// Answer a `ServerboundCommandSuggestionPacket`: complete the
+/// command name while typing it, then player/selector names for
+/// the current argument token. Range follows brigadier: start is
+/// the token offset in the line (after the leading `/`).
+fn command_suggestions_for(id: i32, line: &str, player_name: &str) -> play::CommandSuggestions {
+    let body = line.strip_prefix('/').unwrap_or(line);
+    let offset = line.len() - body.len();
+    if !body.contains(' ') {
+        let suggestions = COMMAND_NAMES
+            .iter()
+            .filter(|name| name.starts_with(body))
+            .map(|name| (*name).to_owned())
+            .collect();
+        return play::CommandSuggestions {
+            id,
+            start: offset as i32,
+            length: body.len() as i32,
+            suggestions,
+        };
+    }
+    let token_start = body.rfind(' ').map_or(0, |index| index + 1);
+    let token = &body[token_start..];
+    let mut candidates: Vec<String> = ["@a", "@e", "@p", "@r", "@s"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    candidates.push(player_name.to_owned());
+    let suggestions = candidates
+        .into_iter()
+        .filter(|name| name.starts_with(token))
+        .collect();
+    play::CommandSuggestions {
+        id,
+        start: (offset + token_start) as i32,
+        length: token.len() as i32,
+        suggestions,
+    }
 }
 
 /// Vanilla `LocateCommand.showLocateResult`: biome results show the
@@ -17526,6 +17565,18 @@ fn process_play_packet(
                 .map_err(|error| format!("echo offline PLAY chat: {error}"))?;
         }
         play::Serverbound::ChatAck(_) => {}
+        play::Serverbound::CommandSuggestion(packet) => {
+            writer
+                .send(
+                    &play::Clientbound::CommandSuggestions(command_suggestions_for(
+                        packet.id,
+                        &packet.command,
+                        &player.name,
+                    ))
+                    .encode(),
+                )
+                .map_err(|error| format!("send command suggestions: {error}"))?;
+        }
         play::Serverbound::ChatCommand(packet) => {
             handle_chat_command(writer, &packet.command, player, world)?;
         }
@@ -31325,6 +31376,26 @@ mod tests {
             play::Clientbound::decode(16, &encoded[1..]).expect("decode commands packet"),
             play::Clientbound::Commands(_)
         ));
+    }
+
+    #[test]
+    #[test]
+    fn command_suggestions_complete_names_and_selectors() {
+        let by_name = command_suggestions_for(7, "/gam", "ProbeBot");
+        assert_eq!(by_name.id, 7);
+        assert_eq!((by_name.start, by_name.length), (1, 3));
+        assert!(by_name.suggestions.iter().any(|name| name == "gamemode"));
+        let by_arg = command_suggestions_for(8, "/tp @", "ProbeBot");
+        assert_eq!((by_arg.start, by_arg.length), (4, 1));
+        assert!(by_arg.suggestions.iter().any(|name| name == "@a"));
+        // Roundtrip through the clientbound codec.
+        let encoded = play::Clientbound::CommandSuggestions(by_name.clone()).encode();
+        let mut reader = horizon_protocol::buf::Reader::new(&encoded);
+        let id = reader.varint().unwrap();
+        assert_eq!(
+            play::Clientbound::decode(id, &encoded[reader.position()..]).unwrap(),
+            play::Clientbound::CommandSuggestions(by_name)
+        );
     }
 
     #[test]

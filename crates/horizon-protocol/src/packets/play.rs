@@ -26,7 +26,10 @@ mod advancements;
 mod commands;
 mod hud;
 pub use advancements::{Advancement, AdvancementDisplay, SeenAdvancements, UpdateAdvancements};
-pub use commands::{ARGUMENT_TYPES, ArgumentProperties, CommandNode, Commands};
+pub use commands::{
+    ARGUMENT_TYPES, ArgumentProperties, CommandNode, CommandSuggestionRequest, CommandSuggestions,
+    Commands,
+};
 pub use hud::{
     BossAction, BossEvent, NumberFormat, ResetScore, SetDisplayObjective, SetObjective,
     SetPlayerTeam, SetScore, TeamParameters,
@@ -1218,6 +1221,7 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     ClearTitles(Bool1) = CLEAR_TITLES,
     LowDiskSpaceWarning(Empty) = LOW_DISK_SPACE_WARNING,
     Commands(Commands) = COMMANDS,
+    CommandSuggestions(CommandSuggestions) = COMMAND_SUGGESTIONS,
     RecipeBookAdd(super::recipes::RecipeBookAdd) = RECIPE_BOOK_ADD,
     RecipeBookRemove(super::recipes::RecipeBookRemove) = RECIPE_BOOK_REMOVE,
     RecipeBookSettings(super::recipes::RecipeBookSettings) = RECIPE_BOOK_SETTINGS,
@@ -1886,6 +1890,7 @@ packet_enum!(Serverbound, crate::ids::play::serverbound {
     Chat(Chat) = CHAT,
     ChatAck(ChatAck) = CHAT_ACK,
     ChatCommand(ChatCommand) = CHAT_COMMAND,
+    CommandSuggestion(CommandSuggestionRequest) = COMMAND_SUGGESTION,
     ChatCommandSigned(ChatCommandSigned) = CHAT_COMMAND_SIGNED,
     ChatSessionUpdate(ChatSessionUpdate) = CHAT_SESSION_UPDATE,
     PlaceRecipe(super::recipes::PlaceRecipe) = PLACE_RECIPE,

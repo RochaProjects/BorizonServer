@@ -5568,6 +5568,40 @@ impl PlayServer {
                     }
                 }
             }
+            // Fire blocks: a mob standing in fire/soul fire ignites
+            // (160 ticks, the player/main rule) and takes the block's
+            // in_fire damage on the same 10-tick cadence as lava.
+            // This is also what primes an explosive sulfur cube by
+            // fire damage without lava killing it first.
+            let fire_damage = if resident.level().is_loaded(pos) {
+                match world
+                    .resources
+                    .registry
+                    .state(resident.level().block_state(pos))
+                    .map(|state| state.name.as_str())
+                {
+                    Some("minecraft:fire") => 1.0,
+                    Some("minecraft:soul_fire") => 2.0,
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
+            if fire_damage > 0.0 {
+                world.mob_entities.ignite(mob.id, 160);
+                if mob.age_ticks % 10 == 0
+                    && let Some(outcome) = world.mob_entities.hurt(mob.id, fire_damage, [0.0; 3])
+                {
+                    world.publish_entity_status(
+                        mob.id,
+                        outcome.position,
+                        if outcome.died { 3 } else { 2 },
+                    )?;
+                    if outcome.died {
+                        deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                    }
+                }
+            }
         }
         // Drowning: land mobs with head underwater lose air and take
         // damage; aquatic kinds are exempt.

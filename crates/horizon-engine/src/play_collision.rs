@@ -193,7 +193,11 @@ pub(crate) fn player_is_in_wall(
     )
     .map_err(|error| format!("scan player eye for suffocating blocks: {error}"))?;
     if world.unloaded_chunk_seen {
-        return Err("suffocation scan reached an unloaded chunk".into());
+        // Vanilla does not suffocate a player whose eye chunk is not
+        // loaded yet (e.g. right after a long teleport, before the
+        // destination chunks stream in); treating it as an error
+        // dropped the whole session on the next survival tick.
+        return Ok(false);
     }
     Ok(hit)
 }

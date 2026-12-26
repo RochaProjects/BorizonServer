@@ -119,6 +119,18 @@ pub(crate) struct ServerResources {
     /// when the bundle predates the attribute, and callers fall back
     /// to their built-in pools then.
     pub(crate) biome_spawns: HashMap<String, HashMap<String, Vec<BiomeSpawn>>>,
+    /// Datapack `spawn_costs` per biome/kind (`MobSpawnCost`): the
+    /// potential-energy gate vanilla applies in soul sand valley and
+    /// warped forest.
+    pub(crate) biome_spawn_costs: HashMap<String, HashMap<String, SpawnCost>>,
+}
+
+/// One `spawn_costs` entry: point charge and the energy budget a new
+/// spawn's potential change must stay under.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpawnCost {
+    pub(crate) charge: f64,
+    pub(crate) energy_budget: f64,
 }
 
 /// One `spawns_by_category` entry: weighted kind with a pack count
@@ -139,10 +151,14 @@ pub(crate) struct BiomeSpawn {
 /// the datapack list is really empty.
 fn parse_biome_spawns(
     value: &serde_json::Value,
-) -> HashMap<String, HashMap<String, Vec<BiomeSpawn>>> {
+) -> (
+    HashMap<String, HashMap<String, Vec<BiomeSpawn>>>,
+    HashMap<String, HashMap<String, SpawnCost>>,
+) {
     let mut biomes = HashMap::new();
+    let mut all_costs = HashMap::new();
     let Some(entries) = value.as_object() else {
-        return biomes;
+        return (biomes, all_costs);
     };
     for (biome, encoded) in entries {
         let Some(text) = encoded.as_str() else {
@@ -157,6 +173,28 @@ fn parse_biome_spawns(
         else {
             continue;
         };
+        let mut costs = HashMap::new();
+        if let Some(entries) =
+            parsed["attributes"]["minecraft:gameplay/natural_mob_spawns"]["argument"]["spawn_costs"]
+                .as_object()
+        {
+            for (kind, cost) in entries {
+                if let (Some(charge), Some(energy_budget)) =
+                    (cost["charge"].as_f64(), cost["energy_budget"].as_f64())
+                {
+                    costs.insert(
+                        kind.clone(),
+                        SpawnCost {
+                            charge,
+                            energy_budget,
+                        },
+                    );
+                }
+            }
+        }
+        if !costs.is_empty() {
+            all_costs.insert(biome.clone(), costs);
+        }
         let mut by_category = HashMap::new();
         for (category, list) in categories {
             let mut spawns = Vec::new();
@@ -188,7 +226,7 @@ fn parse_biome_spawns(
         }
         biomes.insert(biome.clone(), by_category);
     }
-    biomes
+    (biomes, all_costs)
 }
 
 /// Load only gameplay resources. Client model bindings, textures, fonts, audio,
@@ -478,9 +516,10 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         );
     }
 
-    let biome_spawns = horizon_world::json_file::read(&root.join("worldgen/biomes.json"))
-        .map(|value| parse_biome_spawns(&value))
-        .unwrap_or_default();
+    let (biome_spawns, biome_spawn_costs) =
+        horizon_world::json_file::read(&root.join("worldgen/biomes.json"))
+            .map(|value| parse_biome_spawns(&value))
+            .unwrap_or_default();
     Ok(ServerResources {
         registry,
         behaviours,
@@ -514,6 +553,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         loot,
         light_occlusion,
         biome_spawns,
+        biome_spawn_costs,
     })
 }
 
@@ -640,6 +680,11 @@ impl ServerResources {
             .get(biome)?
             .get(category)
             .map(Vec::as_slice)
+    }
+
+    /// Datapack spawn cost for a kind in a biome, if any.
+    pub(crate) fn spawn_cost(&self, biome: &str, kind: &str) -> Option<SpawnCost> {
+        self.biome_spawn_costs.get(biome)?.get(kind).copied()
     }
 
     pub(crate) fn mob_effect_name(&self, id: i32) -> Option<&str> {
@@ -978,7 +1023,7 @@ mod landing_definition_tests {
     fn biome_spawns_parse_datapack_categories_and_counts() {
         let plains = serde_json::json!({
             "attributes": {"minecraft:gameplay/natural_mob_spawns": {"argument": {
-                "spawn_costs": {},
+                "spawn_costs": {"minecraft:enderman": {"charge": 1.0, "energy_budget": 0.12}},
                 "spawns_by_category": {
                     "monster": [
                         {"type": "minecraft:zombie", "weight": 90, "count": 4},
@@ -992,7 +1037,9 @@ mod landing_definition_tests {
         })
         .to_string();
         let value = serde_json::json!({"minecraft:plains": plains, "minecraft:the_void": "{}"});
-        let spawns = parse_biome_spawns(&value);
+        let (spawns, costs) = parse_biome_spawns(&value);
+        let cost = costs["minecraft:plains"]["minecraft:enderman"];
+        assert_eq!((cost.charge, cost.energy_budget), (1.0, 0.12));
         let monster = &spawns["minecraft:plains"]["monster"];
         assert_eq!(monster.len(), 2);
         assert_eq!(

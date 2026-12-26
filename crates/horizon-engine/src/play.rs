@@ -6223,18 +6223,48 @@ impl PlayServer {
                             .map(|value| value as f32)
                             .filter(|value| value.is_finite() && *value > 0.0)
                             .unwrap_or(definition.max_health);
+                        let mut added_charges: Vec<([i32; 3], f64)> = Vec::new();
                         for member in 0..pack {
                             let offset = [
                                 position[0] + f64::from(member as i32 % 2) * 1.5,
                                 position[1],
                                 position[2] + f64::from(member as i32 / 2) * 1.5,
                             ];
+                            if !natural_spawn_cost_allows(
+                                world,
+                                biome,
+                                definition.kind,
+                                offset,
+                                &added_charges,
+                                |at| {
+                                    level
+                                        .biome_name(BlockPos::new(
+                                            at[0].floor() as i32,
+                                            at[1].floor() as i32,
+                                            at[2].floor() as i32,
+                                        ))
+                                        .unwrap_or("")
+                                        .to_owned()
+                                },
+                            ) {
+                                continue;
+                            }
                             world.mob_entities.spawn(
                                 definition,
                                 offset,
                                 (random.next_double() * 360.0) as f32,
                                 max_health,
                             )?;
+                            if let Some(cost) = world.resources.spawn_cost(biome, definition.kind) {
+                                added_charges.push((
+                                    [
+                                        offset[0].floor() as i32,
+                                        offset[1].floor() as i32,
+                                        offset[2].floor() as i32,
+                                    ],
+                                    cost.charge,
+                                ));
+                            }
                         }
                         break;
                     }
@@ -6538,17 +6568,48 @@ impl PlayServer {
                             .map(|value| value as f32)
                             .filter(|value| value.is_finite() && *value > 0.0)
                             .unwrap_or(definition.max_health);
+                        let mut added_charges: Vec<([i32; 3], f64)> = Vec::new();
                         for member in 0..pack {
+                            let offset = [
+                                f64::from(x) + 0.5 + f64::from(member as i32 % 2) * 1.5,
+                                f64::from(ground_y + 1),
+                                f64::from(z) + 0.5 + f64::from(member as i32 / 2) * 1.5,
+                            ];
+                            if !natural_spawn_cost_allows(
+                                world,
+                                biome,
+                                definition.kind,
+                                offset,
+                                &added_charges,
+                                |at| {
+                                    level
+                                        .biome_name(BlockPos::new(
+                                            at[0].floor() as i32,
+                                            at[1].floor() as i32,
+                                            at[2].floor() as i32,
+                                        ))
+                                        .unwrap_or("")
+                                        .to_owned()
+                                },
+                            ) {
+                                continue;
+                            }
                             world.mob_entities.spawn(
                                 definition,
-                                [
-                                    f64::from(x) + 0.5 + f64::from(member as i32 % 2) * 1.5,
-                                    f64::from(ground_y + 1),
-                                    f64::from(z) + 0.5 + f64::from(member as i32 / 2) * 1.5,
-                                ],
+                                offset,
                                 (random.next_double() * 360.0) as f32,
                                 max_health,
                             )?;
+                            if let Some(cost) = world.resources.spawn_cost(biome, definition.kind) {
+                                added_charges.push((
+                                    [
+                                        offset[0].floor() as i32,
+                                        offset[1].floor() as i32,
+                                        offset[2].floor() as i32,
+                                    ],
+                                    cost.charge,
+                                ));
+                            }
                         }
                         break;
                     }
@@ -6646,17 +6707,50 @@ impl PlayServer {
                                 .map(|value| value as f32)
                                 .filter(|value| value.is_finite() && *value > 0.0)
                                 .unwrap_or(definition.max_health);
+                            let mut added_charges: Vec<([i32; 3], f64)> = Vec::new();
                             for member in 0..pack {
+                                let offset = [
+                                    f64::from(x) + 0.5 + f64::from(member as i32 % 2) * 1.5,
+                                    f64::from(y),
+                                    f64::from(z) + 0.5 + f64::from(member as i32 / 2) * 1.5,
+                                ];
+                                if !natural_spawn_cost_allows(
+                                    world,
+                                    biome,
+                                    definition.kind,
+                                    offset,
+                                    &added_charges,
+                                    |at| {
+                                        level
+                                            .biome_name(BlockPos::new(
+                                                at[0].floor() as i32,
+                                                at[1].floor() as i32,
+                                                at[2].floor() as i32,
+                                            ))
+                                            .unwrap_or("")
+                                            .to_owned()
+                                    },
+                                ) {
+                                    continue;
+                                }
                                 world.mob_entities.spawn(
                                     definition,
-                                    [
-                                        f64::from(x) + 0.5 + f64::from(member as i32 % 2) * 1.5,
-                                        f64::from(y),
-                                        f64::from(z) + 0.5 + f64::from(member as i32 / 2) * 1.5,
-                                    ],
+                                    offset,
                                     (random.next_double() * 360.0) as f32,
                                     max_health,
                                 )?;
+                                if let Some(cost) =
+                                    world.resources.spawn_cost(biome, definition.kind)
+                                {
+                                    added_charges.push((
+                                        [
+                                            offset[0].floor() as i32,
+                                            offset[1].floor() as i32,
+                                            offset[2].floor() as i32,
+                                        ],
+                                        cost.charge,
+                                    ));
+                                }
                             }
                             break;
                         }
@@ -12515,6 +12609,83 @@ fn find_mob_path(
         }
     }
     None
+}
+
+/// Vanilla `PotentialCalculator` gate (`SpawnState.canSpawn`, checked
+/// against the official 26.3 jar): the candidate's potential energy
+/// change is its charge times the sum of each existing point charge
+/// over distance (same cell is infinite), and the spawn is allowed
+/// only while that stays strictly under the kind's energy budget.
+fn spawn_potential_allows(
+    charges: &[([i32; 3], f64)],
+    pos: [i32; 3],
+    charge: f64,
+    energy_budget: f64,
+) -> bool {
+    if charge == 0.0 {
+        return true;
+    }
+    let potential: f64 = charges
+        .iter()
+        .map(|(at, existing)| {
+            let dist_sqr = (0..3)
+                .map(|axis| f64::from(pos[axis] - at[axis]).powi(2))
+                .sum::<f64>();
+            if dist_sqr == 0.0 {
+                f64::INFINITY
+            } else {
+                existing / dist_sqr.sqrt()
+            }
+        })
+        .sum();
+    potential * charge < energy_budget
+}
+
+/// Datapack `spawn_costs` gate for one natural-spawn candidate.
+/// Existing mobs contribute the charge of their own biome/kind (the
+/// vanilla `createState` seeding); `added` carries pack members
+/// spawned earlier in this attempt (vanilla `afterSpawn`). Kinds and
+/// biomes without a cost always pass.
+fn natural_spawn_cost_allows(
+    world: &PreparedPlayWorld,
+    biome: &str,
+    kind: &str,
+    position: [f64; 3],
+    added: &[([i32; 3], f64)],
+    biome_of: impl Fn([f64; 3]) -> String,
+) -> bool {
+    let Some(cost) = world.resources.spawn_cost(biome, kind) else {
+        return true;
+    };
+    let mut charges: Vec<([i32; 3], f64)> = world
+        .mob_entities
+        .all()
+        .iter()
+        .filter_map(|mob| {
+            let existing = world
+                .resources
+                .spawn_cost(&biome_of(mob.position), &mob.kind)?;
+            Some((
+                [
+                    mob.position[0].floor() as i32,
+                    mob.position[1].floor() as i32,
+                    mob.position[2].floor() as i32,
+                ],
+                existing.charge,
+            ))
+        })
+        .collect();
+    charges.extend_from_slice(added);
+    spawn_potential_allows(
+        &charges,
+        [
+            position[0].floor() as i32,
+            position[1].floor() as i32,
+            position[2].floor() as i32,
+        ],
+        cost.charge,
+        cost.energy_budget,
+    )
 }
 
 /// Weighted natural-spawn pick for a biome/category. The exact
@@ -30226,6 +30397,47 @@ mod tests {
             [4.5, 65.6, 0.5],
             floor_only
         ));
+    }
+
+    #[test]
+    fn spawn_potential_gate_matches_vanilla_energy_budget() {
+        // Warped forest enderman: charge 1.0, budget 0.12 (datapack).
+        // No existing charges: always allowed.
+        assert!(spawn_potential_allows(&[], [0, 64, 0], 1.0, 0.12));
+        // One enderman 8 blocks away: 1.0 * (1.0 / 8) = 0.125 >= 0.12.
+        assert!(!spawn_potential_allows(
+            &[([8, 64, 0], 1.0)],
+            [0, 64, 0],
+            1.0,
+            0.12
+        ));
+        // 9 blocks away: 1/9 < 0.12, allowed.
+        assert!(spawn_potential_allows(
+            &[([9, 64, 0], 1.0)],
+            [0, 64, 0],
+            1.0,
+            0.12
+        ));
+        // Same cell is infinite potential; zero charge always passes.
+        assert!(!spawn_potential_allows(
+            &[([0, 64, 0], 0.7)],
+            [0, 64, 0],
+            0.7,
+            0.15
+        ));
+        assert!(spawn_potential_allows(
+            &[([0, 64, 0], 0.7)],
+            [0, 64, 0],
+            0.0,
+            0.15
+        ));
+        // Soul sand valley: two 0.7 charges at 10 blocks each give
+        // 0.7 * (0.07 + 0.07) = 0.098 < 0.15; three at 9 blocks give
+        // 0.7 * 3 * (0.7 / 9) > 0.15 and block the spawn.
+        let two = [([10, 64, 0], 0.7), ([-10, 64, 0], 0.7)];
+        assert!(spawn_potential_allows(&two, [0, 64, 0], 0.7, 0.15));
+        let three = [([9, 64, 0], 0.7), ([-9, 64, 0], 0.7), ([0, 64, 9], 0.7)];
+        assert!(!spawn_potential_allows(&three, [0, 64, 0], 0.7, 0.15));
     }
 
     #[test]

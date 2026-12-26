@@ -4033,7 +4033,7 @@ impl PlayServer {
                     } else if mob.in_water && crate::mob_entity::is_aquatic(&mob.kind) {
                         // Swim toward the target's depth.
                         Some(((target.position[1] - mob.position[1]) * 0.1).clamp(-0.2, 0.2))
-                    } else if mob.in_water {
+                    } else if mob.in_water && sulfur_floats(world, mob) {
                         Some(0.04)
                     } else {
                         None
@@ -13185,8 +13185,8 @@ fn brightness_at(
 /// bundle): an absorbed item can match several archetypes, and
 /// vanilla combines their modifiers. The definitions themselves
 /// (`data/minecraft/sulfur_cube_archetype/<name>.json`) are parsed
-/// into `ServerResources::sulfur_archetypes`; contact damage and
-/// explosion read them, attribute modifiers/buoyancy/knockback
+/// into `ServerResources::sulfur_archetypes`; contact damage,
+/// explosion and buoyancy read them, attribute modifiers/knockback
 /// powers are parsed but not applied to movement yet.
 const SULFUR_CUBE_ARCHETYPES: [&str; 12] = [
     "bouncy",
@@ -13202,6 +13202,23 @@ const SULFUR_CUBE_ARCHETYPES: [&str; 12] = [
     "slow_sliding",
     "sticky",
 ];
+
+/// Vanilla `SulfurCube.floatsInLiquids`: false by default, true
+/// when any archetype matching the absorbed block is `buoyant`.
+/// Every other mob floats in water (FloatGoal); a sulfur cube
+/// without a buoyant archetype sinks.
+fn sulfur_floats(world: &PreparedPlayWorld, mob: &MobEntity) -> bool {
+    if mob.kind != "minecraft:sulfur_cube" {
+        return true;
+    }
+    let Some(content) = &mob.sulfur_content else {
+        return false;
+    };
+    sulfur_cube_archetypes(&world.resources.loot, content)
+        .into_iter()
+        .filter_map(|name| world.resources.sulfur_archetype(name))
+        .any(|archetype| archetype.buoyant)
+}
 
 fn sulfur_cube_archetypes(loot: &horizon_world::loot::LootData, item: &str) -> Vec<&'static str> {
     SULFUR_CUBE_ARCHETYPES
@@ -30406,6 +30423,10 @@ mod tests {
 
         assert!(matches!(
             receive_clientbound(&mut client),
+            play::Clientbound::Commands(_)
+        ));
+        assert!(matches!(
+            receive_clientbound(&mut client),
             play::Clientbound::ContainerSetContent(_)
         ));
         drop(writer);
@@ -33998,6 +34019,11 @@ mod tests {
                 .encode(),
             )
             .unwrap();
+        let (id, payload) = client.recv().unwrap();
+        assert!(matches!(
+            play::Clientbound::decode(id, &payload).unwrap(),
+            play::Clientbound::Commands(_)
+        ));
         let (id, payload) = client.recv().unwrap();
         assert!(matches!(
             play::Clientbound::decode(id, &payload).unwrap(),

@@ -388,10 +388,12 @@ pub(crate) const MAGMA_CUBE: MobDefinition = MobDefinition {
     beam: false,
 };
 
-/// Sulfur cube (26.3, sulfur caves): slime-family hopper. Absorbed-block content and archetype resolution are modelled; archetype effects (modifiers/contact/explosion) are not yet. Archetype/
-/// content mechanics (absorbed block) are not modelled yet; geometry
-/// mirrors the medium slime, health fallback is its real
-/// attributes.json default (20).
+/// Sulfur cube (26.3, sulfur caves): slime-family hopper.
+/// Absorbed-block content, archetype resolution, contact damage,
+/// explosion fuse and buoyancy are modelled from the datapack
+/// definitions; attribute modifiers/knockback powers, bucket and
+/// item search are not yet. Geometry mirrors the medium slime,
+/// health fallback is its real attributes.json default (20).
 pub(crate) const SULFUR_CUBE: MobDefinition = MobDefinition {
     kind: "minecraft:sulfur_cube",
     width: 1.04,

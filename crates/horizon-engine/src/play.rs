@@ -10092,6 +10092,13 @@ fn serve_until_disconnect_with_player_data(
     reader
         .set_read_timeout(None)
         .map_err(|error| format!("configure PLAY network reader: {error}"))?;
+    // A client that stops reading must not block the session (and
+    // shutdown joining it) forever on a socket write: bound sends
+    // by the keepalive timeout, after which the session ends and
+    // the player permit is released for a reconnect.
+    writer
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .map_err(|error| format!("configure PLAY network writer: {error}"))?;
     let closer = reader
         .closer()
         .map_err(|error| format!("create PLAY network closer: {error}"))?;
@@ -10240,6 +10247,11 @@ fn run_play_session(
     let mut last_keepalive = Instant::now();
     let mut next_keepalive_id = 1_i64;
     let mut pending_keepalive: Option<(i64, Instant)> = None;
+    // Vanilla sends the command tree right after login; without it
+    // the client offers no tab-completion at all.
+    writer
+        .send(&play::Clientbound::Commands(command_tree()).encode())
+        .map_err(|error| format!("send command tree: {error}"))?;
     writer
         .send(&play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode())
         .map_err(|error| format!("send initial player inventory: {error}"))?;
@@ -13798,6 +13810,114 @@ fn parse_block_coords(args: &[&str], origin: [f64; 3]) -> Option<Vec<i32>> {
             }
         })
         .collect()
+}
+
+/// Command names this server implements (`handle_chat_command`),
+/// including vanilla aliases. The client command tree is built from
+/// this list so tab-completion offers exactly what runs; argument
+/// grammar per command is still free-form (one greedy string node),
+/// unlike vanilla's typed Brigadier tree.
+const COMMAND_NAMES: &[&str] = &[
+    "help",
+    "?",
+    "list",
+    "time",
+    "seed",
+    "difficulty",
+    "gamerule",
+    "summon",
+    "gamemode",
+    "defaultgamemode",
+    "tp",
+    "teleport",
+    "kill",
+    "give",
+    "clear",
+    "xp",
+    "experience",
+    "effect",
+    "enchant",
+    "setblock",
+    "fill",
+    "clone",
+    "msg",
+    "tell",
+    "w",
+    "say",
+    "me",
+    "spawnpoint",
+    "setworldspawn",
+    "worldborder",
+    "attribute",
+    "data",
+    "locate",
+    "scoreboard",
+    "team",
+    "item",
+    "loot",
+    "execute",
+    "title",
+    "kick",
+    "weather",
+    "playsound",
+    "datapack",
+    "bossbar",
+    "advancement",
+    "recipe",
+    "damage",
+    "forceload",
+    "spreadplayers",
+    "rotate",
+    "trigger",
+    "random",
+    "op",
+    "deop",
+    "ban",
+    "pardon",
+    "whitelist",
+];
+
+/// The `ClientboundCommandsPacket` tree: root, one executable
+/// literal per implemented command, each with an executable greedy
+/// string argument so any argument text parses client-side.
+fn command_tree() -> play::Commands {
+    let mut nodes = vec![play::CommandNode {
+        kind: 0,
+        executable: false,
+        restricted: false,
+        children: (0..COMMAND_NAMES.len())
+            .map(|i| 1 + (i as i32) * 2)
+            .collect(),
+        redirect: None,
+        name: String::new(),
+        parser: None,
+        suggestions: None,
+    }];
+    for (index, name) in COMMAND_NAMES.iter().enumerate() {
+        let literal = 1 + (index as i32) * 2;
+        nodes.push(play::CommandNode {
+            kind: 1,
+            executable: true,
+            restricted: false,
+            children: vec![literal + 1],
+            redirect: None,
+            name: (*name).to_owned(),
+            parser: None,
+            suggestions: None,
+        });
+        nodes.push(play::CommandNode {
+            kind: 2,
+            executable: true,
+            restricted: false,
+            children: Vec::new(),
+            redirect: None,
+            name: "args".to_owned(),
+            // brigadier:string (id 5), StringType 2 = greedy phrase.
+            parser: Some((5, vec![2])),
+            suggestions: None,
+        });
+    }
+    play::Commands { nodes, root: 0 }
 }
 
 /// Vanilla `LocateCommand.showLocateResult`: biome results show the
@@ -31044,6 +31164,36 @@ mod tests {
         assert!(spawn_potential_allows(&two, [0, 64, 0], 0.7, 0.15));
         let three = [([9, 64, 0], 0.7), ([-9, 64, 0], 0.7), ([0, 64, 9], 0.7)];
         assert!(!spawn_potential_allows(&three, [0, 64, 0], 0.7, 0.15));
+    }
+
+    #[test]
+    fn command_tree_offers_every_implemented_command() {
+        let tree = command_tree();
+        assert_eq!(tree.root, 0);
+        assert_eq!(tree.nodes.len(), 1 + COMMAND_NAMES.len() * 2);
+        let literals: Vec<&str> = tree.nodes[tree.root as usize]
+            .children
+            .iter()
+            .map(|child| tree.nodes[*child as usize].name.as_str())
+            .collect();
+        assert_eq!(literals, COMMAND_NAMES);
+        for child in &tree.nodes[0].children {
+            let literal = &tree.nodes[*child as usize];
+            assert!(literal.executable);
+            let args = &tree.nodes[literal.children[0] as usize];
+            assert_eq!(args.kind, 2);
+            assert!(args.executable);
+            assert_eq!(args.parser, Some((5, vec![2])));
+        }
+        // The packet survives the protocol codec (acyclic, parsers
+        // readable) exactly as a client would decode it.
+        let encoded = play::Clientbound::Commands(tree).encode();
+        // Body is VarInt id (16, one byte) then payload.
+        assert_eq!(encoded[0], 16);
+        assert!(matches!(
+            play::Clientbound::decode(16, &encoded[1..]).expect("decode commands packet"),
+            play::Clientbound::Commands(_)
+        ));
     }
 
     #[test]

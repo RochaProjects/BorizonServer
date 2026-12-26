@@ -3080,6 +3080,26 @@ mod tests {
     }
 
     #[test]
+    fn sulfur_fuse_primes_once_and_counts_down_to_explosion() {
+        let store = MobEntityStore::default();
+        let id = store
+            .spawn(SULFUR_CUBE, [0.5, 64.0, 0.5], 0.0, 20.0)
+            .unwrap();
+        assert!(!store.tick_sulfur_fuse(id));
+        assert!(store.prime_sulfur(id, 120));
+        // Already primed: primeTime refuses to restart the fuse.
+        assert!(!store.prime_sulfur(id, 120));
+        for _ in 0..119 {
+            assert!(!store.tick_sulfur_fuse(id));
+        }
+        assert!(store.tick_sulfur_fuse(id));
+        // Ejecting the content disarms a primed cube.
+        assert!(store.prime_sulfur(id, 120));
+        store.set_sulfur_content(id, None);
+        assert_eq!(store.get(id).unwrap().sulfur_fuse, 0);
+    }
+
+    #[test]
     fn signature_effects_follow_reference_durations() {
         assert_eq!(melee_signature_effect("minecraft:cave_spider", 1), None);
         assert_eq!(

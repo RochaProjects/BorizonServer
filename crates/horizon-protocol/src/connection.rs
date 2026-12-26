@@ -170,6 +170,13 @@ impl Stream {
             Self::Detached => Ok(()),
         }
     }
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(timeout),
+            // The in-memory pipe never blocks a writer.
+            Self::Memory(_) | Self::Detached => Ok(()),
+        }
+    }
     fn shutdown(&self) {
         match self {
             Self::Tcp(s) => {
@@ -653,6 +660,13 @@ impl ConnReader {
     }
 }
 impl ConnWriter {
+    /// Bound how long a send may block on a client that stopped
+    /// reading, so the session (and server shutdown joining it)
+    /// cannot hang forever on a half-open socket.
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        Ok(self.stream.set_write_timeout(timeout)?)
+    }
+
     /// The server release selected for this connection (local play uses the pinned release).
     pub fn server_version(&self) -> crate::adapter::ServerVersion {
         self.adapter

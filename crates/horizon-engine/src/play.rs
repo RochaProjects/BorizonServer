@@ -11752,11 +11752,17 @@ fn process_player_attack(
         outcome.position,
         if outcome.died { 3 } else { 2 },
     )?;
-    world.publish_mob_sound(
-        &mob.kind,
-        outcome.position,
-        if outcome.died { "death" } else { "hurt" },
-    )?;
+    if !outcome.died
+        && let Some(hit_sound) = sulfur_hit_sound(world, &mob)
+    {
+        world.publish_named_sound(outcome.position, &hit_sound, 1.0, 1.0)?;
+    } else {
+        world.publish_mob_sound(
+            &mob.kind,
+            outcome.position,
+            if outcome.died { "death" } else { "hurt" },
+        )?;
+    }
     if !outcome.died
         && crate::mob_entity::definition(&mob.kind).is_some_and(|definition| definition.beam)
         && mob.velocity[0].abs() + mob.velocity[2].abs() < 0.01
@@ -13244,6 +13250,27 @@ fn mob_knockback_powers(world: &PreparedPlayWorld, mob: &MobEntity) -> (f64, f64
         .map(|archetype| (archetype.knockback_horizontal, archetype.knockback_vertical))
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .unwrap_or((0.33, 0.06))
+}
+
+/// Sulfur cube hurt sound: the matching archetype's `hit_sound`
+/// (datapack), defaulting to the regular hit sound with no
+/// absorbed block (`DEFAULT_SOUND_SETTINGS`).
+fn sulfur_hit_sound(world: &PreparedPlayWorld, mob: &MobEntity) -> Option<String> {
+    if mob.kind != "minecraft:sulfur_cube" {
+        return None;
+    }
+    let sound = mob
+        .sulfur_content
+        .as_deref()
+        .and_then(|content| {
+            sulfur_cube_archetypes(&world.resources.loot, content)
+                .into_iter()
+                .filter_map(|name| world.resources.sulfur_archetype(name))
+                .next()
+        })
+        .and_then(|archetype| archetype.hit_sound.as_deref())
+        .unwrap_or("minecraft:entity.sulfur_cube.regular.hit");
+    Some(sound.to_owned())
 }
 
 fn sulfur_cube_archetypes(loot: &horizon_world::loot::LootData, item: &str) -> Vec<&'static str> {

@@ -44,6 +44,10 @@ cp "$worldgen_dir/block_tags.json" "$work_dir/tags.json"
 cp "$worldgen_dir/fluid_tags.json" "$work_dir/fluid-tags.json"
 java -cp "$build_dir/classes:$classpath" dev.horizonlab.parity.VanillaSimpleBlockOracle export "$work_dir"
 python3 "$tool_dir/bind-survival-rules.py" "$work_dir"
+# Per-state rotate/mirror/full-block/block-entity tables for structure
+# templates. Without this file the generator loads no structure state at
+# all: no starts, no structure pieces and /locate finds nothing.
+java -cp "$build_dir/classes:$classpath" dev.horizonlab.parity.VanillaStructureBlockExporter "$work_dir/structure-blocks.json"
 
 for file in \
   block-properties.nbt \
@@ -51,6 +55,7 @@ for file in \
   cached-support.nbt \
   survival-rules.json \
   survival-extra-definitions.json \
+  structure-blocks.json \
   placement-definitions.json; do
   [[ -s "$work_dir/$file" ]] || { echo "block behavior exporter did not produce $file" >&2; exit 1; }
   install -m 0644 "$work_dir/$file" "$output_dir/$file"

@@ -532,6 +532,13 @@ impl GeneratorData {
             }),
             _ => None,
         };
+        if structure_resources.is_some() && structures.is_none() {
+            // The bundles are there but the per-state transforms are not:
+            // structure generation and locating silently stay off without
+            // them, which is how /locate found nothing in a full bundle.
+            warnings
+                .push("worldgen/blocks/structure-blocks.json missing: structures disabled".into());
+        }
         let behaviours = joined(behaviours);
         Ok(Arc::new(Self {
             behaviours,
@@ -4400,6 +4407,36 @@ mod tests {
         worker.forget_structure_starts();
         let after: Vec<_> = chunks.iter().map(|&c| summary(&mut worker, c)).collect();
         assert_eq!(before, after);
+    }
+
+    /// `/locate structure` in a full bundle finds starts: without
+    /// `worldgen/blocks/structure-blocks.json` the generator loads no
+    /// structure state at all and every search answered not-found
+    /// instantly (the exporter never wrote that file).
+    #[test]
+    fn locate_finds_structures_in_a_full_bundle() {
+        let Some(data) = prepared_data() else {
+            return;
+        };
+        assert!(
+            data.warnings()
+                .iter()
+                .all(|w| !w.contains("structure-blocks")),
+            "bundle warnings: {:?}",
+            data.warnings()
+        );
+        let generator = OverworldGenerator::new(data, 1234).expect("generator");
+        let mut worker = generator.worker();
+        for name in [
+            "minecraft:village_plains",
+            "minecraft:pillager_outpost",
+            "minecraft:trial_chambers",
+            "minecraft:stronghold",
+        ] {
+            let found = worker.locate(&[name.to_string()], [0, 64, 0], 100);
+            eprintln!("locate {name} -> {found:?}");
+            assert!(found.is_some(), "locate found no {name}");
+        }
     }
 
     /// A map's structure search skips a chunk's starts when no wanted structure's start

@@ -13238,18 +13238,39 @@ fn sulfur_floats(world: &PreparedPlayWorld, mob: &MobEntity) -> bool {
 /// matching archetypes vanilla keeps the last in registry order;
 /// the strongest horizontal power stands in here.
 fn mob_knockback_powers(world: &PreparedPlayWorld, mob: &MobEntity) -> (f64, f64) {
+    // Vanilla scales knockback by (1 - knockback_resistance);
+    // sulfur archetypes shift that attribute through their
+    // `attribute_modifiers` (add_value entries).
+    let mut resistance = world
+        .resources
+        .entity_attribute_default(&mob.kind, "minecraft:knockback_resistance")
+        .unwrap_or(0.0);
     if mob.kind != "minecraft:sulfur_cube" {
-        return (0.4, 0.1);
+        let factor = 1.0 - resistance.clamp(0.0, 1.0);
+        return (0.4 * factor, 0.1 * factor);
     }
     let Some(content) = &mob.sulfur_content else {
-        return (0.33, 0.06);
+        let factor = 1.0 - resistance.clamp(0.0, 1.0);
+        return (0.33 * factor, 0.06 * factor);
     };
-    sulfur_cube_archetypes(&world.resources.loot, content)
+    let archetypes: Vec<_> = sulfur_cube_archetypes(&world.resources.loot, content)
         .into_iter()
         .filter_map(|name| world.resources.sulfur_archetype(name))
+        .collect();
+    for archetype in &archetypes {
+        for (attribute, amount, operation) in &archetype.attribute_modifiers {
+            if attribute == "minecraft:knockback_resistance" && operation == "add_value" {
+                resistance += amount;
+            }
+        }
+    }
+    let factor = 1.0 - resistance.clamp(0.0, 1.0);
+    let (horizontal, vertical) = archetypes
+        .iter()
         .map(|archetype| (archetype.knockback_horizontal, archetype.knockback_vertical))
         .max_by(|a, b| a.0.total_cmp(&b.0))
-        .unwrap_or((0.33, 0.06))
+        .unwrap_or((0.33, 0.06));
+    (horizontal * factor, vertical * factor)
 }
 
 /// Sulfur cube hurt sound: the matching archetype's `hit_sound`

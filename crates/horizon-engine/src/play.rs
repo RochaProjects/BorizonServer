@@ -90,6 +90,11 @@ pub(crate) struct PreparedPlayWorld {
     chunk_packets: Vec<Vec<u8>>,
     chunk_packet_cache: Mutex<HashMap<ChunkPos, Vec<u8>>>,
     chunk_generation: Option<ChunkGeneration>,
+    /// The world's own generator, shared with the chunk workers: searches
+    /// like `/locate` reuse its ring positions and start cache instead of
+    /// building a fresh generator (whose ring searches would run alone on
+    /// the session thread, duplicating the workers' work).
+    generator: OverworldGenerator,
     view_distance: i32,
     simulation_distance: i32,
     game_mode: AtomicI32,
@@ -112,7 +117,9 @@ pub(crate) struct PreparedPlayWorld {
     experience_orb_targets: Mutex<HashMap<i32, crate::experience_orb::ExperienceOrbTarget>>,
     loot_random: Mutex<LegacyRandom>,
     random_sequences: Mutex<horizon_world::random_sequences::RandomSequences>,
-    player_broadcast: PlayerBroadcast,
+    player_broadcast: Arc<PlayerBroadcast>,
+    /// `/locate` searches currently running off the session threads.
+    locate_searches: Arc<std::sync::atomic::AtomicUsize>,
     /// Operator entries from `ops.json` beside the world directory:
     /// (uuid, name, permission level).
     ops: Mutex<Vec<(u128, String, i32)>>,
@@ -7405,7 +7412,7 @@ impl PreparedPlayWorld {
             )
             .map_err(|error| format!("save PLAY world seed and spawn: {error}"))?;
         let chunk_generation =
-            ChunkGeneration::start(generator, resources.clone(), initial_terrain)?;
+            ChunkGeneration::start(generator.clone(), resources.clone(), initial_terrain)?;
         let entity_ids = EntityIdAllocator::default();
         let mut prepared = Self {
             world_root: world_root.to_owned(),
@@ -7416,6 +7423,7 @@ impl PreparedPlayWorld {
             chunk_packets,
             chunk_packet_cache: Mutex::new(chunk_packet_cache),
             chunk_generation: Some(chunk_generation),
+            generator,
             view_distance: view_distance.clamp(2, 32),
             simulation_distance: simulation_distance.clamp(2, 32),
             game_mode: AtomicI32::new(game_mode.clamp(0, 3)),
@@ -7438,7 +7446,8 @@ impl PreparedPlayWorld {
             experience_orb_targets: Mutex::new(HashMap::new()),
             loot_random: Mutex::new(LegacyRandom::new(seed)),
             random_sequences: Mutex::new(random_sequences),
-            player_broadcast: PlayerBroadcast::default(),
+            player_broadcast: Arc::new(PlayerBroadcast::default()),
+            locate_searches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             ops: Mutex::new(load_ops(world_root)),
             weather: Mutex::new(
                 horizon_world::world_saved_data::WorldSavedData::new(world_root)
@@ -14958,39 +14967,78 @@ fn handle_chat_command(
                             player.position[1].floor() as i32,
                             player.position[2].floor() as i32,
                         ];
-                        let found = OverworldGenerator::new(
-                            world.resources.worldgen.clone(),
-                            world.world_seed,
-                        )
-                        .ok()
-                        .and_then(|generator| {
-                            let mut worker = generator.worker();
-                            if kind == "biome" {
-                                worker.find_closest_biome(
-                                    &horizon_world::worldgen::generator::BiomeSearch {
-                                        allowed: &|name| name == id,
-                                        origin,
-                                        radius: 6400,
-                                        horizontal: 32,
-                                        vertical: 64,
-                                        min_y: -64,
-                                        max_y: 320,
-                                    },
-                                )
-                            } else {
-                                worker.locate(std::slice::from_ref(&id), origin, 100)
-                            }
-                        });
-                        match found {
-                            Some((_, [x, y, z])) => {
-                                let distance = ((x - origin[0]) as f64)
-                                    .hypot((z - origin[2]) as f64)
-                                    .floor() as i64;
-                                format!(
-                                    "The nearest {id} is at [{x}, {y}, {z}] ({distance} blocks away)"
-                                )
-                            }
-                            None => format!("Could not find {kind} {id}"),
+                        // Search off the session thread, on the world's
+                        // own generator (shared ring/start caches with
+                        // the chunk workers): a ring structure search
+                        // runs its biome searches on whichever thread
+                        // asks first, and on the session thread that
+                        // stalled keepalives past their timeout and
+                        // blocked shutdown joining the session. The
+                        // answer arrives as a private message.
+                        use std::sync::atomic::Ordering;
+                        if world
+                            .locate_searches
+                            .fetch_add(1, Ordering::AcqRel)
+                            >= 4
+                        {
+                            world
+                                .locate_searches
+                                .fetch_sub(1, Ordering::AcqRel);
+                            "Too many /locate searches already running".to_string()
+                        } else {
+                            let generator = world.generator.clone();
+                            let broadcast = Arc::clone(&world.player_broadcast);
+                            let searches = Arc::clone(&world.locate_searches);
+                            let entity_id = player.entity_id;
+                            let kind = kind.to_string();
+                            let searching = id.clone();
+                            std::thread::Builder::new()
+                                .name("borizon-locate".into())
+                                .spawn(move || {
+                                    let mut worker = generator.worker();
+                                    let found = if kind == "biome" {
+                                        worker.find_closest_biome(
+                                            &horizon_world::worldgen::generator::BiomeSearch {
+                                                allowed: &|name| name == searching,
+                                                origin,
+                                                radius: 6400,
+                                                horizontal: 32,
+                                                vertical: 64,
+                                                min_y: -64,
+                                                max_y: 320,
+                                            },
+                                        )
+                                    } else {
+                                        worker.locate(
+                                            std::slice::from_ref(&searching),
+                                            origin,
+                                            100,
+                                        )
+                                    };
+                                    let answer = match found {
+                                        Some((_, [x, y, z])) => {
+                                            let distance = ((x - origin[0]) as f64)
+                                                .hypot((z - origin[2]) as f64)
+                                                .floor()
+                                                as i64;
+                                            format!(
+                                                "The nearest {searching} is at [{x}, {y}, {z}] ({distance} blocks away)"
+                                            )
+                                        }
+                                        None => {
+                                            format!("Could not find {kind} {searching}")
+                                        }
+                                    };
+                                    broadcast.queue_message(entity_id, answer);
+                                    searches.fetch_sub(1, Ordering::AcqRel);
+                                })
+                                .map(|_| format!("Locating {id}..."))
+                                .unwrap_or_else(|_| {
+                                    world
+                                        .locate_searches
+                                        .fetch_sub(1, Ordering::AcqRel);
+                                    "Could not start the /locate search".to_string()
+                                })
                         }
                     }
                     _ => "Unknown or incomplete command: /locate".to_string(),
@@ -31784,9 +31832,9 @@ mod tests {
             ResidentLevel::new(resources.registry, -64, 384, 0).expect("create resident level"),
             Ticks::new(0),
         );
-        let mut generator_worker = OverworldGenerator::new(resources.worldgen.clone(), 0)
-            .expect("create official Overworld generator")
-            .worker();
+        let generator = OverworldGenerator::new(resources.worldgen.clone(), 0)
+            .expect("create official Overworld generator");
+        let mut generator_worker = generator.worker();
         let proto = generator_worker
             .generate_proto(ChunkPos::new(0, 0))
             .expect("generate fixture chunk NBT");
@@ -31839,6 +31887,7 @@ mod tests {
             chunk_packets: Vec::new(),
             chunk_packet_cache: Mutex::new(HashMap::new()),
             chunk_generation: None,
+            generator,
             view_distance: DEFAULT_VIEW_DISTANCE,
             simulation_distance: DEFAULT_SIMULATION_DISTANCE,
             game_mode: AtomicI32::new(0),
@@ -31863,7 +31912,8 @@ mod tests {
             random_sequences: Mutex::new(
                 horizon_world::random_sequences::RandomSequences::default(),
             ),
-            player_broadcast: PlayerBroadcast::default(),
+            player_broadcast: Arc::new(PlayerBroadcast::default()),
+            locate_searches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             ops: Mutex::new(Vec::new()),
             weather: Mutex::new(horizon_world::weather::Weather::default()),
             whitelist_enabled: AtomicBool::new(false),
@@ -33229,6 +33279,37 @@ mod tests {
             play::Clientbound::SystemChat(_)
         ));
         world.set_difficulty(1);
+        // /locate searches off the session thread on the world's shared
+        // generator: the command acknowledges at once and the answer
+        // arrives as a private message, instead of stalling the session
+        // (keepalives, shutdown) for the whole search.
+        handle_chat_command(
+            &mut drop_writer,
+            "locate biome minecraft:plains",
+            &mut drop_viewer,
+            Some(&world),
+        )
+        .expect("locate a biome as operator");
+        assert!(matches!(
+            receive_clientbound(&mut drop_client),
+            play::Clientbound::SystemChat(play::SystemChat { content, .. })
+                if matches!(&content, horizon_world::nbt::Tag::String(text)
+                    if text.to_string_lossy().contains("Locating minecraft:plains"))
+        ));
+        let mut answer = Vec::new();
+        for _ in 0..600 {
+            answer = world.player_broadcast.take_messages(drop_viewer.entity_id);
+            if !answer.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            answer
+                .iter()
+                .any(|message| message.contains("minecraft:plains")),
+            "locate answer must arrive as a private message: {answer:?}"
+        );
         world.ops.lock().unwrap().clear();
 
         // The fixture used several independent PlayerSession owners. Release

@@ -11724,10 +11724,15 @@ fn process_player_attack(
     let dx = mob.position[0] - attacker.position[0];
     let dz = mob.position[2] - attacker.position[2];
     let horizontal = (dx * dx + dz * dz).sqrt();
+    let (knockback_horizontal, knockback_vertical) = mob_knockback_powers(world, &mob);
     let knockback = if horizontal > 1.0e-6 {
-        [dx / horizontal * 0.4, 0.1, dz / horizontal * 0.4]
+        [
+            dx / horizontal * knockback_horizontal,
+            knockback_vertical,
+            dz / horizontal * knockback_horizontal,
+        ]
     } else {
-        [0.0, 0.1, 0.0]
+        [0.0, knockback_vertical, 0.0]
     };
     let Some(outcome) = world.mob_entities.hurt(target_id, damage as f32, knockback) else {
         return Ok(());
@@ -13186,8 +13191,8 @@ fn brightness_at(
 /// vanilla combines their modifiers. The definitions themselves
 /// (`data/minecraft/sulfur_cube_archetype/<name>.json`) are parsed
 /// into `ServerResources::sulfur_archetypes`; contact damage,
-/// explosion and buoyancy read them, attribute modifiers/knockback
-/// powers are parsed but not applied to movement yet.
+/// explosion, buoyancy and knockback powers read them;
+/// attribute modifiers are parsed but not applied yet.
 const SULFUR_CUBE_ARCHETYPES: [&str; 12] = [
     "bouncy",
     "explosive",
@@ -13218,6 +13223,27 @@ fn sulfur_floats(world: &PreparedPlayWorld, mob: &MobEntity) -> bool {
         .into_iter()
         .filter_map(|name| world.resources.sulfur_archetype(name))
         .any(|archetype| archetype.buoyant)
+}
+
+/// Melee knockback powers for a mob: generic 0.4/0.1, except a
+/// sulfur cube uses its archetype `knockback_modifiers`
+/// (datapack; default 0.33/0.06 with no absorbed block, per
+/// `SulfurCubeArchetype.DEFAULT_KNOCKBACK_MODIFIERS`). With several
+/// matching archetypes vanilla keeps the last in registry order;
+/// the strongest horizontal power stands in here.
+fn mob_knockback_powers(world: &PreparedPlayWorld, mob: &MobEntity) -> (f64, f64) {
+    if mob.kind != "minecraft:sulfur_cube" {
+        return (0.4, 0.1);
+    }
+    let Some(content) = &mob.sulfur_content else {
+        return (0.33, 0.06);
+    };
+    sulfur_cube_archetypes(&world.resources.loot, content)
+        .into_iter()
+        .filter_map(|name| world.resources.sulfur_archetype(name))
+        .map(|archetype| (archetype.knockback_horizontal, archetype.knockback_vertical))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap_or((0.33, 0.06))
 }
 
 fn sulfur_cube_archetypes(loot: &horizon_world::loot::LootData, item: &str) -> Vec<&'static str> {

@@ -3373,17 +3373,14 @@ impl PlayServer {
                 world.mob_entities.set_in_water(mob.id, in_water);
             }
         }
-        let zombie_positions: Vec<[f64; 3]> = world
+        // Hostiles a villager panics about, with their kinds for the
+        // per-species acceptable distance.
+        let villager_hostiles: Vec<(String, [f64; 3])> = world
             .mob_entities
             .all()
             .iter()
-            .filter(|mob| {
-                matches!(
-                    mob.kind.as_str(),
-                    "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned"
-                )
-            })
-            .map(|mob| mob.position)
+            .filter(|mob| villager_hostile_distance(&mob.kind).is_some())
+            .map(|mob| (mob.kind.clone(), mob.position))
             .collect();
         let cat_positions: Vec<[f64; 3]> = world
             .mob_entities
@@ -3566,23 +3563,63 @@ impl PlayServer {
                     || piglin_calm
                     || (definition.neutral_until_provoked && !mob.aggro)
                 {
-                    // Villagers flee zombies they can see nearby.
+                    // Villager panic: flee the nearest sensed hostile
+                    // (per-species acceptable distance from
+                    // VillagerHostilesSensor, line of sight required)
+                    // at the panic walk modifier 0.75. Vanilla only
+                    // sets a walk-away target inside 6 blocks and
+                    // strolls in panic beyond it; fleeing through the
+                    // whole acceptable distance is the simplification.
                     if mob.kind == "minecraft:villager"
-                        && let Some(zombie) = zombie_positions.iter().min_by(|a, b| {
-                            let dist = |pos: &[f64; 3]| {
-                                (pos[0] - mob.position[0]).powi(2)
-                                    + (pos[2] - mob.position[2]).powi(2)
-                            };
-                            dist(a).total_cmp(&dist(b))
-                        })
+                        && let Some((_, hostile)) = villager_hostiles
+                            .iter()
+                            .filter(|(kind, position)| {
+                                let distance_squared = (0..3)
+                                    .map(|axis| (position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                villager_hostile_distance(kind).is_some_and(|acceptable| {
+                                    distance_squared <= acceptable * acceptable
+                                }) && has_line_of_sight(
+                                    [
+                                        mob.position[0],
+                                        mob.position[1] + mob.height * 0.85,
+                                        mob.position[2],
+                                    ],
+                                    [position[0], position[1] + 0.5, position[2]],
+                                    |cell| {
+                                        let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                                        resident.level().is_loaded(pos)
+                                            && world
+                                                .resources
+                                                .behaviours
+                                                .facts(resident.level().block_state(pos))
+                                                .flags
+                                                & state_flags::FULL_COLLISION
+                                                != 0
+                                    },
+                                )
+                            })
+                            .min_by(|a, b| {
+                                let dist = |pos: &[f64; 3]| {
+                                    (pos[0] - mob.position[0]).powi(2)
+                                        + (pos[2] - mob.position[2]).powi(2)
+                                };
+                                dist(&a.1).total_cmp(&dist(&b.1))
+                            })
                     {
-                        let dx = mob.position[0] - zombie[0];
-                        let dz = mob.position[2] - zombie[2];
+                        let dx = mob.position[0] - hostile[0];
+                        let dz = mob.position[2] - hostile[2];
                         let horizontal = (dx * dx + dz * dz).sqrt();
-                        if horizontal < 8.0 && horizontal > 0.001 {
+                        if horizontal > 0.001 {
+                            let speed = world
+                                .resources
+                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                                .unwrap_or(0.5)
+                                / 2.0
+                                * 0.75;
                             return Some(crate::mob_entity::MobSteer {
-                                velocity: [dx / horizontal * 0.25, dz / horizontal * 0.25],
-                                vertical_velocity: None,
+                                velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                                vertical_velocity: mob.in_water.then_some(0.04),
                                 jump_velocity: mob.blocked_horizontal.then_some(0.42),
                                 yaw: (-dx).atan2(dz).to_degrees() as f32,
                             });
@@ -13121,6 +13158,24 @@ fn avoid_goal(kind: &str, threat: AvoidThreat, trusting: bool) -> Option<AvoidGo
         }),
         _ => None,
     }
+}
+
+/// `VillagerHostilesSensor.ACCEPTABLE_DISTANCE_FROM_HOSTILES`: how
+/// close each hostile species must be for a villager to panic about
+/// it, as registered in the main reference. Other hostiles (creeper,
+/// skeleton, spider) do not panic villagers.
+fn villager_hostile_distance(kind: &str) -> Option<f64> {
+    Some(match kind {
+        "minecraft:drowned"
+        | "minecraft:husk"
+        | "minecraft:vex"
+        | "minecraft:zombie"
+        | "minecraft:zombie_villager" => 8.0,
+        "minecraft:evoker" | "minecraft:illusioner" | "minecraft:ravager" => 12.0,
+        "minecraft:pillager" => 15.0,
+        "minecraft:vindicator" | "minecraft:zoglin" => 10.0,
+        _ => return None,
+    })
 }
 
 /// FleeSunGoal hide spot: the nearest cell within 10 blocks
@@ -32041,6 +32096,23 @@ mod tests {
             entity_id: second,
         });
         assert_eq!(players.lock().unwrap().online(), 0);
+    }
+
+    #[test]
+    fn villager_panic_distances_match_the_hostiles_sensor() {
+        assert_eq!(villager_hostile_distance("minecraft:zombie"), Some(8.0));
+        assert_eq!(
+            villager_hostile_distance("minecraft:zombie_villager"),
+            Some(8.0)
+        );
+        assert_eq!(villager_hostile_distance("minecraft:pillager"), Some(15.0));
+        assert_eq!(villager_hostile_distance("minecraft:ravager"), Some(12.0));
+        assert_eq!(
+            villager_hostile_distance("minecraft:vindicator"),
+            Some(10.0)
+        );
+        assert_eq!(villager_hostile_distance("minecraft:creeper"), None);
+        assert_eq!(villager_hostile_distance("minecraft:skeleton"), None);
     }
 
     #[test]

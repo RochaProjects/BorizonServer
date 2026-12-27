@@ -4,9 +4,9 @@
 //! `maps/last_id.dat`, through [`WorldSavedData`].
 //!
 //! Ported from the reference line's integrated-game maps; banner/frame
-//! markers are read and re-saved, but toggling a banner with a map, framed
-//! maps, cartography scale/lock copies and exploration previews are later
-//! slices.
+//! markers are read and re-saved and cartography scale/lock copies are
+//! made here, but toggling a banner with a map, framed maps and
+//! exploration previews are later slices.
 use crate::{
     fluid::FluidTemplate,
     level::{Behaviours, LevelAccess},
@@ -290,6 +290,40 @@ impl MapData {
             holders: Vec::new(),
             dirty: true,
         }
+    }
+
+    /// `MapItemSavedData.scaled`: a fresh map one scale up around the
+    /// same centre (re-centred on the coarser grid cell), blank, keeping
+    /// the tracking flags.
+    pub fn scaled(&self) -> MapData {
+        let mut m = MapData::fresh(
+            f64::from(self.center[0]),
+            f64::from(self.center[1]),
+            (self.scale + 1).min(4),
+            &self.dimension,
+        );
+        m.tracking = self.tracking;
+        m.unlimited = self.unlimited;
+        m
+    }
+
+    /// `MapItemSavedData.locked`: the same centre, pixels, banner markers
+    /// and decorations, locked (the frame markers are not copied).
+    pub fn locked_copy(&self) -> MapData {
+        let mut m = MapData::fresh(
+            f64::from(self.center[0]),
+            f64::from(self.center[1]),
+            self.scale,
+            &self.dimension,
+        );
+        m.center = self.center;
+        m.colors = self.colors.clone();
+        m.banners = self.banners.clone();
+        m.decorations = self.decorations.clone();
+        m.tracking = self.tracking;
+        m.unlimited = self.unlimited;
+        m.locked = true;
+        m
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -884,6 +918,31 @@ impl MapStore {
         Ok(id)
     }
 
+    /// `MapItem.getSavedData` as a menu reads it: whether map `id` is
+    /// locked, and its scale; None when the world has no such map.
+    pub fn state(&mut self, saved: &WorldSavedData, id: i32) -> io::Result<Option<(bool, u8)>> {
+        Ok(self
+            .get_or_load(saved, id)?
+            .map(|map| (map.locked, map.scale)))
+    }
+
+    /// `MapItem.scaleMap` (`scale`) or `lockMap`: register the scaled or
+    /// locked copy of map `id` under a new id (saved at once, like
+    /// `create`); None without the source map.
+    pub fn derive(
+        &mut self,
+        saved: &WorldSavedData,
+        id: i32,
+        scale: bool,
+    ) -> io::Result<Option<i32>> {
+        let copy = match self.get_or_load(saved, id)? {
+            Some(map) if scale => map.scaled(),
+            Some(map) => map.locked_copy(),
+            None => return Ok(None),
+        };
+        Ok(Some(self.create(saved, copy)?))
+    }
+
     /// Write changed maps and the id counter.
     pub fn save_dirty(&mut self, saved: &WorldSavedData) -> io::Result<()> {
         for (id, map) in &mut self.data {
@@ -1009,6 +1068,109 @@ mod tests {
             .create(&saved, MapData::fresh(500.0, 0.0, 0, "minecraft:overworld"))
             .expect("create second");
         assert_eq!(second, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scaled_and_locked_copies_follow_the_reference() {
+        let mut map = MapData::fresh(4.5, 4.5, 0, "minecraft:overworld");
+        assert_eq!(map.center, [0, 0]);
+        map.tracking = false;
+        map.unlimited = true;
+        map.colors[5] = 42;
+        map.banners.push(MapBanner {
+            pos: [1, 64, 2],
+            color: "red".to_owned(),
+            name: None,
+        });
+        map.frames.push(MapFrame {
+            pos: [3, 64, 4],
+            rotation: 90,
+            entity_id: 7,
+        });
+        map.decorations.push(Decoration {
+            sprite: "map/decorations/red_x",
+            x: 10,
+            y: -10,
+            rot: 0,
+            name: None,
+            key: DecorationKey::Banner([1, 64, 2]),
+        });
+
+        // Zoom out: one scale up, re-centred on the coarser cell, blank,
+        // tracking flags kept, not locked.
+        let scaled = map.scaled();
+        assert_eq!((scaled.scale, scaled.center), (1, [64, 64]));
+        assert!(scaled.colors.iter().all(|c| *c == 0));
+        assert!(!scaled.tracking && scaled.unlimited && !scaled.locked);
+        assert!(scaled.banners.is_empty() && scaled.decorations.is_empty());
+        // Scale caps at 4.
+        assert_eq!(
+            MapData::fresh(0.0, 0.0, 4, "minecraft:overworld")
+                .scaled()
+                .scale,
+            4
+        );
+
+        // Lock: same centre/scale/pixels/banners/decorations, locked,
+        // frame markers not copied.
+        let locked = map.locked_copy();
+        assert_eq!((locked.scale, locked.center), (0, [0, 0]));
+        assert_eq!(locked.colors[5], 42);
+        assert_eq!(locked.banners, map.banners);
+        assert_eq!(locked.decorations, map.decorations);
+        assert!(locked.frames.is_empty());
+        assert!(locked.locked && !locked.tracking && locked.unlimited);
+    }
+
+    #[test]
+    fn store_derives_scaled_and_locked_copies_under_new_ids() {
+        let root = std::env::temp_dir().join(format!("borizon-maps-derive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let saved = WorldSavedData::new(&root);
+        let mut store = MapStore::default();
+        let source = store
+            .create(&saved, MapData::fresh(4.5, 4.5, 0, "minecraft:overworld"))
+            .expect("create source");
+        assert_eq!(
+            store.state(&saved, source).expect("state"),
+            Some((false, 0))
+        );
+        assert_eq!(store.state(&saved, 99).expect("state"), None);
+        assert_eq!(store.derive(&saved, 99, true).expect("derive"), None);
+
+        let scaled = store
+            .derive(&saved, source, true)
+            .expect("derive scaled")
+            .expect("scaled id");
+        assert_eq!(scaled, source + 1);
+        assert!(
+            root.join(format!("data/minecraft/maps/{scaled}.dat"))
+                .exists()
+        );
+        assert_eq!(
+            store.state(&saved, scaled).expect("state"),
+            Some((false, 1))
+        );
+        // The source is untouched.
+        assert_eq!(
+            store.state(&saved, source).expect("state"),
+            Some((false, 0))
+        );
+
+        let locked = store
+            .derive(&saved, source, false)
+            .expect("derive locked")
+            .expect("locked id");
+        assert_eq!(locked, scaled + 1);
+        assert_eq!(store.state(&saved, locked).expect("state"), Some((true, 0)));
+        // A fresh store reloads the copies and resumes after them.
+        let mut reopened = MapStore::default();
+        assert_eq!(
+            reopened.state(&saved, locked).expect("state"),
+            Some((true, 0))
+        );
+        assert_eq!(reopened.peek_map_id(&saved).expect("peek"), locked + 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

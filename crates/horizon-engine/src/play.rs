@@ -24882,40 +24882,60 @@ fn tick_maps(
 /// `CartographyTableMenu.setupResultSlot`: cloning with an empty map
 /// (`minecraft:map`) yields two copies of the input map, paper zooms out
 /// (`MAP_POST_PROCESSING` 1 = scale, only for `extendable_maps`, here the
-/// filled map) and a glass pane locks (0 = lock). Vanilla only offers a
-/// result when the level holds the map's `MapItemSavedData` and refuses
-/// scale/lock for locked or max-scale maps; this server has no map data
-/// state yet, so a present `map_id` component stands in for the saved map
-/// and the locked/scale gates cannot be checked. The result preserves the
-/// input map's components and `map_id`; taking it consumes one of each
-/// input and strips the post-processing directive (vanilla's
-/// `onCraftedPostProcess` would instead mint a new scaled/locked map id,
-/// which needs the missing map data).
+/// filled map) and a glass pane locks (0 = lock). A result only exists
+/// when the world holds the map's `MapItemSavedData`; paper refuses a
+/// locked or max-scale (4) map and a glass pane refuses a locked one,
+/// while cloning always works. The result preserves the input map's
+/// components and `map_id`; taking it consumes one of each input and runs
+/// `onCraftedPostProcess`, minting the scaled/locked copy under a new
+/// map id (see `process_cartography_click`).
 fn cartography_result(world: &PreparedPlayWorld, inputs: &[Option<Stack>; 2]) -> Option<Stack> {
     let name = |stack: &Option<Stack>| {
         stack
             .as_ref()
             .and_then(|stack| world.resources.item_ids.name(stack.item))
     };
-    cartography_result_for(name(&inputs[0]), name(&inputs[1]), inputs)
+    let state = inputs[0].as_ref().and_then(stack_map_id).and_then(|id| {
+        let saved = horizon_world::world_saved_data::WorldSavedData::new(&world.world_root);
+        match world
+            .maps
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .state(&saved, id)
+        {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("Borizon cartography map {id} state: {error}");
+                None
+            }
+        }
+    });
+    cartography_result_for(name(&inputs[0]), name(&inputs[1]), inputs, state)
 }
 
 fn cartography_result_for(
     map_name: Option<&str>,
     extra_name: Option<&str>,
     inputs: &[Option<Stack>; 2],
+    state: Option<(bool, u8)>,
 ) -> Option<Stack> {
     use horizon_protocol::item::{Component, component};
     let map = inputs[0].as_ref()?;
     inputs[1].as_ref()?;
-    // The map slot only accepts stacks carrying a `map_id`.
+    // The map slot only accepts stacks carrying a `map_id`, and the menu
+    // only offers a result for a map the world actually holds.
     if !matches!(map.component(component::MAP_ID), Some(Component::Int(_))) {
         return None;
     }
+    let (locked, scale) = state?;
     let (count, post) = match extra_name {
         Some("minecraft:map") => (2, None),
-        Some("minecraft:paper") if map_name == Some("minecraft:filled_map") => (1, Some(1)),
-        Some("minecraft:glass_pane") => (1, Some(0)),
+        Some("minecraft:paper")
+            if map_name == Some("minecraft:filled_map") && !locked && scale < 4 =>
+        {
+            (1, Some(1))
+        }
+        Some("minecraft:glass_pane") if !locked => (1, Some(0)),
         _ => return None,
     };
     let mut result = map.clone();
@@ -25098,25 +25118,70 @@ fn process_cartography_click(
         };
         if packet.slot == 2 {
             if let Some(mut result) = cartography_result(world, &menu.inputs) {
-                // `onCraftedPostProcess` removes the directive on take;
-                // without map data the taken map keeps the input `map_id`.
+                // Only mint the derived map when the take will happen:
+                // pickup needs an empty cursor, quick-move always tries.
+                let will_take = match packet.input {
+                    0 => player.inventory.carried_stack().is_none(),
+                    1 => true,
+                    _ => false,
+                };
+                // `MapItem.onCraftedPostProcess`: remove the directive and
+                // name the scaled (1) or locked (0) copy the world makes
+                // under a new map id. A clone keeps the input `map_id`.
+                let post = match result.component(component::MAP_POST_PROCESSING) {
+                    Some(horizon_protocol::item::Component::Int(post)) => Some(*post),
+                    _ => None,
+                };
+                let mut minted = true;
+                if will_take && let Some(post) = post {
+                    minted = match stack_map_id(&result) {
+                        Some(id) => {
+                            let saved = horizon_world::world_saved_data::WorldSavedData::new(
+                                &world.world_root,
+                            );
+                            match world
+                                .maps
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .derive(&saved, id, post == 1)
+                            {
+                                Ok(Some(new_id)) => {
+                                    result.added.retain(|(kind, _)| *kind != component::MAP_ID);
+                                    result.added.push((
+                                        component::MAP_ID,
+                                        horizon_protocol::item::Component::Int(new_id),
+                                    ));
+                                    result.removed.retain(|kind| *kind != component::MAP_ID);
+                                    true
+                                }
+                                Ok(None) => false,
+                                Err(error) => {
+                                    eprintln!("Borizon cartography derive map {id}: {error}");
+                                    false
+                                }
+                            }
+                        }
+                        None => false,
+                    };
+                }
                 result
                     .added
                     .retain(|(kind, _)| *kind != component::MAP_POST_PROCESSING);
                 result.wire = Default::default();
-                let taken = match packet.input {
-                    0 if player.inventory.carried_stack().is_none() => {
-                        player.inventory.set_carried(Some(result));
-                        true
-                    }
-                    1 => {
-                        let moved = player
-                            .inventory
-                            .insert_stack(&result, max_stack(result.item));
-                        moved >= result.count
-                    }
-                    _ => false,
-                };
+                let taken = minted
+                    && match packet.input {
+                        0 if player.inventory.carried_stack().is_none() => {
+                            player.inventory.set_carried(Some(result));
+                            true
+                        }
+                        1 => {
+                            let moved = player
+                                .inventory
+                                .insert_stack(&result, max_stack(result.item));
+                            moved >= result.count
+                        }
+                        _ => false,
+                    };
                 if taken {
                     for slot in 0..2 {
                         if let Some(input) = menu.inputs[slot].as_mut() {
@@ -31128,7 +31193,7 @@ mod tests {
     }
 
     #[test]
-    fn cartography_result_clones_scales_and_locks_preserving_map_id() {
+    fn cartography_result_clones_scales_locks_and_refuses_locked_or_max_scale() {
         use horizon_protocol::item::{Component, component};
         let mut map = Stack::new(10, 1);
         map.added.push((component::MAP_ID, Component::Int(7)));
@@ -31140,6 +31205,7 @@ mod tests {
             Some("minecraft:filled_map"),
             Some("minecraft:map"),
             &inputs(extra(11)),
+            Some((false, 0)),
         )
         .expect("clone result");
         assert_eq!(clone.count, 2);
@@ -31151,6 +31217,7 @@ mod tests {
             Some("minecraft:filled_map"),
             Some("minecraft:paper"),
             &inputs(extra(12)),
+            Some((false, 0)),
         )
         .expect("scale result");
         assert_eq!(scaled.count, 1);
@@ -31168,6 +31235,7 @@ mod tests {
             Some("minecraft:filled_map"),
             Some("minecraft:glass_pane"),
             &inputs(extra(13)),
+            Some((false, 0)),
         )
         .expect("lock result");
         assert_eq!(locked.count, 1);
@@ -31180,17 +31248,29 @@ mod tests {
         // paper only zooms extendable (filled) maps.
         let bare = [Some(Stack::new(10, 1)), extra(11)];
         assert!(
-            cartography_result_for(Some("minecraft:filled_map"), Some("minecraft:map"), &bare)
-                .is_none()
+            cartography_result_for(
+                Some("minecraft:filled_map"),
+                Some("minecraft:map"),
+                &bare,
+                Some((false, 0)),
+            )
+            .is_none()
         );
         assert!(
-            cartography_result_for(Some("minecraft:filled_map"), None, &inputs(None)).is_none()
+            cartography_result_for(
+                Some("minecraft:filled_map"),
+                None,
+                &inputs(None),
+                Some((false, 0)),
+            )
+            .is_none()
         );
         assert!(
             cartography_result_for(
                 Some("minecraft:filled_map"),
                 Some("minecraft:stick"),
-                &inputs(extra(14))
+                &inputs(extra(14)),
+                Some((false, 0)),
             )
             .is_none()
         );
@@ -31198,9 +31278,68 @@ mod tests {
             cartography_result_for(
                 Some("minecraft:ocean_explorer_map"),
                 Some("minecraft:paper"),
-                &inputs(extra(12))
+                &inputs(extra(12)),
+                Some((false, 0)),
             )
             .is_none()
+        );
+
+        // No saved map, no result at all (clone included).
+        for extra_item in [11, 12, 13] {
+            assert!(
+                cartography_result_for(
+                    Some("minecraft:filled_map"),
+                    Some(match extra_item {
+                        11 => "minecraft:map",
+                        12 => "minecraft:paper",
+                        _ => "minecraft:glass_pane",
+                    }),
+                    &inputs(extra(extra_item)),
+                    None,
+                )
+                .is_none()
+            );
+        }
+        // Locked: paper and glass pane refuse, cloning still works.
+        for name in ["minecraft:paper", "minecraft:glass_pane"] {
+            assert!(
+                cartography_result_for(
+                    Some("minecraft:filled_map"),
+                    Some(name),
+                    &inputs(extra(12)),
+                    Some((true, 0)),
+                )
+                .is_none(),
+                "{name} on a locked map"
+            );
+        }
+        assert!(
+            cartography_result_for(
+                Some("minecraft:filled_map"),
+                Some("minecraft:map"),
+                &inputs(extra(11)),
+                Some((true, 4)),
+            )
+            .is_some()
+        );
+        // Max scale: paper refuses, glass pane still locks.
+        assert!(
+            cartography_result_for(
+                Some("minecraft:filled_map"),
+                Some("minecraft:paper"),
+                &inputs(extra(12)),
+                Some((false, 4)),
+            )
+            .is_none()
+        );
+        assert!(
+            cartography_result_for(
+                Some("minecraft:filled_map"),
+                Some("minecraft:glass_pane"),
+                &inputs(extra(13)),
+                Some((false, 4)),
+            )
+            .is_some()
         );
     }
 

@@ -4,9 +4,9 @@
 //! `maps/last_id.dat`, through [`WorldSavedData`].
 //!
 //! Ported from the reference line's integrated-game maps; banner/frame
-//! markers are read and re-saved and cartography scale/lock copies are
-//! made here, but toggling a banner with a map, framed maps and
-//! exploration previews are later slices.
+//! markers are read and re-saved, cartography scale/lock copies and the
+//! exploration biome preview are made here, but toggling a banner with a
+//! map and framed maps are later slices.
 use crate::{
     fluid::FluidTemplate,
     level::{Behaviours, LevelAccess},
@@ -22,11 +22,14 @@ use std::{
 /// What a decoration is filed under in `MapItemSavedData.decorations`: a
 /// player's marker by holder id, a banner at a position, a framed map's
 /// frame by entity id.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecorationKey {
     Player(u32),
     Banner([i32; 3]),
     Frame(i32),
+    /// A named entry of an item's `minecraft:map_decorations` (the
+    /// exploration map's target is filed under `"+"`).
+    Item(String),
 }
 
 /// A decoration (`MapDecoration`): sprite, map position (-128..127, half
@@ -192,6 +195,59 @@ pub fn decoration_type(sprite: &str) -> Option<&'static str> {
         .iter()
         .find(|(_, s)| *s == sprite)
         .map(|(name, _)| *name)
+}
+
+/// A named `minecraft:map_decorations` entry: key, sprite, x, z, rotation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StaticDecoration {
+    pub key: String,
+    pub sprite: &'static str,
+    pub x: f64,
+    pub z: f64,
+    pub rotation: f32,
+}
+
+/// `minecraft:map_decorations` of a map item, in the component's order.
+pub fn static_decorations(tag: &Tag) -> Vec<StaticDecoration> {
+    let Tag::Compound(entries) = tag else {
+        return Vec::new();
+    };
+    let number = |t: Option<&Tag>| match t {
+        Some(Tag::Double(b)) => Some(f64::from_bits(*b)),
+        Some(Tag::Float(b)) => Some(f64::from(f32::from_bits(*b))),
+        Some(Tag::Int(v)) => Some(f64::from(*v)),
+        _ => None,
+    };
+    entries
+        .iter()
+        .filter_map(|(key, e)| {
+            let sprite = match e.get("type") {
+                Some(Tag::String(s)) => decoration_sprite(&s.to_string_lossy())?,
+                _ => return None,
+            };
+            Some(StaticDecoration {
+                key: key.to_string_lossy(),
+                sprite,
+                x: number(e.get("x"))?,
+                z: number(e.get("z"))?,
+                rotation: number(e.get("rotation")).unwrap_or(0.0) as f32,
+            })
+        })
+        .collect()
+}
+
+/// `MapItemSavedData.addTargetDecoration`: the `"+"` entry of
+/// `minecraft:map_decorations`, rotation 180.
+pub fn target_decoration(decoration: &str, at: [i32; 3]) -> Tag {
+    Tag::compound([(
+        "+",
+        Tag::compound([
+            ("type", Tag::String(decoration.into())),
+            ("x", Tag::Double(f64::from(at[0]).to_bits())),
+            ("z", Tag::Double(f64::from(at[2]).to_bits())),
+            ("rotation", Tag::Float(180.0f32.to_bits())),
+        ]),
+    )])
 }
 
 /// A player carrying a map (`MapItemSavedData.HoldingPlayer`): the column
@@ -490,6 +546,81 @@ impl MapData {
             .collect();
         for w in hidden {
             self.remove_decoration(DecorationKey::Player(w));
+        }
+    }
+
+    /// `tickCarriedBy` adds only missing component keys. Another carried
+    /// copy without those entries must not erase an explorer map's target.
+    pub fn add_item_decorations(&mut self, targets: &[StaticDecoration], game_time: i64) {
+        for target in targets {
+            let key = DecorationKey::Item(target.key.clone());
+            if !self.decorations.iter().any(|d| d.key == key) {
+                self.add_decoration(
+                    target.sprite,
+                    Some(game_time),
+                    key,
+                    target.x,
+                    target.z,
+                    f64::from(target.rotation),
+                    None,
+                );
+            }
+        }
+    }
+
+    /// `MapItem.renderBiomePreviewMap`: water outlines
+    /// (`#water_on_map_outlines`) drawn in orange and brown over the map's
+    /// biomes at sea level. `watery` is the 128x128 row-major grid of
+    /// whether each pixel's biome is in that tag.
+    pub fn render_biome_preview(&mut self, watery: &[bool]) {
+        if watery.len() != 128 * 128 {
+            return;
+        }
+        let is_watery = |x: i32, z: i32| watery[(z * 128 + x) as usize];
+        // MapColor ids and MapColor.Brightness ids.
+        const ORANGE: u8 = 15;
+        const BROWN: u8 = 26;
+        const LOW: u8 = 0;
+        const NORMAL: u8 = 1;
+        const HIGH: u8 = 2;
+        const LOWEST: u8 = 3;
+        for mx in 1..127 {
+            for mz in 1..127 {
+                let mut water_count = 0;
+                for dx in -1..2 {
+                    for dz in -1..2 {
+                        if (dx != 0 || dz != 0) && is_watery(mx + dx, mz + dz) {
+                            water_count += 1;
+                        }
+                    }
+                }
+                let mut brightness = LOWEST;
+                let mut color = 0;
+                if is_watery(mx, mz) {
+                    color = ORANGE;
+                    if water_count > 7 && mz % 2 == 0 {
+                        let sin = horizon_core::geometry::trig::sin(f64::from(mz as f32 + 0.0));
+                        match (mx + (sin * 7.0) as i32) / 8 % 5 {
+                            0 | 4 => brightness = LOW,
+                            1 | 3 => brightness = NORMAL,
+                            2 => brightness = HIGH,
+                            _ => {}
+                        }
+                    } else if water_count > 7 {
+                        color = 0;
+                    } else if water_count > 5 {
+                        brightness = NORMAL;
+                    } else if water_count > 1 {
+                        brightness = LOW;
+                    }
+                } else if water_count > 0 {
+                    color = BROWN;
+                    brightness = if water_count > 3 { NORMAL } else { LOWEST };
+                }
+                if color != 0 {
+                    self.update_color(mx, mz, color << 2 | brightness);
+                }
+            }
         }
     }
 
@@ -1187,5 +1318,49 @@ mod tests {
         // Another dimension: no marker.
         map.tick_carried_by(1, 3, [0.0, 0.0], 0.0, "minecraft:the_nether", false);
         assert!(map.decorations.is_empty());
+    }
+
+    #[test]
+    fn biome_preview_paints_water_outlines() {
+        let mut map = MapData::fresh(0.0, 0.0, 2, "minecraft:overworld");
+        // Left half water, right half land: the shoreline column of land
+        // is brown, the water edge is orange, deep water on odd rows is
+        // left blank and far land stays blank.
+        let watery: Vec<bool> = (0..128).flat_map(|_| (0..128).map(|x| x < 64)).collect();
+        map.render_biome_preview(&watery);
+        let at = |x: usize, z: usize| map.colors[x + z * 128];
+        assert_eq!(at(63, 64) >> 2, 15, "water edge is orange");
+        assert_eq!(at(64, 64) >> 2, 26, "shoreline land is brown");
+        assert_eq!(at(10, 65), 0, "deep water on an odd row is blank");
+        assert_ne!(at(10, 64), 0, "deep water on an even row is patterned");
+        assert_eq!(at(120, 64), 0, "far land stays blank");
+        assert_eq!(at(0, 64), 0, "the border row/column is not painted");
+    }
+
+    #[test]
+    fn target_decoration_reads_back_and_marks_the_map() {
+        let tag = target_decoration("minecraft:red_x", [120, 40, -300]);
+        let targets = static_decorations(&tag);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].key, "+");
+        assert_eq!(targets[0].sprite, "map/decorations/red_x");
+        assert_eq!(
+            (targets[0].x, targets[0].z, targets[0].rotation),
+            (120.0, -300.0, 180.0)
+        );
+        // Centred on the target at zoom 2, the marker sits mid-map with
+        // the vanilla rotation for 180 degrees; adding it again (another
+        // carried copy) does not duplicate or move it.
+        let mut map = MapData::fresh(120.0, -300.0, 2, "minecraft:overworld");
+        map.unlimited = true;
+        map.add_item_decorations(&targets, 0);
+        map.add_item_decorations(&targets, 1);
+        assert_eq!(map.decorations.len(), 1);
+        let d = &map.decorations[0];
+        assert_eq!(d.key, DecorationKey::Item("+".to_owned()));
+        assert_eq!(d.rot, 8);
+        // The fresh centre snaps to the scale-2 grid cell (192, -320),
+        // so the target at (120, -300) marks at (-35, 10) half-pixels.
+        assert_eq!((map.center, d.x, d.y), ([192, -320], -35, 10));
     }
 }

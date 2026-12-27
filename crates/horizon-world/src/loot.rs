@@ -1121,6 +1121,8 @@ impl LootData {
             "damage_type",
             // What `location_check`'s `biomes` names.
             "worldgen/biome",
+            // What an exploration map's `destination` names.
+            "worldgen/structure",
         ] {
             let mut raw = HashMap::new();
             load_kind(&all, &format!("tags/{registry}"), &mut raw)?;
@@ -1348,6 +1350,10 @@ impl LootData {
             c.equipment_drops(attacker, "attacker", &mut chance);
         }
         chance
+    }
+    /// The members of a registry tag, nested tags expanded in place.
+    pub fn tag_entries(&self, registry: &str, name: &str) -> Vec<String> {
+        self.tag(registry, name)
     }
     /// Tag members in tag order (nested tags expanded in place, duplicates
     /// dropped).

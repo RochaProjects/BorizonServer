@@ -131,6 +131,7 @@ pub mod component {
     pub const BASE_COLOR: i32 = 75;
     pub const DYED_COLOR: i32 = 47;
     pub const MAP_ID: i32 = 48;
+    pub const MAP_DECORATIONS: i32 = 49;
     pub const MAP_POST_PROCESSING: i32 = 50;
     pub const CHARGED_PROJECTILES: i32 = 51;
     pub const BUNDLE_CONTENTS: i32 = 52;
@@ -420,7 +421,7 @@ impl Component {
             UNBREAKABLE | CREATIVE_SLOT_LOCK => Self::Unit,
             ENCHANTMENT_GLINT_OVERRIDE => Self::Bool(r.bool()?),
             CUSTOM_NAME | ITEM_NAME => Self::Text(r.nbt()?),
-            CUSTOM_DATA => Self::Nbt(r.nbt()?),
+            CUSTOM_DATA | MAP_DECORATIONS => Self::Nbt(r.nbt()?),
             ITEM_MODEL => Self::Ident(r.string(32767)?),
             LORE => {
                 let n = r.count(256)?;

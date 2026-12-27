@@ -154,6 +154,16 @@ pub(crate) struct PreparedPlayWorld {
     crafters_powered: Mutex<HashSet<[i32; 3]>>,
     /// Loaded filled maps and the next map id (`data/minecraft/maps/`).
     maps: Mutex<horizon_world::map_data::MapStore>,
+    /// Explorer maps minted for merchant offers, by (merchant uuid, offer
+    /// index): vanilla mints once when the offer is created and keeps it
+    /// in the villager's Offers; offers here are recomputed statelessly,
+    /// so the minted stack (or None when the search found nothing) is
+    /// cached for the session instead of persisted with the mob.
+    explorer_offers: Mutex<HashMap<(u128, usize), Option<Stack>>>,
+    /// Structure starts exploration maps minted this session point at,
+    /// (structure, chunk): `skip_existing_chunks` searches pass them by.
+    /// Starts referenced by maps from before this session are not known.
+    explorer_referenced: Mutex<HashSet<(String, (i32, i32))>>,
 }
 
 /// Custom boss bar (`/bossbar`); shown to every session while visible
@@ -7889,6 +7899,8 @@ impl PreparedPlayWorld {
             beacons: Mutex::new(HashMap::new()),
             crafters_powered: Mutex::new(HashSet::new()),
             maps: Mutex::new(horizon_world::map_data::MapStore::default()),
+            explorer_offers: Mutex::new(HashMap::new()),
+            explorer_referenced: Mutex::new(HashSet::new()),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -13040,7 +13052,7 @@ fn spawn_mob_death_loot(
             if drop.count <= 0 {
                 continue;
             }
-            let stack = block_loot_stack(&drop, world)?;
+            let stack = block_loot_stack(&drop, world, position)?;
             let velocity = [
                 random.next_double() * 0.2 - 0.1,
                 0.2,
@@ -20995,6 +21007,36 @@ fn offers_for_mob(mob: &MobEntity) -> Vec<crate::mob_entity::TradeOffer> {
     crate::mob_entity::villager_offers(&profession, mob.villager_level)
 }
 
+/// One offer's result stack. An explorer map result is materialized
+/// once per merchant and offer (see `explorer_offers`); when its search
+/// finds nothing the offer has no result, as vanilla's `filtered`
+/// map_id check discards the unsearched map.
+fn merchant_result_stack(
+    world: &PreparedPlayWorld,
+    mob: &MobEntity,
+    index: usize,
+    offer: &crate::mob_entity::TradeOffer,
+) -> Option<Stack> {
+    let Some(settings) = explorer_map_settings(offer.result.0) else {
+        return item_stack_by_name(world, offer.result.0, offer.result.1);
+    };
+    if let Some(minted) = world
+        .explorer_offers
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&(mob.uuid, index))
+    {
+        return minted.clone();
+    }
+    let minted = materialize_exploration_map(world, offer.result.0, &settings, mob.position);
+    world
+        .explorer_offers
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert((mob.uuid, index), minted.clone());
+    minted
+}
+
 fn merchant_offers_packet(
     world: &PreparedPlayWorld,
     container: i32,
@@ -21012,9 +21054,17 @@ fn merchant_offers_packet(
                     }
                 })
             };
+        // An explorer map whose search found nothing is an empty result,
+        // as vanilla's filtered check discards it; any other missing
+        // result item means the offer table names an unknown item.
+        let result = match merchant_result_stack(world, mob, index, &offer) {
+            Some(result) => result,
+            None if explorer_map_settings(offer.result.0).is_some() => Stack::new(0, 0),
+            None => return None,
+        };
         offers.push(horizon_protocol::packets::play::NetOffer {
             cost_a: cost(offer.cost_a)?,
-            result: item_stack_by_name(world, offer.result.0, offer.result.1)?,
+            result,
             cost_b: match offer.cost_b {
                 Some(cost_b) => Some(cost(cost_b)?),
                 None => None,
@@ -21068,7 +21118,7 @@ fn merchant_result(
         }
         if satisfies(&menu.costs[0], Some(offer.cost_a))
             && satisfies(&menu.costs[1], offer.cost_b)
-            && let Some(result) = item_stack_by_name(world, offer.result.0, offer.result.1)
+            && let Some(result) = merchant_result_stack(world, mob, index, &offer)
         {
             return Some((index, offer, result));
         }
@@ -24690,6 +24740,160 @@ fn stack_map_id(stack: &Stack) -> Option<i32> {
     }
 }
 
+/// The `exploration_map` settings vanilla's cartographer trades give each
+/// explorer map item (destination tag, target decoration; zoom 2, search
+/// radius 100 chunks, skipping known structures), under both the current
+/// item names and the older ones the hardcoded offer table still sells.
+fn explorer_map_settings(item: &str) -> Option<horizon_world::loot::ExplorationMap> {
+    let (destination, decoration) = match item {
+        "minecraft:ocean_explorer_map" | "minecraft:ocean_monument_map" => {
+            ("minecraft:on_ocean_monument_maps", "minecraft:monument")
+        }
+        "minecraft:woodland_explorer_map" | "minecraft:woodland_mansion_map" => {
+            ("minecraft:on_woodland_mansion_maps", "minecraft:mansion")
+        }
+        "minecraft:jungle_explorer_map" | "minecraft:jungle_pyramid_map" => (
+            "minecraft:on_jungle_pyramid_maps",
+            "minecraft:jungle_temple",
+        ),
+        "minecraft:swamp_explorer_map" | "minecraft:swamp_hut_map" => {
+            ("minecraft:on_swamp_hut_maps", "minecraft:swamp_hut")
+        }
+        "minecraft:trial_explorer_map" | "minecraft:buried_trial_chambers_map" => (
+            "minecraft:on_buried_trial_chambers_maps",
+            "minecraft:trial_chambers",
+        ),
+        "minecraft:desert_village_map" => (
+            "minecraft:on_desert_village_maps",
+            "minecraft:village_desert",
+        ),
+        "minecraft:plains_village_map" => (
+            "minecraft:on_plains_village_maps",
+            "minecraft:village_plains",
+        ),
+        "minecraft:savanna_village_map" => (
+            "minecraft:on_savanna_village_maps",
+            "minecraft:village_savanna",
+        ),
+        "minecraft:snowy_village_map" => {
+            ("minecraft:on_snowy_village_maps", "minecraft:village_snowy")
+        }
+        "minecraft:taiga_village_map" => {
+            ("minecraft:on_taiga_village_maps", "minecraft:village_taiga")
+        }
+        _ => return None,
+    };
+    Some(horizon_world::loot::ExplorationMap {
+        destination: destination.to_owned(),
+        decoration: decoration.to_owned(),
+        zoom: 2,
+        search_radius: 100,
+        skip_existing_chunks: true,
+    })
+}
+
+/// `ExplorationMapFunction.run`: the nearest structure of the destination
+/// tag around `origin`, a new map centred on it at the function's zoom
+/// with its biome preview and target decoration, saved at once. None
+/// when nothing is found (the function leaves the stack unchanged; a
+/// following `filtered` map_id check discards it).
+fn materialize_exploration_map(
+    world: &PreparedPlayWorld,
+    item: &str,
+    settings: &horizon_world::loot::ExplorationMap,
+    origin: [f64; 3],
+) -> Option<Stack> {
+    use horizon_protocol::item::{Component, component};
+    // The item must exist before a map id is minted for it.
+    let mut stack = item_stack_by_name(world, item, 1)?;
+    let names = world
+        .resources
+        .loot
+        .tag_entries("worldgen/structure", &settings.destination);
+    if names.is_empty() {
+        return None;
+    }
+    let referenced: HashSet<(String, (i32, i32))> = if settings.skip_existing_chunks {
+        world
+            .explorer_referenced
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    } else {
+        HashSet::new()
+    };
+    let from = origin.map(|v| v.floor() as i32);
+    let mut worker = world.generator.worker();
+    let (found_name, at) =
+        worker.locate_skipping(&names, from, settings.search_radius, &|name, chunk| {
+            referenced.contains(&(name.to_owned(), (chunk.x, chunk.z)))
+        })?;
+    // MapItem.applyNewSavedData: tracking, unlimited tracking.
+    let mut data = horizon_world::map_data::MapData::fresh(
+        f64::from(at[0]),
+        f64::from(at[2]),
+        settings.zoom,
+        "minecraft:overworld",
+    );
+    data.unlimited = true;
+    // MapItem.renderBiomePreviewMap over the noise biomes at sea level.
+    let scale = 1i32 << data.scale;
+    let start_x = data.center[0] / scale - 64;
+    let start_z = data.center[1] / scale - 64;
+    let sea_level = horizon_world::level::sea_level_of(horizon_core::LevelKey::OVERWORLD);
+    let zoom =
+        horizon_core::biome::BiomeZoom::new(horizon_core::biome::obfuscate_seed(world.world_seed));
+    let quarts: Vec<[i32; 3]> = (0..128)
+        .flat_map(|row| {
+            (0..128).map(move |column| {
+                zoom.quart_at_block(horizon_core::position::BlockPos::new(
+                    (start_x + column) * scale,
+                    sea_level,
+                    (start_z + row) * scale,
+                ))
+            })
+        })
+        .collect();
+    let watery_biomes: HashSet<String> = world
+        .resources
+        .loot
+        .tag_entries("worldgen/biome", "minecraft:water_on_map_outlines")
+        .into_iter()
+        .collect();
+    let watery: Vec<bool> = worker
+        .noise_biomes(&quarts)
+        .into_iter()
+        .map(|b| b.is_some_and(|b| watery_biomes.contains(&b)))
+        .collect();
+    data.render_biome_preview(&watery);
+    let saved = horizon_world::world_saved_data::WorldSavedData::new(&world.world_root);
+    let id = world
+        .maps
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .create(&saved, data)
+        .map_err(|error| eprintln!("Borizon exploration map create: {error}"))
+        .ok()?;
+    world
+        .explorer_referenced
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert((found_name, (at[0] >> 4, at[2] >> 4)));
+    stack
+        .added
+        .retain(|(kind, _)| *kind != component::MAP_ID && *kind != component::MAP_DECORATIONS);
+    stack.added.push((component::MAP_ID, Component::Int(id)));
+    stack.added.push((
+        component::MAP_DECORATIONS,
+        Component::Nbt(horizon_world::map_data::target_decoration(
+            &settings.decoration,
+            at,
+        )),
+    ));
+    stack.wire = Default::default();
+    Some(stack)
+}
+
 /// `EmptyMapItem.use`: a new filled map at scale 0, centred on the player's
 /// grid cell, with a fresh map id saved at once. Creative keeps the empty
 /// map and gains the filled one; survival swaps a lone empty map in hand,
@@ -24767,7 +24971,9 @@ fn use_empty_map(
 /// (`MapItem.inventoryTick` + `tickCarriedBy`), then the changed pixels and
 /// decorations go out (`ServerPlayer.synchronizeSpecialItemUpdates`).
 /// Map invisibility gear and item-frame/banner decorations are later
-/// slices; dirty maps save every 10 seconds of session ticks.
+/// slices; dirty maps save every 10 seconds of session ticks. A carried
+/// map's `map_decorations` entries (an explorer map's target) join its
+/// decorations, as `tickCarriedBy` adds them.
 fn tick_maps(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -24776,14 +24982,39 @@ fn tick_maps(
     if !player.loaded {
         return Ok(());
     }
-    let mut carried: Vec<i32> = player
+    let mut carried: Vec<(i32, Vec<horizon_world::map_data::StaticDecoration>)> = player
         .inventory
         .carried_stacks()
         .iter()
-        .filter_map(stack_map_id)
+        .filter_map(|stack| {
+            Some((
+                stack_map_id(stack)?,
+                match stack.component(horizon_protocol::item::component::MAP_DECORATIONS) {
+                    Some(ItemComponent::Nbt(tag)) => {
+                        horizon_world::map_data::static_decorations(tag)
+                    }
+                    _ => Vec::new(),
+                },
+            ))
+        })
         .collect();
-    carried.sort_unstable();
-    carried.dedup();
+    carried.sort_by_key(|(id, _)| *id);
+    // Copies of one map merge their component entries: tickCarriedBy
+    // adds only missing keys, so no copy erases another's target.
+    let mut merged: Vec<(i32, Vec<horizon_world::map_data::StaticDecoration>)> = Vec::new();
+    for (id, targets) in carried {
+        match merged.iter_mut().find(|(known, _)| *known == id) {
+            Some((_, known)) => {
+                for target in targets {
+                    if !known.iter().any(|t| t.key == target.key) {
+                        known.push(target);
+                    }
+                }
+            }
+            None => merged.push((id, targets)),
+        }
+    }
+    let carried = merged;
     if carried.is_empty() {
         return Ok(());
     }
@@ -24804,10 +25035,11 @@ fn tick_maps(
             .unwrap_or_else(|error| error.into_inner());
         let mut store = world.maps.lock().unwrap_or_else(|error| error.into_inner());
         let now = runtime.game_time();
-        for id in &carried {
+        for (id, targets) in &carried {
             match store.get_or_load(&saved, *id) {
                 Ok(Some(map)) => {
-                    map.tick_carried_by(who, now, pos, yaw, "minecraft:overworld", false)
+                    map.tick_carried_by(who, now, pos, yaw, "minecraft:overworld", false);
+                    map.add_item_decorations(targets, now);
                 }
                 Ok(None) => {}
                 Err(error) => eprintln!("Borizon map {id} load: {error}"),
@@ -24833,7 +25065,7 @@ fn tick_maps(
                 .and_then(|ids| ids.id(&format!("minecraft:{name}")))
         };
         let mut updates = Vec::new();
-        for id in &carried {
+        for (id, _) in &carried {
             if let Some(map) = store.data.get_mut(id)
                 && let Some(update) = map.update_packet(*id, who, kind)
             {
@@ -27858,7 +28090,15 @@ fn spawn_block_loot(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     for drop in drops {
-        let stack = block_loot_stack(&drop, world)?;
+        let stack = block_loot_stack(
+            &drop,
+            world,
+            [
+                f64::from(pos.x) + 0.5,
+                f64::from(pos.y) + 0.5,
+                f64::from(pos.z) + 0.5,
+            ],
+        )?;
 
         // Match Block.popResource's randomized point; the item's own random
         // stream supplies the small constructor velocity until entity ticking
@@ -27874,7 +28114,18 @@ fn spawn_block_loot(
     Ok(())
 }
 
-fn block_loot_stack(drop: &LootStack, world: &PreparedPlayWorld) -> Result<Stack, String> {
+fn block_loot_stack(
+    drop: &LootStack,
+    world: &PreparedPlayWorld,
+    origin: [f64; 3],
+) -> Result<Stack, String> {
+    // An exploration_map function materializes at the loot's origin;
+    // when its search finds nothing the stack stays as generated.
+    if let Some(settings) = &drop.exploration
+        && let Some(stack) = materialize_exploration_map(world, &drop.item, settings, origin)
+    {
+        return Ok(stack);
+    }
     use horizon_world::nbt::{Compound, JavaString, Tag};
 
     if world.resources.item_ids.id(&drop.item).is_none() {
@@ -33656,6 +33907,8 @@ mod tests {
             beacons: Mutex::new(HashMap::new()),
             crafters_powered: Mutex::new(HashSet::new()),
             maps: Mutex::new(horizon_world::map_data::MapStore::default()),
+            explorer_offers: Mutex::new(HashMap::new()),
+            explorer_referenced: Mutex::new(HashSet::new()),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

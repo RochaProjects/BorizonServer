@@ -26,6 +26,7 @@ DATA_KINDS = (
     "sulfur_cube_archetype",
     "tags/damage_type",
     "tags/worldgen/biome",
+    "tags/worldgen/structure",
 )
 
 

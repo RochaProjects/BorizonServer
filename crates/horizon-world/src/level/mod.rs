@@ -1042,6 +1042,29 @@ impl LevelAccess for ResidentLevel<'_> {
         self.max_y
     }
 
+    /// One above the column's highest non-air block, scanning resident
+    /// sections top-down; an unloaded column reads as all air.
+    fn world_surface(&self, x: i32, z: i32) -> i32 {
+        let Some(column) = self.columns.get(&BlockPos::new(x, 0, z).chunk()) else {
+            return self.min_y;
+        };
+        for section_y in (self.min_y >> 4..self.max_y >> 4).rev() {
+            let Some(section) = column.sections.get(&section_y) else {
+                continue;
+            };
+            for local_y in (0..16).rev() {
+                let pos = BlockPos::new(x, section_y * 16 + local_y, z);
+                if section
+                    .get(pos.section_index())
+                    .is_ok_and(|s| s != self.air)
+                {
+                    return pos.y + 1;
+                }
+            }
+        }
+        self.min_y
+    }
+
     fn random(&mut self) -> &mut LegacyRandom {
         &mut self.random
     }

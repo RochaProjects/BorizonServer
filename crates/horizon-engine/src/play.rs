@@ -152,6 +152,8 @@ pub(crate) struct PreparedPlayWorld {
     /// Crafters seen powered on the last scan: the auto-craft fires
     /// on the rising edge only, not while the signal is held.
     crafters_powered: Mutex<HashSet<[i32; 3]>>,
+    /// Loaded filled maps and the next map id (`data/minecraft/maps/`).
+    maps: Mutex<horizon_world::map_data::MapStore>,
 }
 
 /// Custom boss bar (`/bossbar`); shown to every session while visible
@@ -7886,6 +7888,7 @@ impl PreparedPlayWorld {
             brewing_stands: Mutex::new(HashMap::new()),
             beacons: Mutex::new(HashMap::new()),
             crafters_powered: Mutex::new(HashSet::new()),
+            maps: Mutex::new(horizon_world::map_data::MapStore::default()),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -10655,6 +10658,7 @@ fn run_play_session(
             if let Some(world) = world {
                 validate_open_menus(writer, player, world)?;
                 drain_advancement_triggers(writer, player, world)?;
+                tick_maps(writer, player, world)?;
             }
             advance_player_mining(writer, player, world)?;
             apply_pending_player_attacks(writer, player, world)?;
@@ -18995,6 +18999,10 @@ fn start_food_use(
         send_player_use_flags(writer, player.entity_id, None)?;
         return Ok(());
     };
+    if world.resources.item_ids.name(stack.item) == Some("minecraft:map") {
+        let held_count = stack.count;
+        return use_empty_map(writer, player, world, packet.hand, held_count);
+    }
     if world.resources.item_ids.name(stack.item) == Some("minecraft:firework_rocket") {
         if player.game_mode != 1 {
             player
@@ -20736,6 +20744,18 @@ fn process_use_item_on(
                 &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
             )
             .map_err(|error| format!("sync inventory after placing block: {error}"))?;
+    }
+    // EmptyMapItem has no useOn: a block interaction that passes falls
+    // through to its use, as in vanilla.
+    if interaction == horizon_world::level::InteractionResult::Pass
+        && held_item.as_deref() == Some("minecraft:map")
+        && player.game_mode != 3
+        && let Some(held_count) = player
+            .inventory
+            .hand(action.hand, player.selected_slot)
+            .map(|stack| stack.count)
+    {
+        use_empty_map(writer, player, world, action.hand, held_count)?;
     }
     Ok(())
 }
@@ -24659,6 +24679,203 @@ fn process_loom_click(
     menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
     player.loom = Some(menu.clone());
     send_loom_state(writer, player, world, &menu)
+}
+
+/// The `minecraft:map_id` component a stack carries, if any.
+fn stack_map_id(stack: &Stack) -> Option<i32> {
+    use horizon_protocol::item::{Component, component};
+    match stack.component(component::MAP_ID) {
+        Some(Component::Int(id)) => Some(*id),
+        _ => None,
+    }
+}
+
+/// `EmptyMapItem.use`: a new filled map at scale 0, centred on the player's
+/// grid cell, with a fresh map id saved at once. Creative keeps the empty
+/// map and gains the filled one; survival swaps a lone empty map in hand,
+/// else consumes one and gives the filled map (dropping overflow).
+fn use_empty_map(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    hand: i32,
+    held_count: i32,
+) -> Result<(), String> {
+    use horizon_protocol::item::{Component, component};
+    let saved = horizon_world::world_saved_data::WorldSavedData::new(&world.world_root);
+    let data = horizon_world::map_data::MapData::fresh(
+        player.position[0],
+        player.position[2],
+        0,
+        "minecraft:overworld",
+    );
+    let id = world
+        .maps
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .create(&saved, data)
+        .map_err(|error| format!("create filled map: {error}"))?;
+    let mut filled = item_stack_by_name(world, "minecraft:filled_map", 1)
+        .ok_or("item registry has no minecraft:filled_map")?;
+    filled.added.retain(|(kind, _)| *kind != component::MAP_ID);
+    filled.added.push((component::MAP_ID, Component::Int(id)));
+    filled.wire = Default::default();
+    let give = |player: &mut PlayerSession, filled: Stack| -> Result<(), String> {
+        let max_stack = world
+            .resources
+            .item_ids
+            .name(filled.item)
+            .map(|name| world.resources.loot.max_stack(name))
+            .unwrap_or(64);
+        let moved = player.inventory.add_stack(&filled, max_stack);
+        if moved < filled.count {
+            let mut overflow = filled.clone();
+            overflow.count -= moved;
+            world
+                .item_entities
+                .spawn(overflow, player.death_drop_position(), [0.0, 0.1, 0.0])?;
+        }
+        Ok(())
+    };
+    if player.game_mode == 1 {
+        give(player, filled)?;
+    } else if held_count == 1 {
+        player.inventory.consume_hand(hand, player.selected_slot);
+        if !player
+            .inventory
+            .set_hand_if_empty(hand, player.selected_slot, filled.clone())
+        {
+            give(player, filled)?;
+        }
+    } else {
+        player.inventory.consume_hand(hand, player.selected_slot);
+        give(player, filled)?;
+    }
+    writer
+        .send(&play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode())
+        .map_err(|error| format!("sync inventory after empty map use: {error}"))?;
+    world.publish_named_sound(
+        player.position,
+        "minecraft:ui.cartography_table.take_result",
+        1.0,
+        1.0,
+    )?;
+    send_player_use_flags(writer, player.entity_id, None)
+}
+
+/// Held maps render and every carried map tracks the player marker
+/// (`MapItem.inventoryTick` + `tickCarriedBy`), then the changed pixels and
+/// decorations go out (`ServerPlayer.synchronizeSpecialItemUpdates`).
+/// Map invisibility gear and item-frame/banner decorations are later
+/// slices; dirty maps save every 10 seconds of session ticks.
+fn tick_maps(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    if !player.loaded {
+        return Ok(());
+    }
+    let mut carried: Vec<i32> = player
+        .inventory
+        .carried_stacks()
+        .iter()
+        .filter_map(stack_map_id)
+        .collect();
+    carried.sort_unstable();
+    carried.dedup();
+    if carried.is_empty() {
+        return Ok(());
+    }
+    let held: Vec<i32> = [0, 1]
+        .into_iter()
+        .filter_map(|hand| player.inventory.hand(hand, player.selected_slot))
+        .filter_map(stack_map_id)
+        .collect();
+    let saved = horizon_world::world_saved_data::WorldSavedData::new(&world.world_root);
+    let who = player.entity_id as u32;
+    let pos = [player.position[0], player.position[2]];
+    let yaw = f64::from(player.yaw);
+    let updates = {
+        let mut store = world.maps.lock().unwrap_or_else(|error| error.into_inner());
+        let runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let now = runtime.game_time();
+        for id in &carried {
+            match store.get_or_load(&saved, *id) {
+                Ok(Some(map)) => {
+                    map.tick_carried_by(who, now, pos, yaw, "minecraft:overworld", false)
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("Borizon map {id} load: {error}"),
+            }
+        }
+        if let Some(dimension) = runtime.dimension("minecraft:overworld") {
+            let level = dimension.resident().level();
+            for id in &held {
+                if let Ok(Some(map)) = store.get_or_load(&saved, *id)
+                    && map.dimension == "minecraft:overworld"
+                {
+                    // The Overworld has no ceiling; other dimensions are
+                    // not playable yet.
+                    map.update_map(who, pos, &world.resources.behaviours, level, false);
+                }
+            }
+        }
+        let kind = |name: &str| {
+            world
+                .resources
+                .builtin_registries
+                .get("minecraft:map_decoration_type")
+                .and_then(|ids| ids.id(&format!("minecraft:{name}")))
+        };
+        let mut updates = Vec::new();
+        for id in &carried {
+            if let Some(map) = store.data.get_mut(id)
+                && let Some(update) = map.update_packet(*id, who, kind)
+            {
+                updates.push(update);
+            }
+        }
+        if player.server_tick.is_multiple_of(200)
+            && let Err(error) = store.save_dirty(&saved)
+        {
+            eprintln!("Borizon map save: {error}");
+        }
+        updates
+    };
+    for update in updates {
+        let packet = play::MapItemData {
+            map_id: update.map_id,
+            scale: update.scale,
+            locked: update.locked,
+            decorations: update.decorations.map(|decorations| {
+                decorations
+                    .into_iter()
+                    .map(|d| play::MapDecoration {
+                        kind: d.kind,
+                        x: d.x,
+                        y: d.y,
+                        rot: d.rot,
+                        name: d.name.map(|n| Tag::String(n.as_str().into())),
+                    })
+                    .collect()
+            }),
+            patch: update.patch.map(|patch| play::MapPatch {
+                start_x: patch.start_x,
+                start_y: patch.start_y,
+                width: patch.width,
+                height: patch.height,
+                colors: patch.colors,
+            }),
+        };
+        writer
+            .send(&play::Clientbound::MapItemData(packet).encode())
+            .map_err(|error| format!("send map update: {error}"))?;
+    }
+    Ok(())
 }
 
 /// `CartographyTableMenu.setupResultSlot`: cloning with an empty map
@@ -33298,6 +33515,7 @@ mod tests {
             brewing_stands: Mutex::new(HashMap::new()),
             beacons: Mutex::new(HashMap::new()),
             crafters_powered: Mutex::new(HashSet::new()),
+            maps: Mutex::new(horizon_world::map_data::MapStore::default()),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

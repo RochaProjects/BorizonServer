@@ -24,8 +24,8 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"HZBEHAV\0";
-const VERSION: u32 = 3;
-const FILE_NAME: &str = "behaviours-v3.bin";
+const VERSION: u32 = 4;
+const FILE_NAME: &str = "behaviours-v4.bin";
 const REGISTRY_MAGIC: &[u8; 8] = b"HZREGIS\0";
 const REGISTRY_VERSION: u32 = 1;
 const REGISTRY_FILE_NAME: &str = "registry-v1.bin";
@@ -70,6 +70,7 @@ struct Fact {
     sound_pitch: f32,
     fall_sound: String,
     shape: i32,
+    map_color: u8,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -450,6 +451,7 @@ impl Snapshot {
                 sound_pitch: fact.sound_pitch,
                 fall_sound: fact.fall_sound.to_string(),
                 shape: fact.shape,
+                map_color: fact.map_color,
             })
             .collect();
         let shapes = behaviours
@@ -645,6 +647,7 @@ impl Snapshot {
                     sound_pitch: wire.sound_pitch,
                     fall_sound: Arc::from(wire.fall_sound),
                     shape: wire.shape,
+                    map_color: wire.map_color,
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
@@ -986,6 +989,7 @@ mod tests {
             sound_pitch: 1.15,
             fall_sound: "minecraft:block.stone.fall".into(),
             shape: -1,
+            map_color: 11,
         };
         let bytes = postcard::to_allocvec(&fact).unwrap();
         let restored: Fact = postcard::from_bytes(&bytes).unwrap();

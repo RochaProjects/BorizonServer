@@ -420,6 +420,48 @@ impl WorldSavedData {
         write_saved_data(&path, board.pack())
     }
 
+    /// One filled map's `data/minecraft/maps/<id>.dat`.
+    pub fn map_path(&self, id: i32) -> PathBuf {
+        self.world_root
+            .join("data/minecraft/maps")
+            .join(format!("{id}.dat"))
+    }
+
+    /// The `data` compound of a filled map, or None when the world has no
+    /// such map.
+    pub fn load_map_data(&self, id: i32) -> io::Result<Option<Tag>> {
+        read_saved_data(&self.map_path(id), Ty::SavedMapData)
+    }
+
+    /// Save a filled map's `data` compound with the current data version.
+    pub fn save_map_data(&self, id: i32, data: Tag) -> io::Result<()> {
+        let path = self.map_path(id);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_saved_data(&path, data)
+    }
+
+    /// The highest map id handed out (`data/minecraft/maps/last_id.dat`),
+    /// or None when no map was ever made.
+    pub fn load_last_map_id(&self) -> io::Result<Option<i32>> {
+        let path = self.world_root.join("data/minecraft/maps/last_id.dat");
+        let data = read_saved_data(&path, Ty::SavedMapIndex)?;
+        Ok(data
+            .as_ref()
+            .and_then(|data| integer(data.get("map")))
+            .map(|id| id as i32))
+    }
+
+    /// Save the highest map id handed out.
+    pub fn save_last_map_id(&self, id: i32) -> io::Result<()> {
+        let path = self.world_root.join("data/minecraft/maps/last_id.dat");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_saved_data(&path, Tag::compound([("map", Tag::Int(id))]))
+    }
+
     /// Load one dimension's border. Only the Overworld falls back to the old
     /// root-level Horizon path used before borders became per-dimension data.
     pub fn load_world_border(&self, dimension: &str) -> io::Result<WorldBorder> {

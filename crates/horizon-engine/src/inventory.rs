@@ -1314,6 +1314,17 @@ impl PlayerInventory {
             .unwrap_or(0)
     }
 
+    /// Every carried stack (main inventory, hotbar and offhand), as
+    /// `Inventory.tick` walks them for item ticks like a filled map's.
+    pub(crate) fn carried_stacks(&self) -> Vec<Stack> {
+        self.slots[9..45]
+            .iter()
+            .chain(std::iter::once(&self.slots[45]))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn hand(&self, hand: i32, selected: i16) -> Option<&Stack> {
         match hand {
             0 => self.hotbar(selected),

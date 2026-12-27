@@ -69,6 +69,28 @@ pub struct StateFacts {
     pub fall_sound: Arc<str>,
     /// Index into `Behaviours::shapes`, or -1 for an uncached (dynamic) shape.
     pub shape: i32,
+    /// `getMapColor(..).id` (0 = NONE), as a filled map paints the state.
+    pub map_color: u8,
+}
+
+/// `MapColor.col` by id, as the gameplay-facts export writes it.
+pub const MAP_COLORS: [u32; 62] = [
+    0, 8368696, 16247203, 13092807, 16711680, 10526975, 10987431, 31744, 16777215, 10791096,
+    9923917, 7368816, 4210943, 9402184, 16776437, 14188339, 11685080, 6724056, 15066419, 8375321,
+    15892389, 5000268, 10066329, 5013401, 8339378, 3361970, 6704179, 6717235, 10040115, 1644825,
+    16445005, 6085589, 4882687, 55610, 8476209, 7340544, 13742497, 10441252, 9787244, 7367818,
+    12223780, 6780213, 10505550, 3746083, 8874850, 5725276, 8014168, 4996700, 4993571, 5001770,
+    9321518, 2430480, 12398641, 9715553, 6035741, 1474182, 3837580, 5647422, 1356933, 6579300,
+    14200723, 8365974,
+];
+
+/// The `MapColor` id of an exported `col` value; unknown colours read as NONE.
+pub fn map_color_id(col: u32) -> u8 {
+    if col == 0 {
+        0
+    } else {
+        MAP_COLORS.iter().position(|c| *c == col).unwrap_or(0) as u8
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -888,6 +910,8 @@ fn build_with_gameplay<G: GameplayStateSource>(
             sound_pitch: game.sound_number("pitch") as f32,
             fall_sound: interned(&mut strings, game.sound_id("fall")),
             shape: shape_ids[id],
+            // The export holds MapColor.col; ids are positions in MAP_COLORS.
+            map_color: map_color_id(game.unsigned("map_color") as u32),
         });
     }
 

@@ -3079,6 +3079,8 @@ impl PlayServer {
                     | "minecraft:tropical_fish"
                     | "minecraft:pufferfish"
                     | "minecraft:tadpole"
+                    | "minecraft:spider"
+                    | "minecraft:cave_spider"
                     | "minecraft:skeleton"
                     | "minecraft:stray"
                     | "minecraft:bogged"
@@ -3133,6 +3135,7 @@ impl PlayServer {
                     AvoidThreat::Wolf,
                     AvoidThreat::Monster,
                     AvoidThreat::PolarBear,
+                    AvoidThreat::Armadillo,
                 ] {
                     let Some(goal) = avoid_goal(&mob.kind, wanted, trusting) else {
                         continue;
@@ -3149,6 +3152,7 @@ impl PlayServer {
                                     }
                                     AvoidThreat::Monster => *hostile,
                                     AvoidThreat::PolarBear => kind == "minecraft:polar_bear",
+                                    AvoidThreat::Armadillo => kind == "minecraft:armadillo",
                                     AvoidThreat::Player => false,
                                 }
                         })
@@ -3211,6 +3215,8 @@ impl PlayServer {
                     | "minecraft:tropical_fish"
                     | "minecraft:pufferfish"
                     | "minecraft:tadpole"
+                    | "minecraft:spider"
+                    | "minecraft:cave_spider"
                     | "minecraft:skeleton"
                     | "minecraft:stray"
                     | "minecraft:bogged"
@@ -13101,6 +13107,7 @@ enum AvoidThreat {
     Wolf,
     Monster,
     PolarBear,
+    Armadillo,
 }
 
 /// The avoid goals ported so far, from the reference registrations:
@@ -13176,6 +13183,13 @@ fn avoid_goal(kind: &str, threat: AvoidThreat, trusting: bool) -> Option<AvoidGo
         // AbstractSkeleton: AvoidEntityGoal(wolf, 6, 1.0, 1.2), as
         // registered for the whole skeleton family in the main
         // reference.
+        // Spider: AvoidEntityGoal(armadillo, 6, 1.0, 1.2), as
+        // registered in the main reference.
+        ("minecraft:spider" | "minecraft:cave_spider", AvoidThreat::Armadillo) => Some(AvoidGoal {
+            radius: 6.0,
+            walk_modifier: 1.0,
+            sprint_modifier: 1.2,
+        }),
         // AbstractFish: AvoidEntityGoal(player, 8, 1.6, 1.4), as
         // registered for cod/salmon/tropical fish/pufferfish/tadpole
         // in the main reference.
@@ -32129,6 +32143,13 @@ mod tests {
             assert_eq!(goal.radius, 8.0);
             assert_eq!(goal.walk_modifier, 1.6);
             assert_eq!(goal.sprint_modifier, 1.4);
+        }
+        // Spiders flee armadillos at 6, walk 1.0 / sprint 1.2.
+        for kind in ["minecraft:spider", "minecraft:cave_spider"] {
+            let goal = avoid_goal(kind, AvoidThreat::Armadillo, false).expect("spider flees");
+            assert_eq!(goal.radius, 6.0);
+            assert_eq!(goal.walk_modifier, 1.0);
+            assert_eq!(goal.sprint_modifier, 1.2);
         }
         // Other passives have no avoid goal in this slice.
         assert_eq!(

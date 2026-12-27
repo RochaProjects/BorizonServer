@@ -85,6 +85,18 @@ pub(crate) fn is_aquatic(kind: &str) -> bool {
     )
 }
 
+/// FloatGoal kinds: land mobs swim up instead of sinking. Aquatic
+/// kinds own their depth, flyers hold altitude, vehicles float by
+/// their own steering, and a sulfur cube sinks unless its archetype
+/// is buoyant (steering sets that vertical velocity in play.rs).
+pub(crate) fn floats_in_water(kind: &str) -> bool {
+    !is_aquatic(kind)
+        && !is_boat(kind)
+        && !is_minecart(kind)
+        && kind != "minecraft:sulfur_cube"
+        && !definition(kind).is_some_and(|definition| definition.flies)
+}
+
 /// First vertical slice (E4 order): zombie, 0.6 × 1.95 as in the reference.
 pub(crate) const ZOMBIE: MobDefinition = MobDefinition {
     kind: "minecraft:zombie",
@@ -2879,6 +2891,14 @@ impl MobEntityStore {
                 }
                 yaw = steer.yaw;
             }
+            // FloatGoal: a land mob whose feet are in water and that
+            // is not standing on the bottom swims up (the same 0.04
+            // buoyancy steering uses) instead of sinking to drown.
+            // Standing in shallows keeps ground contact, like the
+            // vanilla jump-threshold check.
+            if snapshot.in_water && !snapshot.on_ground && floats_in_water(&snapshot.kind) {
+                velocity[1] = velocity[1].max(0.04);
+            }
             // Living gravity default (attributes.json carries the per-kind
             // value; the owner applies the shared 0.08 until attributes
             // are wired per mob) and vanilla air drag. Flyers hold
@@ -3024,6 +3044,18 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(store.all().len(), 1);
         assert_eq!(store.get(first).unwrap().position, [0.0, 64.0, 0.0]);
+    }
+
+    #[test]
+    fn float_goal_kinds_swim_up_and_others_do_not() {
+        assert!(floats_in_water("minecraft:cow"));
+        assert!(floats_in_water("minecraft:zombie"));
+        assert!(floats_in_water("minecraft:skeleton"));
+        assert!(!floats_in_water("minecraft:drowned"));
+        assert!(!floats_in_water("minecraft:cod"));
+        assert!(!floats_in_water("minecraft:sulfur_cube"));
+        assert!(!floats_in_water("minecraft:oak_boat"));
+        assert!(!floats_in_water("minecraft:minecart"));
     }
 
     #[test]

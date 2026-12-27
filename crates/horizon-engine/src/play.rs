@@ -3083,6 +3083,10 @@ impl PlayServer {
                     | "minecraft:cave_spider"
                     | "minecraft:dolphin"
                     | "minecraft:cat"
+                    | "minecraft:pillager"
+                    | "minecraft:vindicator"
+                    | "minecraft:evoker"
+                    | "minecraft:illusioner"
                     | "minecraft:skeleton"
                     | "minecraft:stray"
                     | "minecraft:bogged"
@@ -3139,6 +3143,7 @@ impl PlayServer {
                     AvoidThreat::PolarBear,
                     AvoidThreat::Armadillo,
                     AvoidThreat::Guardian,
+                    AvoidThreat::Creaking,
                 ] {
                     let Some(goal) = avoid_goal(&mob.kind, wanted, trusting) else {
                         continue;
@@ -3160,6 +3165,7 @@ impl PlayServer {
                                         kind.as_str(),
                                         "minecraft:guardian" | "minecraft:elder_guardian"
                                     ),
+                                    AvoidThreat::Creaking => kind == "minecraft:creaking",
                                     AvoidThreat::Player => false,
                                 }
                         })
@@ -3226,6 +3232,10 @@ impl PlayServer {
                     | "minecraft:cave_spider"
                     | "minecraft:dolphin"
                     | "minecraft:cat"
+                    | "minecraft:pillager"
+                    | "minecraft:vindicator"
+                    | "minecraft:evoker"
+                    | "minecraft:illusioner"
                     | "minecraft:skeleton"
                     | "minecraft:stray"
                     | "minecraft:bogged"
@@ -3923,7 +3933,8 @@ impl PlayServer {
                         yaw: angle.to_degrees() as f32,
                     });
                 }
-                // AvoidEntityGoal for the skeleton family (wolves):
+                // AvoidEntityGoal for hostiles (skeleton family vs wolves,
+                // illagers vs creakings):
                 // priority above the ranged/melee attack goals in
                 // vanilla, so it steers even with a player target.
                 if let Some((threat_position, goal)) = avoid_threat(mob) {
@@ -13118,6 +13129,7 @@ enum AvoidThreat {
     PolarBear,
     Armadillo,
     Guardian,
+    Creaking,
 }
 
 /// The avoid goals ported so far, from the reference registrations:
@@ -13254,6 +13266,22 @@ fn avoid_goal(kind: &str, threat: AvoidThreat, trusting: bool) -> Option<AvoidGo
             radius: 6.0,
             walk_modifier: 1.0,
             sprint_modifier: 1.2,
+        }),
+        // Illagers avoid creakings (8): pillager/vindicator and
+        // illusioner at 1.0/1.2, evoker at 0.6/1.0, as registered
+        // in the main reference.
+        (
+            "minecraft:pillager" | "minecraft:vindicator" | "minecraft:illusioner",
+            AvoidThreat::Creaking,
+        ) => Some(AvoidGoal {
+            radius: 8.0,
+            walk_modifier: 1.0,
+            sprint_modifier: 1.2,
+        }),
+        ("minecraft:evoker", AvoidThreat::Creaking) => Some(AvoidGoal {
+            radius: 8.0,
+            walk_modifier: 0.6,
+            sprint_modifier: 1.0,
         }),
         _ => None,
     }
@@ -32187,6 +32215,26 @@ mod tests {
         assert_eq!(cat.walk_modifier, 0.8);
         assert_eq!(cat.sprint_modifier, 1.33);
         assert_eq!(avoid_goal("minecraft:cat", AvoidThreat::Player, true), None);
+        // Illagers flee creakings; the evoker is slower at it.
+        for kind in [
+            "minecraft:pillager",
+            "minecraft:vindicator",
+            "minecraft:illusioner",
+        ] {
+            let goal = avoid_goal(kind, AvoidThreat::Creaking, false).expect("illager flees");
+            assert_eq!(goal.radius, 8.0);
+            assert_eq!(goal.walk_modifier, 1.0);
+            assert_eq!(goal.sprint_modifier, 1.2);
+        }
+        let evoker =
+            avoid_goal("minecraft:evoker", AvoidThreat::Creaking, false).expect("evoker flees");
+        assert_eq!(evoker.radius, 8.0);
+        assert_eq!(evoker.walk_modifier, 0.6);
+        assert_eq!(evoker.sprint_modifier, 1.0);
+        assert_eq!(
+            avoid_goal("minecraft:witch", AvoidThreat::Creaking, false),
+            None
+        );
         // Other passives have no avoid goal in this slice.
         assert_eq!(
             avoid_goal("minecraft:cow", AvoidThreat::Player, false),

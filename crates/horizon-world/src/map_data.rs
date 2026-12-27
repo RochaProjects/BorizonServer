@@ -1463,6 +1463,22 @@ mod tests {
     }
 
     #[test]
+    fn map_invisibility_gear_hides_marker_from_other_holders() {
+        let mut map = MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
+        // Holder 1 wears map invisibility gear; their own tick still
+        // marks them, but holder 2's tick hides the marker.
+        map.tick_carried_by(1, 0, [0.0, 0.0], 0.0, "minecraft:overworld", true);
+        assert_eq!(map.decorations.len(), 1);
+        map.tick_carried_by(2, 1, [10.0, 0.0], 0.0, "minecraft:overworld", false);
+        assert_eq!(map.decorations.len(), 1);
+        assert_eq!(map.decorations[0].key, DecorationKey::Player(2));
+        // Taking the gear off brings the marker back on the next ticks.
+        map.tick_carried_by(1, 2, [0.0, 0.0], 0.0, "minecraft:overworld", false);
+        map.tick_carried_by(2, 3, [10.0, 0.0], 0.0, "minecraft:overworld", false);
+        assert_eq!(map.decorations.len(), 2);
+    }
+
+    #[test]
     fn biome_preview_paints_water_outlines() {
         let mut map = MapData::fresh(0.0, 0.0, 2, "minecraft:overworld");
         // Left half water, right half land: the shoreline column of land

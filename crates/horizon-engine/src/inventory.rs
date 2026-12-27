@@ -1297,6 +1297,23 @@ impl PlayerInventory {
             .any(|name| loot.in_tag("item", "minecraft:freeze_immune_wearables", name))
     }
 
+    /// Whether any worn armor piece is in the vanilla
+    /// `map_invisibility_equipment` item tag (mob heads and the like):
+    /// the wearer's marker is hidden from other holders of a filled map.
+    pub(crate) fn has_map_invisibility_equipment(
+        &self,
+        item_ids: &horizon_protocol::registry::Ids,
+        loot: &horizon_world::loot::LootData,
+    ) -> bool {
+        self.slots
+            .get(5..=8)
+            .into_iter()
+            .flatten()
+            .filter_map(Option::as_ref)
+            .filter_map(|stack| item_ids.name(stack.item))
+            .any(|name| loot.in_tag("item", "minecraft:map_invisibility_equipment", name))
+    }
+
     fn enchantment_level_in_slot(&self, slot: usize, enchantment_id: Option<i32>) -> i32 {
         let Some(enchantment_id) = enchantment_id else {
             return 0;

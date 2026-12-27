@@ -25027,7 +25027,7 @@ fn banner_at(
 /// Held maps render and every carried map tracks the player marker
 /// (`MapItem.inventoryTick` + `tickCarriedBy`), then the changed pixels and
 /// decorations go out (`ServerPlayer.synchronizeSpecialItemUpdates`).
-/// Map invisibility gear and item-frame decorations are later slices;
+/// Item-frame decorations are a later slice (no item frame entity yet);
 /// dirty maps save every 10 seconds of session ticks. A carried map's
 /// `map_decorations` entries (an explorer map's target) join its
 /// decorations, as `tickCarriedBy` adds them. A held map's banner markers
@@ -25097,7 +25097,17 @@ fn tick_maps(
         for (id, targets) in &carried {
             match store.get_or_load(&saved, *id) {
                 Ok(Some(map)) => {
-                    map.tick_carried_by(who, now, pos, yaw, "minecraft:overworld", false);
+                    map.tick_carried_by(
+                        who,
+                        now,
+                        pos,
+                        yaw,
+                        "minecraft:overworld",
+                        player.inventory.has_map_invisibility_equipment(
+                            &world.resources.item_ids,
+                            &world.resources.loot,
+                        ),
+                    );
                     map.add_item_decorations(targets, now);
                 }
                 Ok(None) => {}

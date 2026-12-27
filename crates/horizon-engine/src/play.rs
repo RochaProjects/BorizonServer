@@ -1313,6 +1313,16 @@ enum PublishedLevelEvent {
         dest: i32,
         position: [f64; 3],
     },
+    /// Visual explosion (`ClientboundExplodePacket`): centre particle
+    /// only. The bang already goes out as a named sound and player
+    /// knockback as entity motion, so the packet itself carries
+    /// `play_sound: false` and no knockback (no doubling); the
+    /// per-block particle list vanilla scatters is still pending.
+    Explosion {
+        position: [f64; 3],
+        radius: f32,
+        block_count: i32,
+    },
 }
 
 #[derive(Default)]
@@ -5278,6 +5288,7 @@ impl PlayServer {
                             &mob_targets,
                             projectile.position,
                             radius,
+                            0,
                             &|cell| {
                                 let level = resident.level();
                                 let pos = BlockPos::new(cell[0], cell[1], cell[2]);
@@ -5331,6 +5342,7 @@ impl PlayServer {
                         &mob_targets,
                         projectile.position,
                         radius,
+                        0,
                         &|cell| {
                             let level = resident.level();
                             let pos = BlockPos::new(cell[0], cell[1], cell[2]);
@@ -7074,6 +7086,7 @@ impl PlayServer {
                         if damage > 0.0 {
                             let dx = player.position[0] - mob.position[0];
                             let dz = player.position[2] - mob.position[2];
+                            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
                             world.player_broadcast.queue_attack(
                                 player.entity_id,
                                 PendingPlayerAttack {
@@ -7082,7 +7095,11 @@ impl PlayServer {
                                     damage_name: "minecraft:explosion".into(),
                                     attacker_name: None,
                                     effect: None,
-                                    knockback: [0.0; 3],
+                                    knockback: [
+                                        dx / horizontal * 0.8 * exposure,
+                                        0.4 * exposure,
+                                        dz / horizontal * 0.8 * exposure,
+                                    ],
                                 },
                             );
                         }
@@ -7126,6 +7143,7 @@ impl PlayServer {
                             }
                         }
                     }
+                    let mut destroyed = 0;
                     if runtime.game_rules().bool("mob_griefing") {
                         let center = [
                             mob.position[0].floor() as i32,
@@ -7166,8 +7184,10 @@ impl PlayServer {
                                 }
                             }
                         }
+                        destroyed = doomed.len() as i32;
                         explosion_doomed.extend(doomed);
                     }
+                    world.publish_explosion(mob.position, radius, destroyed)?;
                 }
             }
         }
@@ -7205,25 +7225,10 @@ impl PlayServer {
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
                         .insert(entity_chunk(mob.position));
-                    explode_at(
-                        world,
-                        &mob_targets,
-                        mob.position,
-                        explosion.power,
-                        &|cell| {
-                            let level = resident.level();
-                            let pos = BlockPos::new(cell[0], cell[1], cell[2]);
-                            level.is_loaded(pos)
-                                && world
-                                    .resources
-                                    .behaviours
-                                    .facts(level.block_state(pos))
-                                    .flags
-                                    & state_flags::FULL_COLLISION
-                                    != 0
-                        },
-                        &mut deferred_mob_loot,
-                    )?;
+                    // Doom list first (destruction still after the
+                    // damage) so the visual packet can carry the
+                    // destroyed-block count.
+                    let mut doomed = Vec::new();
                     if runtime.game_rules().bool("mob_griefing") {
                         let center = [
                             mob.position[0].floor() as i32,
@@ -7253,12 +7258,33 @@ impl PlayServer {
                                         && dist
                                             <= explosion.power * (1.0 - f64::from(hardness) / 12.0)
                                     {
-                                        explosion_doomed.push(pos);
+                                        doomed.push(pos);
                                     }
                                 }
                             }
                         }
                     }
+                    explode_at(
+                        world,
+                        &mob_targets,
+                        mob.position,
+                        explosion.power,
+                        doomed.len() as i32,
+                        &|cell| {
+                            let level = resident.level();
+                            let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                            level.is_loaded(pos)
+                                && world
+                                    .resources
+                                    .behaviours
+                                    .facts(level.block_state(pos))
+                                    .flags
+                                    & state_flags::FULL_COLLISION
+                                    != 0
+                        },
+                        &mut deferred_mob_loot,
+                    )?;
+                    explosion_doomed.extend(doomed);
                 }
             }
         }
@@ -8997,6 +9023,25 @@ impl PreparedPlayWorld {
             pitch,
             4,
         )
+    }
+
+    fn publish_explosion(
+        &self,
+        position: [f64; 3],
+        radius: f64,
+        block_count: i32,
+    ) -> Result<(), String> {
+        self.level_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append(
+                "minecraft:overworld".into(),
+                PublishedLevelEvent::Explosion {
+                    position,
+                    radius: radius as f32,
+                    block_count,
+                },
+            )
     }
 
     fn publish_game_event(&self, event: u8, param: f32) -> Result<(), String> {
@@ -27387,6 +27432,57 @@ fn send_pending_level_events(
                     )
                     .map_err(|error| format!("send PLAY entity link: {error}"))?;
             }
+            PublishedLevelEvent::Explosion {
+                position,
+                radius,
+                block_count,
+            } => {
+                // Vanilla sends the visual to players within 64 blocks.
+                if distance_squared > 64.0 * 64.0 {
+                    continue;
+                }
+                let particle_name = if radius >= 2.0 {
+                    "minecraft:explosion_emitter"
+                } else {
+                    "minecraft:explosion"
+                };
+                let Some(particle_id) = world
+                    .resources
+                    .builtin_registries
+                    .get("minecraft:particle_type")
+                    .and_then(|ids| ids.id(particle_name))
+                else {
+                    continue;
+                };
+                let sound = world
+                    .resources
+                    .builtin_registries
+                    .get("minecraft:sound_event")
+                    .and_then(|ids| ids.id("minecraft:entity.generic.explode"))
+                    .map(|id| (id, None))
+                    .unwrap_or((-1, Some(("minecraft:entity.generic.explode".into(), None))));
+                writer
+                    .send(
+                        &play::Clientbound::Explode(play::Explode {
+                            center: position,
+                            radius,
+                            block_count,
+                            // Motion and the bang travel on their own
+                            // packets; carrying them here too would
+                            // double both on the client.
+                            knockback: None,
+                            particle: horizon_protocol::entity_data::Particle {
+                                id: particle_id,
+                                data: None,
+                            },
+                            sound,
+                            block_particles: Vec::new(),
+                            play_sound: false,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send PLAY explosion visual: {error}"))?;
+            }
             PublishedLevelEvent::EntityStatus {
                 entity_id, event, ..
             } => {
@@ -27753,6 +27849,7 @@ fn event_pos(event: &PublishedLevelEvent) -> [i32; 3] {
         | PublishedLevelEvent::ItemParticle { position, .. }
         | PublishedLevelEvent::EntityStatus { position, .. }
         | PublishedLevelEvent::TakeItem { position, .. }
+        | PublishedLevelEvent::Explosion { position, .. }
         | PublishedLevelEvent::EntityLink { position, .. } => {
             position.map(|value| value.floor() as i32)
         }
@@ -27770,6 +27867,7 @@ fn event_location(event: &PublishedLevelEvent) -> [f64; 3] {
         | PublishedLevelEvent::ItemParticle { position, .. }
         | PublishedLevelEvent::EntityStatus { position, .. }
         | PublishedLevelEvent::TakeItem { position, .. }
+        | PublishedLevelEvent::Explosion { position, .. }
         | PublishedLevelEvent::EntityLink { position, .. } => *position,
         PublishedLevelEvent::GameEvent { .. } => [0.0, 0.0, 0.0],
     }
@@ -28028,10 +28126,12 @@ fn explode_at(
     targets: &[BroadcastedPlayer],
     position: [f64; 3],
     radius: f64,
+    block_count: i32,
     is_solid: &dyn Fn([i32; 3]) -> bool,
     deferred_mob_loot: &mut Vec<(String, [f64; 3], f64)>,
 ) -> Result<(), String> {
     world.publish_named_sound(position, "minecraft:entity.generic.explode", 4.0, 0.7)?;
+    world.publish_explosion(position, radius, block_count)?;
     for player in targets {
         let distance = (0..3)
             .map(|axis| (player.position[axis] - position[axis]).powi(2))

@@ -3074,6 +3074,11 @@ impl PlayServer {
                 "minecraft:ocelot"
                     | "minecraft:rabbit"
                     | "minecraft:fox"
+                    | "minecraft:cod"
+                    | "minecraft:salmon"
+                    | "minecraft:tropical_fish"
+                    | "minecraft:pufferfish"
+                    | "minecraft:tadpole"
                     | "minecraft:skeleton"
                     | "minecraft:stray"
                     | "minecraft:bogged"
@@ -3201,6 +3206,11 @@ impl PlayServer {
                 "minecraft:ocelot"
                     | "minecraft:rabbit"
                     | "minecraft:fox"
+                    | "minecraft:cod"
+                    | "minecraft:salmon"
+                    | "minecraft:tropical_fish"
+                    | "minecraft:pufferfish"
+                    | "minecraft:tadpole"
                     | "minecraft:skeleton"
                     | "minecraft:stray"
                     | "minecraft:bogged"
@@ -13166,6 +13176,21 @@ fn avoid_goal(kind: &str, threat: AvoidThreat, trusting: bool) -> Option<AvoidGo
         // AbstractSkeleton: AvoidEntityGoal(wolf, 6, 1.0, 1.2), as
         // registered for the whole skeleton family in the main
         // reference.
+        // AbstractFish: AvoidEntityGoal(player, 8, 1.6, 1.4), as
+        // registered for cod/salmon/tropical fish/pufferfish/tadpole
+        // in the main reference.
+        (
+            "minecraft:cod"
+            | "minecraft:salmon"
+            | "minecraft:tropical_fish"
+            | "minecraft:pufferfish"
+            | "minecraft:tadpole",
+            AvoidThreat::Player,
+        ) => Some(AvoidGoal {
+            radius: 8.0,
+            walk_modifier: 1.6,
+            sprint_modifier: 1.4,
+        }),
         // Fox: AvoidEntityGoal(player, 16, 1.6, 1.4) for a player it
         // does not trust and who is not sneaking, and wolf/polar bear
         // at 8 with the same modifiers, as registered in the main
@@ -32092,6 +32117,19 @@ mod tests {
             avoid_goal("minecraft:fox", AvoidThreat::Monster, false),
             None
         );
+        // Fish flee players at 8, walk 1.6 / sprint 1.4.
+        for kind in [
+            "minecraft:cod",
+            "minecraft:salmon",
+            "minecraft:tropical_fish",
+            "minecraft:pufferfish",
+            "minecraft:tadpole",
+        ] {
+            let goal = avoid_goal(kind, AvoidThreat::Player, false).expect("fish flees");
+            assert_eq!(goal.radius, 8.0);
+            assert_eq!(goal.walk_modifier, 1.6);
+            assert_eq!(goal.sprint_modifier, 1.4);
+        }
         // Other passives have no avoid goal in this slice.
         assert_eq!(
             avoid_goal("minecraft:cow", AvoidThreat::Player, false),

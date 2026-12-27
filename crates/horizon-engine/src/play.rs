@@ -3082,6 +3082,7 @@ impl PlayServer {
                     | "minecraft:spider"
                     | "minecraft:cave_spider"
                     | "minecraft:dolphin"
+                    | "minecraft:cat"
                     | "minecraft:skeleton"
                     | "minecraft:stray"
                     | "minecraft:bogged"
@@ -3224,6 +3225,7 @@ impl PlayServer {
                     | "minecraft:spider"
                     | "minecraft:cave_spider"
                     | "minecraft:dolphin"
+                    | "minecraft:cat"
                     | "minecraft:skeleton"
                     | "minecraft:stray"
                     | "minecraft:bogged"
@@ -13168,6 +13170,13 @@ fn visibility_percent(player: &BroadcastedPlayer) -> f64 {
 
 fn avoid_goal(kind: &str, threat: AvoidThreat, trusting: bool) -> Option<AvoidGoal> {
     match (kind, threat) {
+        // Cat: same avoidance as the ocelot (16, 0.8, 1.33) while
+        // untamed, as registered in the main reference.
+        ("minecraft:cat", AvoidThreat::Player) if !trusting => Some(AvoidGoal {
+            radius: 16.0,
+            walk_modifier: 0.8,
+            sprint_modifier: 1.33,
+        }),
         ("minecraft:ocelot", AvoidThreat::Player) if !trusting => Some(AvoidGoal {
             radius: 16.0,
             walk_modifier: 0.8,
@@ -32172,6 +32181,12 @@ mod tests {
         assert_eq!(goal.radius, 8.0);
         assert_eq!(goal.walk_modifier, 1.0);
         assert_eq!(goal.sprint_modifier, 1.0);
+        // Untamed cats flee players like ocelots; tamed ones do not.
+        let cat = avoid_goal("minecraft:cat", AvoidThreat::Player, false).expect("cat flees");
+        assert_eq!(cat.radius, 16.0);
+        assert_eq!(cat.walk_modifier, 0.8);
+        assert_eq!(cat.sprint_modifier, 1.33);
+        assert_eq!(avoid_goal("minecraft:cat", AvoidThreat::Player, true), None);
         // Other passives have no avoid goal in this slice.
         assert_eq!(
             avoid_goal("minecraft:cow", AvoidThreat::Player, false),

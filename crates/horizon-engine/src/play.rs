@@ -3824,11 +3824,90 @@ impl PlayServer {
                         yaw: angle.to_degrees() as f32,
                     });
                 }
+                // FleeSunGoal: a burning daylight undead with no
+                // sensed target runs for the nearest shade (speed
+                // modifier 1.0, as in the main reference's skeleton
+                // goals). Helmeted undead neither ignite nor flee.
+                let flee_sun = || -> Option<crate::mob_entity::MobSteer> {
+                    let helmeted = matches!(
+                        mob.kind.as_str(),
+                        "minecraft:zombie"
+                            | "minecraft:skeleton"
+                            | "minecraft:husk"
+                            | "minecraft:stray"
+                    ) && mob.uuid % 4 == 0;
+                    if !definition.burns_in_daylight
+                        || day_time >= 12_000
+                        || mob.fire_ticks <= 0
+                        || mob.aggro
+                        || helmeted
+                    {
+                        return None;
+                    }
+                    let level = resident.level();
+                    let head = BlockPos::new(
+                        mob.position[0].floor() as i32,
+                        (mob.position[1] + mob.height).floor() as i32,
+                        mob.position[2].floor() as i32,
+                    );
+                    if level.sky_light(head) - level.sky_darken() < 12 {
+                        return None;
+                    }
+                    let solid = |pos: BlockPos| {
+                        level.is_loaded(pos)
+                            && world
+                                .resources
+                                .behaviours
+                                .facts(level.block_state(pos))
+                                .flags
+                                & state_flags::FULL_COLLISION
+                                != 0
+                    };
+                    let destination = shade_destination(mob.position, |cell| {
+                        let feet = BlockPos::new(cell[0], cell[1], cell[2]);
+                        let head = BlockPos::new(cell[0], cell[1] + 1, cell[2]);
+                        let below = BlockPos::new(cell[0], cell[1] - 1, cell[2]);
+                        level.is_loaded(feet)
+                            && level.sky_light(head) - level.sky_darken() < 12
+                            && !solid(feet)
+                            && !solid(head)
+                            && solid(below)
+                    })?;
+                    let dx = destination[0] - mob.position[0];
+                    let dz = destination[2] - mob.position[2];
+                    let horizontal = (dx * dx + dz * dz).sqrt();
+                    if horizontal <= 0.5 {
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            vertical_velocity: None,
+                            jump_velocity: None,
+                            yaw: mob.yaw,
+                        });
+                    }
+                    let speed = world
+                        .resources
+                        .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                        .unwrap_or(0.23)
+                        / 2.0;
+                    Some(crate::mob_entity::MobSteer {
+                        velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                        vertical_velocity: mob.in_water.then_some(0.04),
+                        jump_velocity: mob.blocked_horizontal.then(|| {
+                            world
+                                .resources
+                                .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
+                                .unwrap_or(0.42)
+                        }),
+                        yaw: (-dx).atan2(dz).to_degrees() as f32,
+                    })
+                };
                 let follow_range = world
                     .resources
                     .entity_attribute_default(&mob.kind, "minecraft:follow_range")
                     .unwrap_or(16.0);
-                let target = nearest_target(mob.position, follow_range)?;
+                let Some(target) = nearest_target(mob.position, follow_range) else {
+                    return flee_sun();
+                };
                 // Senses gate: chase the player only while seen/heard/
                 // provoked; otherwise investigate the last seen spot
                 // for 5 seconds, then give up (idle this tick).
@@ -3841,10 +3920,12 @@ impl PlayServer {
                         && (target_distance <= 4.0 || mob_sees_player(mob, target)))
                 {
                     target.position
-                } else if mob.age_ticks.saturating_sub(mob.last_seen_tick) < 100 {
-                    mob.last_seen_pos?
+                } else if mob.age_ticks.saturating_sub(mob.last_seen_tick) < 100
+                    && let Some(last_seen) = mob.last_seen_pos
+                {
+                    last_seen
                 } else {
-                    return None;
+                    return flee_sun();
                 };
                 let dx = effective[0] - mob.position[0];
                 let dz = effective[2] - mob.position[2];
@@ -12967,6 +13048,44 @@ fn avoid_goal(kind: &str, threat: AvoidThreat, trusting: bool) -> Option<AvoidGo
         }),
         _ => None,
     }
+}
+
+/// FleeSunGoal hide spot: the nearest cell within 10 blocks
+/// horizontally and 3 vertically (the vanilla `getHidePos` sample
+/// box) that `is_shade` accepts. Vanilla samples 10 random cells;
+/// this scans nearest-first deterministically, which also keeps the
+/// destination stable between ticks while the mob runs to it.
+fn shade_destination(
+    mob_position: [f64; 3],
+    is_shade: impl Fn([i32; 3]) -> bool,
+) -> Option<[f64; 3]> {
+    let base = [
+        mob_position[0].floor() as i32,
+        mob_position[1].floor() as i32,
+        mob_position[2].floor() as i32,
+    ];
+    let mut best: Option<(i32, [i32; 3])> = None;
+    for dx in -10..=10 {
+        for dz in -10..=10 {
+            for dy in [0, -1, 1, -2, 2, -3, 3] {
+                let cell = [base[0] + dx, base[1] + dy, base[2] + dz];
+                let distance = dx * dx + dz * dz + dy * dy;
+                if best.is_some_and(|(best_distance, _)| distance >= best_distance) {
+                    continue;
+                }
+                if is_shade(cell) {
+                    best = Some((distance, cell));
+                }
+            }
+        }
+    }
+    best.map(|(_, cell)| {
+        [
+            f64::from(cell[0]) + 0.5,
+            f64::from(cell[1]),
+            f64::from(cell[2]) + 0.5,
+        ]
+    })
 }
 
 /// Horizontal flee velocity directly away from the threat, or `None`
@@ -31834,6 +31953,22 @@ mod tests {
             entity_id: second,
         });
         assert_eq!(players.lock().unwrap().online(), 0);
+    }
+
+    #[test]
+    fn shade_destination_picks_nearest_cell_in_the_vanilla_box() {
+        // Shade only under a roof three blocks east and one down,
+        // plus a farther cell: the nearer one wins, centred.
+        let destination = shade_destination([0.5, 64.0, 0.5], |cell| {
+            cell == [3, 63, 0] || cell == [-8, 64, 8]
+        });
+        assert_eq!(destination, Some([3.5, 63.0, 0.5]));
+        // Outside the 10x3 box there is no hide spot.
+        assert_eq!(
+            shade_destination([0.5, 64.0, 0.5], |cell| cell == [11, 64, 0]
+                || cell == [0, 68, 0]),
+            None
+        );
     }
 
     #[test]

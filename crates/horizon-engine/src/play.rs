@@ -14020,9 +14020,10 @@ fn parse_block_coords(args: &[&str], origin: [f64; 3]) -> Option<Vec<i32>> {
 
 /// Command names this server implements (`handle_chat_command`),
 /// including vanilla aliases. The client command tree is built from
-/// this list so tab-completion offers exactly what runs; argument
-/// grammar per command is still free-form (one greedy string node),
-/// unlike vanilla's typed Brigadier tree.
+/// this list so tab-completion offers exactly what runs. Argument
+/// grammar is typed where the implemented syntax is fixed
+/// (`COMMAND_TYPED_ARGS`, `COMMAND_SUBLITERALS`); the rest keeps one
+/// greedy string node, unlike vanilla's full Brigadier tree.
 const COMMAND_NAMES: &[&str] = &[
     "help",
     "?",
@@ -14083,45 +14084,183 @@ const COMMAND_NAMES: &[&str] = &[
     "whitelist",
 ];
 
-/// The `ClientboundCommandsPacket` tree: root, one executable
-/// literal per implemented command, each with an executable greedy
-/// string argument so any argument text parses client-side.
+/// First-argument literals of commands whose handler dispatches on a
+/// fixed verb/mode word. Only verbs the handler actually implements
+/// are offered; each sub-literal keeps the greedy `args` tail for the
+/// rest of the line.
+const COMMAND_SUBLITERALS: &[(&str, &[&str])] = &[
+    ("time", &["set", "add", "query"]),
+    ("difficulty", &["peaceful", "easy", "normal", "hard"]),
+    (
+        "gamemode",
+        &["survival", "creative", "adventure", "spectator"],
+    ),
+    (
+        "defaultgamemode",
+        &["survival", "creative", "adventure", "spectator"],
+    ),
+    ("xp", &["add", "set", "query"]),
+    ("experience", &["add", "set", "query"]),
+    ("effect", &["give", "clear"]),
+    ("locate", &["biome", "structure"]),
+    (
+        "worldborder",
+        &["get", "set", "add", "center", "warning", "damage"],
+    ),
+    ("scoreboard", &["objectives", "players"]),
+    (
+        "team",
+        &["list", "add", "remove", "join", "leave", "modify"],
+    ),
+    ("bossbar", &["list", "add", "remove", "set", "get"]),
+    ("datapack", &["list"]),
+    ("whitelist", &["on", "off", "list", "add", "remove"]),
+    ("forceload", &["query", "add", "remove"]),
+    ("random", &["value", "roll"]),
+    ("advancement", &["grant", "revoke"]),
+    ("recipe", &["give", "take"]),
+    ("weather", &["clear", "rain", "thunder"]),
+];
+
+/// Typed argument chains (name, parser id in the 26.3
+/// `command_argument_type` registry, property bytes) for commands
+/// whose implemented syntax is a fixed typed sequence. Every node is
+/// executable, so optional trailing arguments stay optional. Commands
+/// whose implemented form differs from vanilla (self-form `/give`,
+/// `/spawnpoint`, `/enchant`) are typed as implemented, not as
+/// vanilla. Everything not listed here keeps the greedy tail.
+const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
+    // minecraft:entity, multiple, any entity.
+    ("kill", &[("targets", 6, &[0])]),
+    // Self form: minecraft:item_stack, then brigadier:integer >= 1
+    // (flags byte: min present; i32 big-endian).
+    ("give", &[("item", 14, &[]), ("count", 3, &[1, 0, 0, 0, 1])]),
+    // minecraft:entity (players only), minecraft:item_predicate,
+    // brigadier:integer >= 0.
+    (
+        "clear",
+        &[
+            ("targets", 6, &[2]),
+            ("item", 15, &[]),
+            ("maxCount", 3, &[1, 0, 0, 0, 0]),
+        ],
+    ),
+    // minecraft:resource (registry below), minecraft:vec3.
+    (
+        "summon",
+        &[
+            ("entity", 46, b"\x15minecraft:entity_type"),
+            ("pos", 10, &[]),
+        ],
+    ),
+    // minecraft:block_pos, minecraft:block_state.
+    ("setblock", &[("pos", 8, &[]), ("block", 12, &[])]),
+    // Self form: minecraft:block_pos.
+    ("spawnpoint", &[("pos", 8, &[])]),
+    ("setworldspawn", &[("pos", 8, &[])]),
+    // minecraft:entity (single player), minecraft:message.
+    ("msg", &[("target", 6, &[3]), ("message", 20, &[])]),
+    ("tell", &[("target", 6, &[3]), ("message", 20, &[])]),
+    ("w", &[("target", 6, &[3]), ("message", 20, &[])]),
+    ("say", &[("message", 20, &[])]),
+    ("me", &[("action", 20, &[])]),
+    // minecraft:entity (single), minecraft:resource enchantment,
+    // brigadier:integer >= 1.
+    (
+        "enchant",
+        &[
+            ("target", 6, &[1]),
+            ("enchantment", 46, b"\x15minecraft:enchantment"),
+            ("level", 3, &[1, 0, 0, 0, 1]),
+        ],
+    ),
+    // minecraft:game_profile, then a free-form reason.
+    ("kick", &[("target", 7, &[]), ("reason", 20, &[])]),
+    ("op", &[("target", 7, &[])]),
+    ("deop", &[("target", 7, &[])]),
+    ("ban", &[("target", 7, &[]), ("reason", 20, &[])]),
+    ("pardon", &[("target", 7, &[])]),
+];
+
+fn command_node(
+    kind: u8,
+    name: &str,
+    parser: Option<(i32, Vec<u8>)>,
+    suggestions: Option<String>,
+) -> play::CommandNode {
+    play::CommandNode {
+        kind,
+        executable: true,
+        restricted: false,
+        children: Vec::new(),
+        redirect: None,
+        name: name.to_owned(),
+        parser,
+        suggestions,
+    }
+}
+
+/// The `ClientboundCommandsPacket` tree: root, one executable literal
+/// per implemented command, then its typed argument chain, its
+/// sub-literals (each with a greedy tail), or a plain greedy string
+/// argument so any argument text parses client-side.
 fn command_tree() -> play::Commands {
     let mut nodes = vec![play::CommandNode {
         kind: 0,
         executable: false,
         restricted: false,
-        children: (0..COMMAND_NAMES.len())
-            .map(|i| 1 + (i as i32) * 2)
-            .collect(),
+        children: Vec::new(),
         redirect: None,
         name: String::new(),
         parser: None,
         suggestions: None,
     }];
-    for (index, name) in COMMAND_NAMES.iter().enumerate() {
-        let literal = 1 + (index as i32) * 2;
-        nodes.push(play::CommandNode {
-            kind: 1,
-            executable: true,
-            restricted: false,
-            children: vec![literal + 1],
-            redirect: None,
-            name: (*name).to_owned(),
-            parser: None,
-            suggestions: None,
-        });
-        nodes.push(play::CommandNode {
-            kind: 2,
-            executable: true,
-            restricted: false,
-            children: Vec::new(),
-            redirect: None,
-            name: "args".to_owned(),
-            // brigadier:string (id 5), StringType 2 = greedy phrase.
-            parser: Some((5, vec![2])),
-            suggestions: Some("minecraft:ask_server".to_owned()),
-        });
+    // Greedy `args` tail (brigadier:string id 5, StringType 2) with
+    // server-side suggestions; returns the new node's index.
+    fn greedy_tail(nodes: &mut Vec<play::CommandNode>) -> i32 {
+        nodes.push(command_node(
+            2,
+            "args",
+            Some((5, vec![2])),
+            Some("minecraft:ask_server".to_owned()),
+        ));
+        (nodes.len() - 1) as i32
+    }
+    for name in COMMAND_NAMES {
+        let literal = nodes.len() as i32;
+        nodes.push(command_node(1, name, None, None));
+        nodes[0].children.push(literal);
+        if let Some((_, chain)) = COMMAND_TYPED_ARGS.iter().find(|(cmd, _)| cmd == name) {
+            let mut parent = literal;
+            for (arg_name, parser, properties) in *chain {
+                let index = nodes.len() as i32;
+                nodes.push(command_node(
+                    2,
+                    arg_name,
+                    Some((*parser, properties.to_vec())),
+                    None,
+                ));
+                nodes[parent as usize].children.push(index);
+                parent = index;
+            }
+        } else if let Some((_, subliterals)) =
+            COMMAND_SUBLITERALS.iter().find(|(cmd, _)| cmd == name)
+        {
+            for sub in *subliterals {
+                let index = nodes.len() as i32;
+                nodes.push(command_node(1, sub, None, None));
+                nodes[literal as usize].children.push(index);
+                let tail = greedy_tail(&mut nodes);
+                nodes[index as usize].children.push(tail);
+            }
+            // Forms without a known verb (numeric difficulty/gamemode,
+            // bare `/time`) still parse through the greedy tail.
+            let tail = greedy_tail(&mut nodes);
+            nodes[literal as usize].children.push(tail);
+        } else {
+            let tail = greedy_tail(&mut nodes);
+            nodes[literal as usize].children.push(tail);
+        }
     }
     play::Commands { nodes, root: 0 }
 }
@@ -31486,21 +31625,56 @@ mod tests {
     fn command_tree_offers_every_implemented_command() {
         let tree = command_tree();
         assert_eq!(tree.root, 0);
-        assert_eq!(tree.nodes.len(), 1 + COMMAND_NAMES.len() * 2);
         let literals: Vec<&str> = tree.nodes[tree.root as usize]
             .children
             .iter()
             .map(|child| tree.nodes[*child as usize].name.as_str())
             .collect();
         assert_eq!(literals, COMMAND_NAMES);
+        let by_name = |name: &str| {
+            let index = tree.nodes[0]
+                .children
+                .iter()
+                .find(|child| tree.nodes[**child as usize].name == name)
+                .expect("command literal");
+            &tree.nodes[*index as usize]
+        };
         for child in &tree.nodes[0].children {
             let literal = &tree.nodes[*child as usize];
             assert!(literal.executable);
-            let args = &tree.nodes[literal.children[0] as usize];
-            assert_eq!(args.kind, 2);
-            assert!(args.executable);
-            assert_eq!(args.parser, Some((5, vec![2])));
+            assert!(!literal.children.is_empty());
+            for grandchild in &literal.children {
+                assert!(tree.nodes[*grandchild as usize].executable);
+            }
         }
+        // Typed chain: /give <item_stack> [integer >= 1].
+        let give = by_name("give");
+        assert_eq!(give.children.len(), 1);
+        let item = &tree.nodes[give.children[0] as usize];
+        assert_eq!(item.parser, Some((14, Vec::new())));
+        let count = &tree.nodes[item.children[0] as usize];
+        assert_eq!(count.parser, Some((3, vec![1, 0, 0, 0, 1])));
+        // Resource parser carries its registry name.
+        let summon = by_name("summon");
+        let entity = &tree.nodes[summon.children[0] as usize];
+        assert_eq!(
+            entity.parser,
+            Some((46, b"\x15minecraft:entity_type".to_vec()))
+        );
+        // Sub-literals plus the greedy fallback tail.
+        let time = by_name("time");
+        let verbs: Vec<&str> = time
+            .children
+            .iter()
+            .map(|child| tree.nodes[*child as usize].name.as_str())
+            .collect();
+        assert_eq!(verbs, ["set", "add", "query", "args"]);
+        // Untyped commands keep the greedy ask_server tail.
+        let gamerule = by_name("gamerule");
+        let args = &tree.nodes[gamerule.children[0] as usize];
+        assert_eq!(args.kind, 2);
+        assert_eq!(args.parser, Some((5, vec![2])));
+        assert_eq!(args.suggestions.as_deref(), Some("minecraft:ask_server"));
         // The packet survives the protocol codec (acyclic, parsers
         // readable) exactly as a client would decode it.
         let encoded = play::Clientbound::Commands(tree).encode();
@@ -31512,7 +31686,6 @@ mod tests {
         ));
     }
 
-    #[test]
     #[test]
     fn command_suggestions_complete_names_and_selectors() {
         let by_name = command_suggestions_for(7, "/gam", "ProbeBot");

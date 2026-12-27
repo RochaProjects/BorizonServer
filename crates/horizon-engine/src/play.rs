@@ -24797,11 +24797,12 @@ fn tick_maps(
     let pos = [player.position[0], player.position[2]];
     let yaw = f64::from(player.yaw);
     let updates = {
-        let mut store = world.maps.lock().unwrap_or_else(|error| error.into_inner());
+        // Lock order runtime -> maps, as in the UseItemOn empty-map path.
         let runtime = world
             .runtime
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let mut store = world.maps.lock().unwrap_or_else(|error| error.into_inner());
         let now = runtime.game_time();
         for id in &carried {
             match store.get_or_load(&saved, *id) {

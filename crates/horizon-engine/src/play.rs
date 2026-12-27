@@ -3093,6 +3093,11 @@ impl PlayServer {
                     | "minecraft:parched"
                     | "minecraft:wither_skeleton"
             ) || mob.is_killer_bunny()
+                // CastingSpell outranks the avoid goals for the
+                // evoker/illusioner in the main reference: a caster
+                // mid-spell stands still instead of fleeing.
+                || (matches!(mob.kind.as_str(), "minecraft:evoker" | "minecraft:illusioner")
+                    && mob.spell_id != 0)
             {
                 return None;
             }

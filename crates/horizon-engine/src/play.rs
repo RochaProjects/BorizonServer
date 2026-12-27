@@ -20251,6 +20251,7 @@ fn process_use_item_on(
         .runtime
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    let game_time = runtime.game_time();
     let dimension = runtime
         .dimension_mut("minecraft:overworld")
         .expect("the Play Overworld is registered");
@@ -20286,12 +20287,35 @@ fn process_use_item_on(
     let mut placed = false;
     let mut spawned = false;
     if interaction == horizon_world::level::InteractionResult::Pass {
-        // Spawn egg for a kind with a mob definition: the mob appears in
-        // the cell the clicked face points at, facing the player. Kinds
-        // without a definition yet do nothing and keep the egg.
-        if let Some(kind) = held_item.as_deref().filter(|item| {
+        // `MapItem.useOn`: a filled map used on a banner toggles that
+        // banner's marker on the map and nothing else is done with the map,
+        // whether `toggleBanner` changed the markers or refused (outside
+        // the map, or over the tracked limit).
+        if held_item.as_deref() == Some("minecraft:filled_map")
+            && let Some(id) = player
+                .inventory
+                .hand(action.hand, player.selected_slot)
+                .and_then(stack_map_id)
+            && let Some(current) = banner_at(world, dimension, pos)
+        {
+            let saved = horizon_world::world_saved_data::WorldSavedData::new(&world.world_root);
+            // Lock order runtime -> maps, as in tick_maps.
+            let mut store = world.maps.lock().unwrap_or_else(|error| error.into_inner());
+            match store.get_or_load(&saved, id) {
+                Ok(Some(map)) => {
+                    map.toggle_banner([pos.x, pos.y, pos.z], Some(current), game_time);
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("Borizon map {id} load: {error}"),
+            }
+            if let Err(error) = store.save_dirty(&saved) {
+                eprintln!("Borizon map save: {error}");
+            }
+        } else if let Some(kind) = held_item.as_deref().filter(|item| {
             crate::mob_entity::is_boat(item) && crate::mob_entity::definition(item).is_some()
         }) {
+            // A boat item: the boat appears in the cell the clicked face
+            // points at, facing the player.
             let definition = crate::mob_entity::definition(kind).expect("boat definition");
             let normal = face.normal();
             let position = [
@@ -24967,13 +24991,48 @@ fn use_empty_map(
     send_player_use_flags(writer, player.entity_id, None)
 }
 
+/// `MapBanner.fromWorld`: the banner at `pos`, with the base colour of its
+/// block (`AbstractBannerBlock.getColor`) and its block entity's custom
+/// name; none when the block is not a banner. Approximation: the colour
+/// comes from the block name even when no banner block entity is retained
+/// (a setblock/placed banner may have none yet), where vanilla requires
+/// the block entity.
+fn banner_at(
+    world: &PreparedPlayWorld,
+    dimension: &horizon_world::world_runtime::WorldDimension<'_>,
+    pos: BlockPos,
+) -> Option<horizon_world::map_data::MapBanner> {
+    use horizon_world::nbt::{JavaString, Tag};
+    let state = dimension.resident().level().block_state(pos);
+    let block = world.resources.registry.state(state)?.name.clone();
+    let block = block.strip_prefix("minecraft:").unwrap_or(&block);
+    let color = block
+        .strip_suffix("_wall_banner")
+        .or_else(|| block.strip_suffix("_banner"))?;
+    horizon_world::map_data::decoration_sprite(&format!("banner_{color}"))?;
+    let name = dimension
+        .retained_chunk_data(pos.chunk())
+        .and_then(|chunk| read_chest_block_entity(&chunk.root().tag, pos))
+        .and_then(|entity| match entity.get(&JavaString::from("CustomName")) {
+            Some(Tag::String(name)) => Some(name.to_string_lossy()),
+            _ => None,
+        });
+    Some(horizon_world::map_data::MapBanner {
+        pos: [pos.x, pos.y, pos.z],
+        color: color.to_owned(),
+        name,
+    })
+}
+
 /// Held maps render and every carried map tracks the player marker
 /// (`MapItem.inventoryTick` + `tickCarriedBy`), then the changed pixels and
 /// decorations go out (`ServerPlayer.synchronizeSpecialItemUpdates`).
-/// Map invisibility gear and item-frame/banner decorations are later
-/// slices; dirty maps save every 10 seconds of session ticks. A carried
-/// map's `map_decorations` entries (an explorer map's target) join its
-/// decorations, as `tickCarriedBy` adds them.
+/// Map invisibility gear and item-frame decorations are later slices;
+/// dirty maps save every 10 seconds of session ticks. A carried map's
+/// `map_decorations` entries (an explorer map's target) join its
+/// decorations, as `tickCarriedBy` adds them. A held map's banner markers
+/// are checked against the world (`checkBanners`); vanilla checks each
+/// column `MapItem.update` reads, here every marker of a held map.
 fn tick_maps(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -25051,6 +25110,25 @@ fn tick_maps(
                 if let Ok(Some(map)) = store.get_or_load(&saved, *id)
                     && map.dimension == "minecraft:overworld"
                 {
+                    if !map.banners.is_empty() {
+                        let currents: Vec<([i32; 3], Option<horizon_world::map_data::MapBanner>)> =
+                            map.banners
+                                .iter()
+                                .map(|banner| {
+                                    let at =
+                                        BlockPos::new(banner.pos[0], banner.pos[1], banner.pos[2]);
+                                    (banner.pos, banner_at(world, dimension, at))
+                                })
+                                .collect();
+                        for (at, _) in &currents {
+                            map.check_banners(at[0], at[2], |p| {
+                                currents
+                                    .iter()
+                                    .find(|(known, _)| *known == p)
+                                    .and_then(|(_, current)| current.clone())
+                            });
+                        }
+                    }
                     // The Overworld has no ceiling; other dimensions are
                     // not playable yet.
                     map.update_map(who, pos, &world.resources.behaviours, level, false);

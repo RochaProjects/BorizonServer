@@ -3,10 +3,10 @@
 //! update packet. Persistence is `data/minecraft/maps/<id>.dat` plus
 //! `maps/last_id.dat`, through [`WorldSavedData`].
 //!
-//! Ported from the reference line's integrated-game maps; banner/frame
-//! markers are read and re-saved, cartography scale/lock copies and the
-//! exploration biome preview are made here, but toggling a banner with a
-//! map and framed maps are later slices.
+//! Ported from the reference line's integrated-game maps; banner markers
+//! toggle and are checked here, frame markers are read and re-saved,
+//! cartography scale/lock copies and the exploration biome preview are
+//! made here, but framed maps are a later slice.
 use crate::{
     fluid::FluidTemplate,
     level::{Behaviours, LevelAccess},
@@ -195,6 +195,23 @@ pub fn decoration_type(sprite: &str) -> Option<&'static str> {
         .iter()
         .find(|(_, s)| *s == sprite)
         .map(|(name, _)| *name)
+}
+
+/// `MapDecorationType.trackCount`: the decoration counts towards a map's
+/// tracked limit.
+fn tracks_count(sprite: &str) -> bool {
+    decoration_type(sprite).is_some_and(|t| {
+        t.starts_with("banner_")
+            || matches!(
+                t,
+                "player"
+                    | "frame"
+                    | "red_marker"
+                    | "blue_marker"
+                    | "player_off_map"
+                    | "player_off_limits"
+            )
+    })
 }
 
 /// A named `minecraft:map_decorations` entry: key, sprite, x, z, rotation.
@@ -565,6 +582,84 @@ impl MapData {
                     None,
                 );
             }
+        }
+    }
+
+    /// `MapItemSavedData.isTrackedCountOverLimit`: more than `limit`
+    /// decorations count (`MapDecorationType.trackCount`).
+    fn tracked_over_limit(&self, limit: usize) -> bool {
+        self.decorations
+            .iter()
+            .filter(|d| tracks_count(d.sprite))
+            .count()
+            > limit
+    }
+
+    /// `MapItemSavedData.toggleBanner`: a banner inside the map that has no
+    /// marker gets one (unless the map tracks too many), one whose marker is
+    /// there as it stands loses it, and a changed banner's marker is renewed.
+    /// `current` is the banner at `pos` (`MapBanner.fromWorld`); true when
+    /// the markers changed.
+    pub fn toggle_banner(
+        &mut self,
+        pos: [i32; 3],
+        current: Option<MapBanner>,
+        game_time: i64,
+    ) -> bool {
+        let (x_pos, z_pos) = (f64::from(pos[0]) + 0.5, f64::from(pos[2]) + 0.5);
+        let scale = f64::from(1 << self.scale);
+        let xd = (x_pos - f64::from(self.center[0])) / scale;
+        let yd = (z_pos - f64::from(self.center[1])) / scale;
+        if !(xd >= -63.0 && yd >= -63.0 && xd <= 63.0 && yd <= 63.0) {
+            return false;
+        }
+        let Some(banner) = current else {
+            return false;
+        };
+        if let Some(i) = self.banners.iter().position(|b| *b == banner) {
+            self.banners.remove(i);
+            self.remove_decoration(DecorationKey::Banner(pos));
+            self.dirty = true;
+            return true;
+        }
+        if self.tracked_over_limit(256) {
+            return false;
+        }
+        self.banners.retain(|b| b.pos != pos);
+        self.banners.push(banner.clone());
+        let sprite = banner.sprite();
+        self.add_decoration(
+            sprite,
+            Some(game_time),
+            DecorationKey::Banner(pos),
+            x_pos,
+            z_pos,
+            180.0,
+            banner.name,
+        );
+        self.dirty = true;
+        true
+    }
+
+    /// `MapItemSavedData.checkBanners`: a banner marker in the column `x`,
+    /// `z` whose banner is gone or changed (`current` reads
+    /// `MapBanner.fromWorld` at a position) is dropped with its decoration.
+    pub fn check_banners(
+        &mut self,
+        x: i32,
+        z: i32,
+        current: impl Fn([i32; 3]) -> Option<MapBanner>,
+    ) {
+        let stale: Vec<MapBanner> = self
+            .banners
+            .iter()
+            .filter(|b| b.pos[0] == x && b.pos[2] == z && current(b.pos).as_ref() != Some(*b))
+            .cloned()
+            .collect();
+        for banner in stale {
+            self.banners.retain(|b| *b != banner);
+            self.remove_decoration(DecorationKey::Banner(banner.pos));
+            self.dirty = true;
         }
     }
 
@@ -1303,6 +1398,53 @@ mod tests {
         );
         assert_eq!(reopened.peek_map_id(&saved).expect("peek"), locked + 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn banner_marker_toggles_renews_and_checks() {
+        let mut map = MapData::fresh(0.5, 0.5, 0, "minecraft:overworld");
+        let banner = MapBanner {
+            pos: [2, 64, -3],
+            color: "red".to_owned(),
+            name: Some("{\"text\":\"Base\"}".to_owned()),
+        };
+        // Outside the map, or no banner there: no toggle.
+        assert!(!map.toggle_banner([200, 64, 0], Some(banner.clone()), 0));
+        assert!(!map.toggle_banner(banner.pos, None, 0));
+        // First use marks it: banner saved, decoration at the block centre
+        // with the banner's colour sprite and name, rotation 180.
+        assert!(map.toggle_banner(banner.pos, Some(banner.clone()), 0));
+        assert_eq!(map.banners, [banner.clone()]);
+        assert_eq!(map.decorations.len(), 1);
+        let d = &map.decorations[0];
+        assert_eq!(d.sprite, "map/decorations/red_banner");
+        assert_eq!((d.x, d.y), (5, -4));
+        assert_eq!(d.name, banner.name);
+        assert_eq!(d.key, DecorationKey::Banner(banner.pos));
+        // The marker survives a save/load round trip.
+        let back = MapData::from_nbt(&map.to_nbt()).expect("reload");
+        assert_eq!(back.banners, map.banners);
+        assert_eq!(back.decorations.len(), 1);
+        // A changed banner (renamed) renews the marker instead of removing.
+        let renamed = MapBanner {
+            name: None,
+            ..banner.clone()
+        };
+        assert!(map.toggle_banner(banner.pos, Some(renamed.clone()), 0));
+        assert_eq!(map.banners, [renamed.clone()]);
+        assert_eq!(map.decorations[0].name, None);
+        // Using it again as it stands removes marker and decoration.
+        assert!(map.toggle_banner(banner.pos, Some(renamed.clone()), 0));
+        assert!(map.banners.is_empty() && map.decorations.is_empty());
+        // checkBanners drops a marker whose banner is gone or changed, and
+        // leaves other columns alone.
+        assert!(map.toggle_banner(banner.pos, Some(banner.clone()), 0));
+        map.check_banners(9, 9, |_| None);
+        assert_eq!(map.banners.len(), 1);
+        map.check_banners(banner.pos[0], banner.pos[2], |_| Some(banner.clone()));
+        assert_eq!(map.banners.len(), 1);
+        map.check_banners(banner.pos[0], banner.pos[2], |_| None);
+        assert!(map.banners.is_empty() && map.decorations.is_empty());
     }
 
     #[test]

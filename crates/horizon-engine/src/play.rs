@@ -3049,14 +3049,14 @@ impl PlayServer {
                 }
             }
         }
-        let mob_positions: Vec<(String, [f64; 3], bool)> = world
+        let mob_positions: Vec<(String, [f64; 3], bool, bool)> = world
             .mob_entities
             .all()
             .iter()
             .map(|mob| {
                 let hostile = crate::mob_entity::definition(&mob.kind)
                     .is_some_and(|definition| definition.hostile);
-                (mob.kind.clone(), mob.position, hostile)
+                (mob.kind.clone(), mob.position, hostile, mob.owner.is_some())
             })
             .collect();
         // AvoidEntityGoal threat lookup, shared by the retreat-path
@@ -3073,6 +3073,7 @@ impl PlayServer {
                 mob.kind.as_str(),
                 "minecraft:ocelot"
                     | "minecraft:rabbit"
+                    | "minecraft:fox"
                     | "minecraft:skeleton"
                     | "minecraft:stray"
                     | "minecraft:bogged"
@@ -3086,6 +3087,16 @@ impl PlayServer {
             if let Some(goal) = avoid_goal(&mob.kind, AvoidThreat::Player, trusting) {
                 let threat = mob_targets
                     .iter()
+                    .filter(|player| {
+                        // Fox AVOID_PLAYERS: not a sneaking player,
+                        // and not one it trusts (owner here).
+                        mob.kind != "minecraft:fox"
+                            || (player.pose != PlayerPose::Crouching
+                                && !mob
+                                    .owner
+                                    .as_deref()
+                                    .is_some_and(|owner| owner.eq_ignore_ascii_case(&player.name)))
+                    })
                     .filter(|player| {
                         let held = player
                             .equipment
@@ -3113,21 +3124,30 @@ impl PlayServer {
                 }
             }
             if mob.kind != "minecraft:ocelot" {
-                for wanted in [AvoidThreat::Wolf, AvoidThreat::Monster] {
+                for wanted in [
+                    AvoidThreat::Wolf,
+                    AvoidThreat::Monster,
+                    AvoidThreat::PolarBear,
+                ] {
                     let Some(goal) = avoid_goal(&mob.kind, wanted, trusting) else {
                         continue;
                     };
                     let threat = mob_positions
                         .iter()
-                        .filter(|(kind, position, hostile)| {
+                        .filter(|(kind, position, hostile, tamed)| {
                             *position != mob.position
                                 && match wanted {
-                                    AvoidThreat::Wolf => kind == "minecraft:wolf",
+                                    // A fox only flees untamed wolves.
+                                    AvoidThreat::Wolf => {
+                                        kind == "minecraft:wolf"
+                                            && (mob.kind != "minecraft:fox" || !tamed)
+                                    }
                                     AvoidThreat::Monster => *hostile,
+                                    AvoidThreat::PolarBear => kind == "minecraft:polar_bear",
                                     AvoidThreat::Player => false,
                                 }
                         })
-                        .map(|(_, position, _)| {
+                        .map(|(_, position, _, _)| {
                             let distance_squared = (0..3)
                                 .map(|axis| (position[axis] - mob.position[axis]).powi(2))
                                 .sum::<f64>();
@@ -3180,6 +3200,7 @@ impl PlayServer {
                 mob.kind.as_str(),
                 "minecraft:ocelot"
                     | "minecraft:rabbit"
+                    | "minecraft:fox"
                     | "minecraft:skeleton"
                     | "minecraft:stray"
                     | "minecraft:bogged"
@@ -13069,6 +13090,7 @@ enum AvoidThreat {
     Player,
     Wolf,
     Monster,
+    PolarBear,
 }
 
 /// The avoid goals ported so far, from the reference registrations:
@@ -13144,6 +13166,20 @@ fn avoid_goal(kind: &str, threat: AvoidThreat, trusting: bool) -> Option<AvoidGo
         // AbstractSkeleton: AvoidEntityGoal(wolf, 6, 1.0, 1.2), as
         // registered for the whole skeleton family in the main
         // reference.
+        // Fox: AvoidEntityGoal(player, 16, 1.6, 1.4) for a player it
+        // does not trust and who is not sneaking, and wolf/polar bear
+        // at 8 with the same modifiers, as registered in the main
+        // reference.
+        ("minecraft:fox", AvoidThreat::Player) => Some(AvoidGoal {
+            radius: 16.0,
+            walk_modifier: 1.6,
+            sprint_modifier: 1.4,
+        }),
+        ("minecraft:fox", AvoidThreat::Wolf | AvoidThreat::PolarBear) => Some(AvoidGoal {
+            radius: 8.0,
+            walk_modifier: 1.6,
+            sprint_modifier: 1.4,
+        }),
         (
             "minecraft:skeleton"
             | "minecraft:stray"
@@ -32041,6 +32077,21 @@ mod tests {
             assert_eq!(goal.sprint_modifier, 1.2);
             assert_eq!(avoid_goal(kind, AvoidThreat::Player, false), None);
         }
+        // Fox: player 16, wolf/polar bear 8, walk 1.6 / sprint 1.4.
+        for (threat, radius) in [
+            (AvoidThreat::Player, 16.0),
+            (AvoidThreat::Wolf, 8.0),
+            (AvoidThreat::PolarBear, 8.0),
+        ] {
+            let goal = avoid_goal("minecraft:fox", threat, false).expect("fox flees");
+            assert_eq!(goal.radius, radius);
+            assert_eq!(goal.walk_modifier, 1.6);
+            assert_eq!(goal.sprint_modifier, 1.4);
+        }
+        assert_eq!(
+            avoid_goal("minecraft:fox", AvoidThreat::Monster, false),
+            None
+        );
         // Other passives have no avoid goal in this slice.
         assert_eq!(
             avoid_goal("minecraft:cow", AvoidThreat::Player, false),

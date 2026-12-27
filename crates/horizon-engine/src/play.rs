@@ -3069,8 +3069,16 @@ impl PlayServer {
         // of sight is required, and the player radius scales with
         // the visibility percent.
         let avoid_threat = |mob: &MobEntity| -> Option<([f64; 3], AvoidGoal)> {
-            if !matches!(mob.kind.as_str(), "minecraft:ocelot" | "minecraft:rabbit")
-                || mob.is_killer_bunny()
+            if !matches!(
+                mob.kind.as_str(),
+                "minecraft:ocelot"
+                    | "minecraft:rabbit"
+                    | "minecraft:skeleton"
+                    | "minecraft:stray"
+                    | "minecraft:bogged"
+                    | "minecraft:parched"
+                    | "minecraft:wither_skeleton"
+            ) || mob.is_killer_bunny()
             {
                 return None;
             }
@@ -3104,7 +3112,7 @@ impl PlayServer {
                     return threat;
                 }
             }
-            if mob.kind == "minecraft:rabbit" {
+            if mob.kind != "minecraft:ocelot" {
                 for wanted in [AvoidThreat::Wolf, AvoidThreat::Monster] {
                     let Some(goal) = avoid_goal(&mob.kind, wanted, trusting) else {
                         continue;
@@ -3168,8 +3176,16 @@ impl PlayServer {
             // farther from the threat than the mob) and store the A*
             // path to it; steering follows the waypoints. No threat
             // clears the retreat path.
-            if matches!(mob.kind.as_str(), "minecraft:ocelot" | "minecraft:rabbit")
-                && !mob.is_killer_bunny()
+            if matches!(
+                mob.kind.as_str(),
+                "minecraft:ocelot"
+                    | "minecraft:rabbit"
+                    | "minecraft:skeleton"
+                    | "minecraft:stray"
+                    | "minecraft:bogged"
+                    | "minecraft:parched"
+                    | "minecraft:wither_skeleton"
+            ) && !mob.is_killer_bunny()
             {
                 if mob.age_ticks % 10 == 0 {
                     match avoid_threat(&mob) {
@@ -3823,6 +3839,48 @@ impl PlayServer {
                         }),
                         yaw: angle.to_degrees() as f32,
                     });
+                }
+                // AvoidEntityGoal for the skeleton family (wolves):
+                // priority above the ranged/melee attack goals in
+                // vanilla, so it steers even with a player target.
+                if let Some((threat_position, goal)) = avoid_threat(mob) {
+                    let movement_speed = world
+                        .resources
+                        .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                        .unwrap_or(0.25);
+                    let waypoint = mob
+                        .path
+                        .iter()
+                        .map(|cell| (f64::from(cell[0]) + 0.5, f64::from(cell[2]) + 0.5))
+                        .find(|(x, z)| {
+                            (x - mob.position[0]).powi(2) + (z - mob.position[2]).powi(2) > 0.36
+                        });
+                    let velocity = match waypoint {
+                        Some((aim_x, aim_z)) => {
+                            let distance_squared = (0..3)
+                                .map(|axis| (mob.position[axis] - threat_position[axis]).powi(2))
+                                .sum::<f64>();
+                            let speed = avoid_speed(goal, distance_squared, movement_speed);
+                            let dx = aim_x - mob.position[0];
+                            let dz = aim_z - mob.position[2];
+                            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                            Some([dx / horizontal * speed, dz / horizontal * speed])
+                        }
+                        None => avoid_velocity(mob.position, threat_position, goal, movement_speed),
+                    };
+                    if let Some(velocity) = velocity {
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity,
+                            vertical_velocity: mob.in_water.then_some(0.04),
+                            jump_velocity: mob.blocked_horizontal.then(|| {
+                                world
+                                    .resources
+                                    .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
+                                    .unwrap_or(0.42)
+                            }),
+                            yaw: (-velocity[0]).atan2(velocity[1]).to_degrees() as f32,
+                        });
+                    }
                 }
                 // FleeSunGoal: a burning daylight undead with no
                 // sensed target runs for the nearest shade (speed
@@ -13045,6 +13103,21 @@ fn avoid_goal(kind: &str, threat: AvoidThreat, trusting: bool) -> Option<AvoidGo
             radius: 4.0,
             walk_modifier: 2.2,
             sprint_modifier: 2.2,
+        }),
+        // AbstractSkeleton: AvoidEntityGoal(wolf, 6, 1.0, 1.2), as
+        // registered for the whole skeleton family in the main
+        // reference.
+        (
+            "minecraft:skeleton"
+            | "minecraft:stray"
+            | "minecraft:bogged"
+            | "minecraft:parched"
+            | "minecraft:wither_skeleton",
+            AvoidThreat::Wolf,
+        ) => Some(AvoidGoal {
+            radius: 6.0,
+            walk_modifier: 1.0,
+            sprint_modifier: 1.2,
         }),
         _ => None,
     }
@@ -31897,6 +31970,21 @@ mod tests {
             assert_eq!(goal.radius, radius);
             assert_eq!(goal.walk_modifier, 2.2);
             assert_eq!(goal.sprint_modifier, 2.2);
+        }
+        // Skeleton family flees wolves at 6, walk 1.0 / sprint 1.2,
+        // and nothing else.
+        for kind in [
+            "minecraft:skeleton",
+            "minecraft:stray",
+            "minecraft:bogged",
+            "minecraft:parched",
+            "minecraft:wither_skeleton",
+        ] {
+            let goal = avoid_goal(kind, AvoidThreat::Wolf, false).expect("skeleton flees wolf");
+            assert_eq!(goal.radius, 6.0);
+            assert_eq!(goal.walk_modifier, 1.0);
+            assert_eq!(goal.sprint_modifier, 1.2);
+            assert_eq!(avoid_goal(kind, AvoidThreat::Player, false), None);
         }
         // Other passives have no avoid goal in this slice.
         assert_eq!(

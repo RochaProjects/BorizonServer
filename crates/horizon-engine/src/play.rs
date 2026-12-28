@@ -10,6 +10,7 @@ use crate::{
     entity_ids::EntityIdAllocator,
     entity_persistence::{self, RestoredEntity},
     experience_orb::{ExperienceOrb, ExperienceOrbStore},
+    frame_entity::{FrameEntityStore, ItemFrameEntity},
     inventory::PlayerInventory,
     item_entity::{DroppedItem, ItemEntityStore},
     login::ConfiguredConnection,
@@ -110,6 +111,7 @@ pub(crate) struct PreparedPlayWorld {
     experience_orbs: ExperienceOrbStore,
     mob_entities: MobEntityStore,
     projectile_entities: ProjectileEntityStore,
+    frame_entities: FrameEntityStore,
     loaded_entity_chunks: Mutex<HashSet<ChunkPos>>,
     entity_chunks_to_save: Mutex<HashSet<ChunkPos>>,
     preserved_entities: Mutex<HashMap<ChunkPos, Vec<Tag>>>,
@@ -268,6 +270,7 @@ struct PlayEntityChunkStores<'a> {
     item_entities: &'a ItemEntityStore,
     experience_orbs: &'a ExperienceOrbStore,
     mob_entities: &'a MobEntityStore,
+    frame_entities: &'a FrameEntityStore,
     loaded_entity_chunks: &'a Mutex<HashSet<ChunkPos>>,
     entity_chunks_to_save: &'a Mutex<HashSet<ChunkPos>>,
     preserved_entities: &'a Mutex<HashMap<ChunkPos, Vec<Tag>>>,
@@ -1579,11 +1582,13 @@ fn save_runtime_entity_chunks_for(
     all_items.sort_unstable_by_key(|item| item.id);
     let all_orbs = stores.experience_orbs.all();
     let all_mobs = stores.mob_entities.all();
+    let all_frames = stores.frame_entities.all();
     let live_uuids = all_items
         .iter()
         .map(|item| item.uuid)
         .chain(all_orbs.iter().map(|orb| orb.uuid))
         .chain(all_mobs.iter().map(|mob| mob.uuid))
+        .chain(all_frames.iter().map(|frame| frame.uuid))
         .collect::<HashSet<_>>();
     let items = all_items
         .iter()
@@ -1601,6 +1606,12 @@ fn save_runtime_entity_chunks_for(
         .iter()
         .filter(|mob| {
             selected_chunks.is_none_or(|chunks| chunks.contains(&entity_chunk(mob.position)))
+        })
+        .collect::<Vec<_>>();
+    let frames = all_frames
+        .iter()
+        .filter(|frame| {
+            selected_chunks.is_none_or(|chunks| chunks.contains(&entity_chunk(frame.center())))
         })
         .collect::<Vec<_>>();
     let mut by_chunk = HashMap::<ChunkPos, Vec<Tag>>::new();
@@ -1632,6 +1643,17 @@ fn save_runtime_entity_chunks_for(
             .entry(chunk)
             .or_default()
             .push(entity_persistence::encode_mob(mob, raw.get(&mob.uuid)));
+    }
+    for frame in &frames {
+        let chunk = entity_chunk(frame.center());
+        by_chunk
+            .entry(chunk)
+            .or_default()
+            .push(entity_persistence::encode_frame(
+                frame,
+                raw.get(&frame.uuid),
+                &stores.saved_item_nbt,
+            )?);
     }
     drop(raw);
 
@@ -1686,6 +1708,7 @@ fn save_runtime_entity_chunks_for(
         .map(|item| entity_chunk(item.position))
         .chain(all_orbs.iter().map(|orb| entity_chunk(orb.position)))
         .chain(all_mobs.iter().map(|mob| entity_chunk(mob.position)))
+        .chain(all_frames.iter().map(|frame| entity_chunk(frame.center())))
         .chain(
             stores
                 .preserved_entities
@@ -1869,6 +1892,37 @@ fn load_runtime_entity_chunk(
                     Err(_) => preserved.push(tag),
                 }
             }
+            Some(RestoredEntity::Frame {
+                uuid,
+                pos,
+                facing,
+                glow,
+                item,
+                rotation,
+                drop_chance,
+                fixed,
+                invisible,
+            }) => match stores.frame_entities.restore(
+                uuid,
+                pos,
+                facing,
+                glow,
+                item,
+                rotation,
+                drop_chance,
+                fixed,
+                invisible,
+            ) {
+                Ok(_) => {
+                    stores
+                        .raw_entity_tags
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(uuid, tag);
+                    has_saved_entities = true;
+                }
+                Err(_) => preserved.push(tag),
+            },
             None => preserved.push(tag),
         }
     }
@@ -2007,6 +2061,7 @@ fn unload_parked_entity_chunks(stores: &PlayEntityChunkStores<'_>, chunks: &Hash
     stores.item_entities.remove_chunks(&coordinates);
     stores.experience_orbs.remove_chunks(&coordinates);
     stores.mob_entities.remove_chunks(&coordinates);
+    stores.frame_entities.remove_chunks(&coordinates);
     stores
         .loaded_entity_chunks
         .lock()
@@ -2029,6 +2084,13 @@ fn unload_parked_entity_chunks(stores: &PlayEntityChunkStores<'_>, chunks: &Hash
         .map(|item| item.uuid)
         .chain(stores.experience_orbs.all().into_iter().map(|orb| orb.uuid))
         .chain(stores.mob_entities.all().into_iter().map(|mob| mob.uuid))
+        .chain(
+            stores
+                .frame_entities
+                .all()
+                .into_iter()
+                .map(|frame| frame.uuid),
+        )
         .collect::<HashSet<_>>();
     let preserved = stores
         .preserved_entities
@@ -2505,6 +2567,14 @@ impl PlayServer {
             .unwrap_or_else(|error| error.into_inner());
         save_runtime_dirty_chunks(&mut runtime, &world.resources)?;
         save_runtime_entity_chunks(&mut runtime, world)?;
+        // Dirty maps otherwise only save on a session's 200-tick boundary;
+        // a frame marker placed just before shutdown must persist too.
+        {
+            let mut maps = world.maps.lock().unwrap_or_else(|error| error.into_inner());
+            let saved = horizon_world::world_saved_data::WorldSavedData::new(&world.world_root);
+            maps.save_dirty(&saved)
+                .map_err(|error| format!("save final PLAY maps: {error}"))?;
+        }
         runtime
             .save_world_data()
             .map_err(|error| format!("save final PLAY world data: {error}"))?;
@@ -2912,6 +2982,34 @@ impl PlayServer {
                 Err(error) => Err(format!("tick experience orb {}: {error}", orb.id)),
             }
         })?;
+        // Item frames (`BlockAttachedEntity.tick`): every 100 ticks in an
+        // entity-ticking chunk, a frame that no longer survives breaks and
+        // drops itself and its item. The runtime lock is held here, so the
+        // entity_drops rule is read from it directly.
+        {
+            let entity_drops = runtime.game_rules().bool("entity_drops");
+            for frame in world.frame_entities.due_survives_checks() {
+                if !entity_ticking.entity_ticking_at(frame.pos[0], frame.pos[2]) {
+                    continue;
+                }
+                if frame_survives(world, resident.level(), &frame) {
+                    continue;
+                }
+                world.frame_entities.remove(frame.id);
+                world.publish_named_sound(
+                    frame.center(),
+                    &frame_sound(&frame, "break"),
+                    1.0,
+                    1.0,
+                )?;
+                drop_frame_items(world, &frame, true, false, false, entity_drops)?;
+                world
+                    .entity_chunks_to_save
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(entity_chunk(frame.center()));
+            }
+        }
         // Mob deaths inside this tick defer their loot until the runtime
         // lock drops: `spawn_mob_death_loot` reads game rules through the
         // same lock, so calling it here would deadlock the tick.
@@ -7685,6 +7783,7 @@ impl PreparedPlayWorld {
             item_entities: &self.item_entities,
             experience_orbs: &self.experience_orbs,
             mob_entities: &self.mob_entities,
+            frame_entities: &self.frame_entities,
             loaded_entity_chunks: &self.loaded_entity_chunks,
             entity_chunks_to_save: &self.entity_chunks_to_save,
             preserved_entities: &self.preserved_entities,
@@ -7868,7 +7967,8 @@ impl PreparedPlayWorld {
             item_entities: ItemEntityStore::with_allocator(entity_ids.clone()),
             experience_orbs: ExperienceOrbStore::with_allocator(entity_ids.clone()),
             mob_entities: MobEntityStore::with_allocator(entity_ids.clone()),
-            projectile_entities: ProjectileEntityStore::with_allocator(entity_ids),
+            projectile_entities: ProjectileEntityStore::with_allocator(entity_ids.clone()),
+            frame_entities: FrameEntityStore::with_allocator(entity_ids),
             loaded_entity_chunks: Mutex::new(HashSet::new()),
             entity_chunks_to_save: Mutex::new(HashSet::new()),
             preserved_entities: Mutex::new(HashMap::new()),
@@ -9738,6 +9838,7 @@ struct PlayerSession {
     known_experience_orbs: HashMap<i32, ExperienceOrb>,
     known_mob_entities: HashMap<i32, MobEntity>,
     known_projectile_entities: HashMap<i32, ProjectileEntity>,
+    known_frame_entities: HashMap<i32, ItemFrameEntity>,
     /// entity_id → last-seen snapshot for other players; used to send diffs.
     known_players: HashMap<i32, BroadcastedPlayer>,
     /// Last scoreboard/team state this session was sent (display diff).
@@ -10160,6 +10261,7 @@ impl PlayerSession {
             known_experience_orbs: HashMap::new(),
             known_mob_entities: HashMap::new(),
             known_projectile_entities: HashMap::new(),
+            known_frame_entities: HashMap::new(),
             known_players: HashMap::new(),
             known_objectives: HashSet::new(),
             known_scores: HashMap::new(),
@@ -10730,6 +10832,7 @@ fn run_play_session(
                 sync_experience_orbs(writer, player, world)?;
                 sync_mob_entities(writer, player, world)?;
                 sync_projectile_entities(writer, player, world)?;
+                sync_frame_entities(writer, player, world)?;
                 sync_other_players(writer, player, world)?;
                 sync_scoreboard(writer, player, world)?;
                 sync_world_border(writer, player, world)?;
@@ -11984,7 +12087,50 @@ fn process_player_attack(
     let Some(world) = world else {
         return Ok(());
     };
-    if !attacker.loaded || !matches!(attacker.game_mode, 0 | 2) || attacker.health <= 0.0 {
+    if !attacker.loaded || attacker.game_mode == 3 || attacker.health <= 0.0 {
+        return Ok(());
+    }
+    // `ItemFrame.hurtServer`: a filled frame gives its item up first, an
+    // empty one breaks. A fixed frame only gives way to a creative player,
+    // and then breaks whole. Creative may attack frames (no drops), unlike
+    // the mob/player path below.
+    if let Some(frame) = world.frame_entities.get(target_id) {
+        let creative = attacker.game_mode == 1;
+        if frame.fixed && !creative {
+            return Ok(());
+        }
+        let Some((attack_range, _, _)) = attacker_melee_attributes(attacker, world)? else {
+            return Ok(());
+        };
+        let center = frame.center();
+        if !melee_in_range(
+            attacker,
+            [center[0], center[1] - 0.375, center[2]],
+            0.375,
+            0.75,
+            attack_range,
+        ) {
+            return Ok(());
+        }
+        let with_frame = frame.fixed || frame.item.is_none();
+        let entity_drops = entity_drops_rule(world);
+        if with_frame {
+            world.frame_entities.remove(target_id);
+            world.publish_named_sound(center, &frame_sound(&frame, "break"), 1.0, 1.0)?;
+            drop_frame_items(world, &frame, true, true, creative, entity_drops)?;
+        } else {
+            world.frame_entities.set_item(target_id, None);
+            drop_frame_items(world, &frame, false, true, creative, entity_drops)?;
+            world.publish_named_sound(center, &frame_sound(&frame, "remove_item"), 1.0, 1.0)?;
+        }
+        world
+            .entity_chunks_to_save
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(entity_chunk(center));
+        return Ok(());
+    }
+    if !matches!(attacker.game_mode, 0 | 2) {
         return Ok(());
     }
     let player_target = world
@@ -12373,6 +12519,83 @@ fn process_mob_interact(
         return Ok(());
     };
     if !player.loaded || player.game_mode == 3 || player.health <= 0.0 {
+        return Ok(());
+    }
+    // `ItemFrame.interact`: an empty frame takes one of the held item, a
+    // filled one rotates it a 45-degree step. A fixed frame refuses.
+    if let Some(frame) = world.frame_entities.get(target_id) {
+        if frame.fixed {
+            return Ok(());
+        }
+        let Some((attack_range, _, _)) = attacker_melee_attributes(player, world)? else {
+            return Ok(());
+        };
+        let center = frame.center();
+        if !melee_in_range(
+            player,
+            [center[0], center[1] - 0.375, center[2]],
+            0.375,
+            0.75,
+            attack_range,
+        ) {
+            return Ok(());
+        }
+        let held_name = player
+            .inventory
+            .hand(hand, player.selected_slot)
+            .and_then(|stack| world.resources.item_ids.name(stack.item))
+            .map(str::to_owned);
+        player.pending_advancement_triggers.push((
+            "minecraft:player_interacted_with_entity",
+            Some(frame.kind().to_owned()),
+            held_name,
+            false,
+        ));
+        if frame.item.is_none() {
+            let Some(held) = player.inventory.hand(hand, player.selected_slot).cloned() else {
+                return Ok(());
+            };
+            // A map tracking more than 256 counted markers stays in the
+            // hand (InteractionResult.FAIL).
+            if let Some(id) = stack_map_id(&held) {
+                let saved = horizon_world::world_saved_data::WorldSavedData::new(&world.world_root);
+                let over_limit = match world
+                    .maps
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get_or_load(&saved, id)
+                {
+                    Ok(Some(map)) => map.tracked_over_limit(256),
+                    Ok(None) => false,
+                    Err(error) => {
+                        eprintln!("Borizon map {id} load: {error}");
+                        false
+                    }
+                };
+                if over_limit {
+                    return Ok(());
+                }
+            }
+            world.frame_entities.set_item(target_id, Some(held));
+            world.publish_named_sound(center, &frame_sound(&frame, "add_item"), 1.0, 1.0)?;
+            if player.game_mode != 1 {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                writer
+                    .send(
+                        &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                            .encode(),
+                    )
+                    .map_err(|error| format!("sync inventory after framing item: {error}"))?;
+            }
+        } else {
+            world.frame_entities.rotate(target_id);
+            world.publish_named_sound(center, &frame_sound(&frame, "rotate_item"), 1.0, 1.0)?;
+        }
+        world
+            .entity_chunks_to_save
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(entity_chunk(center));
         return Ok(());
     }
     let Some(mob) = world.mob_entities.get(target_id) else {
@@ -20311,6 +20534,55 @@ fn process_use_item_on(
             if let Err(error) = store.save_dirty(&saved) {
                 eprintln!("Borizon map save: {error}");
             }
+        } else if let Some(glow) = match held_item.as_deref() {
+            Some("minecraft:item_frame") => Some(false),
+            Some("minecraft:glow_item_frame") => Some(true),
+            _ => None,
+        } {
+            // `ItemFrameItem.useOn`: the frame hangs in the cell the clicked
+            // face points at, facing that way, when it survives there and
+            // the cell is inside build height (`mayPlace`). A frame that
+            // does not survive is a CONSUME: nothing is placed or spent.
+            let normal = face.normal();
+            let frame_pos = [pos.x + normal[0], pos.y + normal[1], pos.z + normal[2]];
+            let level = dimension.resident().level();
+            if (level.min_y()..level.max_y()).contains(&frame_pos[1]) {
+                let candidate = ItemFrameEntity {
+                    id: -1,
+                    uuid: 0,
+                    pos: frame_pos,
+                    facing: face as u8,
+                    glow,
+                    item: None,
+                    rotation: 0,
+                    drop_chance: 1.0,
+                    fixed: false,
+                    invisible: false,
+                    check_interval: 0,
+                };
+                if frame_survives(world, level, &candidate) {
+                    let id = world.frame_entities.spawn(frame_pos, face as u8, glow)?;
+                    if let Some(frame) = world.frame_entities.get(id) {
+                        world.publish_named_sound(
+                            frame.center(),
+                            &frame_sound(&frame, "place"),
+                            1.0,
+                            1.0,
+                        )?;
+                    }
+                    world
+                        .entity_chunks_to_save
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(entity_chunk(candidate.center()));
+                    spawned = true;
+                    if player.game_mode != 1 {
+                        player
+                            .inventory
+                            .consume_hand(action.hand, player.selected_slot);
+                    }
+                }
+            }
         } else if let Some(kind) = held_item.as_deref().filter(|item| {
             crate::mob_entity::is_boat(item) && crate::mob_entity::definition(item).is_some()
         }) {
@@ -24991,6 +25263,149 @@ fn use_empty_map(
     send_player_use_flags(writer, player.entity_id, None)
 }
 
+fn frame_sound(frame: &ItemFrameEntity, what: &str) -> String {
+    let prefix = if frame.glow {
+        "glow_item_frame"
+    } else {
+        "item_frame"
+    };
+    format!("minecraft:entity.{prefix}.{what}")
+}
+
+/// `ItemFrame.survives` (not fixed): no block collision inside the frame's
+/// box, a solid block behind it (or a diode for wall frames), and no other
+/// hanging entity facing the same way in the same block (`canCoexist`).
+/// Paintings do not exist on this line yet, so only frames can clash.
+fn frame_survives(
+    world: &PreparedPlayWorld,
+    level: &dyn LevelAccess,
+    frame: &ItemFrameEntity,
+) -> bool {
+    if frame.fixed {
+        return true;
+    }
+    let (lo, hi) = frame.bounds();
+    // Level.isUnobstructed: the collision shapes of the blocks the box
+    // touches (its own block, and the support only at the shared face,
+    // which does not intersect).
+    for x in lo[0].floor() as i32..hi[0].floor() as i32 {
+        for y in lo[1].floor() as i32..hi[1].floor() as i32 {
+            for z in lo[2].floor() as i32..hi[2].floor() as i32 {
+                let pos = BlockPos::new(x, y, z);
+                if !level.is_loaded(pos) {
+                    return false;
+                }
+                let state = level.block_state(pos);
+                let Some(shape) = world.resources.behaviours.collision_shape(state) else {
+                    continue;
+                };
+                for shape_box in shape.boxes() {
+                    let (box_lo, box_hi) = (shape_box.min_position(), shape_box.max_position());
+                    let intersects = (0..3).all(|axis| {
+                        let cell = [x, y, z][axis] as f64;
+                        cell + [box_lo.x, box_lo.y, box_lo.z][axis] < hi[axis]
+                            && cell + [box_hi.x, box_hi.y, box_hi.z][axis] > lo[axis]
+                    });
+                    if intersects {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    let step = frame.step();
+    let behind_pos = BlockPos::new(
+        frame.pos[0] - step[0],
+        frame.pos[1] - step[1],
+        frame.pos[2] - step[2],
+    );
+    if !level.is_loaded(behind_pos) {
+        return false;
+    }
+    let behind = level.block_state(behind_pos);
+    let behind_name = world
+        .resources
+        .registry
+        .state(behind)
+        .map(|state| state.name.as_str())
+        .unwrap_or_default();
+    let supported = world.resources.behaviours.is_solid(behind)
+        || (step[1] == 0 && matches!(behind_name, "minecraft:repeater" | "minecraft:comparator"));
+    supported
+        && !world.frame_entities.all().iter().any(|other| {
+            other.id != frame.id && other.pos == frame.pos && other.facing == frame.facing
+        })
+}
+
+/// `ItemFrame.removeFramedMap`: the map the frame holds forgets the frame.
+fn remove_framed_map(world: &PreparedPlayWorld, frame: &ItemFrameEntity) {
+    let Some(id) = frame.item.as_ref().and_then(stack_map_id) else {
+        return;
+    };
+    let saved = horizon_world::world_saved_data::WorldSavedData::new(&world.world_root);
+    let mut store = world.maps.lock().unwrap_or_else(|error| error.into_inner());
+    match store.get_or_load(&saved, id) {
+        Ok(Some(map)) => map.removed_from_frame(frame.pos, frame.id),
+        Ok(None) => {}
+        Err(error) => eprintln!("Borizon map {id} load: {error}"),
+    }
+    if let Err(error) = store.save_dirty(&saved) {
+        eprintln!("Borizon map save: {error}");
+    }
+}
+
+fn entity_drops_rule(world: &PreparedPlayWorld) -> bool {
+    world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .game_rules()
+        .bool("entity_drops")
+}
+
+/// `ItemFrame.dropItem`: the frame itself (when breaking) and the held
+/// item, subject to `entity_drops` and the drop chance; a creative player's
+/// break drops nothing. The framed map forgets the frame except when drops
+/// are off and something caused the break.
+fn drop_frame_items(
+    world: &PreparedPlayWorld,
+    frame: &ItemFrameEntity,
+    with_frame: bool,
+    by_player: bool,
+    creative: bool,
+    entity_drops: bool,
+) -> Result<(), String> {
+    if entity_drops || !by_player {
+        remove_framed_map(world, frame);
+    }
+    if !entity_drops || (by_player && creative) {
+        return Ok(());
+    }
+    let step = frame.step().map(f64::from);
+    let center = frame.center();
+    let at = [
+        center[0] + step[0] * 0.15,
+        center[1],
+        center[2] + step[2] * 0.15,
+    ];
+    if with_frame && let Some(stack) = item_stack_by_name(world, frame.kind(), 1) {
+        world.item_entities.spawn(stack, at, [0.0; 3])?;
+    }
+    if let Some(item) = &frame.item {
+        let roll = {
+            let mut random = world
+                .loot_random
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            random.next_float()
+        };
+        if roll < frame.drop_chance {
+            world.item_entities.spawn(item.clone(), at, [0.0; 3])?;
+        }
+    }
+    Ok(())
+}
+
 /// `MapBanner.fromWorld`: the banner at `pos`, with the base colour of its
 /// block (`AbstractBannerBlock.getColor`) and its block entity's custom
 /// name; none when the block is not a banner. Approximation: the colour
@@ -25027,7 +25442,7 @@ fn banner_at(
 /// Held maps render and every carried map tracks the player marker
 /// (`MapItem.inventoryTick` + `tickCarriedBy`), then the changed pixels and
 /// decorations go out (`ServerPlayer.synchronizeSpecialItemUpdates`).
-/// Item-frame decorations are a later slice (no item frame entity yet);
+/// Framed maps tick `placedInFrame` every 10 ticks for every session;
 /// dirty maps save every 10 seconds of session ticks. A carried map's
 /// `map_decorations` entries (an explorer map's target) join its
 /// decorations, as `tickCarriedBy` adds them. A held map's banner markers
@@ -25074,9 +25489,32 @@ fn tick_maps(
         }
     }
     let carried = merged;
-    if carried.is_empty() {
+    // Filled maps hanging in item frames (`placedInFrame`): every session
+    // in the level ticks them every 10 ticks and receives their updates,
+    // carried or not (`ServerEntity.sendChanges`).
+    let framed: Vec<(i32, [i32; 3], u8, i32)> = world
+        .frame_entities
+        .all()
+        .into_iter()
+        .filter_map(|frame| {
+            let item = frame.item.as_ref()?;
+            if world.resources.item_ids.name(item.item) != Some("minecraft:filled_map") {
+                return None;
+            }
+            Some((stack_map_id(item)?, frame.pos, frame.facing, frame.id))
+        })
+        .collect();
+    if carried.is_empty() && framed.is_empty() {
         return Ok(());
     }
+    // tickCarriedBy's mapMatcher: the same item with the same map id.
+    let carries_filled: Vec<i32> = player
+        .inventory
+        .carried_stacks()
+        .iter()
+        .filter(|stack| world.resources.item_ids.name(stack.item) == Some("minecraft:filled_map"))
+        .filter_map(|stack| stack_map_id(stack))
+        .collect();
     let held: Vec<i32> = [0, 1]
         .into_iter()
         .filter_map(|hand| player.inventory.hand(hand, player.selected_slot))
@@ -25112,6 +25550,26 @@ fn tick_maps(
                 }
                 Ok(None) => {}
                 Err(error) => eprintln!("Borizon map {id} load: {error}"),
+            }
+        }
+        if now % 10 == 0 {
+            let invisible = player
+                .inventory
+                .has_map_invisibility_equipment(&world.resources.item_ids, &world.resources.loot);
+            for (id, frame_pos, facing, frame_id) in &framed {
+                match store.get_or_load(&saved, *id) {
+                    Ok(Some(map)) => map.tick_framed(
+                        who,
+                        now,
+                        carries_filled.contains(id),
+                        invisible,
+                        *frame_pos,
+                        *facing,
+                        *frame_id,
+                    ),
+                    Ok(None) => {}
+                    Err(error) => eprintln!("Borizon map {id} load: {error}"),
+                }
             }
         }
         if let Some(dimension) = runtime.dimension("minecraft:overworld") {
@@ -25152,8 +25610,12 @@ fn tick_maps(
                 .get("minecraft:map_decoration_type")
                 .and_then(|ids| ids.id(&format!("minecraft:{name}")))
         };
+        let mut update_ids: Vec<i32> = carried.iter().map(|(id, _)| *id).collect();
+        update_ids.extend(framed.iter().map(|(id, _, _, _)| *id));
+        update_ids.sort_unstable();
+        update_ids.dedup();
         let mut updates = Vec::new();
-        for (id, _) in &carried {
+        for id in &update_ids {
             if let Some(map) = store.data.get_mut(id)
                 && let Some(update) = map.update_packet(*id, who, kind)
             {
@@ -29472,6 +29934,159 @@ fn sync_projectile_entities(
     Ok(())
 }
 
+/// `sync_item_entities` for item frames: new in a sent chunk ->
+/// AddEntity (the block it hangs in, its direction as the packet data)
+/// plus the hanging metadata, changed item/rotation/invisibility ->
+/// SetEntityData, gone or out of view -> RemoveEntities.
+fn sync_frame_entities(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    if !player.loaded {
+        return Ok(());
+    }
+    let mut visible = HashSet::new();
+    for frame in world.frame_entities.all() {
+        if !player.sent_chunks.contains(&entity_chunk(frame.center())) {
+            continue;
+        }
+        let Some(entity_kind) = world
+            .resources
+            .builtin_registries
+            .get("minecraft:entity_type")
+            .and_then(|ids| ids.id(frame.kind()))
+        else {
+            continue;
+        };
+        visible.insert(frame.id);
+        if let Some(previous) = player.known_frame_entities.get(&frame.id) {
+            let mut values = Vec::new();
+            if previous.invisible != frame.invisible {
+                // Entity.DATA_SHARED_FLAGS, bit 5 is invisibility.
+                values.push((
+                    0,
+                    entity_data::serializer::BYTE,
+                    EntityDataValue::Byte(if frame.invisible { 0x20 } else { 0 }),
+                ));
+            }
+            if previous.item != frame.item {
+                values.push((
+                    9,
+                    entity_data::serializer::ITEM_STACK,
+                    EntityDataValue::Item(frame.item.clone()),
+                ));
+            }
+            if previous.rotation != frame.rotation {
+                values.push((
+                    10,
+                    entity_data::serializer::INT,
+                    EntityDataValue::Int(i32::from(frame.rotation)),
+                ));
+            }
+            if !values.is_empty() {
+                writer
+                    .send(
+                        &play::Clientbound::SetEntityData(play::SetEntityData {
+                            id: frame.id,
+                            values,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("sync item frame metadata: {error}"))?;
+            }
+            player.known_frame_entities.insert(frame.id, frame);
+            continue;
+        }
+        // ItemFrame.getAddEntityPacket: position is the block it hangs in,
+        // data is the direction; yaw/pitch follow setDirection.
+        let (yaw, pitch): (f32, f32) = match frame.facing {
+            0 => (0.0, 90.0),
+            1 => (0.0, -90.0),
+            2 => (180.0, 0.0),
+            4 => (90.0, 0.0),
+            5 => (270.0, 0.0),
+            _ => (0.0, 0.0),
+        };
+        writer
+            .send(
+                &play::Clientbound::AddEntity(play::AddEntity {
+                    id: frame.id,
+                    uuid: frame.uuid,
+                    kind: entity_kind,
+                    position: frame.pos.map(f64::from),
+                    velocity: [0.0; 3],
+                    pitch: (pitch * 256.0 / 360.0) as i8,
+                    yaw: (yaw * 256.0 / 360.0) as i8,
+                    head_yaw: (yaw * 256.0 / 360.0) as i8,
+                    data: i32::from(frame.facing),
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("send item frame spawn: {error}"))?;
+        let mut values = Vec::new();
+        if frame.invisible {
+            values.push((
+                0,
+                entity_data::serializer::BYTE,
+                EntityDataValue::Byte(0x20),
+            ));
+        }
+        // HangingEntity.DATA_DIRECTION, south by default.
+        if frame.facing != 3 {
+            values.push((
+                8,
+                entity_data::serializer::DIRECTION,
+                EntityDataValue::Id(i32::from(frame.facing)),
+            ));
+        }
+        if frame.item.is_some() {
+            values.push((
+                9,
+                entity_data::serializer::ITEM_STACK,
+                EntityDataValue::Item(frame.item.clone()),
+            ));
+        }
+        if frame.rotation != 0 {
+            values.push((
+                10,
+                entity_data::serializer::INT,
+                EntityDataValue::Int(i32::from(frame.rotation)),
+            ));
+        }
+        if !values.is_empty() {
+            writer
+                .send(
+                    &play::Clientbound::SetEntityData(play::SetEntityData {
+                        id: frame.id,
+                        values,
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("send item frame metadata: {error}"))?;
+        }
+        player.known_frame_entities.insert(frame.id, frame);
+    }
+    let stale: Vec<i32> = player
+        .known_frame_entities
+        .keys()
+        .copied()
+        .filter(|id| !visible.contains(id))
+        .collect();
+    if !stale.is_empty() {
+        writer
+            .send(
+                &play::Clientbound::RemoveEntities(play::RemoveEntities { ids: stale.clone() })
+                    .encode(),
+            )
+            .map_err(|error| format!("remove stale item frames: {error}"))?;
+        for id in stale {
+            player.known_frame_entities.remove(&id);
+        }
+    }
+    Ok(())
+}
+
 fn send_mob_health(
     writer: &mut horizon_protocol::connection::ConnWriter,
     world: &PreparedPlayWorld,
@@ -33476,11 +34091,13 @@ mod tests {
             ),
         ]));
         let mobs = MobEntityStore::default();
+        let frames = FrameEntityStore::default();
         let stores = PlayEntityChunkStores {
             saved_item_nbt: &saved_item_nbt,
             item_entities: &items,
             experience_orbs: &orbs,
             mob_entities: &mobs,
+            frame_entities: &frames,
             loaded_entity_chunks: &loaded,
             entity_chunks_to_save: &dirty,
             preserved_entities: &preserved,
@@ -33966,7 +34583,8 @@ mod tests {
             item_entities: ItemEntityStore::with_allocator(entity_ids.clone()),
             experience_orbs: ExperienceOrbStore::with_allocator(entity_ids.clone()),
             mob_entities: MobEntityStore::with_allocator(entity_ids.clone()),
-            projectile_entities: ProjectileEntityStore::with_allocator(entity_ids),
+            projectile_entities: ProjectileEntityStore::with_allocator(entity_ids.clone()),
+            frame_entities: FrameEntityStore::with_allocator(entity_ids),
             loaded_entity_chunks: Mutex::new(HashSet::new()),
             entity_chunks_to_save: Mutex::new(HashSet::new()),
             preserved_entities: Mutex::new(HashMap::new()),

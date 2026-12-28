@@ -4,7 +4,10 @@
 //! the modeled item/orb state to and from vanilla entity compounds. Other entity
 //! kinds remain opaque compounds owned by the PLAY world.
 
-use crate::{experience_orb::ExperienceOrb, item_entity::DroppedItem, mob_entity::MobEntity};
+use crate::{
+    experience_orb::ExperienceOrb, frame_entity::ItemFrameEntity, item_entity::DroppedItem,
+    mob_entity::MobEntity,
+};
 use horizon_protocol::item::SavedNbtContext;
 use horizon_world::nbt::Tag;
 
@@ -26,6 +29,18 @@ pub(crate) enum RestoredEntity {
         count: u32,
         age: i32,
         on_ground: bool,
+    },
+    /// An item frame or glow item frame (`ItemFrame`).
+    Frame {
+        uuid: u128,
+        pos: [i32; 3],
+        facing: u8,
+        glow: bool,
+        item: Option<horizon_protocol::item::Stack>,
+        rotation: i8,
+        drop_chance: f32,
+        fixed: bool,
+        invisible: bool,
     },
     /// A living kind with a definition in `mob_entity`; every other living
     /// kind stays an opaque preserved compound until its slice lands.
@@ -270,6 +285,45 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 .clamp(0, i16::MAX as i64) as i32,
             on_ground,
         }),
+        "minecraft:item_frame" | "minecraft:glow_item_frame" => {
+            // BlockAttachedEntity.readAdditionalSaveData: `block_pos` when
+            // saved and closer than 16 blocks to the block holding `Pos`;
+            // else (a summoned one has none) the frame sits at that block.
+            let here = position.map(|v| v.floor() as i32);
+            let stored = match tag.get("block_pos") {
+                Some(Tag::IntArray(values)) if values.len() == 3 => {
+                    Some([values[0], values[1], values[2]])
+                }
+                _ => None,
+            };
+            let pos = stored
+                .filter(|stored| {
+                    (0..3)
+                        .map(|i| (f64::from(stored[i]) - f64::from(here[i])).powi(2))
+                        .sum::<f64>()
+                        < 256.0
+                })
+                .unwrap_or(here);
+            // Direction.from3DDataValue wraps as abs(byte % 6); an absent
+            // Facing defaults to DOWN.
+            let facing = (number(tag.get("Facing")).unwrap_or(0) as i8 % 6).unsigned_abs();
+            Some(RestoredEntity::Frame {
+                uuid,
+                pos,
+                facing,
+                glow: kind == "minecraft:glow_item_frame",
+                item: tag
+                    .get("Item")
+                    .and_then(|item| nbt.read(item).ok())
+                    .filter(|stack| stack.count > 0)
+                    .map(|stack| horizon_protocol::item::Stack { count: 1, ..stack }),
+                // getByteOr narrows before setRotation's remainder.
+                rotation: (number(tag.get("ItemRotation")).unwrap_or(0) as i8) % 8,
+                drop_chance: float_value(tag.get("ItemDropChance")).unwrap_or(1.0),
+                fixed: number(tag.get("Fixed")).is_some_and(|value| value != 0),
+                invisible: number(tag.get("Invisible")).is_some_and(|value| value != 0),
+            })
+        }
         _ => {
             let definition = crate::mob_entity::definition(&kind)?;
             let (yaw, pitch) = rotation(tag.get("Rotation"));
@@ -406,6 +460,50 @@ pub(crate) fn encode_orb(orb: &ExperienceOrb, raw: Option<&Tag>) -> Tag {
         put(&mut tag, key, value);
     }
     tag
+}
+
+/// `ItemFrame.addAdditionalSaveData` over `Entity.saveWithoutId`: Pos is
+/// the bounds centre; Motion/OnGround/fall_distance keep whatever the raw
+/// compound carried (BlockAttachedEntity.tick never moves the frame).
+pub(crate) fn encode_frame(
+    frame: &ItemFrameEntity,
+    raw: Option<&Tag>,
+    nbt: &SavedNbtContext,
+) -> Result<Tag, String> {
+    let velocity = raw
+        .and_then(|raw| doubles(raw.get("Motion")))
+        .unwrap_or([0.0; 3]);
+    let on_ground = raw
+        .and_then(|raw| number(raw.get("OnGround")))
+        .is_some_and(|value| value != 0);
+    let mut tag = base_tag(
+        frame.kind(),
+        frame.uuid,
+        frame.center(),
+        velocity,
+        on_ground,
+        raw,
+    );
+    for (key, value) in [
+        ("Facing", Tag::Byte(frame.facing as i8)),
+        ("block_pos", Tag::IntArray(frame.pos.to_vec())),
+        ("ItemRotation", Tag::Byte(frame.rotation)),
+        ("ItemDropChance", Tag::Float(frame.drop_chance.to_bits())),
+        ("Invisible", Tag::Byte(i8::from(frame.invisible))),
+        ("Fixed", Tag::Byte(i8::from(frame.fixed))),
+    ] {
+        put(&mut tag, key, value);
+    }
+    if let Tag::Compound(fields) = &mut tag {
+        fields.remove(&"Item".into());
+    }
+    if let Some(item) = &frame.item {
+        let stack = nbt
+            .write(item)
+            .map_err(|error| format!("encode saved item frame {} stack: {error}", frame.id))?;
+        put(&mut tag, "Item", stack);
+    }
+    Ok(tag)
 }
 
 pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
@@ -851,6 +949,90 @@ mod tests {
             decode(&saved, &nbt),
             Some(RestoredEntity::Mob { health, .. }) if health == 9.0
         ));
+    }
+
+    #[test]
+    fn item_frame_roundtrips_through_vanilla_nbt() {
+        let builtin = Builtin {
+            registries: std::collections::HashMap::from([(
+                "minecraft:item".into(),
+                Ids::from_names(vec!["minecraft:air".into(), "minecraft:filled_map".into()]),
+            )]),
+        };
+        let nbt = SavedNbtContext::new(&builtin, &Dynamic::default());
+        let frame = ItemFrameEntity {
+            id: 9,
+            uuid: 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+            pos: [10, 64, -3],
+            facing: 4,
+            glow: true,
+            item: Some({
+                let mut stack = Stack::new(1, 1);
+                stack.added.push((
+                    horizon_protocol::item::component::MAP_ID,
+                    horizon_protocol::item::Component::Int(0),
+                ));
+                stack
+            }),
+            rotation: -3,
+            drop_chance: 0.5,
+            fixed: true,
+            invisible: true,
+            check_interval: 0,
+        };
+        let saved = encode_frame(&frame, None, &nbt).expect("encode frame");
+        assert_eq!(
+            saved.get("id"),
+            Some(&Tag::String("minecraft:glow_item_frame".into()))
+        );
+        assert_eq!(saved.get("Facing"), Some(&Tag::Byte(4)));
+        assert_eq!(
+            saved.get("block_pos"),
+            Some(&Tag::IntArray(vec![10, 64, -3]))
+        );
+        assert_eq!(saved.get("ItemRotation"), Some(&Tag::Byte(-3)));
+        let Some(RestoredEntity::Frame {
+            uuid,
+            pos,
+            facing,
+            glow,
+            item,
+            rotation,
+            drop_chance,
+            fixed,
+            invisible,
+        }) = decode(&saved, &nbt)
+        else {
+            panic!("expected a restored item frame");
+        };
+        assert_eq!(uuid, frame.uuid);
+        assert_eq!(pos, frame.pos);
+        assert_eq!(facing, 4);
+        assert!(glow && fixed && invisible);
+        let item = item.expect("framed filled map");
+        assert_eq!((item.item, item.count), (1, 1));
+        assert_eq!(
+            item.component(horizon_protocol::item::component::MAP_ID),
+            Some(&horizon_protocol::item::Component::Int(0))
+        );
+        assert_eq!(rotation, -3);
+        assert_eq!(drop_chance, 0.5);
+        // A summoned frame with no block_pos sits at its Pos block, and a
+        // Facing byte wraps like Direction.from3DDataValue (-1 -> up).
+        let summoned = Tag::compound([
+            ("id", Tag::String("minecraft:item_frame".into())),
+            ("UUID", uuid_tag(7)),
+            (
+                "Pos",
+                Tag::List([2.5f64, 65.0, 2.5].map(|v| Tag::Double(v.to_bits())).into()),
+            ),
+            ("Facing", Tag::Byte(-1)),
+        ]);
+        let Some(RestoredEntity::Frame { pos, facing, .. }) = decode(&summoned, &nbt) else {
+            panic!("expected a restored summoned frame");
+        };
+        assert_eq!(pos, [2, 65, 2]);
+        assert_eq!(facing, 1);
     }
 
     #[test]

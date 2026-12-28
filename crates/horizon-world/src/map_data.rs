@@ -4,9 +4,9 @@
 //! `maps/last_id.dat`, through [`WorldSavedData`].
 //!
 //! Ported from the reference line's integrated-game maps; banner markers
-//! toggle and are checked here, frame markers are read and re-saved,
-//! cartography scale/lock copies and the exploration biome preview are
-//! made here, but framed maps are a later slice.
+//! toggle and are checked here, frame markers are placed and removed as a
+//! map hangs in an item frame, cartography scale/lock copies and the
+//! exploration biome preview are made here.
 use crate::{
     fluid::FluidTemplate,
     level::{Behaviours, LevelAccess},
@@ -273,6 +273,8 @@ struct Holder {
     who: u32,
     /// The last tick it carried the map.
     carried: i64,
+    /// The last tick it saw the map framed (frames tick every 10).
+    framed: i64,
     step: i32,
     /// The changed pixels' box (min x, min y, max x, max y).
     dirty: Option<[i32; 4]>,
@@ -286,12 +288,17 @@ impl Holder {
         Self {
             who,
             carried: 0,
+            framed: 0,
             step: 0,
             dirty: Some([0, 0, 127, 127]),
             decorations: true,
             tick: 0,
             invisible: false,
         }
+    }
+    /// Still carrying the map, or seeing it framed (frames tick every 10).
+    fn holds(&self, now: i64) -> bool {
+        self.carried + 1 >= now || self.framed + 10 >= now
     }
 }
 
@@ -439,7 +446,7 @@ impl MapData {
     /// The holders that no longer carry the map go, and their markers with
     /// them (`tickCarriedBy`'s removeDecoration).
     fn drop_holders(&mut self, now: i64) {
-        self.holders.retain(|h| h.carried + 1 >= now);
+        self.holders.retain(|h| h.holds(now));
         let holders = &self.holders;
         let before = self.decorations.len();
         self.decorations.retain(|d| match &d.key {
@@ -553,8 +560,12 @@ impl MapData {
         {
             self.remove_decoration(DecorationKey::Player(who));
         }
-        // tickCarriedBy's check on every other holder: one wearing map
-        // invisibility gear has no marker.
+        self.hide_invisible(who);
+    }
+
+    /// `tickCarriedBy`'s check on every holder but `who`, the player
+    /// ticking: one wearing map invisibility gear has no marker.
+    fn hide_invisible(&mut self, who: u32) {
         let hidden: Vec<u32> = self
             .holders
             .iter()
@@ -564,6 +575,84 @@ impl MapData {
         for w in hidden {
             self.remove_decoration(DecorationKey::Player(w));
         }
+    }
+
+    /// `MapItemSavedData.tickCarriedBy` with `placedInFrame`, for `who`, a
+    /// player in the level of the item frame holding the map at block
+    /// `frame_pos`, facing `facing` (`Direction.get3DDataValue`), entity
+    /// `frame_id`. `carries` is whether their inventory holds the map
+    /// (`mapMatcher`), `invisible` whether they wear map invisibility gear.
+    /// Without a carried copy the player has no marker; the frame gets its
+    /// own, which replaces the marker of another frame entity remembered at
+    /// the same block.
+    pub fn tick_framed(
+        &mut self,
+        who: u32,
+        now: i64,
+        carries: bool,
+        invisible: bool,
+        frame_pos: [i32; 3],
+        facing: u8,
+        frame_id: i32,
+    ) {
+        let h = self.holder(who);
+        h.framed = now;
+        h.invisible = invisible;
+        if !carries {
+            self.remove_decoration(DecorationKey::Player(who));
+        }
+        self.hide_invisible(who);
+        if !self.tracking {
+            return;
+        }
+        if let Some(old) = self.frames.iter().find(|f| f.pos == frame_pos).copied()
+            && old.entity_id != frame_id
+        {
+            self.remove_decoration(DecorationKey::Frame(old.entity_id));
+        }
+        // Direction.get2DDataValue (south 0, west 1, north 2, east 3, -1
+        // for up/down) times 90.
+        let rotation = match facing {
+            3 => 0,
+            4 => 90,
+            2 => 180,
+            5 => 270,
+            _ => -90,
+        };
+        let (x, z) = (f64::from(frame_pos[0]), f64::from(frame_pos[2]));
+        self.add_decoration(
+            FRAME,
+            Some(now),
+            DecorationKey::Frame(frame_id),
+            x,
+            z,
+            f64::from(rotation),
+            None,
+        );
+        let marker = MapFrame {
+            pos: frame_pos,
+            rotation,
+            entity_id: frame_id,
+        };
+        match self.frames.iter().position(|f| f.pos == frame_pos) {
+            Some(i) if self.frames[i] == marker => {}
+            Some(i) => {
+                self.frames[i] = marker;
+                self.dirty = true;
+            }
+            None => {
+                self.frames.push(marker);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// `MapItemSavedData.removedFromFrame`: the frame entity's marker goes,
+    /// and the frame remembered at its block.
+    pub fn removed_from_frame(&mut self, pos: [i32; 3], entity_id: i32) {
+        self.remove_decoration(DecorationKey::Frame(entity_id));
+        self.frames.retain(|f| f.pos != pos);
+        self.dirty = true;
     }
 
     /// `tickCarriedBy` adds only missing component keys. Another carried
@@ -587,7 +676,7 @@ impl MapData {
 
     /// `MapItemSavedData.isTrackedCountOverLimit`: more than `limit`
     /// decorations count (`MapDecorationType.trackCount`).
-    fn tracked_over_limit(&self, limit: usize) -> bool {
+    pub fn tracked_over_limit(&self, limit: usize) -> bool {
         self.decorations
             .iter()
             .filter(|d| tracks_count(d.sprite))
@@ -1520,5 +1609,50 @@ mod tests {
         // The fresh centre snaps to the scale-2 grid cell (192, -320),
         // so the target at (120, -300) marks at (-35, 10) half-pixels.
         assert_eq!((map.center, d.x, d.y), ([192, -320], -35, 10));
+    }
+
+    #[test]
+    fn framed_map_marker_places_replaces_and_removes() {
+        let mut map = MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
+        // A viewer who does not carry the map: no player marker, the frame
+        // (facing west, rotation 90) marks at its block.
+        map.tick_framed(9, 100, false, false, [10, 64, -5], 4, 77);
+        assert_eq!(map.decorations.len(), 1);
+        let d = &map.decorations[0];
+        assert_eq!(d.sprite, FRAME);
+        assert_eq!(d.key, DecorationKey::Frame(77));
+        assert_eq!((d.x, d.y, d.rot), (20, -9, 4));
+        assert_eq!(
+            map.frames,
+            vec![MapFrame {
+                pos: [10, 64, -5],
+                rotation: 90,
+                entity_id: 77,
+            }]
+        );
+        assert!(map.is_dirty());
+        // The framed-only holder still gets the update packet, and keeps
+        // getting them while the frame ticks every 10.
+        let kind = |name: &str| (name == "frame").then_some(1);
+        let update = map.update_packet(3, 9, kind).expect("framed packet");
+        assert_eq!(update.decorations.expect("decorations")[0].kind, 1);
+        // Another frame entity at the same block replaces the marker.
+        map.tick_framed(9, 110, false, false, [10, 64, -5], 3, 78);
+        assert_eq!(map.decorations.len(), 1);
+        assert_eq!(map.decorations[0].key, DecorationKey::Frame(78));
+        assert_eq!(map.frames[0].entity_id, 78);
+        assert_eq!(map.frames[0].rotation, 0);
+        // Taking the map out of the frame forgets the marker and the frame.
+        map.removed_from_frame([10, 64, -5], 78);
+        assert!(map.decorations.is_empty());
+        assert!(map.frames.is_empty());
+        // A floor frame (facing up) records rotation -90, like vanilla's
+        // get2DDataValue of -1 times 90.
+        map.tick_framed(9, 120, true, false, [0, 64, 0], 1, 79);
+        assert_eq!(map.frames[0].rotation, -90);
+        // No tracking, no frame marker (the holder still ticks).
+        map.tracking = false;
+        map.tick_framed(9, 130, false, false, [20, 64, 20], 3, 80);
+        assert_eq!(map.frames.len(), 1);
     }
 }

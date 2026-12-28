@@ -488,14 +488,16 @@ pub(super) fn to_saved_nbt(stack: &Stack) -> Result<Tag> {
     if !matches!(&legacy, Tag::Compound(fields) if fields.is_empty()) {
         d::set(&mut saved, "tag", legacy);
     }
-    // ItemStackComponentizationFix is the vanilla 1.20.5 bridge from the
-    // legacy `tag` shape to current `components` NBT. The DataFixer supplies
-    // every intervening vanilla item fix.
-    const DATA_VERSION_1_20_4: i32 = 3_837;
+    // ItemStackComponentizationFix (V3818) is the vanilla 1.20.5 bridge
+    // from the legacy `tag` shape to current `components` NBT, so the
+    // DataFixer runs from just before it and supplies every intervening
+    // vanilla item fix. (3837 is 1.20.5 itself, already past the fix: a
+    // filled map's `tag.map` never became `minecraft:map_id` from there.)
+    const DATA_VERSION_BEFORE_COMPONENTIZATION: i32 = 3_817;
     datafix::update(
         Ty::ItemStack,
         &mut saved,
-        DATA_VERSION_1_20_4,
+        DATA_VERSION_BEFORE_COMPONENTIZATION,
         datafix::CURRENT,
     );
 

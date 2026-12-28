@@ -16201,15 +16201,6 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
     ),
     // Self form: minecraft:entity (single), minecraft:rotation.
     ("rotate", &[("target", 6, &[1]), ("rotation", 29, &[])]),
-    // minecraft:objective, then the implemented mode word and value.
-    (
-        "trigger",
-        &[
-            ("objective", 24, &[]),
-            ("mode", 5, &[0]),
-            ("value", 3, &[0]),
-        ],
-    ),
     // Self form: minecraft:vec2, brigadier:float >= 0 twice.
     (
         "spreadplayers",
@@ -16745,6 +16736,22 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
     ),
     // Self form: /loot give rolls for the caller, no argument.
     ("loot", &[CmdLit("give", &[])]),
+    // /trigger <objective> [add|set <value>]: only the two modes the
+    // handler runs (anything but `set` adds); every node is
+    // executable and the handler defaults a missing value to 1, so
+    // the bare objective and bare mode forms parse as implemented.
+    (
+        "trigger",
+        &[CmdArg(
+            "objective",
+            24,
+            &[],
+            &[
+                CmdLit("add", &[CmdArg("value", 3, &[0], &[])]),
+                CmdLit("set", &[CmdArg("value", 3, &[0], &[])]),
+            ],
+        )],
+    ),
 ];
 
 fn command_node(
@@ -36317,6 +36324,22 @@ mod tests {
             let targets = &tree.nodes[modifier.children[0] as usize];
             assert_eq!(targets.parser, Some((6, vec![0])));
             assert_eq!(targets.redirect, Some(execute_index));
+        }
+        // /trigger <objective> [add|set <value>]: the mode is the
+        // two literals the handler runs, not a free word, each with
+        // an unbounded integer value and no tail.
+        let trigger = by_name("trigger");
+        assert_eq!(child_names(trigger), ["objective"]);
+        let objective = &tree.nodes[trigger.children[0] as usize];
+        assert_eq!(objective.parser, Some((24, Vec::new())));
+        assert_eq!(child_names(objective), ["add", "set"]);
+        for mode in &objective.children {
+            let mode = &tree.nodes[*mode as usize];
+            assert_eq!(mode.kind, 1, "{} literal", mode.name);
+            assert_eq!(child_names(mode), ["value"], "{} tail", mode.name);
+            let value = &tree.nodes[mode.children[0] as usize];
+            assert_eq!(value.parser, Some((3, vec![0])), "{} value", mode.name);
+            assert!(value.children.is_empty(), "{} end", mode.name);
         }
         // /gamerule offers exactly the catalog rules without
         // experimental features, each a literal whose only child is

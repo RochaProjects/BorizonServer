@@ -897,6 +897,243 @@ impl PlayerInventory {
         true
     }
 
+    /// `HorseInventoryMenu` snapshot: saddle, body item, the chest
+    /// (`columns * 3` slots), then main inventory and hotbar.
+    pub(crate) fn mount_menu_packet(
+        &self,
+        container: i32,
+        state: i32,
+        mount: &[Option<Stack>],
+    ) -> play::ContainerSetContent {
+        let mut items = mount.to_vec();
+        items.extend(self.slots[9..45].iter().cloned());
+        play::ContainerSetContent {
+            container,
+            state,
+            items,
+            carried: self.carried.clone(),
+        }
+    }
+
+    /// A pickup click in the mount menu. `mount` is the menu's own
+    /// slots (saddle, body, chest); inactive saddle/body slots refuse
+    /// clicks (`Slot.isActive`), and `may_place(menu_slot, item)`
+    /// gates what the saddle/body slots accept (`ArmorSlot.mayPlace`),
+    /// each holding at most one.
+    pub(crate) fn click_mount_menu(
+        &mut self,
+        mount: &mut [Option<Stack>],
+        show_saddle: bool,
+        show_body: bool,
+        menu_slot: i16,
+        button: i8,
+        mut max_stack: impl FnMut(i32) -> i32,
+        mut may_place: impl FnMut(usize, i32) -> bool,
+    ) -> bool {
+        if !(0..=1).contains(&button) || menu_slot < 0 {
+            return false;
+        }
+        let menu_slot = usize::try_from(menu_slot).expect("validated nonnegative menu slot");
+        if menu_slot < mount.len() {
+            if (menu_slot == 0 && !show_saddle) || (menu_slot == 1 && !show_body) {
+                return false;
+            }
+            if menu_slot < 2
+                && let Some(carried) = &self.carried
+                && mount[menu_slot]
+                    .as_ref()
+                    .is_none_or(|existing| existing.item != carried.item)
+                && !may_place(menu_slot, carried.item)
+            {
+                return false;
+            }
+            // Saddle/body slots hold one: placing a stack moves one
+            // and keeps the rest on the cursor; swapping a stack in
+            // is refused (`AbstractContainerMenu.doClick` pickup).
+            let mut excess = None;
+            if menu_slot < 2
+                && let Some(carried) = &self.carried
+            {
+                let room = match &mount[menu_slot] {
+                    None => 1,
+                    Some(existing) if existing.item == carried.item => (1 - existing.count).max(0),
+                    Some(_) => {
+                        if carried.count > 1 {
+                            return false;
+                        }
+                        1
+                    }
+                };
+                if room == 0 {
+                    return false;
+                }
+                if carried.count > room {
+                    let mut held = self.carried.take().expect("carried checked");
+                    excess = Some(Stack {
+                        count: held.count - room,
+                        ..held.clone()
+                    });
+                    held.count = room;
+                    self.carried = Some(held);
+                }
+            }
+            let limit = |item| {
+                if menu_slot < 2 { 1 } else { max_stack(item) }
+            };
+            let mut limit = limit;
+            let changed =
+                click_menu_slot(&mut mount[menu_slot], &mut self.carried, button, &mut limit);
+            if let Some(excess) = excess {
+                match &mut self.carried {
+                    None => self.carried = Some(excess),
+                    Some(carried) if carried.item == excess.item => {
+                        carried.count += excess.count;
+                    }
+                    Some(_) => {
+                        // Unreachable: a swap with excess was refused.
+                        self.carried = Some(excess);
+                    }
+                }
+            }
+            return changed;
+        }
+        let player_slot = menu_slot - mount.len();
+        let inventory_slot = if player_slot < 27 {
+            9 + player_slot
+        } else if player_slot < 36 {
+            36 + player_slot - 27
+        } else {
+            return false;
+        };
+        click_menu_slot(
+            &mut self.slots[inventory_slot],
+            &mut self.carried,
+            button,
+            &mut max_stack,
+        )
+    }
+
+    /// `AbstractMountInventoryMenu.quickMoveStack`: mount slots go to
+    /// the player; a player stack tries the body slot, then the
+    /// saddle slot, then the chest, then the other player range.
+    pub(crate) fn quick_move_mount_menu(
+        &mut self,
+        mount: &mut [Option<Stack>],
+        show_saddle: bool,
+        show_body: bool,
+        menu_slot: i16,
+        mut max_stack: impl FnMut(i32) -> i32,
+        mut may_place: impl FnMut(usize, i32) -> bool,
+    ) -> bool {
+        let Ok(menu_slot) = usize::try_from(menu_slot) else {
+            return false;
+        };
+        if menu_slot < mount.len() {
+            if (menu_slot == 0 && !show_saddle) || (menu_slot == 1 && !show_body) {
+                return false;
+            }
+            let Some(source) = mount[menu_slot].as_mut() else {
+                return false;
+            };
+            let inserted = self.insert_stack(source, max_stack(source.item));
+            if inserted == 0 {
+                return false;
+            }
+            source.count -= inserted;
+            if source.count <= 0 {
+                mount[menu_slot] = None;
+            }
+            return true;
+        }
+        let player_slot = menu_slot - mount.len();
+        let inventory_slot = if player_slot < 27 {
+            9 + player_slot
+        } else if player_slot < 36 {
+            36 + player_slot - 27
+        } else {
+            return false;
+        };
+        let Some(mut source) = self.slots[inventory_slot].take() else {
+            return false;
+        };
+        // Body first, then saddle (`quickMoveStack` order), one item.
+        for (slot, shown) in [(1_usize, show_body), (0_usize, show_saddle)] {
+            if shown && mount[slot].is_none() && may_place(slot, source.item) {
+                let mut placed = source.clone();
+                placed.count = 1;
+                mount[slot] = Some(placed);
+                source.count -= 1;
+                if source.count > 0 {
+                    self.slots[inventory_slot] = Some(source);
+                }
+                return true;
+            }
+        }
+        if mount.len() > 2 {
+            let inserted = insert_container_stack(&mut mount[2..], &source, max_stack(source.item));
+            if inserted > 0 {
+                if inserted < source.count {
+                    self.slots[inventory_slot] = Some(Stack {
+                        count: source.count - inserted,
+                        ..source
+                    });
+                }
+                return true;
+            }
+        }
+        // Between the main inventory and the hotbar.
+        let other: Vec<usize> = if inventory_slot < 36 {
+            (36..45).collect()
+        } else {
+            (9..36).collect()
+        };
+        let limit = max_stack(source.item).clamp(1, 99);
+        let mut remaining = source.count;
+        for &index in &other {
+            let Some(existing) = &mut self.slots[index] else {
+                continue;
+            };
+            if existing.item != source.item
+                || existing.added != source.added
+                || existing.removed != source.removed
+            {
+                continue;
+            }
+            let moved = (limit - existing.count).max(0).min(remaining);
+            existing.count += moved;
+            remaining -= moved;
+            if remaining == 0 {
+                break;
+            }
+        }
+        if remaining > 0 {
+            for &index in &other {
+                if self.slots[index].is_some() {
+                    continue;
+                }
+                let moved = limit.min(remaining);
+                let mut placed = source.clone();
+                placed.count = moved;
+                self.slots[index] = Some(placed);
+                remaining -= moved;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        if remaining == source.count {
+            self.slots[inventory_slot] = Some(source);
+            return false;
+        }
+        if remaining > 0 {
+            self.slots[inventory_slot] = Some(Stack {
+                count: remaining,
+                ..source
+            });
+        }
+        true
+    }
+
     pub(crate) fn return_carried_to_storage(
         &mut self,
         mut max_stack: impl FnMut(i32) -> i32,
@@ -2037,6 +2274,48 @@ mod tests {
     use super::*;
     use horizon_core::random::LegacyRandom;
     use serde_json::json;
+
+    #[test]
+    fn mount_menu_clicks_gate_saddle_and_body_and_quick_move_to_chest() {
+        // Item ids: 10 saddle, 11 carpet, 12 stone.
+        let may_place = |slot: usize, item: i32| match slot {
+            0 => item == 10,
+            1 => item == 11,
+            _ => true,
+        };
+        let mut inventory = PlayerInventory::default();
+        let mut mount: Vec<Option<Stack>> = vec![None; 17];
+        // Stone does not fit the saddle slot.
+        inventory.set_carried(Some(Stack::new(12, 5)));
+        assert!(!inventory.click_mount_menu(&mut mount, true, false, 0, 0, |_| 64, may_place));
+        assert_eq!(inventory.carried_stack().map(|s| s.count), Some(5));
+        // A stack of saddles places exactly one.
+        inventory.set_carried(Some(Stack::new(10, 3)));
+        assert!(inventory.click_mount_menu(&mut mount, true, false, 0, 0, |_| 64, may_place));
+        assert_eq!(mount[0].as_ref().map(|s| s.count), Some(1));
+        assert_eq!(inventory.carried_stack().map(|s| s.count), Some(2));
+        // The donkey's body slot is inactive.
+        inventory.set_carried(Some(Stack::new(11, 1)));
+        assert!(!inventory.click_mount_menu(&mut mount, true, false, 1, 0, |_| 64, may_place));
+        inventory.set_carried(None);
+        // Quick move: carpet from the player range onto a llama's body,
+        // stone into the chest, then back out of the chest.
+        let mut llama: Vec<Option<Stack>> = vec![None; 8];
+        inventory.slots[9] = Some(Stack::new(11, 2));
+        assert!(inventory.quick_move_mount_menu(&mut llama, false, true, 8, |_| 64, may_place));
+        assert_eq!(llama[1].as_ref().map(|s| (s.item, s.count)), Some((11, 1)));
+        assert_eq!(inventory.slots[9].as_ref().map(|s| s.count), Some(1));
+        inventory.slots[10] = Some(Stack::new(12, 40));
+        assert!(inventory.quick_move_mount_menu(&mut llama, false, true, 9, |_| 64, may_place));
+        assert_eq!(llama[2].as_ref().map(|s| (s.item, s.count)), Some((12, 40)));
+        assert!(inventory.quick_move_mount_menu(&mut llama, false, true, 2, |_| 64, may_place));
+        assert!(llama[2].is_none());
+        assert_eq!(inventory.slots[9].as_ref().map(|s| s.item), Some(11));
+        assert_eq!(
+            inventory.slots[10].as_ref().map(|s| (s.item, s.count)),
+            Some((12, 40))
+        );
+    }
 
     #[test]
     fn feather_falling_applies_to_stalagmite_via_is_fall_tag() {

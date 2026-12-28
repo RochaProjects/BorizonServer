@@ -8,6 +8,7 @@
 //! opaque preserved compounds in the entity chunks, exactly as before.
 
 use crate::entity_ids::EntityIdAllocator;
+use horizon_protocol::item::Stack;
 use std::{
     collections::{HashMap, HashSet},
     sync::Mutex,
@@ -1872,8 +1873,14 @@ pub(crate) struct MobEntity {
     /// Saddle equipped (mountable families); persisted.
     pub(crate) saddled: bool,
     /// Chest equipped (`AbstractChestedHorse.hasChest`: donkey, mule,
-    /// llama); persisted as `ChestedHorse`. Contents/menu pending.
+    /// llama); persisted as `ChestedHorse`.
     pub(crate) has_chest: bool,
+    /// Chest contents (`AbstractChestedHorse` inventory past the saddle
+    /// and body slots), up to 15 stacks; persisted as vanilla `Items`
+    /// with `Slot` 0..=14. Only the first `mount_columns() * 3` slots
+    /// are reachable in the menu; the rest ride along untouched, as
+    /// vanilla keeps a stronger llama's overflow.
+    pub(crate) chest_items: Vec<Option<Stack>>,
     /// BODY equipment item name (llama carpet, horse armor); persisted.
     pub(crate) body_armor: Option<String>,
     /// Player entity IDs riding this mob, driver first (runtime only).
@@ -1894,12 +1901,12 @@ pub(crate) struct MobFallEvent {
     pub(crate) width: f64,
     pub(crate) died: bool,
     pub(crate) equipment: Vec<String>,
+    pub(crate) chest_items: Vec<Stack>,
 }
 
 impl MobEntity {
     /// Equipment that drops on death (vanilla `dropEquipment`):
-    /// saddle, chest and BODY armor/carpet. Chest contents drop
-    /// with the chest menu slice.
+    /// saddle, chest and BODY armor/carpet.
     pub(crate) fn equipment_drops(&self) -> Vec<String> {
         let mut drops = Vec::new();
         if self.saddled {
@@ -1912,6 +1919,52 @@ impl MobEntity {
             drops.push(body.clone());
         }
         drops
+    }
+}
+
+impl MobEntity {
+    /// `AbstractHorse.getInventoryColumns`: five for a chested donkey
+    /// or mule, a llama's strength for its chest (the menu opens with
+    /// no chest slots until one is equipped, as vanilla's
+    /// `getInventoryColumns` still reports the strength), else none.
+    pub(crate) fn mount_columns(&self) -> usize {
+        match self.kind.as_str() {
+            "minecraft:llama" | "minecraft:trader_llama" => {
+                if self.has_chest {
+                    usize::from(self.llama_strength.clamp(1, 5))
+                } else {
+                    0
+                }
+            }
+            "minecraft:donkey" | "minecraft:mule" if self.has_chest => 5,
+            _ => 0,
+        }
+    }
+
+    /// Whether this kind has a horse inventory
+    /// (`AbstractHorse.openCustomInventoryScreen`).
+    pub(crate) fn has_mount_menu(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "minecraft:horse"
+                | "minecraft:donkey"
+                | "minecraft:mule"
+                | "minecraft:camel"
+                | "minecraft:skeleton_horse"
+                | "minecraft:zombie_horse"
+                | "minecraft:llama"
+                | "minecraft:trader_llama"
+        )
+    }
+
+    /// Chest contents that drop on death (`dropEquipment` drops the
+    /// whole inventory), stacks with their components intact.
+    pub(crate) fn chest_item_drops(&self) -> Vec<Stack> {
+        if self.has_chest {
+            self.chest_items.iter().flatten().cloned().collect()
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -2116,6 +2169,7 @@ impl MobEntityStore {
                 trade_restock_day: -1,
                 saddled: false,
                 has_chest: false,
+                chest_items: Vec::new(),
                 body_armor: None,
                 passengers: Vec::new(),
                 last_seen_pos: None,
@@ -2218,6 +2272,7 @@ impl MobEntityStore {
                 trade_restock_day: -1,
                 saddled: false,
                 has_chest: false,
+                chest_items: Vec::new(),
                 body_armor: None,
                 passengers: Vec::new(),
                 last_seen_pos: None,
@@ -2604,6 +2659,42 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.has_chest = has_chest;
+        }
+    }
+
+    /// Write the mount menu's slots back (`HorseInventoryMenu` over
+    /// the mount's inventory): saddle, BODY item (only when the kind
+    /// has that slot) and chest contents. Slots past the menu's reach
+    /// keep what they held.
+    pub(crate) fn set_mount_contents(
+        &self,
+        id: i32,
+        saddled: bool,
+        body_armor: Option<Option<String>>,
+        chest_items: Vec<Option<Stack>>,
+    ) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.saddled = saddled;
+            if saddled {
+                mob.persistent = true;
+            }
+            if let Some(body_armor) = body_armor {
+                mob.body_armor = body_armor;
+            }
+            // The caller merges overflow slots past the menu's reach
+            // back in before calling, so this is a plain replace.
+            let keep = mob.chest_items.len().max(chest_items.len());
+            let mut items = chest_items;
+            items.resize(keep, None);
+            mob.chest_items = items;
+        }
+    }
+
+    pub(crate) fn set_chest_items(&self, id: i32, chest_items: Vec<Option<Stack>>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.chest_items = chest_items;
         }
     }
 
@@ -3116,6 +3207,7 @@ impl MobEntityStore {
                             width: mob.width,
                             died: mob.health <= 0.0,
                             equipment: mob.equipment_drops(),
+                            chest_items: mob.chest_item_drops(),
                         });
                     }
                 }

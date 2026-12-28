@@ -1644,7 +1644,11 @@ fn save_runtime_entity_chunks_for(
         by_chunk
             .entry(chunk)
             .or_default()
-            .push(entity_persistence::encode_mob(mob, raw.get(&mob.uuid)));
+            .push(entity_persistence::encode_mob(
+                mob,
+                raw.get(&mob.uuid),
+                &stores.saved_item_nbt,
+            ));
     }
     for frame in &frames {
         let chunk = entity_chunk(frame.center());
@@ -1848,6 +1852,7 @@ fn load_runtime_entity_chunk(
                 trade_uses,
                 saddled,
                 has_chest,
+                chest_items,
                 body_armor,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
@@ -1891,6 +1896,9 @@ fn load_runtime_entity_chunk(
                         }
                         if has_chest {
                             stores.mob_entities.set_has_chest(id, true);
+                        }
+                        if !chest_items.is_empty() {
+                            stores.mob_entities.set_chest_items(id, chest_items);
                         }
                         if body_armor.is_some() {
                             stores.mob_entities.set_body_armor(id, body_armor);
@@ -3071,7 +3079,8 @@ impl PlayServer {
         // Mob deaths inside this tick defer their loot until the runtime
         // lock drops: `spawn_mob_death_loot` reads game rules through the
         // same lock, so calling it here would deadlock the tick.
-        let mut deferred_mob_loot: Vec<(String, [f64; 3], f64, Vec<String>)> = Vec::new();
+        let mut deferred_mob_loot: Vec<(String, [f64; 3], f64, Vec<String>, Vec<Stack>)> =
+            Vec::new();
         let day_time = runtime
             .dimension("minecraft:overworld")
             .map_or(0, |dimension| dimension.day_time())
@@ -4561,7 +4570,13 @@ impl PlayServer {
                 if event.died { "death" } else { "hurt" },
             )?;
             if event.died {
-                deferred_mob_loot.push((event.kind, event.position, event.width, event.equipment));
+                deferred_mob_loot.push((
+                    event.kind,
+                    event.position,
+                    event.width,
+                    event.equipment,
+                    event.chest_items,
+                ));
             }
         }
         for mob in world.mob_entities.all() {
@@ -4770,6 +4785,7 @@ impl PlayServer {
                         outcome.position,
                         target.width,
                         target.equipment_drops(),
+                        target.chest_item_drops(),
                     ));
                 }
             }
@@ -5276,6 +5292,7 @@ impl PlayServer {
                             outcome.position,
                             mob.width,
                             mob.equipment_drops(),
+                            mob.chest_item_drops(),
                         ));
                     } else if let Some(destination) =
                         enderman_teleport_destination(world, outcome.position)
@@ -5963,6 +5980,7 @@ impl PlayServer {
                             outcome.position,
                             mob.width,
                             mob.equipment_drops(),
+                            mob.chest_item_drops(),
                         ));
                         if projectile.kind == "minecraft:wither_skull"
                             && let Some(stack) =
@@ -6026,6 +6044,7 @@ impl PlayServer {
                             outcome.position,
                             mob.width,
                             mob.equipment_drops(),
+                            mob.chest_item_drops(),
                         ));
                     }
                 }
@@ -6225,6 +6244,7 @@ impl PlayServer {
                             outcome.position,
                             mob.width,
                             mob.equipment_drops(),
+                            mob.chest_item_drops(),
                         ));
                     }
                 }
@@ -6264,6 +6284,7 @@ impl PlayServer {
                             outcome.position,
                             mob.width,
                             mob.equipment_drops(),
+                            mob.chest_item_drops(),
                         ));
                     }
                 }
@@ -6319,6 +6340,7 @@ impl PlayServer {
                         outcome.position,
                         mob.width,
                         mob.equipment_drops(),
+                        mob.chest_item_drops(),
                     ));
                 }
             }
@@ -6402,6 +6424,7 @@ impl PlayServer {
                                         outcome.position,
                                         mob.width,
                                         mob.equipment_drops(),
+                                        mob.chest_item_drops(),
                                     ));
                                 }
                             }
@@ -6565,6 +6588,7 @@ impl PlayServer {
                             outcome.position,
                             victim.width,
                             victim.equipment_drops(),
+                            victim.chest_item_drops(),
                         ));
                     }
                 }
@@ -6694,6 +6718,7 @@ impl PlayServer {
                         outcome.position,
                         victim.width,
                         victim.equipment_drops(),
+                        victim.chest_item_drops(),
                     ));
                 }
             }
@@ -6844,6 +6869,7 @@ impl PlayServer {
                                 outcome.position,
                                 mob.width,
                                 mob.equipment_drops(),
+                                mob.chest_item_drops(),
                             ));
                         } else if mob.kind == "minecraft:enderman"
                             && let Some(destination) =
@@ -7811,6 +7837,7 @@ impl PlayServer {
                                     outcome.position,
                                     other.width,
                                     other.equipment_drops(),
+                                    other.chest_item_drops(),
                                 ));
                             }
                         }
@@ -8051,8 +8078,16 @@ impl PlayServer {
         if tick_beacon {
             tick_beacons(world);
         }
-        for (kind, position, width, equipment) in deferred_mob_loot {
-            spawn_mob_death_loot(world, &kind, position, width, false, &equipment)?;
+        for (kind, position, width, equipment, chest_items) in deferred_mob_loot {
+            spawn_mob_death_loot(
+                world,
+                &kind,
+                position,
+                width,
+                false,
+                &equipment,
+                &chest_items,
+            )?;
         }
         save_result?;
         Ok(())
@@ -10153,6 +10188,7 @@ struct PlayerSession {
     open_chest: Option<OpenChestMenu>,
     crafting_table: Option<OpenCraftingTable>,
     merchant: Option<OpenMerchant>,
+    mount_menu: Option<OpenMountMenu>,
     furnace: Option<OpenFurnaceMenu>,
     grindstone: Option<OpenGrindstoneMenu>,
     anvil: Option<OpenAnvilMenu>,
@@ -10250,6 +10286,14 @@ struct OpenMerchant {
     villager_id: i32,
     costs: [Option<Stack>; 2],
     selected: Option<usize>,
+    state_id: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OpenMountMenu {
+    container: i32,
+    mob_id: i32,
+    columns: usize,
     state_id: i32,
 }
 
@@ -10583,6 +10627,7 @@ impl PlayerSession {
             open_chest: None,
             crafting_table: None,
             merchant: None,
+            mount_menu: None,
             furnace: None,
             grindstone: None,
             anvil: None,
@@ -12654,6 +12699,7 @@ fn process_player_attack(
             mob.width,
             true,
             &mob.equipment_drops(),
+            &mob.chest_item_drops(),
         )?;
         if mob.kind == "minecraft:ender_dragon"
             && let Some(stack) = item_stack_by_name(world, "minecraft:dragon_egg", 1)
@@ -12909,6 +12955,7 @@ fn process_mob_interact(
     player: &mut PlayerSession,
     target_id: i32,
     hand: i32,
+    secondary: bool,
     world: Option<&PreparedPlayWorld>,
 ) -> Result<(), String> {
     let Some(world) = world else {
@@ -13020,6 +13067,15 @@ fn process_mob_interact(
         held.clone(),
         mob.baby,
     ));
+    // Shift + use on a tamed mount opens its horse inventory
+    // (`AbstractHorse.mobInteract`: secondary use, tamed, adult).
+    if (secondary || player.input_flags & 0x20 != 0)
+        && mob.has_mount_menu()
+        && mob.owner.is_some()
+        && !mob.baby
+    {
+        return open_mount_menu(writer, player, world, &mob);
+    }
     // Mount: empty hand on a saddled mount with a free seat. An untamed
     // equine may buck the rider off instead (vanilla taming by riding);
     // success tames it to the rider.
@@ -13630,6 +13686,7 @@ fn spawn_mob_death_loot(
     mob_width: f64,
     killed_by_player: bool,
     equipment: &[String],
+    chest_items: &[Stack],
 ) -> Result<(), String> {
     // Slime family splits on death into 2-4 small children (size 1,
     // harmless in vanilla: they still hop but deal no melee damage —
@@ -13727,6 +13784,26 @@ fn spawn_mob_death_loot(
         }
     }
     if mob_drops {
+        // Chest contents drop with their components (`dropEquipment`
+        // drops the whole mount inventory).
+        for stack in chest_items {
+            let velocity = {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                [
+                    random.next_double() * 0.2 - 0.1,
+                    0.2,
+                    random.next_double() * 0.2 - 0.1,
+                ]
+            };
+            world.item_entities.spawn(
+                stack.clone(),
+                [position[0], position[1] + 0.5, position[2]],
+                velocity,
+            )?;
+        }
         for item in equipment {
             if let Some(stack) = item_stack_by_name(world, item, 1) {
                 let velocity = {
@@ -15872,6 +15949,7 @@ fn handle_chat_command(
                                         mob.width,
                                         false,
                                         &mob.equipment_drops(),
+                                        &mob.chest_item_drops(),
                                     );
                                 }
                             }
@@ -19068,6 +19146,18 @@ fn process_play_packet(
                 0 => player.sleeping = false,
                 1 => player.sprinting = true,
                 2 => player.sprinting = false,
+                // OPEN_INVENTORY: the ridden tamed mount's horse
+                // inventory (`HasCustomInventoryScreen`).
+                5 => {
+                    if let (Some(vehicle), Some(world)) = (player.riding, world)
+                        && let Some(mob) = world.mob_entities.get(vehicle)
+                        && mob.has_mount_menu()
+                        && mob.owner.is_some()
+                        && !mob.baby
+                    {
+                        open_mount_menu(writer, player, world, &mob)?;
+                    }
+                }
                 // Start fall flying (elytra) while airborne.
                 6 => {
                     if let Some(world) = world
@@ -19174,6 +19264,20 @@ fn process_play_packet(
         }
         play::Serverbound::ContainerClick(packet)
             if player
+                .mount_menu
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            process_mount_click(writer, player, packet, world)?;
+        }
+        play::Serverbound::ContainerClose(packet)
+            if player
+                .mount_menu
+                .is_some_and(|menu| menu.container == packet.container) =>
+        {
+            close_mount_menu(writer, player, world, false)?;
+        }
+        play::Serverbound::ContainerClick(packet)
+            if player
                 .merchant
                 .as_ref()
                 .is_some_and(|menu| menu.container == packet.container) =>
@@ -19212,7 +19316,8 @@ fn process_play_packet(
                 && player.crafter.is_none()
                 && player.stonecutter.is_none()
                 && player.cartography.is_none()
-                && player.merchant.is_none() =>
+                && player.merchant.is_none()
+                && player.mount_menu.is_none() =>
         {
             if packet.state == player.inventory.state_id() {
                 let overflow = if packet.slot == 0 && packet.input == 0 && packet.button == 0 {
@@ -19592,7 +19697,14 @@ fn process_play_packet(
         | play::Serverbound::ContainerClose(_)
         | play::Serverbound::ContainerClick(_) => {}
         play::Serverbound::Interact(packet) => {
-            process_mob_interact(writer, player, packet.id, packet.hand, world)?;
+            process_mob_interact(
+                writer,
+                player,
+                packet.id,
+                packet.hand,
+                packet.secondary,
+                world,
+            )?;
         }
         play::Serverbound::MovePlayerPos(packet) => {
             update_player_movement(
@@ -22196,6 +22308,311 @@ fn send_merchant_state(
             .encode(),
         )
         .map_err(|error| format!("sync merchant menu: {error}"))
+}
+
+/// The saddle slot is active (`canUseSlot(SADDLE)`): not on llamas.
+fn mount_show_saddle(kind: &str) -> bool {
+    !matches!(kind, "minecraft:llama" | "minecraft:trader_llama")
+}
+
+/// The body slot is active: horse armour on horses, a llama's carpet.
+fn mount_show_body(kind: &str) -> bool {
+    matches!(
+        kind,
+        "minecraft:horse" | "minecraft:zombie_horse" | "minecraft:llama" | "minecraft:trader_llama"
+    )
+}
+
+/// Whether `item` fits the body slot of the kind (`isEquippableInSlot`).
+fn mount_body_fits(kind: &str, item: &str) -> bool {
+    if matches!(kind, "minecraft:llama" | "minecraft:trader_llama") {
+        item.ends_with("_carpet")
+    } else {
+        matches!(kind, "minecraft:horse" | "minecraft:zombie_horse")
+            && item.ends_with("_horse_armor")
+    }
+}
+
+/// The mount menu's own slots as the client sees them: saddle, body
+/// item, then the chest (`columns * 3`). Saddle and body are modelled
+/// by name on the mob, so their stacks are rebuilt plain; chest
+/// contents keep their components.
+fn mount_menu_slots(
+    world: &PreparedPlayWorld,
+    mob: &MobEntity,
+    columns: usize,
+) -> Vec<Option<Stack>> {
+    let mut slots = vec![
+        mob.saddled
+            .then(|| item_stack_by_name(world, "minecraft:saddle", 1))
+            .flatten(),
+        mob.body_armor
+            .as_deref()
+            .and_then(|body| item_stack_by_name(world, body, 1)),
+    ];
+    let mut chest = mob.chest_items.clone();
+    chest.resize(columns * 3, None);
+    slots.extend(chest.into_iter().take(columns * 3));
+    slots
+}
+
+/// `ServerPlayer.openHorseInventory`: the mount screen packet, then
+/// the menu's slots.
+fn open_mount_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    mob: &MobEntity,
+) -> Result<(), String> {
+    if let Some(chest) = player.open_chest {
+        close_invalid_chest_menu(writer, player, world, chest.container)?;
+    }
+    if player.crafting_table.is_some() {
+        close_crafting_table_menu(writer, player, Some(world), true)?;
+    }
+    if player.merchant.is_some() {
+        close_merchant_menu(writer, player, Some(world), true)?;
+    }
+    if player.mount_menu.is_some() {
+        close_mount_menu(writer, player, Some(world), true)?;
+    }
+    let columns = mob.mount_columns();
+    writer
+        .send(
+            &play::Clientbound::MountScreenOpen(play::MountScreenOpen {
+                container: 16,
+                columns: columns as i32,
+                entity: mob.id,
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("open mount menu: {error}"))?;
+    let menu = OpenMountMenu {
+        container: 16,
+        mob_id: mob.id,
+        columns,
+        state_id: 1,
+    };
+    player.mount_menu = Some(menu);
+    let slots = mount_menu_slots(world, mob, columns);
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.mount_menu_packet(
+                menu.container,
+                menu.state_id,
+                &slots,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("send initial mount contents: {error}"))
+}
+
+fn close_mount_menu(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: Option<&PreparedPlayWorld>,
+    notify_client: bool,
+) -> Result<(), String> {
+    let Some(menu) = player.mount_menu.take() else {
+        return Ok(());
+    };
+    if notify_client {
+        writer
+            .send(
+                &play::Clientbound::ContainerClose(play::ContainerClose {
+                    container: menu.container,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("close mount menu: {error}"))?;
+    }
+    if let Some(world) = world {
+        if let Some(stack) = player.inventory.return_carried_to_storage(|item| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        }) {
+            world.item_entities.spawn(
+                stack,
+                [
+                    player.position[0],
+                    player.position[1] + 0.25,
+                    player.position[2],
+                ],
+                [0.0, 0.1, 0.0],
+            )?;
+        }
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after closing mount menu: {error}"))?;
+    }
+    Ok(())
+}
+
+/// `AbstractMountInventoryMenu.stillValid`: the mount is alive and
+/// within the entity interaction range (3) plus 4 of the player's
+/// eyes, measured to its bounding box.
+fn mount_menu_still_valid(
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    menu: OpenMountMenu,
+) -> bool {
+    if !player.loaded || player.awaiting_teleport.is_some() {
+        return false;
+    }
+    let Some(mob) = world.mob_entities.get(menu.mob_id) else {
+        return false;
+    };
+    if mob.health <= 0.0 {
+        return false;
+    }
+    let eye = [
+        player.position[0],
+        player.position[1] + player.eye_height(),
+        player.position[2],
+    ];
+    let half = mob.width / 2.0;
+    let lo = [
+        mob.position[0] - half,
+        mob.position[1],
+        mob.position[2] - half,
+    ];
+    let hi = [
+        mob.position[0] + half,
+        mob.position[1] + mob.height,
+        mob.position[2] + half,
+    ];
+    let dist: f64 = (0..3)
+        .map(|axis| (eye[axis] - eye[axis].clamp(lo[axis], hi[axis])).powi(2))
+        .sum();
+    dist < 7.0 * 7.0
+}
+
+fn process_mount_click(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    packet: play::ContainerClick,
+    world: Option<&PreparedPlayWorld>,
+) -> Result<(), String> {
+    let Some(world) = world else {
+        return Ok(());
+    };
+    let Some(mut menu) = player.mount_menu else {
+        return Ok(());
+    };
+    if !mount_menu_still_valid(player, world, menu) {
+        return close_mount_menu(writer, player, Some(world), true);
+    }
+    let Some(mob) = world.mob_entities.get(menu.mob_id) else {
+        return close_mount_menu(writer, player, Some(world), true);
+    };
+    let mut slots = mount_menu_slots(world, &mob, menu.columns);
+    if packet.state == menu.state_id {
+        let max_stack = |item: i32| {
+            world
+                .resources
+                .item_ids
+                .name(item)
+                .map(|name| world.resources.loot.max_stack(name))
+                .unwrap_or(64)
+        };
+        let kind = mob.kind.clone();
+        let may_place = |slot: usize, item: i32| {
+            let Some(name) = world.resources.item_ids.name(item) else {
+                return false;
+            };
+            match slot {
+                0 => name == "minecraft:saddle",
+                1 => mount_body_fits(&kind, name),
+                _ => true,
+            }
+        };
+        let changed = match packet.input {
+            0 => player.inventory.click_mount_menu(
+                &mut slots,
+                mount_show_saddle(&mob.kind),
+                mount_show_body(&mob.kind),
+                packet.slot,
+                packet.button,
+                max_stack,
+                may_place,
+            ),
+            1 if matches!(packet.button, 0 | 1) => player.inventory.quick_move_mount_menu(
+                &mut slots,
+                mount_show_saddle(&mob.kind),
+                mount_show_body(&mob.kind),
+                packet.slot,
+                max_stack,
+                may_place,
+            ),
+            _ => false,
+        };
+        if changed {
+            // Write the menu's slots back on the mount, merging the
+            // chest overflow past the menu's reach back in.
+            let saddled = slots[0].is_some();
+            let body = mount_show_body(&mob.kind).then(|| {
+                slots[1]
+                    .as_ref()
+                    .and_then(|stack| world.resources.item_ids.name(stack.item))
+                    .map(str::to_owned)
+            });
+            let mut chest: Vec<Option<Stack>> = slots[2..].to_vec();
+            if mob.chest_items.len() > chest.len() {
+                let overflow = mob.chest_items[chest.len()..].to_vec();
+                chest.extend(overflow);
+            }
+            let saddle_put_on = saddled && !mob.saddled;
+            let body_put_on = body
+                .as_ref()
+                .is_some_and(|body| body.is_some() && mob.body_armor.is_none());
+            world
+                .mob_entities
+                .set_mount_contents(mob.id, saddled, body, chest);
+            if saddle_put_on {
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.horse.saddle",
+                    1.0,
+                    1.0,
+                )?;
+            } else if body_put_on {
+                let sound = if matches!(
+                    mob.kind.as_str(),
+                    "minecraft:llama" | "minecraft:trader_llama"
+                ) {
+                    "minecraft:entity.llama.swag"
+                } else {
+                    "minecraft:entity.horse.armor"
+                };
+                world.publish_named_sound(mob.position, sound, 1.0, 1.0)?;
+            }
+            world
+                .entity_chunks_to_save
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(entity_chunk(mob.position));
+        }
+    }
+    menu.state_id = menu.state_id.wrapping_add(1) & 0x7fff;
+    player.mount_menu = Some(menu);
+    let mob = world.mob_entities.get(menu.mob_id).unwrap_or(mob);
+    let slots = mount_menu_slots(world, &mob, menu.columns);
+    writer
+        .send(
+            &play::Clientbound::ContainerSetContent(player.inventory.mount_menu_packet(
+                menu.container,
+                menu.state_id,
+                &slots,
+            ))
+            .encode(),
+        )
+        .map_err(|error| format!("sync mount menu after click: {error}"))
 }
 
 fn open_merchant_menu(
@@ -28403,6 +28820,11 @@ fn validate_open_menus(
     {
         close_invalid_chest_menu(writer, player, world, menu.container)?;
     }
+    if let Some(menu) = player.mount_menu
+        && !mount_menu_still_valid(player, world, menu)
+    {
+        close_mount_menu(writer, player, Some(world), true)?;
+    }
     if player
         .crafting_table
         .as_ref()
@@ -30553,7 +30975,7 @@ fn explode_at(
     block_count: i32,
     wind: bool,
     is_solid: &dyn Fn([i32; 3]) -> bool,
-    deferred_mob_loot: &mut Vec<(String, [f64; 3], f64, Vec<String>)>,
+    deferred_mob_loot: &mut Vec<(String, [f64; 3], f64, Vec<String>, Vec<Stack>)>,
 ) -> Result<(), String> {
     world.publish_named_sound(position, "minecraft:entity.generic.explode", 4.0, 0.7)?;
     world.publish_explosion(position, radius, block_count, wind)?;
@@ -30606,6 +31028,7 @@ fn explode_at(
                     outcome.position,
                     mob.width,
                     mob.equipment_drops(),
+                    mob.chest_item_drops(),
                 ));
             } else if mob.kind == "minecraft:sulfur_cube"
                 && let Some(content) = &mob.sulfur_content

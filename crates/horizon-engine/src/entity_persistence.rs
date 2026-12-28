@@ -72,6 +72,7 @@ pub(crate) enum RestoredEntity {
         trade_uses: Vec<i32>,
         saddled: bool,
         has_chest: bool,
+        chest_items: Vec<Option<horizon_protocol::item::Stack>>,
         body_armor: Option<String>,
     },
 }
@@ -421,6 +422,34 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 },
                 saddled: number(tag.get("Saddled")).is_some_and(|value| value != 0),
                 has_chest: number(tag.get("ChestedHorse")).is_some_and(|value| value != 0),
+                // `AbstractChestedHorse` inventory: vanilla `Items`
+                // with chest-relative `Slot` 0..=14 (the data fixer
+                // already subtracted the old saddle/body offset).
+                chest_items: {
+                    let mut items: Vec<Option<horizon_protocol::item::Stack>> = Vec::new();
+                    if let Some(Tag::List(saved)) = tag.get("Items") {
+                        for entry in saved {
+                            let Some(slot) = number(entry.get("Slot")) else {
+                                continue;
+                            };
+                            if !(0..15).contains(&slot) {
+                                continue;
+                            }
+                            let Ok(stack) = nbt.read(entry) else {
+                                continue;
+                            };
+                            if stack.count <= 0 {
+                                continue;
+                            }
+                            let slot = slot as usize;
+                            if items.len() <= slot {
+                                items.resize(slot + 1, None);
+                            }
+                            items[slot] = Some(stack);
+                        }
+                    }
+                    items
+                },
                 // Vanilla equipment compound, BODY slot.
                 body_armor: match tag
                     .get("equipment")
@@ -542,7 +571,7 @@ pub(crate) fn encode_frame(
     Ok(tag)
 }
 
-pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
+pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtContext) -> Tag {
     let mut tag = base_tag(
         &mob.kind,
         mob.uuid,
@@ -657,6 +686,28 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
     }
     if mob.has_chest {
         put(&mut tag, "ChestedHorse", Tag::Byte(1));
+    }
+    // Modeled chest contents win over the preserved compound: an
+    // emptied chest must not resurrect its old `Items`.
+    if let Tag::Compound(fields) = &mut tag {
+        fields.remove(&"Items".into());
+    }
+    let chest_items: Vec<Tag> = mob
+        .chest_items
+        .iter()
+        .take(15)
+        .enumerate()
+        .filter_map(|(slot, stack)| {
+            let stack = stack.as_ref().filter(|stack| stack.count > 0)?;
+            let mut saved = nbt.write(stack).ok()?;
+            if let Tag::Compound(fields) = &mut saved {
+                fields.insert("Slot".into(), Tag::Byte(slot as i8));
+            }
+            Some(saved)
+        })
+        .collect();
+    if !chest_items.is_empty() {
+        put(&mut tag, "Items", Tag::List(chest_items));
     }
     if let Some(body_armor) = &mob.body_armor {
         put(
@@ -1018,18 +1069,71 @@ mod tests {
             trade_restock_day: -1,
             saddled: false,
             has_chest: false,
+            chest_items: Vec::new(),
             body_armor: None,
             passengers: Vec::new(),
             last_seen_pos: None,
             last_seen_tick: 0,
         };
-        let saved = encode_mob(&mob, Some(&raw));
+        let saved = encode_mob(&mob, Some(&raw), &nbt);
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));
         assert_eq!(saved.get("custom_data"), Some(&custom));
         assert!(matches!(
             decode(&saved, &nbt),
             Some(RestoredEntity::Mob { health, .. }) if health == 9.0
         ));
+    }
+
+    #[test]
+    fn chested_donkey_roundtrips_chest_contents() {
+        let builtin = Builtin {
+            registries: std::collections::HashMap::from([(
+                "minecraft:item".into(),
+                Ids::from_names(vec!["minecraft:air".into(), "minecraft:stone".into()]),
+            )]),
+        };
+        let nbt = SavedNbtContext::new(&builtin, &Dynamic::default());
+        let raw = Tag::compound([
+            ("id", Tag::String("minecraft:donkey".into())),
+            ("UUID", uuid_tag(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10)),
+            (
+                "Pos",
+                Tag::List(
+                    [1.5f64, 64.0, -2.5]
+                        .map(|v| Tag::Double(v.to_bits()))
+                        .into(),
+                ),
+            ),
+            ("ChestedHorse", Tag::Byte(1)),
+            (
+                "Items",
+                Tag::List(vec![
+                    Tag::compound([
+                        ("Slot", Tag::Byte(0)),
+                        ("id", Tag::String("minecraft:stone".into())),
+                        ("count", Tag::Int(3)),
+                    ]),
+                    Tag::compound([
+                        ("Slot", Tag::Byte(2)),
+                        ("id", Tag::String("minecraft:stone".into())),
+                        ("count", Tag::Int(2)),
+                    ]),
+                ]),
+            ),
+        ]);
+        let Some(RestoredEntity::Mob {
+            has_chest,
+            chest_items,
+            ..
+        }) = decode(&raw, &nbt)
+        else {
+            panic!("expected a supported saved donkey");
+        };
+        assert!(has_chest);
+        assert_eq!(chest_items.len(), 3);
+        assert_eq!(chest_items[0].as_ref().map(|stack| stack.count), Some(3));
+        assert!(chest_items[1].is_none());
+        assert_eq!(chest_items[2].as_ref().map(|stack| stack.count), Some(2));
     }
 
     #[test]

@@ -1480,6 +1480,39 @@ pub(crate) fn villager_profession_for(uuid: u128) -> &'static str {
     VILLAGER_PROFESSIONS[(uuid % 13) as usize]
 }
 
+/// `Panda.Gene.getRandom` over a 0..16 roll (main reference table).
+pub(crate) fn panda_gene(roll: i32) -> u8 {
+    match roll {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        4 => 6,
+        r if r < 9 => 5,
+        r if r < 11 => 4,
+        _ => 0,
+    }
+}
+
+/// `Panda.Gene.getSerializedName` by id, for `MainGene`/`HiddenGene` NBT.
+pub(crate) fn panda_gene_name(gene: u8) -> &'static str {
+    [
+        "normal",
+        "lazy",
+        "worried",
+        "playful",
+        "brown",
+        "weak",
+        "aggressive",
+    ][usize::from(gene.min(6))]
+}
+
+pub(crate) fn panda_gene_from_name(name: &str) -> u8 {
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    (0..=6)
+        .find(|gene| panda_gene_name(*gene) == name)
+        .unwrap_or(0)
+}
+
 /// Vanilla villager level thresholds (XP total to reach levels 1..=5).
 pub(crate) const VILLAGER_LEVEL_XP: [i32; 5] = [0, 10, 70, 150, 250];
 
@@ -1796,6 +1829,13 @@ pub(crate) struct MobEntity {
     /// Rabbit variant id (`RabbitType`): 0-5 coats, 99 the killer
     /// bunny (`Rabbit.Variant.EVIL`, confirmed in the official jar).
     pub(crate) rabbit_variant: u8,
+    /// Panda genes (`MainGene`/`HiddenGene` ids 0..=6: normal, lazy,
+    /// worried, playful, brown, weak, aggressive).
+    pub(crate) panda_main_gene: u8,
+    pub(crate) panda_hidden_gene: u8,
+    /// Llama coat (`Variant` 0..=3) and `Strength` 1..=5 (chest columns).
+    pub(crate) llama_variant: u8,
+    pub(crate) llama_strength: u8,
     /// Block item a sulfur cube has absorbed (its BODY equipment in
     /// vanilla); the archetype derives from the item's datapack tags.
     pub(crate) sulfur_content: Option<String>,
@@ -1981,6 +2021,35 @@ impl MobEntityStore {
                 sitting: false,
                 wool_color: 0,
                 rabbit_variant: 0,
+                panda_main_gene: if definition.kind == "minecraft:panda" {
+                    panda_gene(((uuid >> 8) % 16) as i32)
+                } else {
+                    0
+                },
+                panda_hidden_gene: if definition.kind == "minecraft:panda" {
+                    panda_gene(((uuid >> 24) % 16) as i32)
+                } else {
+                    0
+                },
+                llama_variant: if matches!(
+                    definition.kind,
+                    "minecraft:llama" | "minecraft:trader_llama"
+                ) {
+                    ((uuid >> 40) % 4) as u8
+                } else {
+                    0
+                },
+                llama_strength: if matches!(
+                    definition.kind,
+                    "minecraft:llama" | "minecraft:trader_llama"
+                ) {
+                    // `Llama.finalizeSpawn`: 4% roll strength up to 5,
+                    // the rest up to 3.
+                    let max = if uuid % 25 == 0 { 5 } else { 3 };
+                    1 + ((uuid >> 48) % max) as u8
+                } else {
+                    0
+                },
                 sulfur_content: None,
                 sulfur_fuse: 0,
                 ignited: false,
@@ -2077,6 +2146,10 @@ impl MobEntityStore {
                 sitting: false,
                 wool_color: 0,
                 rabbit_variant: 0,
+                panda_main_gene: 0,
+                panda_hidden_gene: 0,
+                llama_variant: 0,
+                llama_strength: 0,
                 sulfur_content: None,
                 sulfur_fuse: 0,
                 ignited: false,
@@ -2582,6 +2655,22 @@ impl MobEntityStore {
         }
     }
 
+    pub(crate) fn set_panda_genes(&self, id: i32, main: u8, hidden: u8) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.panda_main_gene = main.min(6);
+            mob.panda_hidden_gene = hidden.min(6);
+        }
+    }
+
+    pub(crate) fn set_llama_data(&self, id: i32, variant: u8, strength: u8) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.llama_variant = variant.min(3);
+            mob.llama_strength = strength.clamp(1, 5);
+        }
+    }
+
     pub(crate) fn set_sulfur_content(&self, id: i32, content: Option<String>) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
@@ -2998,6 +3087,20 @@ mod tests {
             .spawn(ZOMBIE, [0.5, 64.0, 0.5], 0.0, 20.0)
             .expect("spawn zombie");
         (store, id)
+    }
+
+    #[test]
+    fn panda_genes_follow_the_vanilla_table() {
+        assert_eq!(panda_gene(0), 1);
+        assert_eq!(panda_gene(3), 5);
+        assert_eq!(panda_gene(4), 6);
+        assert_eq!(panda_gene(9), 4);
+        assert_eq!(panda_gene(15), 0);
+        for gene in 0..=6 {
+            assert_eq!(panda_gene_from_name(panda_gene_name(gene)), gene);
+        }
+        assert_eq!(panda_gene_from_name("minecraft:brown"), 4);
+        assert_eq!(panda_gene_from_name("bogus"), 0);
     }
 
     #[test]

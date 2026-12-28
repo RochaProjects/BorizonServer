@@ -60,6 +60,10 @@ pub(crate) enum RestoredEntity {
         sitting: bool,
         wool_color: u8,
         rabbit_variant: u8,
+        panda_main_gene: u8,
+        panda_hidden_gene: u8,
+        llama_variant: u8,
+        llama_strength: u8,
         sulfur_content: Option<String>,
         custom_name: Option<String>,
         villager_profession: Option<String>,
@@ -356,6 +360,26 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 rabbit_variant: number(tag.get("RabbitType"))
                     .map(|value| value.clamp(0, 255) as u8)
                     .unwrap_or(0),
+                panda_main_gene: match tag.get("MainGene") {
+                    Some(Tag::String(name)) => name
+                        .to_string()
+                        .map(|name| crate::mob_entity::panda_gene_from_name(&name))
+                        .unwrap_or(0),
+                    _ => 0,
+                },
+                panda_hidden_gene: match tag.get("HiddenGene") {
+                    Some(Tag::String(name)) => name
+                        .to_string()
+                        .map(|name| crate::mob_entity::panda_gene_from_name(&name))
+                        .unwrap_or(0),
+                    _ => 0,
+                },
+                llama_variant: number(tag.get("Variant"))
+                    .map(|value| value.clamp(0, 3) as u8)
+                    .unwrap_or(0),
+                llama_strength: number(tag.get("Strength"))
+                    .map(|value| value.clamp(1, 5) as u8)
+                    .unwrap_or(1),
                 sulfur_content: match tag
                     .get("absorbedBlockItemStack")
                     .and_then(|stack| stack.get("id"))
@@ -540,6 +564,29 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
             &mut tag,
             "RabbitType",
             Tag::Int(i32::from(mob.rabbit_variant)),
+        );
+    }
+    if mob.kind == "minecraft:panda" {
+        put(
+            &mut tag,
+            "MainGene",
+            Tag::String(crate::mob_entity::panda_gene_name(mob.panda_main_gene).into()),
+        );
+        put(
+            &mut tag,
+            "HiddenGene",
+            Tag::String(crate::mob_entity::panda_gene_name(mob.panda_hidden_gene).into()),
+        );
+    }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:llama" | "minecraft:trader_llama"
+    ) {
+        put(&mut tag, "Variant", Tag::Int(i32::from(mob.llama_variant)));
+        put(
+            &mut tag,
+            "Strength",
+            Tag::Int(i32::from(mob.llama_strength.clamp(1, 5))),
         );
     }
     if let Some(content) = &mob.sulfur_content {
@@ -926,6 +973,10 @@ mod tests {
             sitting: false,
             wool_color: 0,
             rabbit_variant: 0,
+            panda_main_gene: 0,
+            panda_hidden_gene: 0,
+            llama_variant: 0,
+            llama_strength: 1,
             sulfur_content: None,
             sulfur_fuse: 0,
             ignited: false,

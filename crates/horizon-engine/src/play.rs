@@ -1834,6 +1834,10 @@ fn load_runtime_entity_chunk(
                 sitting,
                 wool_color,
                 rabbit_variant,
+                panda_main_gene,
+                panda_hidden_gene,
+                llama_variant,
+                llama_strength,
                 sulfur_content,
                 custom_name,
                 villager_profession,
@@ -1859,6 +1863,18 @@ fn load_runtime_entity_chunk(
                         }
                         if rabbit_variant != 0 {
                             stores.mob_entities.set_rabbit_variant(id, rabbit_variant);
+                        }
+                        if matches!(kind.as_str(), "minecraft:llama" | "minecraft:trader_llama") {
+                            stores
+                                .mob_entities
+                                .set_llama_data(id, llama_variant, llama_strength);
+                        }
+                        if kind == "minecraft:panda" {
+                            stores.mob_entities.set_panda_genes(
+                                id,
+                                panda_main_gene,
+                                panda_hidden_gene,
+                            );
                         }
                         if sulfur_content.is_some() {
                             stores.mob_entities.set_sulfur_content(id, sulfur_content);
@@ -30379,6 +30395,45 @@ fn send_mob_metadata(
             } else {
                 mob.wool_color as i8
             }),
+        ));
+    }
+    if mob.kind == "minecraft:panda"
+        && previous.map_or(
+            mob.panda_main_gene != 0 || mob.panda_hidden_gene != 0,
+            |prev| {
+                prev.panda_main_gene != mob.panda_main_gene
+                    || prev.panda_hidden_gene != mob.panda_hidden_gene
+            },
+        )
+    {
+        // Panda DATA_MAIN_GENE / DATA_HIDDEN_GENE (after the counters).
+        values.push((
+            21,
+            entity_data::serializer::BYTE,
+            EntityDataValue::Byte(mob.panda_main_gene as i8),
+        ));
+        values.push((
+            22,
+            entity_data::serializer::BYTE,
+            EntityDataValue::Byte(mob.panda_hidden_gene as i8),
+        ));
+    }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:llama" | "minecraft:trader_llama"
+    ) && previous.map_or(mob.llama_strength != 0 || mob.llama_variant != 0, |prev| {
+        prev.llama_strength != mob.llama_strength || prev.llama_variant != mob.llama_variant
+    }) {
+        // Llama DATA_STRENGTH_ID / DATA_VARIANT_ID.
+        values.push((
+            20,
+            entity_data::serializer::INT,
+            EntityDataValue::Int(i32::from(mob.llama_strength.clamp(1, 5))),
+        ));
+        values.push((
+            21,
+            entity_data::serializer::INT,
+            EntityDataValue::Int(i32::from(mob.llama_variant)),
         ));
     }
     if matches!(mob.kind.as_str(), "minecraft:wolf" | "minecraft:cat") {

@@ -15635,7 +15635,29 @@ fn command_tree() -> play::Commands {
         let literal = nodes.len() as i32;
         nodes.push(command_node(1, name, None, None));
         nodes[0].children.push(literal);
-        if COMMAND_NO_ARGS.contains(name) {
+        if *name == "execute" {
+            // /execute [as|at <targets>]... run <command>, as
+            // implemented (modifiers other than as/at are not
+            // modelled): `run` redirects to the root so the inner
+            // command parses with the full tree, and each modifier
+            // argument redirects back to the execute literal so
+            // modifiers chain, as vanilla's fork does.
+            let run = nodes.len() as i32;
+            let mut run_node = command_node(1, "run", None, None);
+            run_node.redirect = Some(0);
+            nodes.push(run_node);
+            nodes[literal as usize].children.push(run);
+            for modifier in ["as", "at"] {
+                let modifier_node = nodes.len() as i32;
+                nodes.push(command_node(1, modifier, None, None));
+                nodes[literal as usize].children.push(modifier_node);
+                let targets = nodes.len() as i32;
+                let mut targets_node = command_node(2, "targets", Some((6, vec![0])), None);
+                targets_node.redirect = Some(literal);
+                nodes.push(targets_node);
+                nodes[modifier_node as usize].children.push(targets);
+            }
+        } else if COMMAND_NO_ARGS.contains(name) {
             // Executable literal only.
         } else if let Some((_, chain)) = COMMAND_TYPED_ARGS.iter().find(|(cmd, _)| cmd == name) {
             let mut parent = literal;
@@ -34979,6 +35001,28 @@ mod tests {
             .map(|child| tree.nodes[*child as usize].name.as_str())
             .collect();
         assert_eq!(kinds, ["clear", "title", "subtitle", "actionbar", "args"]);
+        // /execute [as|at <targets>]... run <command>: run redirects
+        // to the root, modifier targets redirect back to execute.
+        let execute_index = *tree.nodes[0]
+            .children
+            .iter()
+            .find(|child| tree.nodes[**child as usize].name == "execute")
+            .expect("execute literal");
+        let execute = &tree.nodes[execute_index as usize];
+        let modifiers: Vec<&str> = execute
+            .children
+            .iter()
+            .map(|child| tree.nodes[*child as usize].name.as_str())
+            .collect();
+        assert_eq!(modifiers, ["run", "as", "at"]);
+        let run = &tree.nodes[execute.children[0] as usize];
+        assert_eq!(run.redirect, Some(0));
+        for modifier in &execute.children[1..] {
+            let modifier = &tree.nodes[*modifier as usize];
+            let targets = &tree.nodes[modifier.children[0] as usize];
+            assert_eq!(targets.parser, Some((6, vec![0])));
+            assert_eq!(targets.redirect, Some(execute_index));
+        }
         // The packet survives the protocol codec (acyclic, parsers
         // readable) exactly as a client would decode it.
         let encoded = play::Clientbound::Commands(tree).encode();

@@ -14876,8 +14876,9 @@ fn parse_block_coords(args: &[&str], origin: [f64; 3]) -> Option<Vec<i32>> {
 /// including vanilla aliases. The client command tree is built from
 /// this list so tab-completion offers exactly what runs. Argument
 /// grammar is typed where the implemented syntax is fixed
-/// (`COMMAND_TYPED_ARGS`, `COMMAND_SUBLITERALS`); the rest keeps one
-/// greedy string node, unlike vanilla's full Brigadier tree.
+/// (`COMMAND_TYPED_ARGS`, `COMMAND_TREES`, `COMMAND_SUBLITERALS`);
+/// the rest keeps one greedy string node, unlike vanilla's full
+/// Brigadier tree.
 const COMMAND_NAMES: &[&str] = &[
     "help",
     "?",
@@ -14974,6 +14975,9 @@ const COMMAND_SUBLITERALS: &[(&str, &[&str])] = &[
     ("advancement", &["grant", "revoke"]),
     ("recipe", &["give", "take"]),
     ("weather", &["clear", "rain", "thunder"]),
+    // Self form: /title <clear|title|subtitle|actionbar> [text].
+    ("title", &["clear", "title", "subtitle", "actionbar"]),
+    ("loot", &["give"]),
 ];
 
 /// Typed argument chains (name, parser id in the 26.3
@@ -15073,6 +15077,102 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
     // Rule and value as words, as implemented (bool/int rules share
     // the one setter).
     ("gamerule", &[("rule", 5, &[0]), ("value", 5, &[0])]),
+    // Self form: minecraft:resource sound_event; the source word and
+    // the rest of the line are accepted and ignored, as implemented.
+    (
+        "playsound",
+        &[
+            ("sound", 46, b"\x15minecraft:sound_event"),
+            ("source", 5, &[0]),
+            ("args", 20, &[]),
+        ],
+    ),
+];
+
+/// One node of a branched command grammar (`COMMAND_TREES`): a
+/// literal or a typed argument, each with its own children. Every
+/// node is executable, so trailing parts stay optional.
+enum CommandSpec {
+    Literal(&'static str, &'static [CommandSpec]),
+    Argument(&'static str, i32, &'static [u8], &'static [CommandSpec]),
+}
+use CommandSpec::{Argument as CmdArg, Literal as CmdLit};
+
+/// /tp and /teleport, the four implemented forms as vanilla branches:
+/// <location>, <destination>, <targets> <location>,
+/// <targets> <destination> (entity flags: 1 = single, 0 = multiple;
+/// minecraft:vec3 = 10).
+const TELEPORT_TREE: &[CommandSpec] = &[
+    CmdArg("location", 10, &[], &[]),
+    CmdArg("destination", 6, &[1], &[]),
+    CmdArg(
+        "targets",
+        6,
+        &[0],
+        &[
+            CmdArg("location", 10, &[], &[]),
+            CmdArg("destination", 6, &[1], &[]),
+        ],
+    ),
+];
+
+/// Branched grammars for commands whose implemented syntax mixes
+/// literals and typed arguments or has several forms. Typed as
+/// implemented, like `COMMAND_TYPED_ARGS`.
+const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
+    ("tp", TELEPORT_TREE),
+    ("teleport", TELEPORT_TREE),
+    // /attribute <target> <attribute> get [scale]
+    (
+        "attribute",
+        &[CmdArg(
+            "target",
+            6,
+            &[1],
+            &[CmdArg(
+                "attribute",
+                46,
+                b"\x13minecraft:attribute",
+                &[CmdLit("get", &[CmdArg("scale", 2, &[0], &[])])],
+            )],
+        )],
+    ),
+    // /data get entity <target> [path] (minecraft:nbt_path = 23)
+    (
+        "data",
+        &[CmdLit(
+            "get",
+            &[CmdLit(
+                "entity",
+                &[CmdArg("target", 6, &[1], &[CmdArg("path", 23, &[], &[])])],
+            )],
+        )],
+    ),
+    // /item replace entity <target> <slot> with <item> [count]
+    // (minecraft:item_slot = 34, minecraft:item_stack = 14)
+    (
+        "item",
+        &[CmdLit(
+            "replace",
+            &[CmdLit(
+                "entity",
+                &[CmdArg(
+                    "target",
+                    6,
+                    &[1],
+                    &[CmdArg(
+                        "slot",
+                        34,
+                        &[],
+                        &[CmdLit(
+                            "with",
+                            &[CmdArg("item", 14, &[], &[CmdArg("count", 3, &[0], &[])])],
+                        )],
+                    )],
+                )],
+            )],
+        )],
+    ),
 ];
 
 fn command_node(
@@ -15136,6 +15236,22 @@ fn command_tree() -> play::Commands {
                 nodes[parent as usize].children.push(index);
                 parent = index;
             }
+        } else if let Some((_, specs)) = COMMAND_TREES.iter().find(|(cmd, _)| cmd == name) {
+            fn add_specs(nodes: &mut Vec<play::CommandNode>, parent: i32, specs: &[CommandSpec]) {
+                for spec in specs {
+                    let (kind, name, parser, children) = match spec {
+                        CommandSpec::Literal(name, children) => (1, *name, None, *children),
+                        CommandSpec::Argument(name, parser, properties, children) => {
+                            (2, *name, Some((*parser, properties.to_vec())), *children)
+                        }
+                    };
+                    let index = nodes.len() as i32;
+                    nodes.push(command_node(kind, name, parser, None));
+                    nodes[parent as usize].children.push(index);
+                    add_specs(nodes, index, children);
+                }
+            }
+            add_specs(&mut nodes, literal, specs);
         } else if let Some((_, subliterals)) =
             COMMAND_SUBLITERALS.iter().find(|(cmd, _)| cmd == name)
         {
@@ -33752,12 +33868,53 @@ mod tests {
         assert_eq!(to.parser, Some((8, Vec::new())));
         let block = &tree.nodes[to.children[0] as usize];
         assert_eq!(block.parser, Some((12, Vec::new())));
-        // Multi-form commands (/tp) keep the greedy ask_server tail.
-        let tp = by_name("tp");
-        let args = &tree.nodes[tp.children[0] as usize];
-        assert_eq!(args.kind, 2);
-        assert_eq!(args.parser, Some((5, vec![2])));
-        assert_eq!(args.suggestions.as_deref(), Some("minecraft:ask_server"));
+        // /tp branches: location | destination | targets + either,
+        // covering every implemented form; /teleport mirrors it.
+        for name in ["tp", "teleport"] {
+            let tp = by_name(name);
+            let branches: Vec<(&str, Option<(i32, Vec<u8>)>)> = tp
+                .children
+                .iter()
+                .map(|child| {
+                    let node = &tree.nodes[*child as usize];
+                    (node.name.as_str(), node.parser.clone())
+                })
+                .collect();
+            assert_eq!(
+                branches,
+                [
+                    ("location", Some((10, Vec::new()))),
+                    ("destination", Some((6, vec![1]))),
+                    ("targets", Some((6, vec![0]))),
+                ],
+                "{name} branches"
+            );
+            let targets = &tree.nodes[tp.children[2] as usize];
+            let tails: Vec<&str> = targets
+                .children
+                .iter()
+                .map(|child| tree.nodes[*child as usize].name.as_str())
+                .collect();
+            assert_eq!(tails, ["location", "destination"], "{name} tails");
+        }
+        // Mixed literal/argument trees keep their shape.
+        let data = by_name("data");
+        let get = &tree.nodes[data.children[0] as usize];
+        assert_eq!((get.kind, get.name.as_str()), (1, "get"));
+        let entity = &tree.nodes[get.children[0] as usize];
+        assert_eq!((entity.kind, entity.name.as_str()), (1, "entity"));
+        let target = &tree.nodes[entity.children[0] as usize];
+        assert_eq!(target.parser, Some((6, vec![1])));
+        let path = &tree.nodes[target.children[0] as usize];
+        assert_eq!(path.parser, Some((23, Vec::new())));
+        // /title sub-literals plus the greedy fallback tail.
+        let title = by_name("title");
+        let kinds: Vec<&str> = title
+            .children
+            .iter()
+            .map(|child| tree.nodes[*child as usize].name.as_str())
+            .collect();
+        assert_eq!(kinds, ["clear", "title", "subtitle", "actionbar", "args"]);
         // The packet survives the protocol codec (acyclic, parsers
         // readable) exactly as a client would decode it.
         let encoded = play::Clientbound::Commands(tree).encode();

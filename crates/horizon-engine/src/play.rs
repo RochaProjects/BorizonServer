@@ -15266,6 +15266,11 @@ const COMMAND_NAMES: &[&str] = &[
     "whitelist",
 ];
 
+/// Commands whose handler takes no argument as implemented: the
+/// literal is executable with no children, instead of a greedy tail
+/// that would offer an argument the handler ignores.
+const COMMAND_NO_ARGS: &[&str] = &["help", "?", "list", "seed"];
+
 /// First-argument literals of commands whose handler dispatches on a
 /// fixed verb/mode word. Only verbs the handler actually implements
 /// are offered; each sub-literal keeps the greedy `args` tail for the
@@ -15550,7 +15555,9 @@ fn command_tree() -> play::Commands {
         let literal = nodes.len() as i32;
         nodes.push(command_node(1, name, None, None));
         nodes[0].children.push(literal);
-        if let Some((_, chain)) = COMMAND_TYPED_ARGS.iter().find(|(cmd, _)| cmd == name) {
+        if COMMAND_NO_ARGS.contains(name) {
+            // Executable literal only.
+        } else if let Some((_, chain)) = COMMAND_TYPED_ARGS.iter().find(|(cmd, _)| cmd == name) {
             let mut parent = literal;
             for (arg_name, parser, properties) in *chain {
                 let index = nodes.len() as i32;
@@ -34246,7 +34253,12 @@ mod tests {
         for child in &tree.nodes[0].children {
             let literal = &tree.nodes[*child as usize];
             assert!(literal.executable);
-            assert!(!literal.children.is_empty());
+            assert_eq!(
+                literal.children.is_empty(),
+                COMMAND_NO_ARGS.contains(&literal.name.as_str()),
+                "{} children",
+                literal.name
+            );
             for grandchild in &literal.children {
                 assert!(tree.nodes[*grandchild as usize].executable);
             }

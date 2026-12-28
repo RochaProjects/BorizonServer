@@ -3180,14 +3180,20 @@ impl PlayServer {
                 }
             }
         }
-        let mob_positions: Vec<(String, [f64; 3], bool, bool)> = world
+        let mob_positions: Vec<(String, [f64; 3], bool, bool, u8)> = world
             .mob_entities
             .all()
             .iter()
             .map(|mob| {
                 let hostile = crate::mob_entity::definition(&mob.kind)
                     .is_some_and(|definition| definition.hostile);
-                (mob.kind.clone(), mob.position, hostile, mob.owner.is_some())
+                (
+                    mob.kind.clone(),
+                    mob.position,
+                    hostile,
+                    mob.owner.is_some(),
+                    mob.llama_strength,
+                )
             })
             .collect();
         // AvoidEntityGoal threat lookup, shared by the retreat-path
@@ -3223,7 +3229,11 @@ impl PlayServer {
                     | "minecraft:bogged"
                     | "minecraft:parched"
                     | "minecraft:wither_skeleton"
+                    | "minecraft:wolf"
+                    | "minecraft:panda"
             ) || mob.is_killer_bunny()
+                // Only a worried panda (main gene 2, dominant) avoids.
+                || (mob.kind == "minecraft:panda" && mob.panda_main_gene != 2)
                 // CastingSpell outranks the avoid goals for the
                 // evoker/illusioner in the main reference: a caster
                 // mid-spell stands still instead of fleeing.
@@ -3280,13 +3290,14 @@ impl PlayServer {
                     AvoidThreat::Armadillo,
                     AvoidThreat::Guardian,
                     AvoidThreat::Creaking,
+                    AvoidThreat::Llama,
                 ] {
                     let Some(goal) = avoid_goal(&mob.kind, wanted, trusting) else {
                         continue;
                     };
                     let threat = mob_positions
                         .iter()
-                        .filter(|(kind, position, hostile, tamed)| {
+                        .filter(|(kind, position, hostile, tamed, llama_strength)| {
                             *position != mob.position
                                 && match wanted {
                                     // A fox only flees untamed wolves.
@@ -3302,10 +3313,20 @@ impl PlayServer {
                                         "minecraft:guardian" | "minecraft:elder_guardian"
                                     ),
                                     AvoidThreat::Creaking => kind == "minecraft:creaking",
+                                    // WolfAvoidEntityGoal canUse:
+                                    // strength >= random.nextInt(5),
+                                    // rolled here per second bucket.
+                                    AvoidThreat::Llama => {
+                                        matches!(
+                                            kind.as_str(),
+                                            "minecraft:llama" | "minecraft:trader_llama"
+                                        ) && i32::from(*llama_strength)
+                                            >= ((mob.uuid as u64 + mob.age_ticks / 20) % 5) as i32
+                                    }
                                     AvoidThreat::Player => false,
                                 }
                         })
-                        .map(|(_, position, _, _)| {
+                        .map(|(_, position, _, _, _)| {
                             let distance_squared = (0..3)
                                 .map(|axis| (position[axis] - mob.position[axis]).powi(2))
                                 .sum::<f64>();
@@ -3377,6 +3398,8 @@ impl PlayServer {
                     | "minecraft:bogged"
                     | "minecraft:parched"
                     | "minecraft:wither_skeleton"
+                    | "minecraft:wolf"
+                    | "minecraft:panda"
             ) && !mob.is_killer_bunny()
             {
                 if mob.age_ticks % 10 == 0 {
@@ -13396,6 +13419,7 @@ enum AvoidThreat {
     Armadillo,
     Guardian,
     Creaking,
+    Llama,
 }
 
 /// The avoid goals ported so far, from the reference registrations:
@@ -13548,6 +13572,25 @@ fn avoid_goal(kind: &str, threat: AvoidThreat, trusting: bool) -> Option<AvoidGo
             radius: 8.0,
             walk_modifier: 0.6,
             sprint_modifier: 1.0,
+        }),
+        // Wolf.WolfAvoidEntityGoal: untamed wolves flee llamas
+        // (24, 1.5, 1.5), gated by the llama's strength at lookup.
+        ("minecraft:wolf", AvoidThreat::Llama) if !trusting => Some(AvoidGoal {
+            radius: 24.0,
+            walk_modifier: 1.5,
+            sprint_modifier: 1.5,
+        }),
+        // Worried panda: AvoidEntityGoal(player, 8, 2.0, 2.0) and
+        // monsters at 4, gated by the worried gene at lookup.
+        ("minecraft:panda", AvoidThreat::Player) => Some(AvoidGoal {
+            radius: 8.0,
+            walk_modifier: 2.0,
+            sprint_modifier: 2.0,
+        }),
+        ("minecraft:panda", AvoidThreat::Monster) => Some(AvoidGoal {
+            radius: 4.0,
+            walk_modifier: 2.0,
+            sprint_modifier: 2.0,
         }),
         _ => None,
     }
@@ -33671,6 +33714,20 @@ mod tests {
             assert_eq!(goal.radius, 6.0);
             assert_eq!(goal.walk_modifier, 1.0);
             assert_eq!(goal.sprint_modifier, 1.2);
+        }
+        // Untamed wolves flee llamas at 24, walk/sprint 1.5; tamed
+        // wolves do not. Worried pandas flee players at 8 and
+        // monsters at 4, walk/sprint 2.0 (gene gate at lookup).
+        let goal = avoid_goal("minecraft:wolf", AvoidThreat::Llama, false).expect("wolf flees");
+        assert_eq!(goal.radius, 24.0);
+        assert_eq!(goal.walk_modifier, 1.5);
+        assert_eq!(goal.sprint_modifier, 1.5);
+        assert_eq!(avoid_goal("minecraft:wolf", AvoidThreat::Llama, true), None);
+        for (threat, radius) in [(AvoidThreat::Player, 8.0), (AvoidThreat::Monster, 4.0)] {
+            let goal = avoid_goal("minecraft:panda", threat, false).expect("panda flees");
+            assert_eq!(goal.radius, radius);
+            assert_eq!(goal.walk_modifier, 2.0);
+            assert_eq!(goal.sprint_modifier, 2.0);
         }
         // Dolphins flee guardians at 8, walk/sprint 1.0.
         let goal =

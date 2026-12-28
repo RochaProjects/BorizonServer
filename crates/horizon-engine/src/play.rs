@@ -28737,7 +28737,14 @@ fn process_player_action(
                     player.entity_id,
                     None,
                 )?;
+                // Infinity: the arrow is not consumed (vanilla still
+                // requires one arrow in the inventory to draw).
+                let infinity = player.inventory.held_enchantment_level(
+                    player.selected_slot,
+                    world.resources.infinity_enchantment_id,
+                ) > 0;
                 if player.game_mode != 1
+                    && !infinity
                     && let Some(arrow_id) = world.resources.item_ids.id("minecraft:arrow")
                 {
                     player.inventory.clear_item(arrow_id, 1);

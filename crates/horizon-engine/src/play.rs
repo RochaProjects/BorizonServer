@@ -2697,6 +2697,30 @@ impl PlayServer {
                 }
             }
         }
+        // Item-frame comparator signals (`ItemFrame.getAnalogOutput`):
+        // sync the frame store into the resident level before the
+        // redstone tick and wake comparators whose frame changed
+        // (`updateNeighbourForOutputSignal` on setItem/setRotation/
+        // dropItem, here within the same shared tick).
+        {
+            let signals: Vec<([i32; 3], u8, i32)> = world
+                .frame_entities
+                .all()
+                .iter()
+                .map(|frame| (frame.pos, frame.facing, frame.analog_output()))
+                .collect();
+            if let Some(dimension) = runtime.dimension_mut("minecraft:overworld") {
+                let changed = dimension
+                    .resident_mut()
+                    .level_mut()
+                    .set_item_frame_analog_outputs(signals);
+                for pos in changed {
+                    dimension
+                        .resident_mut()
+                        .update_neighbour_for_output_signal(&world.resources.behaviours, pos);
+                }
+            }
+        }
         runtime.tick_scheduled(&world.resources.behaviours);
         runtime.tick_random_chunks(&world.resources.behaviours);
         runtime.run_block_events(&world.resources.behaviours);

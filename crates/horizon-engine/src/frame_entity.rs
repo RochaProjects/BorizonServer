@@ -75,10 +75,8 @@ impl ItemFrameEntity {
     }
 
     /// `ItemFrame.getAnalogOutput`: 0 empty, else 1 + the rotation step.
-    /// Modelled for the comparator hook in `horizon-world`
-    /// (`item_frame_analog_output`), which the resident level does not
-    /// answer yet — comparators do not read frames on this line.
-    #[allow(dead_code)]
+    /// Synced into the resident level each shared tick so comparators
+    /// behind a conductor read it (`item_frame_analog_output`).
     pub(crate) fn analog_output(&self) -> i32 {
         if self.item.is_none() {
             0

@@ -136,6 +136,12 @@ impl<'registry> ResidentDimension<'registry> {
         self.level.set_times(game_time, day_time);
     }
 
+    /// `Level.updateNeighbourForOutputSignal(pos, block)` on this
+    /// dimension's paired level/tick owners.
+    pub fn update_neighbour_for_output_signal(&mut self, behaviours: &Behaviours, pos: BlockPos) {
+        behaviours.update_neighbour_for_output_signal(&mut self.level, &mut self.ticks, pos);
+    }
+
     /// Run vanilla scheduled block and fluid ticks for the current game time.
     /// Random ticks, block events, block entities and entity ticks remain explicit
     /// later phases for the owning engine.

@@ -636,6 +636,11 @@ pub struct ResidentLevel<'registry> {
     day_time: i64,
     game_rules: crate::gamerules::GameRules,
     ticking_levels: Levels,
+    /// `ItemFrame.getAnalogOutput` by (x, y, z, facing 3D data value),
+    /// synced by the entity owner before the redstone tick; None marks
+    /// more than one frame at the same pos/facing (`getItemFrame`
+    /// answers only for exactly one).
+    item_frame_signals: HashMap<(i32, i32, i32, u8), Option<i32>>,
 }
 
 struct ResidentColumn<'registry> {
@@ -681,6 +686,7 @@ impl<'registry> ResidentLevel<'registry> {
             day_time: 0,
             game_rules: crate::gamerules::GameRules::default(),
             ticking_levels: Levels::default(),
+            item_frame_signals: HashMap::new(),
         })
     }
 
@@ -980,6 +986,43 @@ impl<'registry> ResidentLevel<'registry> {
     pub(crate) fn set_chunk_ticking_levels(&mut self, levels: Levels) {
         self.ticking_levels = levels;
     }
+
+    /// Replace the synced item-frame comparator signals with the entity
+    /// owner's current frames (`pos`, facing 3D data value,
+    /// `getAnalogOutput`). Returns the frame positions whose signal
+    /// changed, for `updateNeighbourForOutputSignal`.
+    pub fn set_item_frame_analog_outputs(
+        &mut self,
+        signals: impl IntoIterator<Item = ([i32; 3], u8, i32)>,
+    ) -> Vec<BlockPos> {
+        let mut next: HashMap<(i32, i32, i32, u8), Option<i32>> = HashMap::new();
+        for (pos, facing, signal) in signals {
+            let key = (pos[0], pos[1], pos[2], facing);
+            match next.get(&key) {
+                None => {
+                    next.insert(key, Some(signal));
+                }
+                Some(_) => {
+                    next.insert(key, None);
+                }
+            }
+        }
+        let mut changed: Vec<BlockPos> = Vec::new();
+        for (key, signal) in &next {
+            if self.item_frame_signals.get(key) != Some(signal) {
+                changed.push(BlockPos::new(key.0, key.1, key.2));
+            }
+        }
+        for key in self.item_frame_signals.keys() {
+            if !next.contains_key(key) {
+                changed.push(BlockPos::new(key.0, key.1, key.2));
+            }
+        }
+        changed.sort_unstable_by_key(|pos| (pos.x, pos.y, pos.z));
+        changed.dedup();
+        self.item_frame_signals = next;
+        changed
+    }
 }
 
 impl LevelAccess for ResidentLevel<'_> {
@@ -989,6 +1032,13 @@ impl LevelAccess for ResidentLevel<'_> {
 
     fn game_rule_catalog(&self) -> &crate::gamerules::GameRules {
         &self.game_rules
+    }
+
+    fn item_frame_analog_output(&self, pos: BlockPos, facing: Direction) -> Option<i32> {
+        self.item_frame_signals
+            .get(&(pos.x, pos.y, pos.z, facing as u8))
+            .copied()
+            .flatten()
     }
 
     fn block_state(&self, pos: BlockPos) -> BlockStateId {

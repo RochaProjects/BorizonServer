@@ -381,6 +381,44 @@ fn resident_level_reads_writes_and_unloads_loaded_columns() {
 }
 
 #[test]
+fn resident_level_syncs_item_frame_analog_outputs() {
+    let registry = tiny_block_registry();
+    let mut level = ResidentLevel::new(&registry, -64, 384, 42).unwrap();
+    let pos = BlockPos::new(3, 64, -2);
+    // South-facing frame (3D data value 3) holding an item at rotation 0.
+    assert_eq!(
+        level.set_item_frame_analog_outputs([([3, 64, -2], 3, 1)]),
+        vec![pos]
+    );
+    assert_eq!(
+        level.item_frame_analog_output(pos, Direction::South),
+        Some(1)
+    );
+    assert_eq!(level.item_frame_analog_output(pos, Direction::North), None);
+    // Same signal again: nothing changed, no comparator wake-up.
+    assert!(
+        level
+            .set_item_frame_analog_outputs([([3, 64, -2], 3, 1)])
+            .is_empty()
+    );
+    // Rotation step changes the signal; removal clears it.
+    assert_eq!(
+        level.set_item_frame_analog_outputs([([3, 64, -2], 3, 8)]),
+        vec![pos]
+    );
+    assert_eq!(
+        level.item_frame_analog_output(pos, Direction::South),
+        Some(8)
+    );
+    assert_eq!(level.set_item_frame_analog_outputs([]), vec![pos]);
+    assert_eq!(level.item_frame_analog_output(pos, Direction::South), None);
+    // Two frames at the same pos/facing: getItemFrame answers for
+    // exactly one, so the signal reads as absent.
+    level.set_item_frame_analog_outputs([([3, 64, -2], 3, 1), ([3, 64, -2], 3, 2)]);
+    assert_eq!(level.item_frame_analog_output(pos, Direction::South), None);
+}
+
+#[test]
 fn resident_level_accepts_decoded_sections_and_keeps_world_clocks() {
     let registry = tiny_block_registry();
     let air = registry.default_state("minecraft:air").unwrap();

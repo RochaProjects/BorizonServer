@@ -4494,8 +4494,35 @@ impl PlayServer {
                 let adx = aim_x - mob.position[0];
                 let adz = aim_z - mob.position[2];
                 let aim_horizontal = (adx * adx + adz * adz).sqrt().max(0.001);
+                // LeapAtTargetGoal: a spider/wolf 2–4 blocks out leaps
+                // at the target (horizontal 0.4 toward it plus a fifth
+                // of current velocity, vertical from the goal); while
+                // airborne the leap velocity carries instead of the
+                // chase steering overwriting it.
+                let leap_roll = mob.uuid.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17)
+                    ^ (mob.age_ticks as u128).wrapping_mul(0xbf58476d1ce4e5b9);
+                let leap = leap_goal(&mob.kind).filter(|_| {
+                    leap_triggers(
+                        target_distance * target_distance,
+                        mob.on_ground,
+                        leap_roll as u64,
+                    )
+                });
+                let airborne_leap = leap_goal(&mob.kind).is_some()
+                    && !mob.on_ground
+                    && (mob.velocity[0].powi(2) + mob.velocity[2].powi(2)) > 0.0625;
+                let velocity = if leap.is_some() && horizontal > 0.001 {
+                    [
+                        dx / horizontal * 0.4 + mob.velocity[0] * 0.2,
+                        dz / horizontal * 0.4 + mob.velocity[2] * 0.2,
+                    ]
+                } else if airborne_leap {
+                    [mob.velocity[0], mob.velocity[2]]
+                } else {
+                    [adx / aim_horizontal * speed, adz / aim_horizontal * speed]
+                };
                 Some(crate::mob_entity::MobSteer {
-                    velocity: [adx / aim_horizontal * speed, adz / aim_horizontal * speed],
+                    velocity,
                     vertical_velocity: if definition.flies {
                         Some(((target.position[1] + 1.0 - mob.position[1]) * 0.1).clamp(-0.2, 0.2))
                     } else if matches!(
@@ -4513,11 +4540,13 @@ impl PlayServer {
                     } else {
                         None
                     },
-                    jump_velocity: mob.blocked_horizontal.then(|| {
-                        world
-                            .resources
-                            .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
-                            .unwrap_or(0.42)
+                    jump_velocity: leap.or_else(|| {
+                        mob.blocked_horizontal.then(|| {
+                            world
+                                .resources
+                                .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
+                                .unwrap_or(0.42)
+                        })
                     }),
                     yaw,
                 })
@@ -14236,6 +14265,26 @@ fn avoid_speed(goal: AvoidGoal, distance_squared: f64, movement_speed: f64) -> f
         goal.walk_modifier
     };
     movement_speed / 2.0 * modifier
+}
+
+/// `LeapAtTargetGoal` vertical velocity per kind: spider/cave spider,
+/// wolf and fox leap at 0.4, cat and ocelot at 0.3.
+fn leap_goal(kind: &str) -> Option<f64> {
+    match kind {
+        "minecraft:spider" | "minecraft:cave_spider" | "minecraft:wolf" | "minecraft:fox" => {
+            Some(0.4)
+        }
+        "minecraft:cat" | "minecraft:ocelot" => Some(0.3),
+        _ => None,
+    }
+}
+
+/// `LeapAtTargetGoal.canUse`: target 2–4 blocks away
+/// (`distanceToSqr` in 4..=16), on the ground, and a 1-in-5 roll
+/// (`nextInt(reducedTickDelay(5)) == 0`); the roll is the caller's
+/// deterministic hash.
+fn leap_triggers(distance_squared: f64, on_ground: bool, roll: u64) -> bool {
+    on_ground && (4.0..=16.0).contains(&distance_squared) && roll % 5 == 0
 }
 
 /// Retreat destination for AvoidEntityGoal: `distance` blocks from
@@ -35077,6 +35126,23 @@ mod tests {
         assert_eq!(sky_darken(12_000), 6);
         assert_eq!(sky_darken(18_000), 11);
         assert_eq!(sky_darken(24_000 + 18_000), 11);
+    }
+
+    #[test]
+    fn leap_at_target_matches_vanilla_kinds_and_window() {
+        assert_eq!(leap_goal("minecraft:spider"), Some(0.4));
+        assert_eq!(leap_goal("minecraft:cave_spider"), Some(0.4));
+        assert_eq!(leap_goal("minecraft:wolf"), Some(0.4));
+        assert_eq!(leap_goal("minecraft:fox"), Some(0.4));
+        assert_eq!(leap_goal("minecraft:cat"), Some(0.3));
+        assert_eq!(leap_goal("minecraft:ocelot"), Some(0.3));
+        assert_eq!(leap_goal("minecraft:zombie"), None);
+        // Window: distanceToSqr 4..=16, grounded, 1-in-5 roll.
+        assert!(leap_triggers(9.0, true, 10));
+        assert!(!leap_triggers(9.0, true, 11));
+        assert!(!leap_triggers(3.9, true, 10));
+        assert!(!leap_triggers(16.1, true, 10));
+        assert!(!leap_triggers(9.0, false, 10));
     }
 
     #[test]

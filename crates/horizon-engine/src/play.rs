@@ -14849,6 +14849,45 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
     ("deop", &[("target", 7, &[])]),
     ("ban", &[("target", 7, &[]), ("reason", 20, &[])]),
     ("pardon", &[("target", 7, &[])]),
+    // minecraft:block_pos x2, minecraft:block_state.
+    (
+        "fill",
+        &[("from", 8, &[]), ("to", 8, &[]), ("block", 12, &[])],
+    ),
+    // minecraft:block_pos x3.
+    (
+        "clone",
+        &[("begin", 8, &[]), ("end", 8, &[]), ("destination", 8, &[])],
+    ),
+    // Self form: minecraft:entity (single), brigadier:float >= 0
+    // (flags byte: min present; f32 big-endian).
+    (
+        "damage",
+        &[("target", 6, &[1]), ("amount", 1, &[1, 0, 0, 0, 0])],
+    ),
+    // Self form: minecraft:entity (single), minecraft:rotation.
+    ("rotate", &[("target", 6, &[1]), ("rotation", 29, &[])]),
+    // minecraft:objective, then the implemented mode word and value.
+    (
+        "trigger",
+        &[
+            ("objective", 24, &[]),
+            ("mode", 5, &[0]),
+            ("value", 3, &[0]),
+        ],
+    ),
+    // Self form: minecraft:vec2, brigadier:float >= 0 twice.
+    (
+        "spreadplayers",
+        &[
+            ("center", 11, &[]),
+            ("spreadDistance", 1, &[1, 0, 0, 0, 0]),
+            ("maxRange", 1, &[1, 0, 0, 0, 0]),
+        ],
+    ),
+    // Rule and value as words, as implemented (bool/int rules share
+    // the one setter).
+    ("gamerule", &[("rule", 5, &[0]), ("value", 5, &[0])]),
 ];
 
 fn command_node(
@@ -33410,9 +33449,17 @@ mod tests {
             .map(|child| tree.nodes[*child as usize].name.as_str())
             .collect();
         assert_eq!(verbs, ["set", "add", "query", "args"]);
-        // Untyped commands keep the greedy ask_server tail.
-        let gamerule = by_name("gamerule");
-        let args = &tree.nodes[gamerule.children[0] as usize];
+        // Typed chain: /fill <block_pos> <block_pos> <block_state>.
+        let fill = by_name("fill");
+        let from = &tree.nodes[fill.children[0] as usize];
+        assert_eq!(from.parser, Some((8, Vec::new())));
+        let to = &tree.nodes[from.children[0] as usize];
+        assert_eq!(to.parser, Some((8, Vec::new())));
+        let block = &tree.nodes[to.children[0] as usize];
+        assert_eq!(block.parser, Some((12, Vec::new())));
+        // Multi-form commands (/tp) keep the greedy ask_server tail.
+        let tp = by_name("tp");
+        let args = &tree.nodes[tp.children[0] as usize];
         assert_eq!(args.kind, 2);
         assert_eq!(args.parser, Some((5, vec![2])));
         assert_eq!(args.suggestions.as_deref(), Some("minecraft:ask_server"));

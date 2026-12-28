@@ -16219,9 +16219,6 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
             ("maxRange", 1, &[1, 0, 0, 0, 0]),
         ],
     ),
-    // Rule and value as words, as implemented (bool/int rules share
-    // the one setter).
-    ("gamerule", &[("rule", 5, &[0]), ("value", 5, &[0])]),
     // Self form: minecraft:resource sound_event; the source word and
     // the rest of the line are accepted and ignored, as implemented.
     (
@@ -16798,7 +16795,32 @@ fn command_tree() -> play::Commands {
         let literal = nodes.len() as i32;
         nodes.push(command_node(1, name, None, None));
         nodes[0].children.push(literal);
-        if *name == "execute" {
+        if *name == "gamerule" {
+            // One literal per catalog rule without experimental
+            // features, each with the value parser the handler
+            // enforces: brigadier:bool (0) or brigadier:integer (3)
+            // bounded to the rule's min..=max. The feature-gated
+            // `max_minecart_speed` is not offered: the tree is built
+            // without the world's feature set, and the handler
+            // refuses it when the feature is off.
+            for rule in horizon_world::gamerules::RULES {
+                let rule_node = nodes.len() as i32;
+                nodes.push(command_node(1, rule.name, None, None));
+                nodes[literal as usize].children.push(rule_node);
+                let parser = match rule.default {
+                    horizon_world::gamerules::Value::Bool(_) => (0, Vec::new()),
+                    horizon_world::gamerules::Value::Int(_) => {
+                        let mut properties = vec![3];
+                        properties.extend_from_slice(&rule.min.to_be_bytes());
+                        properties.extend_from_slice(&rule.max.to_be_bytes());
+                        (3, properties)
+                    }
+                };
+                let value = nodes.len() as i32;
+                nodes.push(command_node(2, "value", Some(parser), None));
+                nodes[rule_node as usize].children.push(value);
+            }
+        } else if *name == "execute" {
             // /execute [as|at <targets>]... run <command>, as
             // implemented (modifiers other than as/at are not
             // modelled): `run` redirects to the root so the inner
@@ -36296,6 +36318,65 @@ mod tests {
             assert_eq!(targets.parser, Some((6, vec![0])));
             assert_eq!(targets.redirect, Some(execute_index));
         }
+        // /gamerule offers exactly the catalog rules without
+        // experimental features, each a literal whose only child is
+        // the value parser the handler enforces (bool, or integer
+        // bounded to the rule's min..=max). The feature-gated
+        // max_minecart_speed stays out.
+        let gamerule = by_name("gamerule");
+        let rule_names: Vec<&str> = gamerule
+            .children
+            .iter()
+            .map(|child| tree.nodes[*child as usize].name.as_str())
+            .collect();
+        let catalog: Vec<&str> = horizon_world::gamerules::RULES
+            .iter()
+            .map(|rule| rule.name)
+            .collect();
+        assert_eq!(rule_names, catalog);
+        assert!(!rule_names.contains(&"max_minecart_speed"));
+        for (child, rule) in gamerule
+            .children
+            .iter()
+            .zip(horizon_world::gamerules::RULES)
+        {
+            let node = &tree.nodes[*child as usize];
+            assert_eq!(node.kind, 1, "{} literal", rule.name);
+            assert_eq!(node.children.len(), 1, "{} value child", rule.name);
+            let value = &tree.nodes[node.children[0] as usize];
+            assert_eq!(value.name, "value");
+            let expected = match rule.default {
+                horizon_world::gamerules::Value::Bool(_) => (0, Vec::new()),
+                horizon_world::gamerules::Value::Int(_) => {
+                    let mut properties = vec![3];
+                    properties.extend_from_slice(&rule.min.to_be_bytes());
+                    properties.extend_from_slice(&rule.max.to_be_bytes());
+                    (3, properties)
+                }
+            };
+            assert_eq!(value.parser, Some(expected), "{} parser", rule.name);
+            assert!(value.children.is_empty(), "{} tail", rule.name);
+        }
+        // Anchors independent of the catalog wiring: a bool rule, an
+        // unbounded-above int rule and a tightly bounded one.
+        let value_parser = |rule: &str| {
+            let node = gamerule
+                .children
+                .iter()
+                .map(|child| &tree.nodes[*child as usize])
+                .find(|node| node.name == rule)
+                .expect("rule literal");
+            tree.nodes[node.children[0] as usize].parser.clone()
+        };
+        assert_eq!(value_parser("advance_time"), Some((0, Vec::new())));
+        assert_eq!(
+            value_parser("random_tick_speed"),
+            Some((3, vec![3, 0, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff]))
+        );
+        assert_eq!(
+            value_parser("max_snow_accumulation_height"),
+            Some((3, vec![3, 0, 0, 0, 0, 0, 0, 0, 8]))
+        );
         // The packet survives the protocol codec (acyclic, parsers
         // readable) exactly as a client would decode it.
         let encoded = play::Clientbound::Commands(tree).encode();

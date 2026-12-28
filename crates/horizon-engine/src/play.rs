@@ -5906,6 +5906,65 @@ impl PlayServer {
                         definition.max_health / 2.0,
                     ) {
                         world.mob_entities.set_baby(baby_id);
+                        // Panda `setGeneFromParents` / llama
+                        // `getBreedOffspring`: the baby inherits
+                        // instead of rolling fresh genes/strength.
+                        {
+                            use horizon_core::random::RandomSource as _;
+                            let mut random = world
+                                .loot_random
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if first.kind == "minecraft:panda" {
+                                let one_of = |parent: &MobEntity,
+                                              random: &mut horizon_core::random::LegacyRandom| {
+                                    if random.next_boolean() {
+                                        parent.panda_main_gene
+                                    } else {
+                                        parent.panda_hidden_gene
+                                    }
+                                };
+                                let (mut main, mut hidden) = if random.next_boolean() {
+                                    let main = one_of(first, &mut random);
+                                    (main, one_of(partner, &mut random))
+                                } else {
+                                    let main = one_of(partner, &mut random);
+                                    (main, one_of(first, &mut random))
+                                };
+                                if random.next_int_bound(32).unwrap_or(1) == 0 {
+                                    main = crate::mob_entity::panda_gene(
+                                        random.next_int_bound(16).unwrap_or(0),
+                                    );
+                                }
+                                if random.next_int_bound(32).unwrap_or(1) == 0 {
+                                    hidden = crate::mob_entity::panda_gene(
+                                        random.next_int_bound(16).unwrap_or(0),
+                                    );
+                                }
+                                world.mob_entities.set_panda_genes(baby_id, main, hidden);
+                            } else if matches!(
+                                first.kind.as_str(),
+                                "minecraft:llama" | "minecraft:trader_llama"
+                            ) {
+                                let top = i32::from(
+                                    first.llama_strength.max(partner.llama_strength).max(1),
+                                );
+                                let mut strength = random.next_int_bound(top).unwrap_or(0) + 1;
+                                if random.next_float() < 0.03 {
+                                    strength += 1;
+                                }
+                                let variant = if random.next_boolean() {
+                                    first.llama_variant
+                                } else {
+                                    partner.llama_variant
+                                };
+                                world.mob_entities.set_llama_data(
+                                    baby_id,
+                                    variant,
+                                    strength.clamp(1, 5) as u8,
+                                );
+                            }
+                        }
                         world
                             .entity_chunks_to_save
                             .lock()

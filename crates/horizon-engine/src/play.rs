@@ -56,7 +56,7 @@ use std::{
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -1880,6 +1880,7 @@ fn load_runtime_entity_chunk(
                 has_chest,
                 chest_items,
                 body_armor,
+                trusted,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
                     .ok_or_else(|| format!("mob kind {kind} lost its definition during restore"));
@@ -1928,6 +1929,9 @@ fn load_runtime_entity_chunk(
                         }
                         if body_armor.is_some() {
                             stores.mob_entities.set_body_armor(id, body_armor);
+                        }
+                        if trusted.iter().any(Option::is_some) {
+                            stores.mob_entities.set_trusted(id, trusted);
                         }
                         stores.mob_entities.set_villager_data(
                             id,
@@ -2221,6 +2225,14 @@ struct BroadcastedPlayer {
     experience_total: i32,
 }
 
+/// Monotonic hurt sequence standing in for vanilla's
+/// `lastHurtByMobTimestamp` (game time): DefendTrusted only needs
+/// to tell a new hurt from the one already defended.
+fn next_hurt_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Default)]
 struct PlayerBroadcast {
     /// entity_id → current snapshot; also used as the tab-list.
@@ -2245,6 +2257,10 @@ struct PlayerBroadcast {
     /// `crafter_recipe_crafted` events queued by the shared crafter
     /// tick for nearby players: (recipe id, ingredient item ids).
     pending_crafter_crafted: Mutex<HashMap<i32, VecDeque<(String, Vec<String>)>>>,
+    /// `LivingEntity.getLastHurtByMob` for players: victim entity ID
+    /// to (attacker entity ID, hurt sequence, when). Kept 100 ticks
+    /// (5 s), as `LivingEntity.tick` keeps it.
+    hurt_by: Mutex<HashMap<i32, (i32, u64, std::time::Instant)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -2325,6 +2341,32 @@ impl PlayerBroadcast {
             true
         } else {
             false
+        }
+    }
+
+    /// Record who last hurt a player (mob melee, player melee).
+    fn record_hurt_by(&self, victim: i32, attacker: i32) {
+        self.hurt_by
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                victim,
+                (attacker, next_hurt_seq(), std::time::Instant::now()),
+            );
+    }
+
+    /// The attacker's entity ID and hurt sequence, while fresh.
+    fn hurt_by(&self, victim: i32) -> Option<(i32, u64)> {
+        let mut hurt_by = self.hurt_by.lock().unwrap_or_else(|e| e.into_inner());
+        match hurt_by.get(&victim) {
+            Some((attacker, seq, at)) if at.elapsed() <= std::time::Duration::from_secs(5) => {
+                Some((*attacker, *seq))
+            }
+            Some(_) => {
+                hurt_by.remove(&victim);
+                None
+            }
+            None => None,
         }
     }
 
@@ -3323,6 +3365,7 @@ impl PlayServer {
                         // and not one it trusts (owner here).
                         mob.kind != "minecraft:fox"
                             || (player.pose != PlayerPose::Crouching
+                                && !crate::mob_entity::fox_trusts(mob.trusted, player.uuid)
                                 && !mob
                                     .owner
                                     .as_deref()
@@ -3364,6 +3407,14 @@ impl PlayServer {
                     AvoidThreat::Creaking,
                     AvoidThreat::Llama,
                 ] {
+                    // Fox wolf/polar-bear avoid goals carry
+                    // `when(!DEFENDING)` in the main registration.
+                    if mob.kind == "minecraft:fox"
+                        && mob.defending
+                        && matches!(wanted, AvoidThreat::Wolf | AvoidThreat::PolarBear)
+                    {
+                        continue;
+                    }
                     let Some(goal) = avoid_goal(&mob.kind, wanted, trusting) else {
                         continue;
                     };
@@ -3437,6 +3488,118 @@ impl PlayServer {
             }
             None
         };
+        // Fox DefendTrusted acquisition (target priority 3, above
+        // the prey goals): the first trusted entity still present
+        // decides, as vanilla returns from inside its loop; only a
+        // new hurt of it starts the goal, rolling 1-in-10 per tick.
+        // The attacker rides in `prey_target` so hunt steering, the
+        // leap and the bite apply unchanged; the goal continues
+        // unseen (`mustSee` false) while the attacker lives inside
+        // follow range. A player attacker is not modeled (the hunt
+        // steering is mob-only), nor the DEFENDING metadata flag.
+        {
+            let snapshot = world.mob_entities.all();
+            let players = world.player_broadcast.all();
+            for fox in snapshot.iter().filter(|mob| mob.kind == "minecraft:fox") {
+                let follow_range = world
+                    .resources
+                    .entity_attribute_default(&fox.kind, "minecraft:follow_range")
+                    .unwrap_or(16.0);
+                if fox.defending {
+                    let keep = fox.prey_target.is_some_and(|id| {
+                        snapshot.iter().any(|mob| {
+                            mob.id == id
+                                && mob.health > 0.0
+                                && (0..3)
+                                    .map(|axis| (mob.position[axis] - fox.position[axis]).powi(2))
+                                    .sum::<f64>()
+                                    <= follow_range * follow_range
+                        })
+                    });
+                    if keep {
+                        continue;
+                    }
+                    world.mob_entities.set_defend_target(fox.id, None, 0);
+                }
+                if !fox.trusted.iter().any(Option::is_some) {
+                    continue;
+                }
+                let roll = fox.uuid.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(41)
+                    ^ (fox.age_ticks as u128).wrapping_mul(0xbf58476d1ce4e5b9);
+                if (roll as u64) % 10 != 0 {
+                    continue;
+                }
+                // First trusted entity present decides.
+                let mut hurt = None;
+                for uuid in fox.trusted.into_iter().flatten() {
+                    if let Some(player) = players.iter().find(|player| player.uuid == uuid) {
+                        hurt = world.player_broadcast.hurt_by(player.entity_id);
+                        break;
+                    }
+                    if let Some(trusted) = snapshot.iter().find(|mob| mob.uuid == uuid) {
+                        hurt = trusted.hurt_by.map(|(attacker, seq, _)| (attacker, seq));
+                        break;
+                    }
+                }
+                let Some((attacker_id, seq)) = hurt else {
+                    continue;
+                };
+                let Some(attacker) = snapshot
+                    .iter()
+                    .find(|mob| mob.id == attacker_id && mob.id != fox.id)
+                else {
+                    continue;
+                };
+                let distance_squared = (0..3)
+                    .map(|axis| (attacker.position[axis] - fox.position[axis]).powi(2))
+                    .sum::<f64>();
+                let line_of_sight = has_line_of_sight(
+                    [
+                        fox.position[0],
+                        fox.position[1] + fox.height * 0.85,
+                        fox.position[2],
+                    ],
+                    [
+                        attacker.position[0],
+                        attacker.position[1] + 0.5,
+                        attacker.position[2],
+                    ],
+                    |cell| {
+                        let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                        resident.level().is_loaded(pos)
+                            && world
+                                .resources
+                                .behaviours
+                                .facts(resident.level().block_state(pos))
+                                .flags
+                                & state_flags::FULL_COLLISION
+                                != 0
+                    },
+                );
+                if fox_can_defend(
+                    seq,
+                    fox.defend_hurt_seq,
+                    attacker.health > 0.0,
+                    crate::mob_entity::fox_trusts(fox.trusted, attacker.uuid),
+                    attacker.kind == "minecraft:ghast",
+                    distance_squared,
+                    follow_range,
+                    line_of_sight,
+                ) {
+                    world
+                        .mob_entities
+                        .set_defend_target(fox.id, Some(attacker.id), seq);
+                    // `start`: growl at its feet and wake up (no
+                    // sleeping model to clear here).
+                    world.publish_named_sound(
+                        fox.position,
+                        "minecraft:entity.fox.aggro",
+                        1.0,
+                        1.0,
+                    )?;
+                }
+            }
+        }
         // Prey hunting acquisition (`NearestAttackableTargetGoal`):
         // a wild cat/ocelot/fox/wolf (a tamed wolf only for the
         // skeleton goal) rolls 1-in-interval per tick to
@@ -3461,6 +3624,11 @@ impl PlayServer {
                 // `NonTameRandomTargetGoal`: a tamed cat never hunts
                 // prey, and a tamed wolf only keeps the skeleton
                 // goal, which has no NonTame wrapper in the main.
+                // DefendTrusted (3) outranks every prey goal: a
+                // defending fox keeps its attacker.
+                if predator.kind == "minecraft:fox" && predator.defending {
+                    continue;
+                }
                 let tamed = predator.owner.is_some();
                 if predator.kind == "minecraft:cat" && tamed {
                     if predator.prey_target.is_some() {
@@ -4977,6 +5145,9 @@ impl PlayServer {
                 | "minecraft:ravager" => 0.9,
                 _ => 0.4,
             };
+            world
+                .player_broadcast
+                .record_hurt_by(target.entity_id, mob.id);
             world.player_broadcast.queue_attack(
                 target.entity_id,
                 PendingPlayerAttack {
@@ -5078,6 +5249,9 @@ impl PlayServer {
                 [dx / horizontal * 0.6, 0.5, dz / horizontal * 0.6],
             ) {
                 world
+                    .mob_entities
+                    .record_hurt_by(target.id, golem.id, next_hurt_seq());
+                world
                     .entity_chunks_to_save
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -5124,7 +5298,9 @@ impl PlayServer {
             else {
                 continue;
             };
-            if prey_goal(&predator.kind, &prey.kind, prey.baby, prey.in_water, false).is_none() {
+            if prey_goal(&predator.kind, &prey.kind, prey.baby, prey.in_water, false).is_none()
+                && !(predator.kind == "minecraft:fox" && predator.defending)
+            {
                 continue;
             }
             let distance_squared = (0..3)
@@ -5184,6 +5360,9 @@ impl PlayServer {
                 damage,
                 [dx / horizontal * 0.4, 0.4, dz / horizontal * 0.4],
             ) {
+                world
+                    .mob_entities
+                    .record_hurt_by(prey.id, predator.id, next_hurt_seq());
                 world
                     .entity_chunks_to_save
                     .lock()
@@ -6557,6 +6736,27 @@ impl PlayServer {
                                     );
                                 }
                                 world.mob_entities.set_panda_genes(baby_id, main, hidden);
+                            } else if first.kind == "minecraft:fox" {
+                                // `FoxBreedGoal.breed`: the baby trusts
+                                // the player who fed this fox into love
+                                // and, when another, its partner's.
+                                let players = world.player_broadcast.all();
+                                let uuid_of = |entity_id: Option<i32>| {
+                                    entity_id.and_then(|id| {
+                                        players
+                                            .iter()
+                                            .find(|player| player.entity_id == id)
+                                            .map(|player| player.uuid)
+                                    })
+                                };
+                                if let Some(uuid) = uuid_of(first.love_caused_by) {
+                                    world.mob_entities.add_trusted(baby_id, uuid);
+                                }
+                                if partner.love_caused_by != first.love_caused_by
+                                    && let Some(uuid) = uuid_of(partner.love_caused_by)
+                                {
+                                    world.mob_entities.add_trusted(baby_id, uuid);
+                                }
                             } else if matches!(
                                 first.kind.as_str(),
                                 "minecraft:llama" | "minecraft:trader_llama"
@@ -13016,6 +13216,9 @@ fn process_player_attack(
         let dx = target.position[0] - attacker.position[0];
         let dz = target.position[2] - attacker.position[2];
         let source_yaw = (-(dx as f32)).atan2(dz as f32).to_degrees();
+        world
+            .player_broadcast
+            .record_hurt_by(target_id, attacker.entity_id);
         world.player_broadcast.queue_attack(
             target_id,
             PendingPlayerAttack {
@@ -13066,6 +13269,9 @@ fn process_player_attack(
     let Some(outcome) = world.mob_entities.hurt(target_id, damage as f32, knockback) else {
         return Ok(());
     };
+    world
+        .mob_entities
+        .record_hurt_by(target_id, attacker.entity_id, next_hurt_seq());
     // The mob's chunk must be rewritten even if it died before any autosave
     // tracked it, or the saved compound would resurrect it.
     world
@@ -13832,7 +14038,12 @@ fn process_mob_interact(
             world.mob_entities.remove(target_id);
             world.publish_named_sound(mob.position, "minecraft:item.bucket.fill_fish", 1.0, 1.0)?;
         }
-        ("minecraft:fox", "minecraft:sweet_berries" | "minecraft:glow_berries") => {
+        // A hurt fox eats the berries to heal; a healthy one falls
+        // in love in the breeding arm below (`Animal.mobInteract`
+        // breeding food, sweet and glow berries are `Fox.isFood`).
+        ("minecraft:fox", "minecraft:sweet_berries" | "minecraft:glow_berries")
+            if mob.health < mob.max_health =>
+        {
             if !creative {
                 player.inventory.consume_hand(hand, player.selected_slot);
                 sync_inventory = true;
@@ -14056,7 +14267,10 @@ fn process_mob_interact(
                     | ("minecraft:llama", "minecraft:hay_block")
                     | ("minecraft:goat", "minecraft:wheat")
                     | ("minecraft:panda", "minecraft:bamboo")
-                    | ("minecraft:fox", "minecraft:sweet_berries")
+                    | (
+                        "minecraft:fox",
+                        "minecraft:sweet_berries" | "minecraft:glow_berries"
+                    )
                     | ("minecraft:turtle", "minecraft:seagrass")
                     | ("minecraft:axolotl", "minecraft:tropical_fish_bucket")
             ) =>
@@ -14692,6 +14906,37 @@ fn leap_triggers(distance_squared: f64, on_ground: bool, roll: u64) -> bool {
 /// (`NearestAttackableTargetGoal`); the fish goal's interval is 20,
 /// the rest default to 10. Tame gating (`NonTameRandomTargetGoal`)
 /// is the caller's.
+/// `Fox.DefendTrustedTargetGoal` registration priority: above every
+/// prey goal (land/fish 4/6), so defending preempts hunting.
+#[cfg(test)]
+const FOX_DEFEND_PRIORITY: u8 = 3;
+
+/// `DefendTrustedTargetGoal.canUse` + `canAttack` for a mob attacker,
+/// as the main models it: only a new hurt of the trusted entity
+/// starts the goal, the attacker must be alive inside follow range
+/// and seen (`TargetingConditions.forCombat().range(followRange)`),
+/// never a trusted entity itself and never a ghast
+/// (`Mob.canAttack`). The acquisition roll (1-in-10, the
+/// `NearestAttackableTargetGoal` interval) is the caller's.
+#[allow(clippy::too_many_arguments)]
+fn fox_can_defend(
+    hurt_seq: u64,
+    last_defended_seq: u64,
+    attacker_alive: bool,
+    attacker_trusted: bool,
+    attacker_is_ghast: bool,
+    distance_squared: f64,
+    follow_range: f64,
+    line_of_sight: bool,
+) -> bool {
+    hurt_seq != last_defended_seq
+        && attacker_alive
+        && !attacker_trusted
+        && !attacker_is_ghast
+        && distance_squared <= follow_range * follow_range
+        && line_of_sight
+}
+
 fn prey_goal(
     predator: &str,
     prey: &str,
@@ -28673,7 +28918,10 @@ fn is_breeding_food(kind: &str, item: &str) -> bool {
             )
             | ("minecraft:llama", "minecraft:hay_block")
             | ("minecraft:panda", "minecraft:bamboo")
-            | ("minecraft:fox", "minecraft:sweet_berries")
+            | (
+                "minecraft:fox",
+                "minecraft:sweet_berries" | "minecraft:glow_berries"
+            )
             | ("minecraft:turtle", "minecraft:seagrass")
     )
 }
@@ -36242,6 +36490,38 @@ mod tests {
             hunt_speed_modifier("minecraft:ocelot", "minecraft:chicken", 400.0),
             0.8
         );
+    }
+
+    #[test]
+    fn fox_defend_trusted_matches_main_registration() {
+        // Priority 3 sits above every fox prey goal (4/6).
+        assert_eq!(FOX_DEFEND_PRIORITY, 3);
+        for prey in ["minecraft:chicken", "minecraft:cod"] {
+            let (priority, _) =
+                prey_goal("minecraft:fox", prey, false, true, false).expect("fox prey");
+            assert!(FOX_DEFEND_PRIORITY < priority);
+        }
+        // Trusted slots: first free, then second, third replaces it.
+        let mut trusted = [None; 2];
+        trusted = crate::mob_entity::fox_add_trusted(trusted, 11);
+        trusted = crate::mob_entity::fox_add_trusted(trusted, 22);
+        assert_eq!(trusted, [Some(11), Some(22)]);
+        trusted = crate::mob_entity::fox_add_trusted(trusted, 33);
+        assert_eq!(trusted, [Some(11), Some(33)]);
+        assert!(crate::mob_entity::fox_trusts(trusted, 33));
+        assert!(!crate::mob_entity::fox_trusts(trusted, 22));
+        // canUse/canAttack: a new hurt, alive attacker inside follow
+        // range and seen starts the goal; each refusal alone blocks.
+        let can = |seq, last, alive, trusted_atk, ghast, dist2, los| {
+            fox_can_defend(seq, last, alive, trusted_atk, ghast, dist2, 16.0, los)
+        };
+        assert!(can(5, 0, true, false, false, 25.0, true));
+        assert!(!can(5, 5, true, false, false, 25.0, true), "same hurt");
+        assert!(!can(5, 0, false, false, false, 25.0, true), "dead");
+        assert!(!can(5, 0, true, true, false, 25.0, true), "trusted");
+        assert!(!can(5, 0, true, false, true, 25.0, true), "ghast");
+        assert!(!can(5, 0, true, false, false, 289.0, true), "range");
+        assert!(!can(5, 0, true, false, false, 25.0, false), "sight");
     }
 
     #[test]

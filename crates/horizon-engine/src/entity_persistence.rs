@@ -74,6 +74,8 @@ pub(crate) enum RestoredEntity {
         has_chest: bool,
         chest_items: Vec<Option<horizon_protocol::item::Stack>>,
         body_armor: Option<String>,
+        /// Fox `Trusted` UUIDs, slot-folded (`addTrustedEntity`).
+        trusted: [Option<u128>; 2],
     },
 }
 
@@ -451,6 +453,20 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                     items
                 },
                 // Vanilla equipment compound, BODY slot.
+                // `Fox.readAdditionalSaveData`: clearTrusted, then
+                // addTrustedEntity for each of `Trusted`.
+                trusted: {
+                    let mut trusted = [None; 2];
+                    if let Some(Tag::List(entries)) = tag.get("Trusted") {
+                        for uuid in entries
+                            .iter()
+                            .filter_map(|entry| uuid_from_tag(Some(entry)))
+                        {
+                            trusted = crate::mob_entity::fox_add_trusted(trusted, uuid);
+                        }
+                    }
+                    trusted
+                },
                 body_armor: match tag
                     .get("equipment")
                     .and_then(|equipment| equipment.get("body"))
@@ -725,6 +741,16 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
     if let Some(owner) = &mob.owner {
         put(&mut tag, "OwnerName", Tag::String(owner.as_str().into()));
         put(&mut tag, "Sitting", Tag::Byte(i8::from(mob.sitting)));
+    }
+    if mob.kind == "minecraft:fox" {
+        // `Fox.addAdditionalSaveData`: the trusted UUIDs as a list
+        // of int arrays (`TRUSTED_LIST_CODEC`); modeled state wins
+        // over the preserved compound.
+        put(
+            &mut tag,
+            "Trusted",
+            Tag::List(mob.trusted.into_iter().flatten().map(uuid_tag).collect()),
+        );
     }
     tag
 }
@@ -1075,6 +1101,10 @@ mod tests {
             last_seen_pos: None,
             last_seen_tick: 0,
             prey_target: None,
+            trusted: [None; 2],
+            hurt_by: None,
+            defending: false,
+            defend_hurt_seq: 0,
         };
         let saved = encode_mob(&mob, Some(&raw), &nbt);
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

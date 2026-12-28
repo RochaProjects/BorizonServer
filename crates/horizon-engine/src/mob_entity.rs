@@ -1894,6 +1894,33 @@ pub(crate) struct MobEntity {
     /// currently targets (`NearestAttackableTargetGoal`); runtime
     /// only, re-acquired after restart.
     pub(crate) prey_target: Option<i32>,
+    /// Fox trusted UUIDs (`DATA_TRUSTED_ID_0/1`, persisted as the
+    /// vanilla `Trusted` list); empty for other kinds.
+    pub(crate) trusted: [Option<u128>; 2],
+    /// Who last hurt this mob (`LivingEntity.getLastHurtByMob`):
+    /// attacker entity ID, hurt sequence and this mob's age tick then;
+    /// cleared after 100 ticks, as `LivingEntity.tick` keeps it.
+    pub(crate) hurt_by: Option<(i32, u64, u64)>,
+    /// Fox `DEFENDING` flag while its DefendTrusted goal runs; the
+    /// defended attacker rides in `prey_target`.
+    pub(crate) defending: bool,
+    /// Hurt sequence the fox last defended (`DefendTrustedTargetGoal`
+    /// `timestamp`): the same hurt never re-triggers the goal.
+    pub(crate) defend_hurt_seq: u64,
+}
+
+/// `Fox.addTrustedEntity`: the first free slot, and once both are
+/// taken a new one replaces the second.
+pub(crate) fn fox_add_trusted(trusted: [Option<u128>; 2], uuid: u128) -> [Option<u128>; 2] {
+    let mut trusted = trusted;
+    let slot = usize::from(trusted[0].is_some());
+    trusted[slot] = Some(uuid);
+    trusted
+}
+
+/// `Fox.trusts`: the UUID is one of the trusted.
+pub(crate) fn fox_trusts(trusted: [Option<u128>; 2], uuid: u128) -> bool {
+    trusted.into_iter().flatten().any(|entry| entry == uuid)
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -2179,6 +2206,10 @@ impl MobEntityStore {
                 last_seen_pos: None,
                 last_seen_tick: 0,
                 prey_target: None,
+                trusted: [None; 2],
+                hurt_by: None,
+                defending: false,
+                defend_hurt_seq: 0,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -2283,6 +2314,10 @@ impl MobEntityStore {
                 last_seen_pos: None,
                 last_seen_tick: 0,
                 prey_target: None,
+                trusted: [None; 2],
+                hurt_by: None,
+                defending: false,
+                defend_hurt_seq: 0,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -2932,6 +2967,48 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.prey_target = target;
+            // `Fox.setTarget(null)`: dropping the target ends the defence.
+            if target.is_none() {
+                mob.defending = false;
+            }
+        }
+    }
+
+    /// `Fox.addTrustedEntity` on a live fox (breeding trust).
+    pub(crate) fn add_trusted(&self, id: i32, uuid: u128) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.trusted = fox_add_trusted(mob.trusted, uuid);
+        }
+    }
+
+    /// Restore the saved `Trusted` list (already slot-folded).
+    pub(crate) fn set_trusted(&self, id: i32, trusted: [Option<u128>; 2]) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.trusted = trusted;
+        }
+    }
+
+    /// Record `getLastHurtByMob` for a landed hit.
+    pub(crate) fn record_hurt_by(&self, id: i32, attacker: i32, seq: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.hurt_by = Some((attacker, seq, mob.age_ticks));
+        }
+    }
+
+    /// Start/stop the fox DefendTrusted goal: the attacker becomes
+    /// the hunt target, `DEFENDING` follows, and the defended hurt
+    /// sequence is remembered so it cannot re-trigger.
+    pub(crate) fn set_defend_target(&self, id: i32, target: Option<i32>, seq: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.prey_target = target;
+            mob.defending = target.is_some();
+            if seq != 0 {
+                mob.defend_hurt_seq = seq;
+            }
         }
     }
 
@@ -3238,6 +3315,13 @@ impl MobEntityStore {
             mob.yaw = yaw;
             mob.on_ground = on_ground;
             mob.age_ticks = mob.age_ticks.saturating_add(1);
+            // `LivingEntity.tick` forgets `lastHurtByMob` after 100 ticks.
+            if mob
+                .hurt_by
+                .is_some_and(|(_, _, at)| mob.age_ticks.saturating_sub(at) > 100)
+            {
+                mob.hurt_by = None;
+            }
             if mob.invulnerable_time > 0 {
                 mob.invulnerable_time -= 1;
             }

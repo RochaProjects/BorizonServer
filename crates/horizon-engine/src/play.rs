@@ -1328,15 +1328,17 @@ enum PublishedLevelEvent {
         dest: i32,
         position: [f64; 3],
     },
-    /// Visual explosion (`ClientboundExplodePacket`): centre particle
-    /// only. The bang already goes out as a named sound and player
-    /// knockback as entity motion, so the packet itself carries
-    /// `play_sound: false` and no knockback (no doubling); the
-    /// per-block particle list vanilla scatters is still pending.
+    /// Visual explosion (`ClientboundExplodePacket`). The bang already
+    /// goes out as a named sound and player knockback as entity
+    /// motion, so the packet itself carries `play_sound: false` and
+    /// no knockback (no doubling). `wind` is the wind-charge visual
+    /// (gust emitter centre, no scattered block particles); every
+    /// other explosion scatters vanilla's default block particles.
     Explosion {
         position: [f64; 3],
         radius: f32,
         block_count: i32,
+        wind: bool,
     },
 }
 
@@ -5729,6 +5731,7 @@ impl PlayServer {
                             projectile.position,
                             radius,
                             0,
+                            projectile.kind == "minecraft:wind_charge",
                             &|cell| {
                                 let level = resident.level();
                                 let pos = BlockPos::new(cell[0], cell[1], cell[2]);
@@ -5783,6 +5786,7 @@ impl PlayServer {
                         projectile.position,
                         radius,
                         0,
+                        projectile.kind == "minecraft:wind_charge",
                         &|cell| {
                             let level = resident.level();
                             let pos = BlockPos::new(cell[0], cell[1], cell[2]);
@@ -7680,7 +7684,7 @@ impl PlayServer {
                         destroyed = doomed.len() as i32;
                         explosion_doomed.extend(doomed);
                     }
-                    world.publish_explosion(mob.position, radius, destroyed)?;
+                    world.publish_explosion(mob.position, radius, destroyed, false)?;
                 }
             }
         }
@@ -7763,6 +7767,7 @@ impl PlayServer {
                         mob.position,
                         explosion.power,
                         doomed.len() as i32,
+                        false,
                         &|cell| {
                             let level = resident.level();
                             let pos = BlockPos::new(cell[0], cell[1], cell[2]);
@@ -9528,6 +9533,7 @@ impl PreparedPlayWorld {
         position: [f64; 3],
         radius: f64,
         block_count: i32,
+        wind: bool,
     ) -> Result<(), String> {
         self.level_events
             .lock()
@@ -9538,6 +9544,7 @@ impl PreparedPlayWorld {
                     position,
                     radius: radius as f32,
                     block_count,
+                    wind,
                 },
             )
     }
@@ -29306,24 +29313,37 @@ fn send_pending_level_events(
                 position,
                 radius,
                 block_count,
+                wind,
             } => {
                 // Vanilla sends the visual to players within 64 blocks.
                 if distance_squared > 64.0 * 64.0 {
                     continue;
                 }
-                let particle_name = if radius >= 2.0 {
-                    "minecraft:explosion_emitter"
-                } else {
-                    "minecraft:explosion"
-                };
-                let Some(particle_id) = world
+                let particles = world
                     .resources
                     .builtin_registries
-                    .get("minecraft:particle_type")
-                    .and_then(|ids| ids.id(particle_name))
+                    .get("minecraft:particle_type");
+                let Some(particle_id) =
+                    particles.and_then(|ids| ids.id(explosion_centre_particle(radius, wind)))
                 else {
                     continue;
                 };
+                let block_particles = explosion_block_particles(wind)
+                    .iter()
+                    .filter_map(|(name, scaling, speed, weight)| {
+                        particles
+                            .and_then(|ids| ids.id(name))
+                            .map(|id| play::ExplosionParticle {
+                                particle: horizon_protocol::entity_data::Particle {
+                                    id,
+                                    data: None,
+                                },
+                                scaling: *scaling,
+                                speed: *speed,
+                                weight: *weight,
+                            })
+                    })
+                    .collect();
                 let sound = world
                     .resources
                     .builtin_registries
@@ -29346,7 +29366,7 @@ fn send_pending_level_events(
                                 data: None,
                             },
                             sound,
-                            block_particles: Vec::new(),
+                            block_particles,
                             play_sound: false,
                         })
                         .encode(),
@@ -29988,6 +30008,34 @@ fn sync_mob_entities(
     Ok(())
 }
 
+/// Centre particle of the explosion visual: vanilla picks the large
+/// emitter at radius >= 2 (`ServerExplosion.LARGE_EXPLOSION_RADIUS` /
+/// `isSmall`), gust emitters for wind charges.
+fn explosion_centre_particle(radius: f32, wind: bool) -> &'static str {
+    match (wind, radius >= 2.0) {
+        (false, false) => "minecraft:explosion",
+        (false, true) => "minecraft:explosion_emitter",
+        (true, false) => "minecraft:gust_emitter_small",
+        (true, true) => "minecraft:gust_emitter_large",
+    }
+}
+
+/// Scattered block particles of the explosion visual, as
+/// (particle, scaling, speed, weight): vanilla
+/// `Level.DEFAULT_EXPLOSION_BLOCK_PARTICLES` (poof 0.5/1.0 and smoke
+/// 1.0/1.0, weight 1 each, confirmed in the official 26.3 jar);
+/// wind charges pass an empty weighted list.
+fn explosion_block_particles(wind: bool) -> &'static [(&'static str, f32, f32, i32)] {
+    if wind {
+        &[]
+    } else {
+        &[
+            ("minecraft:poof", 0.5, 1.0, 1),
+            ("minecraft:smoke", 1.0, 1.0, 1),
+        ]
+    }
+}
+
 /// Explosive projectile detonation: area damage with falloff plus
 /// the generic explosion sound. Block destruction stays with the
 /// creeper/TNT extraction.
@@ -29997,11 +30045,12 @@ fn explode_at(
     position: [f64; 3],
     radius: f64,
     block_count: i32,
+    wind: bool,
     is_solid: &dyn Fn([i32; 3]) -> bool,
     deferred_mob_loot: &mut Vec<(String, [f64; 3], f64)>,
 ) -> Result<(), String> {
     world.publish_named_sound(position, "minecraft:entity.generic.explode", 4.0, 0.7)?;
-    world.publish_explosion(position, radius, block_count)?;
+    world.publish_explosion(position, radius, block_count, wind)?;
     for player in targets {
         let distance = (0..3)
             .map(|axis| (player.position[axis] - position[axis]).powi(2))
@@ -32233,6 +32282,35 @@ mod tests {
     use super::*;
     use crate::login::OfflineProfile;
     use horizon_protocol::connection::{Connection, Pipe};
+
+    #[test]
+    fn explosion_visual_particles_match_vanilla() {
+        // Centre: large emitter from radius 2 up, gust for wind.
+        assert_eq!(explosion_centre_particle(1.0, false), "minecraft:explosion");
+        assert_eq!(
+            explosion_centre_particle(3.0, false),
+            "minecraft:explosion_emitter"
+        );
+        assert_eq!(
+            explosion_centre_particle(1.2, true),
+            "minecraft:gust_emitter_small"
+        );
+        assert_eq!(
+            explosion_centre_particle(3.0, true),
+            "minecraft:gust_emitter_large"
+        );
+        // Scattered: Level.DEFAULT_EXPLOSION_BLOCK_PARTICLES from the
+        // official 26.3 jar; wind charges scatter nothing.
+        assert_eq!(
+            explosion_block_particles(false),
+            [
+                ("minecraft:poof", 0.5, 1.0, 1),
+                ("minecraft:smoke", 1.0, 1.0, 1),
+            ]
+            .as_slice()
+        );
+        assert!(explosion_block_particles(true).is_empty());
+    }
 
     #[test]
     fn furnace_fractional_xp_is_not_truncated_to_zero() {

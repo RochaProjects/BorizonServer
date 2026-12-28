@@ -1314,6 +1314,21 @@ impl PlayerInventory {
             .any(|name| loot.in_tag("item", "minecraft:map_invisibility_equipment", name))
     }
 
+    /// Enchantment level on one stack (`EnchantmentHelper.getItemEnchantmentLevel`).
+    pub(crate) fn stack_enchantment_level(stack: &Stack, enchantment_id: Option<i32>) -> i32 {
+        let Some(enchantment_id) = enchantment_id else {
+            return 0;
+        };
+        match stack.component(component::ENCHANTMENTS) {
+            Some(Component::Enchantments(enchantments)) => enchantments
+                .iter()
+                .find(|(id, level)| *id == enchantment_id && *level > 0)
+                .map(|(_, level)| *level)
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
+
     fn enchantment_level_in_slot(&self, slot: usize, enchantment_id: Option<i32>) -> i32 {
         let Some(enchantment_id) = enchantment_id else {
             return 0;

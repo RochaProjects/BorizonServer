@@ -6,6 +6,7 @@
 //! owns the player broadcast.
 
 use crate::entity_ids::EntityIdAllocator;
+use horizon_protocol::item::Stack;
 use std::{collections::HashMap, sync::Mutex, time::SystemTime};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,6 +33,19 @@ pub(crate) struct ProjectileEntity {
     /// tick the entity is discarded. Ordinary projectiles: 0 / long.
     pub(crate) activate_at_age: u64,
     pub(crate) life_ticks: u64,
+    /// Thrown trident (`ThrownTrident`): Loyalty level read off the thrown
+    /// stack, the stack itself for pickup/return, and the arrow state the
+    /// return keys on. Other projectiles keep the defaults.
+    pub(crate) loyalty: i32,
+    pub(crate) return_stack: Option<Stack>,
+    /// `ThrownTrident.dealtDamage`: hit an entity, or stuck past 4 ticks.
+    pub(crate) dealt_damage: bool,
+    /// `AbstractArrow.inGroundTime`: ticks stuck in a block.
+    pub(crate) in_ground_time: u64,
+    /// `Entity.noPhysics`: a Loyalty trident flying back through blocks.
+    pub(crate) no_physics: bool,
+    /// The return has started (the return sound plays once).
+    pub(crate) returning: bool,
 }
 
 /// Vanilla arrows despawn after a minute stuck in the ground; flying ones
@@ -120,6 +134,12 @@ impl ProjectileEntityStore {
                 } else {
                     MAX_AGE_TICKS
                 },
+                loyalty: 0,
+                return_stack: None,
+                dealt_damage: false,
+                in_ground_time: 0,
+                no_physics: false,
+                returning: false,
             },
         );
         Ok(id)
@@ -138,6 +158,62 @@ impl ProjectileEntityStore {
         if let Some(projectile) = store.projectiles.get_mut(&id) {
             projectile.velocity = velocity;
         }
+    }
+
+    /// Attach the thrown trident's stack and Loyalty level so it can be
+    /// picked up stuck or fly back to its owner.
+    pub(crate) fn attach_trident(&self, id: i32, loyalty: i32, stack: Stack) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(projectile) = store.projectiles.get_mut(&id) {
+            projectile.loyalty = loyalty;
+            projectile.return_stack = Some(stack);
+        }
+    }
+
+    /// `ThrownTrident.onHitEntity`: dealt its damage and bounces off
+    /// (REVERSE deflection scaled by (0.02, 0.2, 0.02)) instead of
+    /// despawning like an arrow; Loyalty calls it back from here.
+    pub(crate) fn trident_bounce(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(projectile) = store.projectiles.get_mut(&id) {
+            projectile.dealt_damage = true;
+            projectile.in_ground = false;
+            projectile.velocity = [
+                projectile.velocity[0] * -0.01,
+                projectile.velocity[1] * -0.1,
+                projectile.velocity[2] * -0.01,
+            ];
+        }
+    }
+
+    /// `ThrownTrident.tick`'s Loyalty pull toward the owner's eye:
+    /// position lifted by the eye gap, velocity damped and accelerated
+    /// by 0.05 per level. Returns true on the first returning tick.
+    pub(crate) fn loyalty_pull(&self, id: i32, owner_eye: [f64; 3]) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(projectile) = store.projectiles.get_mut(&id) else {
+            return false;
+        };
+        let level = f64::from(projectile.loyalty.max(0));
+        let delta = [
+            owner_eye[0] - projectile.position[0],
+            owner_eye[1] - projectile.position[1],
+            owner_eye[2] - projectile.position[2],
+        ];
+        projectile.position[1] += delta[1] * 0.015 * level;
+        let length = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
+            .sqrt()
+            .max(1.0e-9);
+        let accel = 0.05 * level;
+        for axis in 0..3 {
+            projectile.velocity[axis] =
+                projectile.velocity[axis] * 0.95 + delta[axis] / length * accel;
+        }
+        projectile.no_physics = true;
+        projectile.in_ground = false;
+        let first = !projectile.returning;
+        projectile.returning = true;
+        first
     }
 
     pub(crate) fn remove(&self, id: i32) -> bool {
@@ -167,16 +243,27 @@ impl ProjectileEntityStore {
             let Some(snapshot) = store.projectiles.get(&id).cloned() else {
                 continue;
             };
-            if snapshot.age_ticks >= snapshot.life_ticks {
+            // `ThrownTrident.tickDespawn`: a Loyalty trident that can be
+            // picked up never despawns stuck, nor mid-return.
+            let loyalty_keeps = snapshot.loyalty > 0
+                && snapshot.return_stack.is_some()
+                && (snapshot.in_ground || snapshot.no_physics);
+            if snapshot.age_ticks >= snapshot.life_ticks && !loyalty_keeps {
                 store.projectiles.remove(&id);
                 continue;
             }
-            if snapshot.in_ground {
+            if snapshot.in_ground && !snapshot.no_physics {
                 let projectile = store
                     .projectiles
                     .get_mut(&id)
                     .expect("projectile snapshot remains present");
                 projectile.age_ticks = projectile.age_ticks.saturating_add(1);
+                projectile.in_ground_time = projectile.in_ground_time.saturating_add(1);
+                // `ThrownTrident.tick`: stuck past 4 ticks counts as
+                // dealt damage, which is what Loyalty waits for.
+                if projectile.in_ground_time > 4 {
+                    projectile.dealt_damage = true;
+                }
                 continue;
             }
             if snapshot.kind == "minecraft:evoker_fangs" {
@@ -189,6 +276,25 @@ impl ProjectileEntityStore {
                 continue;
             }
             let mut velocity = snapshot.velocity;
+            if snapshot.no_physics {
+                // Loyalty return: straight by velocity, through blocks,
+                // no gravity or drag (`AbstractArrow.tick` noPhysics).
+                let wanted = std::array::from_fn(|axis| snapshot.position[axis] + velocity[axis]);
+                let Some(_) = move_projectile(&snapshot, wanted)? else {
+                    continue;
+                };
+                let (yaw, pitch) = rotation_from_velocity(velocity);
+                let projectile = store
+                    .projectiles
+                    .get_mut(&id)
+                    .expect("projectile snapshot remains present");
+                projectile.previous_position = snapshot.position;
+                projectile.position = wanted;
+                projectile.yaw = yaw;
+                projectile.pitch = pitch;
+                projectile.age_ticks = projectile.age_ticks.saturating_add(1);
+                continue;
+            }
             // Fireballs fly straight; arrows and thrown potions arc.
             if !matches!(
                 snapshot.kind.as_str(),
@@ -269,6 +375,51 @@ mod tests {
         let arrow = &store.all()[0];
         assert!(arrow.in_ground);
         assert_eq!(arrow.velocity, [0.0; 3]);
+    }
+
+    #[test]
+    fn loyalty_trident_returns_to_owner_eye() {
+        let store = ProjectileEntityStore::default();
+        let id = store
+            .spawn(
+                "minecraft:trident",
+                [10.0, 64.0, 0.0],
+                [0.0; 3],
+                8.0,
+                7,
+                None,
+            )
+            .unwrap();
+        store.attach_trident(id, 3, Stack::new(1, 1));
+        // Stuck past 4 ticks: dealt damage, Loyalty may call it back.
+        store
+            .tick(|projectile, _| Ok(Some((projectile.position, true))))
+            .unwrap();
+        for _ in 0..5 {
+            store.tick(|_, wanted| Ok(Some((wanted, false)))).unwrap();
+        }
+        let stuck = &store.all()[0];
+        assert!(stuck.in_ground && stuck.dealt_damage);
+        // Pull toward the eye at the origin: first tick reports the
+        // return start, velocity accelerates by 0.05 * level.
+        assert!(store.loyalty_pull(id, [0.0, 65.62, 0.0]));
+        assert!(!store.loyalty_pull(id, [0.0, 65.62, 0.0]));
+        let returning = &store.all()[0];
+        assert!(returning.no_physics && !returning.in_ground);
+        assert!(returning.velocity[0] < -0.1);
+        // No-physics flight moves through the clip result untouched.
+        let before = returning.position;
+        store
+            .tick(|projectile, _| Ok(Some((projectile.position, true))))
+            .unwrap();
+        let flown = &store.all()[0];
+        assert!(flown.position[0] < before[0]);
+        assert!(!flown.in_ground);
+        // Bounce off a hit: dealt damage, reversed and scaled.
+        store.trident_bounce(id);
+        let bounced = &store.all()[0];
+        assert!(bounced.dealt_damage);
+        assert!(bounced.velocity[0] > 0.0 && bounced.velocity[0] < 0.01);
     }
 
     #[test]

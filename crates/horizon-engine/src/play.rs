@@ -2219,6 +2219,9 @@ enum PendingPlayerAction {
     Teleport([f64; 3]),
     ClearEffects(Option<i32>),
     GiveItem(String, i32),
+    /// Give an exact stack (a returning Loyalty trident); what does
+    /// not fit drops at the player's feet, as `tryPickup` does.
+    GiveStack(Stack),
     ClearInventory(Option<String>, i32),
     Experience(i32, bool, bool),
 }
@@ -5562,6 +5565,55 @@ impl PlayServer {
                 );
             }
         }
+        // Loyalty (`ThrownTrident.tick`): once the trident dealt damage
+        // (hit, or stuck past 4 ticks) it flies back to its owner's eye.
+        // A spectating owner fails `isAcceptibleReturnOwner`: it drops
+        // as an item. An absent owner (logout/dimension) just waits.
+        for projectile in world.projectile_entities.all() {
+            if projectile.kind != "minecraft:trident"
+                || projectile.loyalty <= 0
+                || !(projectile.dealt_damage || projectile.no_physics)
+            {
+                continue;
+            }
+            let Some(owner) = world
+                .player_broadcast
+                .all()
+                .into_iter()
+                .find(|player| player.entity_id == projectile.owner_id)
+            else {
+                continue;
+            };
+            if owner.game_mode == 3 {
+                if let Some(stack) = projectile.return_stack.clone() {
+                    let _ = world
+                        .item_entities
+                        .spawn(stack, projectile.position, [0.0, 0.1, 0.0]);
+                }
+                world.projectile_entities.remove(projectile.id);
+                continue;
+            }
+            let eye = [
+                owner.position[0],
+                owner.position[1]
+                    + f64::from(match owner.pose {
+                        PlayerPose::Standing => 1.62_f32,
+                        PlayerPose::Crouching => 1.27_f32,
+                        PlayerPose::Swimming | PlayerPose::Sleeping | PlayerPose::FallFlying => {
+                            0.4_f32
+                        }
+                    }),
+                owner.position[2],
+            ];
+            if world.projectile_entities.loyalty_pull(projectile.id, eye) {
+                world.publish_named_sound(
+                    projectile.position,
+                    "minecraft:item.trident.return",
+                    10.0,
+                    1.0,
+                )?;
+            }
+        }
         // Projectiles: arrow physics on the shared tick, then player hits.
         world.projectile_entities.tick(|projectile, wanted| {
             let block = BlockPos::new(
@@ -5591,6 +5643,43 @@ impl PlayServer {
                 Err(error) => Err(format!("tick projectile {}: {error}", projectile.id)),
             }
         })?;
+        // `ThrownTrident.playerTouch`: stuck or returning, only its
+        // owner takes it back (shake time not modeled).
+        for projectile in world.projectile_entities.all() {
+            if projectile.kind != "minecraft:trident"
+                || !(projectile.in_ground || projectile.no_physics)
+                || projectile.return_stack.is_none()
+            {
+                continue;
+            }
+            let Some(owner) = world
+                .player_broadcast
+                .all()
+                .into_iter()
+                .find(|player| player.entity_id == projectile.owner_id)
+            else {
+                continue;
+            };
+            let near = owner.game_mode != 3
+                && (projectile.position[0] - owner.position[0]).abs() < 1.0
+                && (projectile.position[2] - owner.position[2]).abs() < 1.0
+                && projectile.position[1] > owner.position[1] - 1.0
+                && projectile.position[1] < owner.position[1] + 2.5;
+            if near {
+                if let Some(stack) = projectile.return_stack.clone() {
+                    world
+                        .player_broadcast
+                        .queue_action(owner.entity_id, PendingPlayerAction::GiveStack(stack));
+                }
+                world.projectile_entities.remove(projectile.id);
+                world.publish_named_sound(
+                    owner.position,
+                    "minecraft:entity.item.pickup",
+                    0.2,
+                    1.0,
+                )?;
+            }
+        }
         // Throwable impacts: pearl teleports its owner (5 damage),
         // egg may hatch, bottle releases XP, snowball just breaks.
         for projectile in world.projectile_entities.all() {
@@ -5727,7 +5816,7 @@ impl PlayServer {
                 }
                 continue;
             }
-            if projectile.in_ground {
+            if projectile.in_ground || projectile.dealt_damage {
                 continue;
             }
             for player in &mob_targets {
@@ -5760,7 +5849,11 @@ impl PlayServer {
                             knockback: [0.0; 3],
                         },
                     );
-                    world.projectile_entities.remove(projectile.id);
+                    if projectile.kind == "minecraft:trident" {
+                        world.projectile_entities.trident_bounce(projectile.id);
+                    } else {
+                        world.projectile_entities.remove(projectile.id);
+                    }
                     if let Some(radius) = explosive_radius(&projectile.kind) {
                         explode_at(
                             world,
@@ -5791,7 +5884,10 @@ impl PlayServer {
         // Projectiles also hit mobs (snowball vs blaze, stray arrows
         // in a crossfire): swept point against the mob box.
         for projectile in world.projectile_entities.all() {
-            if projectile.in_ground || projectile.kind == "minecraft:evoker_fangs" {
+            if projectile.in_ground
+                || projectile.dealt_damage
+                || projectile.kind == "minecraft:evoker_fangs"
+            {
                 continue;
             }
             for mob in world.mob_entities.all() {
@@ -5815,7 +5911,11 @@ impl PlayServer {
                 } else {
                     projectile.damage
                 };
-                world.projectile_entities.remove(projectile.id);
+                if projectile.kind == "minecraft:trident" {
+                    world.projectile_entities.trident_bounce(projectile.id);
+                } else {
+                    world.projectile_entities.remove(projectile.id);
+                }
                 if let Some(radius) = explosive_radius(&projectile.kind) {
                     explode_at(
                         world,
@@ -14655,6 +14755,25 @@ fn apply_pending_player_attacks(
                         .map_err(|error| format!("sync inventory after /give: {error}"))?;
                 }
             }
+            PendingPlayerAction::GiveStack(stack) => {
+                let max_stack = world
+                    .resources
+                    .item_ids
+                    .name(stack.item)
+                    .map_or(1, |name| world.resources.loot.max_stack(name));
+                let leftover = player.inventory.add_stack(&stack, max_stack);
+                if leftover > 0 {
+                    let mut rest = stack.clone();
+                    rest.count = leftover;
+                    let _ = world.item_entities.spawn(rest, player.position, [0.0; 3]);
+                }
+                writer
+                    .send(
+                        &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                            .encode(),
+                    )
+                    .map_err(|error| format!("sync inventory after trident return: {error}"))?;
+            }
             PendingPlayerAction::ClearInventory(item, max_count) => {
                 match &item {
                     Some(item) => {
@@ -19932,7 +20051,7 @@ fn start_food_use(
             let yaw = f64::from(player.yaw).to_radians();
             let pitch = f64::from(player.pitch).to_radians();
             let speed = if trident { 2.5 } else { 3.15 };
-            world.projectile_entities.spawn(
+            let thrown_id = world.projectile_entities.spawn(
                 if trident {
                     "minecraft:trident"
                 } else {
@@ -19952,6 +20071,19 @@ fn start_food_use(
                 player.entity_id,
                 None,
             )?;
+            if trident && player.game_mode != 1 {
+                // The thrown stack rides the entity: pickup stuck, and
+                // Loyalty flies it back to the thrower.
+                let loyalty = PlayerInventory::stack_enchantment_level(
+                    &stack,
+                    world.resources.loyalty_enchantment_id,
+                );
+                let mut thrown = stack.clone();
+                thrown.count = 1;
+                world
+                    .projectile_entities
+                    .attach_trident(thrown_id, loyalty, thrown);
+            }
             if player.game_mode != 1 {
                 if trident {
                     player

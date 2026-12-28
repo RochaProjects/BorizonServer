@@ -10207,6 +10207,7 @@ struct PlayerSession {
     /// timeUntilLured 100..=600 then timeUntilHooked 20..=80.
     fishing_bite: Option<(u64, u64)>,
     bow_draw: Option<(i32, u64)>,
+    crossbow_charge: Option<CrossbowCharge>,
     blocking_since: Option<u64>,
     fall_flying: bool,
     health: f32,
@@ -10644,6 +10645,7 @@ impl PlayerSession {
             fishing_bobber: None,
             fishing_bite: None,
             bow_draw: None,
+            crossbow_charge: None,
             blocking_since: None,
             fall_flying: false,
             health: 20.0,
@@ -11196,6 +11198,7 @@ fn run_play_session(
                 )?;
             }
             if let Some(world) = world {
+                tick_crossbow_charge(writer, player, world)?;
                 validate_open_menus(writer, player, world)?;
                 drain_advancement_triggers(writer, player, world)?;
                 tick_maps(writer, player, world)?;
@@ -20039,6 +20042,194 @@ fn read_effect_details(
     })
 }
 
+/// A crossbow charge in progress (`CrossbowItem.onUseTick`): loading
+/// sounds at 20%/50% of the charge, ammunition loaded at full charge
+/// while still held, release before that cancels.
+#[derive(Clone, Copy, Debug)]
+struct CrossbowCharge {
+    hand: i32,
+    started_at: u64,
+    charge_ticks: u64,
+    sounds_played: [bool; 2],
+    loaded: bool,
+}
+
+/// `CrossbowItem.getChargeDuration`: 1.25s, minus 0.25s per Quick
+/// Charge level.
+fn crossbow_charge_ticks(quick_charge_level: i32) -> u64 {
+    let seconds = 1.25 - 0.25 * f64::from(quick_charge_level.max(0));
+    (seconds.max(0.0) * 20.0).floor() as u64
+}
+
+fn crossbow_loading_sounds(quick_charge_level: i32) -> [&'static str; 3] {
+    match quick_charge_level {
+        0 => [
+            "minecraft:item.crossbow.loading_start",
+            "minecraft:item.crossbow.loading_middle",
+            "minecraft:item.crossbow.loading_end",
+        ],
+        1 => [
+            "minecraft:item.crossbow.quick_charge_1",
+            "",
+            "minecraft:item.crossbow.loading_end",
+        ],
+        2 => [
+            "minecraft:item.crossbow.quick_charge_2",
+            "",
+            "minecraft:item.crossbow.loading_end",
+        ],
+        _ => [
+            "minecraft:item.crossbow.quick_charge_3",
+            "",
+            "minecraft:item.crossbow.loading_end",
+        ],
+    }
+}
+
+/// Tick a crossbow charge: loading sounds, then load the ammunition
+/// into `charged_projectiles` at full charge (Multishot loads three,
+/// consuming one; creative loads an intangible arrow).
+fn tick_crossbow_charge(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    let Some(mut charge) = player.crossbow_charge else {
+        return Ok(());
+    };
+    if charge.loaded {
+        return Ok(());
+    }
+    // The crossbow must still be in the charging hand.
+    let Some(stack) = player
+        .inventory
+        .hand(charge.hand, player.selected_slot)
+        .cloned()
+    else {
+        player.crossbow_charge = None;
+        return Ok(());
+    };
+    if world.resources.item_ids.name(stack.item) != Some("minecraft:crossbow") {
+        player.crossbow_charge = None;
+        return Ok(());
+    }
+    let elapsed = player.server_tick.saturating_sub(charge.started_at);
+    let fraction = elapsed as f64 / charge.charge_ticks.max(1) as f64;
+    let quick_charge = PlayerInventory::stack_enchantment_level(
+        &stack,
+        world.resources.quick_charge_enchantment_id,
+    );
+    let sounds = crossbow_loading_sounds(quick_charge);
+    for (index, point) in [0.2, 0.5].into_iter().enumerate() {
+        if fraction >= point && !charge.sounds_played[index] {
+            charge.sounds_played[index] = true;
+            if !sounds[index].is_empty() {
+                world.publish_named_sound(player.position, sounds[index], 0.5, 1.0)?;
+            }
+        }
+    }
+    if elapsed >= charge.charge_ticks {
+        let ammo = player
+            .inventory
+            .crossbow_ammo(player.selected_slot, &world.resources.item_ids);
+        let ammo = match ammo {
+            Some((slot, template)) => {
+                if player.game_mode != 1 {
+                    player.inventory.consume_slot(slot);
+                }
+                Some(template)
+            }
+            None if player.game_mode == 1 => item_stack_by_name(world, "minecraft:arrow", 1),
+            None => None,
+        };
+        if let Some(template) = ammo {
+            let shots = if PlayerInventory::stack_enchantment_level(
+                &stack,
+                world.resources.multishot_enchantment_id,
+            ) > 0
+            {
+                3
+            } else {
+                1
+            };
+            let charged = (0..shots).map(|_| template.clone()).collect();
+            player
+                .inventory
+                .set_crossbow_charged(charge.hand, player.selected_slot, charged);
+            charge.loaded = true;
+            world.publish_named_sound(player.position, sounds[2], 1.0, 1.0)?;
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| format!("sync inventory after crossbow load: {error}"))?;
+        }
+    }
+    player.crossbow_charge = Some(charge);
+    Ok(())
+}
+
+/// Shoot a charged crossbow (`CrossbowItem.performShooting`): arrows
+/// at power 3.15, rockets at 1.6, Multishot fanned 10 degrees apart.
+fn shoot_charged_crossbow(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    hand: i32,
+    charged: Vec<Stack>,
+) -> Result<(), String> {
+    player
+        .inventory
+        .set_crossbow_charged(hand, player.selected_slot, Vec::new());
+    let count = charged.len();
+    let power = if charged
+        .iter()
+        .any(|stack| world.resources.item_ids.name(stack.item) == Some("minecraft:firework_rocket"))
+    {
+        1.6
+    } else {
+        3.15
+    };
+    for (index, ammo) in charged.iter().enumerate() {
+        let angle = if count == 3 {
+            [0.0, -10.0, 10.0][index]
+        } else if count > 1 {
+            -10.0 + 20.0 * index as f64 / (count - 1) as f64
+        } else {
+            0.0
+        };
+        let yaw = f64::from(player.yaw).to_radians() + angle.to_radians();
+        let pitch = f64::from(player.pitch).to_radians();
+        let rocket = world.resources.item_ids.name(ammo.item) == Some("minecraft:firework_rocket");
+        world.projectile_entities.spawn(
+            if rocket {
+                "minecraft:firework_rocket"
+            } else {
+                "minecraft:arrow"
+            },
+            [
+                player.position[0],
+                player.position[1] + player.eye_height() - 0.1,
+                player.position[2],
+            ],
+            [
+                -yaw.sin() * pitch.cos() * power,
+                -pitch.sin() * power,
+                yaw.cos() * pitch.cos() * power,
+            ],
+            if rocket { 0.0 } else { 9.0 },
+            player.entity_id,
+            None,
+        )?;
+        world.publish_named_sound(player.position, "minecraft:item.crossbow.shoot", 1.0, 1.0)?;
+    }
+    writer
+        .send(&play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode())
+        .map_err(|error| format!("sync inventory after crossbow shot: {error}"))?;
+    send_player_use_flags(writer, player.entity_id, None)
+}
+
 fn start_food_use(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -20132,8 +20323,8 @@ fn start_food_use(
         send_player_use_flags(writer, player.entity_id, Some(packet.hand))?;
         return Ok(());
     }
-    // Bow draws until release; crossbow shoots at once in this slice
-    // (loading state is a later slice); trident throws.
+    // Bow draws until release; crossbow charges then shoots when
+    // loaded; trident throws.
     match world.resources.item_ids.name(stack.item) {
         Some("minecraft:bow") => {
             let has_arrow = player.game_mode == 1
@@ -20152,21 +20343,44 @@ fn start_food_use(
             }
             return Ok(());
         }
-        Some("minecraft:crossbow" | "minecraft:trident") => {
-            let trident = world.resources.item_ids.name(stack.item) == Some("minecraft:trident");
-            if !trident
-                && player.game_mode != 1
-                && player
-                    .inventory
-                    .item_counts(&world.resources.item_ids)
-                    .get("minecraft:arrow")
-                    .copied()
-                    .unwrap_or(0)
-                    == 0
-            {
-                send_player_use_flags(writer, player.entity_id, None)?;
+        Some("minecraft:crossbow") => {
+            // `CrossbowItem.use`: shoot when charged, else start
+            // charging when ammunition is available. Use is not
+            // re-triggered while still held charging.
+            if player.crossbow_charge.is_some() {
                 return Ok(());
             }
+            let charged = player
+                .inventory
+                .crossbow_charged(packet.hand, player.selected_slot);
+            if !charged.is_empty() {
+                return shoot_charged_crossbow(writer, player, world, packet.hand, charged);
+            }
+            let has_ammo = player.game_mode == 1
+                || player
+                    .inventory
+                    .crossbow_ammo(player.selected_slot, &world.resources.item_ids)
+                    .is_some();
+            if has_ammo {
+                let quick_charge = PlayerInventory::stack_enchantment_level(
+                    &stack,
+                    world.resources.quick_charge_enchantment_id,
+                );
+                player.crossbow_charge = Some(CrossbowCharge {
+                    hand: packet.hand,
+                    started_at: player.server_tick,
+                    charge_ticks: crossbow_charge_ticks(quick_charge),
+                    sounds_played: [false; 2],
+                    loaded: false,
+                });
+                send_player_use_flags(writer, player.entity_id, Some(packet.hand))?;
+            } else {
+                send_player_use_flags(writer, player.entity_id, None)?;
+            }
+            return Ok(());
+        }
+        Some("minecraft:trident") => {
+            let trident = true;
             let yaw = f64::from(player.yaw).to_radians();
             let pitch = f64::from(player.pitch).to_radians();
             let speed = if trident { 2.5 } else { 3.15 };
@@ -29257,6 +29471,7 @@ fn process_player_action(
     // ServerGamePacketListenerImpl stops item use before swapping hands.
     if action.action == 7 {
         player.item_use = None;
+        player.crossbow_charge = None;
         send_player_use_flags(writer, player.entity_id, None)?;
         if player.game_mode != 3 && player.inventory.swap_offhand(player.selected_slot) {
             writer
@@ -29273,6 +29488,7 @@ fn process_player_action(
     if action.action == 6 {
         player.item_use = None;
         player.blocking_since = None;
+        player.crossbow_charge = None;
         if let Some((hand, started_at)) = player.bow_draw.take()
             && let Some(world) = world
         {

@@ -109,6 +109,8 @@ pub(crate) struct ServerResources {
     pub(crate) aqua_affinity_enchantment_id: Option<i32>,
     pub(crate) infinity_enchantment_id: Option<i32>,
     pub(crate) loyalty_enchantment_id: Option<i32>,
+    pub(crate) quick_charge_enchantment_id: Option<i32>,
+    pub(crate) multishot_enchantment_id: Option<i32>,
     pub(crate) player_max_health: f32,
     pub(crate) player_attributes: Arc<horizon_world::attributes::entity::Catalog>,
     pub(crate) player_float_ids: horizon_world::player_health::PlayerFloatIds,
@@ -643,6 +645,10 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         dynamic_registries.id("minecraft:enchantment", "minecraft:infinity");
     let loyalty_enchantment_id =
         dynamic_registries.id("minecraft:enchantment", "minecraft:loyalty");
+    let quick_charge_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:quick_charge");
+    let multishot_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:multishot");
     let saved_item_nbt =
         horizon_protocol::item::SavedNbtContext::new(&builtin_registries, &dynamic_registries);
     let attribute_data: serde_json::Value =
@@ -752,6 +758,8 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         aqua_affinity_enchantment_id,
         infinity_enchantment_id,
         loyalty_enchantment_id,
+        quick_charge_enchantment_id,
+        multishot_enchantment_id,
         player_max_health,
         player_attributes,
         player_float_ids,

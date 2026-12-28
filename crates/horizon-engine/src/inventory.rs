@@ -1602,6 +1602,109 @@ impl PlayerInventory {
         }
     }
 
+    fn hand_slot(hand: i32, selected: i16) -> Option<usize> {
+        match hand {
+            0 => usize::try_from(selected)
+                .ok()
+                .filter(|slot| *slot < 9)
+                .map(|slot| slot + 36),
+            1 => Some(45),
+            _ => None,
+        }
+    }
+
+    /// `Player.getProjectile` for a crossbow: a held arrow or firework
+    /// rocket (off hand, then main hand), else the first arrows in
+    /// the inventory (hotbar before main, vanilla slot order).
+    /// Returns the slot and a one-count template of the ammunition.
+    pub(crate) fn crossbow_ammo(
+        &self,
+        selected: i16,
+        item_ids: &horizon_protocol::registry::Ids,
+    ) -> Option<(usize, Stack)> {
+        let is_arrow = |stack: &Stack| {
+            matches!(
+                item_ids.name(stack.item),
+                Some("minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:tipped_arrow")
+            )
+        };
+        let held = |stack: &Stack| {
+            is_arrow(stack) || item_ids.name(stack.item) == Some("minecraft:firework_rocket")
+        };
+        let main = Self::hand_slot(0, selected);
+        for slot in [Some(45), main].into_iter().flatten() {
+            if let Some(stack) = &self.slots[slot]
+                && held(stack)
+            {
+                let mut template = stack.clone();
+                template.count = 1;
+                return Some((slot, template));
+            }
+        }
+        for slot in (36..45).chain(9..36) {
+            if let Some(stack) = &self.slots[slot]
+                && is_arrow(stack)
+            {
+                let mut template = stack.clone();
+                template.count = 1;
+                return Some((slot, template));
+            }
+        }
+        None
+    }
+
+    /// Consume one item from an inventory slot index.
+    pub(crate) fn consume_slot(&mut self, slot: usize) -> bool {
+        let Some(stack) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
+            return false;
+        };
+        stack.count -= 1;
+        if stack.count <= 0 {
+            self.slots[slot] = None;
+        }
+        true
+    }
+
+    /// A crossbow's loaded ammunition (`charged_projectiles`).
+    pub(crate) fn crossbow_charged(&self, hand: i32, selected: i16) -> Vec<Stack> {
+        let Some(slot) = Self::hand_slot(hand, selected) else {
+            return Vec::new();
+        };
+        match self.slots[slot]
+            .as_ref()
+            .and_then(|stack| stack.component(component::CHARGED_PROJECTILES))
+        {
+            Some(Component::Stacks(stacks)) => stacks.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Set a crossbow's loaded ammunition; empty clears the charge.
+    pub(crate) fn set_crossbow_charged(
+        &mut self,
+        hand: i32,
+        selected: i16,
+        charged: Vec<Stack>,
+    ) -> bool {
+        let Some(slot) = Self::hand_slot(hand, selected) else {
+            return false;
+        };
+        let Some(stack) = self.slots[slot].as_mut() else {
+            return false;
+        };
+        stack
+            .added
+            .retain(|(kind, _)| *kind != component::CHARGED_PROJECTILES);
+        stack
+            .added
+            .push((component::CHARGED_PROJECTILES, Component::Stacks(charged)));
+        stack
+            .removed
+            .retain(|kind| *kind != component::CHARGED_PROJECTILES);
+        stack.wire = Default::default();
+        true
+    }
+
     /// Vanilla enchantment damage reduction comes from the four equipped
     /// armor slots. Resolve applicability by the damage type tags exported
     /// from the running Minecraft registry rather than a hard-coded ID list.
@@ -2315,6 +2418,34 @@ mod tests {
             inventory.slots[10].as_ref().map(|s| (s.item, s.count)),
             Some((12, 40))
         );
+    }
+
+    #[test]
+    fn crossbow_ammo_prefers_held_rocket_and_charged_roundtrips() {
+        let item_ids = horizon_protocol::registry::Ids::from_names(vec![
+            "minecraft:air".into(),
+            "minecraft:arrow".into(),
+            "minecraft:firework_rocket".into(),
+            "minecraft:crossbow".into(),
+        ]);
+        let mut inventory = PlayerInventory::default();
+        inventory.slots[36] = Some(Stack::new(3, 1));
+        inventory.slots[10] = Some(Stack::new(1, 5));
+        // Inventory arrow found when nothing is held.
+        let (slot, template) = inventory.crossbow_ammo(0, &item_ids).unwrap();
+        assert_eq!((slot, template.item, template.count), (10, 1, 1));
+        // A held rocket in the off hand wins over inventory arrows.
+        inventory.slots[45] = Some(Stack::new(2, 4));
+        let (slot, template) = inventory.crossbow_ammo(0, &item_ids).unwrap();
+        assert_eq!((slot, template.item, template.count), (45, 2, 1));
+        assert!(inventory.consume_slot(45));
+        assert_eq!(inventory.slots[45].as_ref().map(|s| s.count), Some(3));
+        // Charged projectiles set and clear on the held crossbow.
+        assert!(inventory.crossbow_charged(0, 0).is_empty());
+        assert!(inventory.set_crossbow_charged(0, 0, vec![Stack::new(1, 1); 3]));
+        assert_eq!(inventory.crossbow_charged(0, 0).len(), 3);
+        assert!(inventory.set_crossbow_charged(0, 0, Vec::new()));
+        assert!(inventory.crossbow_charged(0, 0).is_empty());
     }
 
     #[test]

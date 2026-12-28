@@ -30822,6 +30822,19 @@ fn send_mob_metadata(
             }),
         ));
     }
+    if mob.kind == "minecraft:rabbit"
+        && previous.map_or(mob.rabbit_variant != 0, |prev| {
+            prev.rabbit_variant != mob.rabbit_variant
+        })
+    {
+        // Rabbit.DATA_TYPE_ID (after AgeableMob baby/age-locked): coat
+        // 0-5, 99 killer bunny. Toast is a client-side name texture.
+        values.push((
+            18,
+            entity_data::serializer::INT,
+            EntityDataValue::Int(i32::from(mob.rabbit_variant)),
+        ));
+    }
     if mob.kind == "minecraft:panda"
         && previous.map_or(
             mob.panda_main_gene != 0 || mob.panda_hidden_gene != 0,

@@ -2043,7 +2043,13 @@ impl MobEntityStore {
                 owner: None,
                 sitting: false,
                 wool_color: 0,
-                rabbit_variant: 0,
+                // Coat spread until biome-based finalizeSpawn lands;
+                // 99 (killer bunny) only from NBT/command.
+                rabbit_variant: if definition.kind == "minecraft:rabbit" {
+                    ((uuid >> 8) % 6) as u8
+                } else {
+                    0
+                },
                 panda_main_gene: if definition.kind == "minecraft:panda" {
                     panda_gene(((uuid >> 8) % 16) as i32)
                 } else {

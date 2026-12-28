@@ -185,6 +185,22 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         best
     }
+    /// `Level.getBestOwnOrNeighbourSignal`: neighbour signal or the
+    /// signal the block at `pos` itself emits (wire power included).
+    pub fn best_own_or_neighbour_signal(&self, pos: BlockPos) -> i32 {
+        let mut best = self.best_neighbor_signal(pos);
+        if best >= 15 {
+            return 15;
+        }
+        best = best.max(self.wire_power_of(self.state(pos)));
+        for direction in SIGNAL_ORDER {
+            best = best.max(self.signal(pos, direction));
+            if best >= 15 {
+                return 15;
+            }
+        }
+        best
+    }
     /// `SignalGetter.getControlInputSignal`.
     fn control_input_signal(&self, pos: BlockPos, direction: Direction, only_diodes: bool) -> i32 {
         let b = self.b;

@@ -7717,13 +7717,54 @@ impl PlayServer {
         }
         // Sulfur cube explosion archetype (datapack `explosion`:
         // fuse/power/causes_fire): vanilla primes on a powered
-        // position, fire damage or explosion damage (`primeTime`,
-        // short random fuse for explosions) and explodes when the
-        // fuse runs out, gated by `tnt_explodes`, block destruction
-        // only under `mob_griefing`. Powered-position priming waits
-        // for a signal query the tick can call; fire/explosion
-        // priming is wired here and in `explode_at`.
+        // position (`primeWhenOnPoweredPosition`:
+        // getBestOwnOrNeighbourSignal at the containing block), fire
+        // damage or explosion damage (`primeTime`, short random fuse
+        // for explosions) and explodes when the fuse runs out, gated
+        // by `tnt_explodes`, block destruction only under
+        // `mob_griefing`.
         if runtime.game_rules().bool("tnt_explodes") {
+            // Signal query needs the dimension mutably; collect the
+            // powered cubes first so the immutable resident borrow
+            // used below stays valid afterwards.
+            let powered_sulfur: std::collections::HashSet<i32> = {
+                let candidates: Vec<(i32, BlockPos)> = world
+                    .mob_entities
+                    .all()
+                    .into_iter()
+                    .filter(|mob| {
+                        mob.kind == "minecraft:sulfur_cube"
+                            && mob.sulfur_fuse == 0
+                            && mob.sulfur_content.is_some()
+                    })
+                    .map(|mob| {
+                        (
+                            mob.id,
+                            BlockPos::new(
+                                mob.position[0].floor() as i32,
+                                mob.position[1].floor() as i32,
+                                mob.position[2].floor() as i32,
+                            ),
+                        )
+                    })
+                    .collect();
+                let mut powered = std::collections::HashSet::new();
+                if !candidates.is_empty() {
+                    let dimension = runtime
+                        .dimension_mut("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered");
+                    for (id, pos) in candidates {
+                        if dimension
+                            .resident_mut()
+                            .best_own_or_neighbour_signal(&world.resources.behaviours, pos)
+                            > 0
+                        {
+                            powered.insert(id);
+                        }
+                    }
+                }
+                powered
+            };
             for mob in world.mob_entities.all() {
                 if mob.kind != "minecraft:sulfur_cube" {
                     continue;
@@ -7738,7 +7779,8 @@ impl PlayServer {
                 else {
                     continue;
                 };
-                if mob.sulfur_fuse == 0 && mob.fire_ticks > 0 {
+                if mob.sulfur_fuse == 0 && (mob.fire_ticks > 0 || powered_sulfur.contains(&mob.id))
+                {
                     world.mob_entities.prime_sulfur(mob.id, explosion.fuse);
                     continue;
                 }
@@ -7760,7 +7802,11 @@ impl PlayServer {
                             mob.position[2].floor() as i32,
                         ];
                         let reach = explosion.power.ceil() as i32;
-                        let level = resident.level();
+                        let level = runtime
+                            .dimension("minecraft:overworld")
+                            .expect("the PLAY Overworld is registered")
+                            .resident()
+                            .level();
                         for dx in -reach..=reach {
                             for dy in -reach..=reach {
                                 for dz in -reach..=reach {
@@ -7796,7 +7842,11 @@ impl PlayServer {
                         doomed.len() as i32,
                         false,
                         &|cell| {
-                            let level = resident.level();
+                            let level = runtime
+                                .dimension("minecraft:overworld")
+                                .expect("the PLAY Overworld is registered")
+                                .resident()
+                                .level();
                             let pos = BlockPos::new(cell[0], cell[1], cell[2]);
                             level.is_loaded(pos)
                                 && world

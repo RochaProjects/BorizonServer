@@ -142,6 +142,11 @@ impl<'registry> ResidentDimension<'registry> {
         behaviours.update_neighbour_for_output_signal(&mut self.level, &mut self.ticks, pos);
     }
 
+    /// `Level.getBestOwnOrNeighbourSignal` on this dimension.
+    pub fn best_own_or_neighbour_signal(&mut self, behaviours: &Behaviours, pos: BlockPos) -> i32 {
+        behaviours.best_own_or_neighbour_signal(&mut self.level, &mut self.ticks, pos)
+    }
+
     /// Run vanilla scheduled block and fluid ticks for the current game time.
     /// Random ticks, block events, block entities and entity ticks remain explicit
     /// later phases for the owning engine.

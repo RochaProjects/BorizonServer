@@ -1890,6 +1890,10 @@ pub(crate) struct MobEntity {
     /// steering investigates it briefly after line of sight breaks.
     pub(crate) last_seen_pos: Option<[f64; 3]>,
     pub(crate) last_seen_tick: u64,
+    /// Prey entity ID a hunting predator (cat/ocelot/fox/wild wolf)
+    /// currently targets (`NearestAttackableTargetGoal`); runtime
+    /// only, re-acquired after restart.
+    pub(crate) prey_target: Option<i32>,
 }
 
 /// A mob took fall damage this tick (caller publishes status/loot).
@@ -2174,6 +2178,7 @@ impl MobEntityStore {
                 passengers: Vec::new(),
                 last_seen_pos: None,
                 last_seen_tick: 0,
+                prey_target: None,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -2277,6 +2282,7 @@ impl MobEntityStore {
                 passengers: Vec::new(),
                 last_seen_pos: None,
                 last_seen_tick: 0,
+                prey_target: None,
                 wool_regrow_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
@@ -2919,6 +2925,13 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.path = path;
+        }
+    }
+
+    pub(crate) fn set_prey_target(&self, id: i32, target: Option<i32>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.prey_target = target;
         }
     }
 

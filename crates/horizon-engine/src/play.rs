@@ -3411,6 +3411,123 @@ impl PlayServer {
             }
             None
         };
+        // Prey hunting acquisition (`NearestAttackableTargetGoal`):
+        // a wild cat/ocelot/fox/wolf rolls 1-in-interval per tick to
+        // acquire the nearest visible prey of its best priority
+        // inside follow range (line of sight always checked on
+        // acquisition, as in `TargetingConditions.forCombat`); the
+        // target then continues unseen (`mustSee` is false for every
+        // prey goal) until the prey dies, stops matching (a baby
+        // turtle entering water), leaves follow range, or a strictly
+        // higher-priority prey is acquired. The fox variant is not
+        // modeled in the engine yet, so every fox hunts as the red
+        // variant (land prey before fish).
+        {
+            let snapshot = world.mob_entities.all();
+            for predator in &snapshot {
+                if !matches!(
+                    predator.kind.as_str(),
+                    "minecraft:cat" | "minecraft:ocelot" | "minecraft:fox" | "minecraft:wolf"
+                ) {
+                    continue;
+                }
+                // `NonTameRandomTargetGoal`: a tamed cat/wolf never
+                // hunts prey.
+                if matches!(predator.kind.as_str(), "minecraft:cat" | "minecraft:wolf")
+                    && predator.owner.is_some()
+                {
+                    if predator.prey_target.is_some() {
+                        world.mob_entities.set_prey_target(predator.id, None);
+                    }
+                    continue;
+                }
+                let follow_range = world
+                    .resources
+                    .entity_attribute_default(&predator.kind, "minecraft:follow_range")
+                    .unwrap_or(16.0);
+                let mut candidates: Vec<(u8, u64, f64, &MobEntity)> = snapshot
+                    .iter()
+                    .filter(|prey| prey.id != predator.id && prey.health > 0.0)
+                    .filter_map(|prey| {
+                        let (priority, interval) =
+                            prey_goal(&predator.kind, &prey.kind, prey.baby, prey.in_water, false)?;
+                        let distance_squared = (0..3)
+                            .map(|axis| (prey.position[axis] - predator.position[axis]).powi(2))
+                            .sum::<f64>();
+                        (distance_squared <= follow_range * follow_range).then_some((
+                            priority,
+                            interval,
+                            distance_squared,
+                            prey,
+                        ))
+                    })
+                    .collect();
+                candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.total_cmp(&b.2)));
+                let current = predator.prey_target.and_then(|id| {
+                    candidates
+                        .iter()
+                        .find(|(_, _, _, prey)| prey.id == id)
+                        .map(|(priority, _, _, _)| *priority)
+                });
+                // Keep the current prey unless a higher-priority one
+                // is on offer; acquisition itself is the interval
+                // roll (deterministic hash, as with the leap roll).
+                let best_priority = candidates.first().map(|(priority, _, _, _)| *priority);
+                if current.is_some() && best_priority.is_some_and(|best| Some(best) >= current) {
+                    continue;
+                }
+                let Some((_, interval, _, _)) = candidates.first() else {
+                    if predator.prey_target.is_some() {
+                        world.mob_entities.set_prey_target(predator.id, None);
+                    }
+                    continue;
+                };
+                let roll = predator
+                    .uuid
+                    .wrapping_mul(0x9e3779b97f4a7c15)
+                    .rotate_left(29)
+                    ^ (predator.age_ticks as u128).wrapping_mul(0xbf58476d1ce4e5b9);
+                if (roll as u64) % interval != 0 {
+                    // No acquisition this tick; a current target
+                    // that stopped matching is dropped regardless.
+                    if current.is_none() && predator.prey_target.is_some() {
+                        world.mob_entities.set_prey_target(predator.id, None);
+                    }
+                    continue;
+                }
+                let acquired = candidates
+                    .iter()
+                    .filter(|(priority, _, _, _)| Some(*priority) == best_priority)
+                    .find(|(_, _, _, prey)| {
+                        has_line_of_sight(
+                            [
+                                predator.position[0],
+                                predator.position[1] + predator.height * 0.85,
+                                predator.position[2],
+                            ],
+                            [prey.position[0], prey.position[1] + 0.5, prey.position[2]],
+                            |cell| {
+                                let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                                resident.level().is_loaded(pos)
+                                    && world
+                                        .resources
+                                        .behaviours
+                                        .facts(resident.level().block_state(pos))
+                                        .flags
+                                        & state_flags::FULL_COLLISION
+                                        != 0
+                            },
+                        )
+                    })
+                    .map(|(_, _, _, prey)| prey.id);
+                // A higher-priority prey that cannot be seen does
+                // not drop the current target (its goal's `canUse`
+                // simply fails this tick).
+                if acquired != predator.prey_target && (acquired.is_some() || current.is_none()) {
+                    world.mob_entities.set_prey_target(predator.id, acquired);
+                }
+            }
+        }
         // Pathfinding pre-pass (outside the store lock the tick holds):
         // hostile chasers refresh an A* path to their target twice a
         // second; steering follows waypoints when a path exists.
@@ -3451,8 +3568,50 @@ impl PlayServer {
                 if mob.age_ticks % 10 == 0 {
                     match avoid_threat(&mob) {
                         None => {
-                            if !mob.path.is_empty() {
-                                world.mob_entities.set_path(mob.id, Vec::new());
+                            // No threat: a hunting predator paths to
+                            // its prey instead (twice a second, like
+                            // the hostile chase pre-pass); otherwise
+                            // the retreat path is cleared.
+                            let prey_position = mob.prey_target.and_then(|id| {
+                                world
+                                    .mob_entities
+                                    .all()
+                                    .into_iter()
+                                    .find(|prey| prey.id == id)
+                                    .map(|prey| prey.position)
+                            });
+                            match prey_position {
+                                Some(prey_position) => {
+                                    let start = [
+                                        mob.position[0].floor() as i32,
+                                        mob.position[1].floor() as i32,
+                                        mob.position[2].floor() as i32,
+                                    ];
+                                    let goal = [
+                                        prey_position[0].floor() as i32,
+                                        prey_position[1].floor() as i32,
+                                        prey_position[2].floor() as i32,
+                                    ];
+                                    let level = resident.level();
+                                    let path = find_mob_path(start, goal, |cell| {
+                                        let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                                        level.is_loaded(pos)
+                                            && world
+                                                .resources
+                                                .behaviours
+                                                .facts(level.block_state(pos))
+                                                .flags
+                                                & state_flags::FULL_COLLISION
+                                                != 0
+                                    })
+                                    .unwrap_or_default();
+                                    world.mob_entities.set_path(mob.id, path);
+                                }
+                                None => {
+                                    if !mob.path.is_empty() {
+                                        world.mob_entities.set_path(mob.id, Vec::new());
+                                    }
+                                }
                             }
                         }
                         Some((threat_position, _)) => {
@@ -3683,6 +3842,13 @@ impl PlayServer {
             .iter()
             .filter(|mob| !mob.baby)
             .map(|mob| (mob.kind.clone(), mob.position))
+            .collect();
+        // Prey positions for hunting steering, by entity ID.
+        let prey_positions: Vec<(i32, String, [f64; 3])> = world
+            .mob_entities
+            .all()
+            .iter()
+            .map(|mob| (mob.id, mob.kind.clone(), mob.position))
             .collect();
         // Every mob with its hostility, for passive AvoidEntityGoal
         // threats (a rabbit flees wolves and monsters, creeper included,
@@ -4092,6 +4258,87 @@ impl PlayServer {
                                 yaw: (-velocity[0]).atan2(velocity[1]).to_degrees() as f32,
                             });
                         }
+                    }
+                    // Prey hunting: chase the acquired prey (below
+                    // panic/tempt/avoid in vanilla priority), following
+                    // the A* waypoints when they lead toward it, with
+                    // the same LeapAtTargetGoal as the player chase.
+                    if let Some((_, prey_kind, prey_position)) = mob.prey_target.and_then(|id| {
+                        prey_positions
+                            .iter()
+                            .find(|(prey_id, _, _)| *prey_id == id)
+                            .map(|(_, kind, position)| (id, kind.clone(), *position))
+                    }) {
+                        let dx = prey_position[0] - mob.position[0];
+                        let dz = prey_position[2] - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                        if horizontal <= 1.0 {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw,
+                            });
+                        }
+                        let distance_squared = (0..3)
+                            .map(|axis| (prey_position[axis] - mob.position[axis]).powi(2))
+                            .sum::<f64>();
+                        let speed = world
+                            .resources
+                            .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                            .unwrap_or(0.3)
+                            / 2.0
+                            * hunt_speed_modifier(&mob.kind, &prey_kind, distance_squared);
+                        let (aim_x, aim_z) = mob
+                            .path
+                            .iter()
+                            .map(|cell| (f64::from(cell[0]) + 0.5, f64::from(cell[2]) + 0.5))
+                            .find(|(x, z)| {
+                                // Only follow waypoints that lead
+                                // toward the prey (a stale retreat
+                                // path must not steer the hunt).
+                                (x - mob.position[0]).powi(2) + (z - mob.position[2]).powi(2) > 0.36
+                                    && (x - mob.position[0]) * dx + (z - mob.position[2]) * dz > 0.0
+                            })
+                            .unwrap_or((prey_position[0], prey_position[2]));
+                        let adx = aim_x - mob.position[0];
+                        let adz = aim_z - mob.position[2];
+                        let aim_horizontal = (adx * adx + adz * adz).sqrt().max(0.001);
+                        let leap_roll = mob.uuid.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17)
+                            ^ (mob.age_ticks as u128).wrapping_mul(0xbf58476d1ce4e5b9);
+                        let leap = leap_goal(&mob.kind).filter(|_| {
+                            leap_triggers(distance_squared, mob.on_ground, leap_roll as u64)
+                        });
+                        let airborne_leap = leap_goal(&mob.kind).is_some()
+                            && !mob.on_ground
+                            && (mob.velocity[0].powi(2) + mob.velocity[2].powi(2)) > 0.0625;
+                        let velocity = if leap.is_some() {
+                            [
+                                dx / horizontal * 0.4 + mob.velocity[0] * 0.2,
+                                dz / horizontal * 0.4 + mob.velocity[2] * 0.2,
+                            ]
+                        } else if airborne_leap {
+                            [mob.velocity[0], mob.velocity[2]]
+                        } else {
+                            [adx / aim_horizontal * speed, adz / aim_horizontal * speed]
+                        };
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity,
+                            vertical_velocity: mob.in_water.then_some(0.04),
+                            jump_velocity: leap.or_else(|| {
+                                mob.blocked_horizontal.then(|| {
+                                    world
+                                        .resources
+                                        .entity_attribute_default(
+                                            &mob.kind,
+                                            "minecraft:jump_strength",
+                                        )
+                                        .unwrap_or(0.42)
+                                })
+                            }),
+                            yaw,
+                        });
                     }
                     // Baby follows the nearest adult of its kind.
                     if mob.baby
@@ -4816,6 +5063,114 @@ impl PlayServer {
                         target.equipment_drops(),
                         target.chest_item_drops(),
                     ));
+                }
+            }
+        }
+        // Hunting predators bite their prey in reach (20-tick attack
+        // cooldown, `attack_damage` attribute): cat/ocelot at
+        // `OcelotAttackGoal`'s reach ((width * 2)^2, no line-of-sight
+        // check), wolf/fox at the player-melee reach with the
+        // `MeleeAttackGoal` line-of-sight check; the fox's bite
+        // sound plays per strike.
+        for predator in world.mob_entities.all() {
+            if predator.attack_cooldown > 0 {
+                continue;
+            }
+            let Some(prey_id) = predator.prey_target else {
+                continue;
+            };
+            let Some(prey) = world
+                .mob_entities
+                .all()
+                .into_iter()
+                .find(|mob| mob.id == prey_id)
+            else {
+                continue;
+            };
+            if prey_goal(&predator.kind, &prey.kind, prey.baby, prey.in_water, false).is_none() {
+                continue;
+            }
+            let distance_squared = (0..3)
+                .map(|axis| (prey.position[axis] - predator.position[axis]).powi(2))
+                .sum::<f64>();
+            let feline = matches!(predator.kind.as_str(), "minecraft:cat" | "minecraft:ocelot");
+            let reach_squared = if feline { 1.44 } else { 2.2 * 2.2 };
+            if distance_squared > reach_squared {
+                continue;
+            }
+            if !feline
+                && !has_line_of_sight(
+                    [
+                        predator.position[0],
+                        predator.position[1] + predator.height * 0.85,
+                        predator.position[2],
+                    ],
+                    [prey.position[0], prey.position[1] + 0.5, prey.position[2]],
+                    |cell| {
+                        let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                        resident.level().is_loaded(pos)
+                            && world
+                                .resources
+                                .behaviours
+                                .facts(resident.level().block_state(pos))
+                                .flags
+                                & state_flags::FULL_COLLISION
+                                != 0
+                    },
+                )
+            {
+                continue;
+            }
+            if !world.mob_entities.try_attack(predator.id) {
+                continue;
+            }
+            let damage = world
+                .resources
+                .entity_attribute_default(&predator.kind, "minecraft:attack_damage")
+                .unwrap_or(1.0) as f32;
+            if damage <= 0.0 {
+                continue;
+            }
+            if predator.kind == "minecraft:fox" {
+                world.publish_named_sound(
+                    predator.position,
+                    "minecraft:entity.fox.bite",
+                    1.0,
+                    1.0,
+                )?;
+            }
+            let dx = prey.position[0] - predator.position[0];
+            let dz = prey.position[2] - predator.position[2];
+            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+            if let Some(outcome) = world.mob_entities.hurt(
+                prey.id,
+                damage,
+                [dx / horizontal * 0.4, 0.4, dz / horizontal * 0.4],
+            ) {
+                world
+                    .entity_chunks_to_save
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(entity_chunk(outcome.position));
+                world.publish_entity_status(
+                    prey.id,
+                    outcome.position,
+                    if outcome.died { 3 } else { 2 },
+                )?;
+                world.publish_mob_sound(
+                    &prey.kind,
+                    outcome.position,
+                    if outcome.died { "death" } else { "hurt" },
+                )?;
+                if outcome.died {
+                    deferred_mob_loot.push((
+                        prey.kind.clone(),
+                        outcome.position,
+                        prey.width,
+                        prey.equipment_drops(),
+                        prey.chest_item_drops(),
+                    ));
+                    world.mob_entities.set_prey_target(predator.id, None);
                 }
             }
         }
@@ -14285,6 +14640,85 @@ fn leap_goal(kind: &str) -> Option<f64> {
 /// deterministic hash.
 fn leap_triggers(distance_squared: f64, on_ground: bool, roll: u64) -> bool {
     on_ground && (4.0..=16.0).contains(&distance_squared) && roll % 5 == 0
+}
+
+/// Prey target goals from the main registrations, as
+/// `(priority, acquisition interval)`: a wild cat hunts rabbits and
+/// baby turtles on land, an ocelot chickens and baby turtles, a wild
+/// wolf sheep/rabbits/foxes then baby turtles, and a fox chickens/
+/// rabbits, baby turtles and schooling fish (cod/salmon/tropical),
+/// with the land/fish priorities swapped for the snow variant.
+/// Acquisition rolls 1-in-`interval` per tick
+/// (`NearestAttackableTargetGoal`); the fish goal's interval is 20,
+/// the rest default to 10. Tame gating (`NonTameRandomTargetGoal`)
+/// is the caller's.
+fn prey_goal(
+    predator: &str,
+    prey: &str,
+    prey_baby: bool,
+    prey_in_water: bool,
+    fox_snow: bool,
+) -> Option<(u8, u64)> {
+    let baby_turtle_on_land = prey == "minecraft:turtle" && prey_baby && !prey_in_water;
+    match predator {
+        "minecraft:cat" => match prey {
+            "minecraft:rabbit" => Some((1, 10)),
+            _ if baby_turtle_on_land => Some((1, 10)),
+            _ => None,
+        },
+        "minecraft:ocelot" => match prey {
+            "minecraft:chicken" => Some((1, 10)),
+            _ if baby_turtle_on_land => Some((1, 10)),
+            _ => None,
+        },
+        "minecraft:wolf" => match prey {
+            "minecraft:sheep" | "minecraft:rabbit" | "minecraft:fox" => Some((5, 10)),
+            _ if baby_turtle_on_land => Some((6, 10)),
+            _ => None,
+        },
+        "minecraft:fox" => {
+            let (land, fish) = if fox_snow { (6, 4) } else { (4, 6) };
+            match prey {
+                "minecraft:chicken" | "minecraft:rabbit" => Some((land, 10)),
+                _ if baby_turtle_on_land => Some((land, 10)),
+                "minecraft:cod" | "minecraft:salmon" | "minecraft:tropical_fish" => {
+                    Some((fish, 20))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Chase speed modifier while hunting: wolf `MeleeAttackGoal` 1.0,
+/// fox melee 1.2 (its `StalkPreyGoal` creeps at 1.5 toward a chicken
+/// or rabbit still over 6 blocks away; the crouch/pounce inside 6
+/// blocks is not modeled, melee + leap cover it), and
+/// `OcelotAttackGoal`'s bands for cat/ocelot (1.33 inside 4 blocks
+/// but out of reach, 0.6 inside 15, else 0.8).
+fn hunt_speed_modifier(predator: &str, prey: &str, distance_squared: f64) -> f64 {
+    match predator {
+        "minecraft:wolf" => 1.0,
+        "minecraft:fox" => {
+            if matches!(prey, "minecraft:chicken" | "minecraft:rabbit") && distance_squared > 36.0 {
+                1.5
+            } else {
+                1.2
+            }
+        }
+        "minecraft:cat" | "minecraft:ocelot" => {
+            // Reach is (width * 2)^2 = 1.44 for both kinds.
+            if distance_squared > 1.44 && distance_squared < 16.0 {
+                1.33
+            } else if distance_squared < 225.0 {
+                0.6
+            } else {
+                0.8
+            }
+        }
+        _ => 1.0,
+    }
 }
 
 /// Retreat destination for AvoidEntityGoal: `distance` blocks from
@@ -35143,6 +35577,108 @@ mod tests {
         assert!(!leap_triggers(3.9, true, 10));
         assert!(!leap_triggers(16.1, true, 10));
         assert!(!leap_triggers(9.0, false, 10));
+    }
+
+    #[test]
+    fn prey_goals_match_main_registrations() {
+        // Cat: rabbit and baby turtle on land, both priority 1.
+        assert_eq!(
+            prey_goal("minecraft:cat", "minecraft:rabbit", false, false, false),
+            Some((1, 10))
+        );
+        assert_eq!(
+            prey_goal("minecraft:cat", "minecraft:turtle", true, false, false),
+            Some((1, 10))
+        );
+        // Adult turtle, baby turtle in water, and chickens are safe
+        // from cats; chickens are the ocelot's prey instead.
+        assert_eq!(
+            prey_goal("minecraft:cat", "minecraft:turtle", false, false, false),
+            None
+        );
+        assert_eq!(
+            prey_goal("minecraft:cat", "minecraft:turtle", true, true, false),
+            None
+        );
+        assert_eq!(
+            prey_goal("minecraft:cat", "minecraft:chicken", false, false, false),
+            None
+        );
+        assert_eq!(
+            prey_goal("minecraft:ocelot", "minecraft:chicken", false, false, false),
+            Some((1, 10))
+        );
+        // Wolf: sheep/rabbit/fox at priority 5, baby turtle at 6.
+        for prey in ["minecraft:sheep", "minecraft:rabbit", "minecraft:fox"] {
+            assert_eq!(
+                prey_goal("minecraft:wolf", prey, false, false, false),
+                Some((5, 10))
+            );
+        }
+        assert_eq!(
+            prey_goal("minecraft:wolf", "minecraft:turtle", true, false, false),
+            Some((6, 10))
+        );
+        assert_eq!(
+            prey_goal("minecraft:wolf", "minecraft:chicken", false, false, false),
+            None
+        );
+        // Red fox: land prey and baby turtle at 4, schooling fish
+        // at 6 with the 20-tick interval; snow fox swaps them.
+        assert_eq!(
+            prey_goal("minecraft:fox", "minecraft:chicken", false, false, false),
+            Some((4, 10))
+        );
+        assert_eq!(
+            prey_goal("minecraft:fox", "minecraft:cod", false, true, false),
+            Some((6, 20))
+        );
+        assert_eq!(
+            prey_goal("minecraft:fox", "minecraft:salmon", false, true, true),
+            Some((4, 20))
+        );
+        assert_eq!(
+            prey_goal("minecraft:fox", "minecraft:rabbit", false, false, true),
+            Some((6, 10))
+        );
+        assert_eq!(
+            prey_goal("minecraft:fox", "minecraft:pufferfish", false, true, false),
+            None
+        );
+        assert_eq!(
+            prey_goal("minecraft:zombie", "minecraft:rabbit", false, false, false),
+            None
+        );
+        // Chase speed bands: wolf melee 1.0, fox stalk 1.5 beyond 6
+        // blocks then melee 1.2, cat/ocelot OcelotAttack bands.
+        assert_eq!(
+            hunt_speed_modifier("minecraft:wolf", "minecraft:sheep", 100.0),
+            1.0
+        );
+        assert_eq!(
+            hunt_speed_modifier("minecraft:fox", "minecraft:chicken", 49.0),
+            1.5
+        );
+        assert_eq!(
+            hunt_speed_modifier("minecraft:fox", "minecraft:chicken", 36.0),
+            1.2
+        );
+        assert_eq!(
+            hunt_speed_modifier("minecraft:fox", "minecraft:cod", 49.0),
+            1.2
+        );
+        assert_eq!(
+            hunt_speed_modifier("minecraft:cat", "minecraft:rabbit", 9.0),
+            1.33
+        );
+        assert_eq!(
+            hunt_speed_modifier("minecraft:cat", "minecraft:rabbit", 100.0),
+            0.6
+        );
+        assert_eq!(
+            hunt_speed_modifier("minecraft:ocelot", "minecraft:chicken", 400.0),
+            0.8
+        );
     }
 
     #[test]

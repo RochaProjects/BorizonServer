@@ -1074,6 +1074,7 @@ mod tests {
             passengers: Vec::new(),
             last_seen_pos: None,
             last_seen_tick: 0,
+            prey_target: None,
         };
         let saved = encode_mob(&mob, Some(&raw), &nbt);
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

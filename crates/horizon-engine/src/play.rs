@@ -10067,6 +10067,9 @@ struct PlayerSession {
     cartography: Option<OpenCartographyMenu>,
     ender_items: Vec<Option<Stack>>,
     fishing_bobber: Option<i32>,
+    /// Bobber age window (ticks) when the fish bites: vanilla
+    /// timeUntilLured 100..=600 then timeUntilHooked 20..=80.
+    fishing_bite: Option<(u64, u64)>,
     bow_draw: Option<(i32, u64)>,
     blocking_since: Option<u64>,
     fall_flying: bool,
@@ -10494,6 +10497,7 @@ impl PlayerSession {
             cartography: None,
             ender_items: vec![None; 27],
             fishing_bobber: None,
+            fishing_bite: None,
             bow_draw: None,
             blocking_since: None,
             fall_flying: false,
@@ -19978,11 +19982,13 @@ fn start_food_use(
         }
         _ => {}
     }
-    // Fishing rod: cast a bobber, use again to reel. A bite is
-    // ready after ~5 seconds in this slice (vanilla waits 5-30s and
-    // checks open water; recorded approximation).
+    // Fishing rod: cast a bobber, use again to reel. Vanilla bite
+    // timing (FishingHook): timeUntilLured nextInt 100..=600 ticks,
+    // then timeUntilHooked nextInt 20..=80; reeling inside that
+    // window catches. Open-water check still pending.
     if world.resources.item_ids.name(stack.item) == Some("minecraft:fishing_rod") {
         if let Some(bobber_id) = player.fishing_bobber.take() {
+            let bite = player.fishing_bite.take();
             let bobber = world
                 .projectile_entities
                 .all()
@@ -19990,7 +19996,9 @@ fn start_food_use(
                 .find(|projectile| projectile.id == bobber_id);
             world.projectile_entities.remove(bobber_id);
             if let Some(bobber) = bobber
-                && bobber.age_ticks >= 100
+                && bite.is_some_and(|(start, end)| {
+                    bobber.age_ticks >= start && bobber.age_ticks <= end
+                })
             {
                 let roll = {
                     let mut random = world
@@ -20053,6 +20061,15 @@ fn start_food_use(
                 None,
             )?;
             player.fishing_bobber = Some(bobber_id);
+            player.fishing_bite = Some({
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let lured = 100 + (random.next_double() * 501.0) as u64;
+                let hooked = 20 + (random.next_double() * 61.0) as u64;
+                (lured, lured + hooked)
+            });
             world.publish_named_sound(
                 player.position,
                 "minecraft:entity.fishing_bobber.throw",

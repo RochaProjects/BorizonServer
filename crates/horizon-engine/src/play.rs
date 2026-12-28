@@ -1847,6 +1847,8 @@ fn load_runtime_entity_chunk(
                 villager_xp,
                 trade_uses,
                 saddled,
+                has_chest,
+                body_armor,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
                     .ok_or_else(|| format!("mob kind {kind} lost its definition during restore"));
@@ -1886,6 +1888,12 @@ fn load_runtime_entity_chunk(
                         }
                         if saddled {
                             stores.mob_entities.set_saddled(id, true);
+                        }
+                        if has_chest {
+                            stores.mob_entities.set_has_chest(id, true);
+                        }
+                        if body_armor.is_some() {
+                            stores.mob_entities.set_body_armor(id, body_armor);
                         }
                         stores.mob_entities.set_villager_data(
                             id,
@@ -12906,6 +12914,47 @@ fn process_mob_interact(
     let creative = player.game_mode == 1;
     let mut sync_inventory = false;
     match (mob.kind.as_str(), held.as_str()) {
+        // `AbstractChestedHorse.equipChest`: tamed adult without a
+        // chest takes the chest item (donkey/mule/llama).
+        (
+            "minecraft:donkey" | "minecraft:mule" | "minecraft:llama" | "minecraft:trader_llama",
+            "minecraft:chest",
+        ) if mob.owner.is_some() && !mob.baby && !mob.has_chest => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world.mob_entities.set_has_chest(target_id, true);
+            let sound = format!(
+                "minecraft:entity.{}.chest",
+                mob.kind.strip_prefix("minecraft:").unwrap_or("llama")
+            );
+            world.publish_named_sound(mob.position, &sound, 1.0, 1.0)?;
+        }
+        // BODY equipment from hand (`AbstractHorse.equipBodyArmor`):
+        // llama carpet, horse armor; tamed adult, slot empty.
+        (kind, item)
+            if mob.owner.is_some()
+                && !mob.baby
+                && mob.body_armor.is_none()
+                && ((matches!(kind, "minecraft:llama" | "minecraft:trader_llama")
+                    && item.ends_with("_carpet"))
+                    || (kind == "minecraft:horse" && item.ends_with("_horse_armor"))) =>
+        {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world
+                .mob_entities
+                .set_body_armor(target_id, Some(item.to_owned()));
+            let sound = if kind == "minecraft:horse" {
+                "minecraft:entity.horse.armor"
+            } else {
+                "minecraft:entity.llama.swag"
+            };
+            world.publish_named_sound(mob.position, sound, 1.0, 1.0)?;
+        }
         (kind, "minecraft:saddle") if is_mountable(kind) && !mob.saddled && !mob.baby => {
             if !creative {
                 player.inventory.consume_hand(hand, player.selected_slot);
@@ -30010,6 +30059,22 @@ fn sync_mob_entities(
                     )
                     .map_err(|error| format!("send mob saddle: {error}"))?;
             }
+            if previous.body_armor != mob.body_armor {
+                let stack = mob
+                    .body_armor
+                    .as_deref()
+                    .and_then(|item| item_stack_by_name(world, item, 1));
+                writer
+                    .send(
+                        &play::Clientbound::SetEquipment(play::SetEquipment {
+                            id: mob.id,
+                            // EquipmentSlot.BODY ordinal.
+                            slots: vec![(6, stack)],
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send mob body armor: {error}"))?;
+            }
             if previous.sulfur_content != mob.sulfur_content {
                 let stack = mob
                     .sulfur_content
@@ -30101,6 +30166,12 @@ fn sync_mob_entities(
             && let Some(stack) = item_stack_by_name(world, content, 1)
         {
             // EquipmentSlot.BODY ordinal: the absorbed block.
+            slots.push((6, Some(stack)));
+        }
+        if let Some(body_armor) = &mob.body_armor
+            && let Some(stack) = item_stack_by_name(world, body_armor, 1)
+        {
+            // EquipmentSlot.BODY ordinal: carpet / horse armor.
             slots.push((6, Some(stack)));
         }
         if !slots.is_empty() {
@@ -30770,6 +30841,18 @@ fn send_mob_metadata(
             22,
             entity_data::serializer::BYTE,
             EntityDataValue::Byte(mob.panda_hidden_gene as i8),
+        ));
+    }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:donkey" | "minecraft:mule" | "minecraft:llama" | "minecraft:trader_llama"
+    ) && previous.map_or(mob.has_chest, |prev| prev.has_chest != mob.has_chest)
+    {
+        // AbstractChestedHorse.DATA_ID_CHEST (after AbstractHorse flags).
+        values.push((
+            19,
+            entity_data::serializer::BOOLEAN,
+            EntityDataValue::Bool(mob.has_chest),
         ));
     }
     if matches!(

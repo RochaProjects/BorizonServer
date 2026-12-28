@@ -1871,6 +1871,11 @@ pub(crate) struct MobEntity {
     pub(crate) trade_restock_day: i64,
     /// Saddle equipped (mountable families); persisted.
     pub(crate) saddled: bool,
+    /// Chest equipped (`AbstractChestedHorse.hasChest`: donkey, mule,
+    /// llama); persisted as `ChestedHorse`. Contents/menu pending.
+    pub(crate) has_chest: bool,
+    /// BODY equipment item name (llama carpet, horse armor); persisted.
+    pub(crate) body_armor: Option<String>,
     /// Player entity IDs riding this mob, driver first (runtime only).
     /// Camel carries two; every other mount one.
     pub(crate) passengers: Vec<i32>,
@@ -2084,6 +2089,8 @@ impl MobEntityStore {
                 trade_uses: Vec::new(),
                 trade_restock_day: -1,
                 saddled: false,
+                has_chest: false,
+                body_armor: None,
                 passengers: Vec::new(),
                 last_seen_pos: None,
                 last_seen_tick: 0,
@@ -2184,6 +2191,8 @@ impl MobEntityStore {
                 trade_uses: Vec::new(),
                 trade_restock_day: -1,
                 saddled: false,
+                has_chest: false,
+                body_armor: None,
                 passengers: Vec::new(),
                 last_seen_pos: None,
                 last_seen_tick: 0,
@@ -2563,6 +2572,20 @@ impl MobEntityStore {
         }
         mob.trade_uses[index] += 1;
         true
+    }
+
+    pub(crate) fn set_has_chest(&self, id: i32, has_chest: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.has_chest = has_chest;
+        }
+    }
+
+    pub(crate) fn set_body_armor(&self, id: i32, body_armor: Option<String>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.body_armor = body_armor;
+        }
     }
 
     pub(crate) fn set_saddled(&self, id: i32, saddled: bool) {

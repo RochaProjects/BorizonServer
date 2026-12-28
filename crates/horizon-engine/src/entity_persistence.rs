@@ -71,6 +71,8 @@ pub(crate) enum RestoredEntity {
         villager_xp: i32,
         trade_uses: Vec<i32>,
         saddled: bool,
+        has_chest: bool,
+        body_armor: Option<String>,
     },
 }
 
@@ -418,6 +420,16 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                     _ => Vec::new(),
                 },
                 saddled: number(tag.get("Saddled")).is_some_and(|value| value != 0),
+                has_chest: number(tag.get("ChestedHorse")).is_some_and(|value| value != 0),
+                // Vanilla equipment compound, BODY slot.
+                body_armor: match tag
+                    .get("equipment")
+                    .and_then(|equipment| equipment.get("body"))
+                    .and_then(|stack| stack.get("id"))
+                {
+                    Some(Tag::String(name)) => name.to_string().ok(),
+                    _ => None,
+                },
             })
         }
     }
@@ -642,6 +654,22 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>) -> Tag {
     }
     if mob.saddled {
         put(&mut tag, "Saddled", Tag::Byte(1));
+    }
+    if mob.has_chest {
+        put(&mut tag, "ChestedHorse", Tag::Byte(1));
+    }
+    if let Some(body_armor) = &mob.body_armor {
+        put(
+            &mut tag,
+            "equipment",
+            Tag::compound([(
+                "body",
+                Tag::compound([
+                    ("id", Tag::String(body_armor.as_str().into())),
+                    ("count", Tag::Int(1)),
+                ]),
+            )]),
+        );
     }
     if let Some(owner) = &mob.owner {
         put(&mut tag, "OwnerName", Tag::String(owner.as_str().into()));
@@ -989,6 +1017,8 @@ mod tests {
             trade_uses: Vec::new(),
             trade_restock_day: -1,
             saddled: false,
+            has_chest: false,
+            body_armor: None,
             passengers: Vec::new(),
             last_seen_pos: None,
             last_seen_tick: 0,

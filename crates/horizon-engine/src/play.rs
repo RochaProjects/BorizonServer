@@ -2921,6 +2921,11 @@ impl PlayServer {
             .expect("the PLAY Overworld is registered")
             .border();
         let entity_ticking = resident.chunk_tickets().levels();
+        // Sun rules read the retained chunk's saved sky light; the
+        // resident level defaults to sky 15 everywhere (see
+        // `sky_light_at`).
+        let sky_light_at_pos =
+            |pos: BlockPos| sky_light_at(runtime.dimension("minecraft:overworld"), pos);
         world.item_entities.tick_with_stack(
             |item, wanted| {
                 let block = BlockPos::new(
@@ -3463,6 +3468,19 @@ impl PlayServer {
                         != 0
             })
             .unwrap_or_default();
+            // RestrictSunGoal: in daylight a helmetless sun-burning
+            // undead's path stops before the first sky-lit node while
+            // it is itself out of the sun.
+            let path = if definition.burns_in_daylight
+                && day_time < 12_000
+                && !helmeted_undead(&mob.kind, mob.uuid)
+            {
+                trim_sunlit_path(path, mob.position, |node| {
+                    sky_light_at_pos(BlockPos::new(node[0], node[1], node[2])) >= 15
+                })
+            } else {
+                path
+            };
             world.mob_entities.set_path(mob.id, path);
         }
         // Villager job sites: an untraded villager claims the profession
@@ -3654,11 +3672,11 @@ impl PlayServer {
                 // like passives and only hunt in darkness.
                 let spider_neutral = definition.neutral_in_daylight
                     && day_time < 12_000
-                    && resident.level().sky_light(BlockPos::new(
+                    && sky_light_at_pos(BlockPos::new(
                         mob.position[0].floor() as i32,
                         (mob.position[1] + mob.height).floor() as i32,
                         mob.position[2].floor() as i32,
-                    )) - resident.level().sky_darken()
+                    )) - sky_darken(day_time)
                         >= 12;
                 if mob.kind == "minecraft:creeper"
                     && let Some(cat) = cat_positions.iter().min_by(|a, b| {
@@ -4096,13 +4114,7 @@ impl PlayServer {
                 // modifier 1.0, as in the main reference's skeleton
                 // goals). Helmeted undead neither ignite nor flee.
                 let flee_sun = || -> Option<crate::mob_entity::MobSteer> {
-                    let helmeted = matches!(
-                        mob.kind.as_str(),
-                        "minecraft:zombie"
-                            | "minecraft:skeleton"
-                            | "minecraft:husk"
-                            | "minecraft:stray"
-                    ) && mob.uuid % 4 == 0;
+                    let helmeted = helmeted_undead(&mob.kind, mob.uuid);
                     if !definition.burns_in_daylight
                         || day_time >= 12_000
                         || mob.fire_ticks <= 0
@@ -4117,7 +4129,7 @@ impl PlayServer {
                         (mob.position[1] + mob.height).floor() as i32,
                         mob.position[2].floor() as i32,
                     );
-                    if level.sky_light(head) - level.sky_darken() < 12 {
+                    if sky_light_at_pos(head) - sky_darken(day_time) < 12 {
                         return None;
                     }
                     let solid = |pos: BlockPos| {
@@ -4135,7 +4147,7 @@ impl PlayServer {
                         let head = BlockPos::new(cell[0], cell[1] + 1, cell[2]);
                         let below = BlockPos::new(cell[0], cell[1] - 1, cell[2]);
                         level.is_loaded(feet)
-                            && level.sky_light(head) - level.sky_darken() < 12
+                            && sky_light_at_pos(head) - sky_darken(day_time) < 12
                             && !solid(feet)
                             && !solid(head)
                             && solid(below)
@@ -4471,11 +4483,11 @@ impl PlayServer {
                 || (crate::mob_entity::definition(&mob.kind)
                     .is_some_and(|definition| definition.neutral_in_daylight)
                     && day_time < 12_000
-                    && resident.level().sky_light(BlockPos::new(
+                    && sky_light_at_pos(BlockPos::new(
                         mob.position[0].floor() as i32,
                         (mob.position[1] + mob.height).floor() as i32,
                         mob.position[2].floor() as i32,
-                    )) - resident.level().sky_darken()
+                    )) - sky_darken(day_time)
                         >= 12)
             {
                 continue;
@@ -5757,16 +5769,10 @@ impl PlayServer {
                     (mob.position[1] + mob.height).floor() as i32,
                     mob.position[2].floor() as i32,
                 );
-                let sky = resident.level().sky_light(block) - resident.level().sky_darken();
+                let sky = sky_light_at_pos(block) - sky_darken(day_time);
                 // Helmeted undead (the equipment slice's iron helmet)
                 // do not ignite in daylight.
-                let helmeted = matches!(
-                    mob.kind.as_str(),
-                    "minecraft:zombie"
-                        | "minecraft:skeleton"
-                        | "minecraft:husk"
-                        | "minecraft:stray"
-                ) && mob.uuid % 4 == 0;
+                let helmeted = helmeted_undead(&mob.kind, mob.uuid);
                 if sky >= 12 && !helmeted {
                     world.mob_entities.ignite(mob.id, 160);
                 }
@@ -6512,7 +6518,7 @@ impl PlayServer {
                         mob.position[2].floor() as i32,
                     );
                     if resident.level().is_loaded(head)
-                        && resident.level().sky_light(head) >= 15
+                        && sky_light_at_pos(head) >= 15
                         && let Some(outcome) = world.mob_entities.hurt(mob.id, 1.0, [0.0; 3])
                     {
                         world.publish_entity_status(
@@ -13549,6 +13555,37 @@ fn villager_hostile_distance(kind: &str) -> Option<f64> {
     })
 }
 
+/// The equipment slice's iron helmet: a quarter of these undead wear
+/// one and neither ignite, flee the sun nor restrict their path.
+fn helmeted_undead(kind: &str, uuid: u128) -> bool {
+    matches!(
+        kind,
+        "minecraft:zombie" | "minecraft:skeleton" | "minecraft:husk" | "minecraft:stray"
+    ) && uuid % 4 == 0
+}
+
+/// `GroundPathNavigation.trimPath` with RestrictSunGoal's `avoidSun`:
+/// a mob that is out of the sun keeps only the path nodes before the
+/// first one the sky sees; a mob already in the sun keeps its path.
+fn trim_sunlit_path(
+    mut path: Vec<[i32; 3]>,
+    mob_position: [f64; 3],
+    can_see_sky: impl Fn([i32; 3]) -> bool,
+) -> Vec<[i32; 3]> {
+    let at = [
+        mob_position[0].floor() as i32,
+        (mob_position[1] + 0.5).floor() as i32,
+        mob_position[2].floor() as i32,
+    ];
+    if can_see_sky(at) {
+        return path;
+    }
+    if let Some(index) = path.iter().position(|node| can_see_sky(*node)) {
+        path.truncate(index);
+    }
+    path
+}
+
 /// FleeSunGoal hide spot: the nearest cell within 10 blocks
 /// horizontally and 3 vertically (the vanilla `getHidePos` sample
 /// box) that `is_shade` accepts. Vanilla samples 10 random cells;
@@ -13877,6 +13914,20 @@ fn sky_darken(day_time: i64) -> i32 {
 /// `LevelAccess` defaults are sky 15 / darken 0 everywhere), so
 /// spawning must not read brightness from it or monsters and ambient
 /// mobs can never pass their light rules and passives always do.
+/// Saved sky light at `pos` from the retained chunk (15 when the chunk
+/// is not retained). The resident level's `LevelAccess` defaults are
+/// sky 15 / darken 0 everywhere, so sun rules (burning, FleeSun,
+/// RestrictSun, spider neutrality, rain damage) must read this or
+/// they fire underground and shade never exists.
+fn sky_light_at(
+    dimension: Option<&horizon_world::world_runtime::WorldDimension<'_>>,
+    pos: BlockPos,
+) -> i32 {
+    dimension
+        .and_then(|dimension| dimension.retained_chunk_data(pos.chunk()))
+        .map_or(15, |chunk| chunk.light_at(pos).0)
+}
+
 fn brightness_at(
     dimension: Option<&horizon_world::world_runtime::WorldDimension<'_>>,
     pos: BlockPos,
@@ -33638,6 +33689,26 @@ mod tests {
             shade_destination([0.5, 64.0, 0.5], |cell| cell == [11, 64, 0]
                 || cell == [0, 68, 0]),
             None
+        );
+    }
+
+    #[test]
+    fn restrict_sun_trims_path_at_first_sky_lit_node() {
+        let path = vec![[0, 64, 0], [1, 64, 0], [2, 64, 0], [3, 64, 0]];
+        // Mob in shade (sky from x=2 on): keep only the shaded nodes.
+        assert_eq!(
+            trim_sunlit_path(path.clone(), [0.5, 64.0, 0.5], |node| node[0] >= 2),
+            vec![[0, 64, 0], [1, 64, 0]]
+        );
+        // Mob already in the sun: path untouched.
+        assert_eq!(
+            trim_sunlit_path(path.clone(), [2.5, 64.0, 0.5], |node| node[0] >= 2),
+            path
+        );
+        // All shade: nothing trimmed.
+        assert_eq!(
+            trim_sunlit_path(path.clone(), [0.5, 64.0, 0.5], |_| false),
+            path
         );
     }
 

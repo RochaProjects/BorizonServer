@@ -194,6 +194,32 @@ impl BossBarState {
     }
 }
 
+/// `/bossbar get <id> value|max|visible|players` feedback (the
+/// `commands.bossbar.get.*` values of the main/vanilla handler).
+/// `online` counts the players a bar with no `set players`
+/// restriction is shown to, matching `sync_bossbars`. `None` for a
+/// field vanilla does not offer.
+fn bossbar_get_feedback(
+    id: &str,
+    bar: &BossBarState,
+    field: &str,
+    online: usize,
+) -> Option<String> {
+    Some(match field {
+        "value" => format!("Custom bossbar [{id}] has value {}", bar.value),
+        "max" => format!("Custom bossbar [{id}] has max {}", bar.max),
+        "visible" => format!(
+            "Custom bossbar [{id}] is {}",
+            if bar.visible { "visible" } else { "hidden" }
+        ),
+        "players" => format!(
+            "Custom bossbar [{id}] has {} player(s)",
+            bar.players.as_ref().map_or(online, |set| set.len())
+        ),
+        _ => return None,
+    })
+}
+
 /// Scoreboard team (`/team`): members plus display parameters.
 #[derive(Clone, Debug, PartialEq)]
 struct TeamState {
@@ -16129,6 +16155,14 @@ const BOSSBAR_FIELDS: &[CommandSpec] = &[
     CmdLit("players", &[CmdArg("targets", 6, &[2], &[])]),
 ];
 
+/// `/bossbar get <id> value|max|visible|players` (vanilla fields).
+const BOSSBAR_GET_FIELDS: &[CommandSpec] = &[
+    CmdLit("value", &[]),
+    CmdLit("max", &[]),
+    CmdLit("visible", &[]),
+    CmdLit("players", &[]),
+];
+
 const RECIPE_TAIL: &[CommandSpec] = &[CmdArg(
     "targets",
     6,
@@ -16148,10 +16182,9 @@ const ADVANCEMENT_TAIL: &[CommandSpec] = &[CmdArg(
 /// Branched grammars for commands whose implemented syntax mixes
 /// literals and typed arguments or has several forms. Typed as
 /// implemented, like `COMMAND_TYPED_ARGS`: only verbs and forms the
-/// handler actually runs are offered (so `/bossbar get`, which the
-/// handler does not implement, and the vanilla `/loot give <player>
-/// loot <table>` form, which rolls for the caller instead, are not
-/// in the tree).
+/// handler actually runs are offered (so the vanilla
+/// `/loot give <player> loot <table>` form, which rolls for the
+/// caller instead, is not in the tree).
 const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
     ("tp", TELEPORT_TREE),
     ("teleport", TELEPORT_TREE),
@@ -16371,7 +16404,7 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
         ],
     ),
     // /bossbar list | add <id> [name] | remove <id> |
-    // set <id> <field> <value> (no `get`: not implemented)
+    // set <id> <field> <value> | get <id> value|max|visible|players
     (
         "bossbar",
         &[
@@ -16382,6 +16415,7 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
             ),
             CmdLit("remove", &[CmdArg("id", 36, &[], &[])]),
             CmdLit("set", &[CmdArg("id", 36, &[], BOSSBAR_FIELDS)]),
+            CmdLit("get", &[CmdArg("id", 36, &[], BOSSBAR_GET_FIELDS)]),
         ],
     ),
     // /datapack list (the only implemented form)
@@ -18177,35 +18211,6 @@ fn handle_chat_command(
                 "You do not have permission to use this command".to_string()
             } else {
                 match (args.get(1).copied(), world) {
-                    (Some("get"), Some(world)) => {
-                        let bars = world
-                            .bossbars
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
-                        match (args.get(2), args.get(3).copied()) {
-                            (Some(id), Some(field)) => match bars.get(*id) {
-                                Some(bar) => match field {
-                                    "value" => {
-                                        format!("Custom bossbar [{id}] has value {}", bar.value)
-                                    }
-                                    "max" => {
-                                        format!("Custom bossbar [{id}] has max {}", bar.max)
-                                    }
-                                    "visible" => format!(
-                                        "Custom bossbar [{id}] is {}",
-                                        if bar.visible { "visible" } else { "hidden" }
-                                    ),
-                                    "players" => format!(
-                                        "Custom bossbar [{id}] has {} player(s)",
-                                        bar.players.as_ref().map_or(0, |set| set.len())
-                                    ),
-                                    _ => "Unknown or incomplete command: /bossbar".to_string(),
-                                },
-                                None => "Unknown bossbar".to_string(),
-                            },
-                            _ => "Unknown or incomplete command: /bossbar".to_string(),
-                        }
-                    }
                     (Some("add"), Some(world)) => match args.get(2) {
                         Some(name) => {
                             world
@@ -18775,8 +18780,9 @@ fn handle_chat_command(
         }
         "bossbar" => {
             // Vanilla /bossbar add|remove|list|set <id> value|max|name|
-            // color|style|visible; bars show to every session while
-            // visible (players assignment is a later slice).
+            // color|style|visible|players, get <id>
+            // value|max|visible|players; bars show to every session
+            // while visible unless `set players` restricts them.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
             } else {
@@ -18844,6 +18850,27 @@ fn handle_chat_command(
                         }
                         _ => "Unknown bossbar".to_string(),
                     },
+                    (Some("get"), Some(world)) => {
+                        let bars = world
+                            .bossbars
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        match (args.get(2), args.get(3).copied()) {
+                            (Some(id), Some(field)) => match bars.get(*id) {
+                                Some(bar) => bossbar_get_feedback(
+                                    id,
+                                    bar,
+                                    field,
+                                    world.player_broadcast.all().len(),
+                                )
+                                .unwrap_or_else(|| {
+                                    "Unknown or incomplete command: /bossbar".to_string()
+                                }),
+                                None => "Unknown bossbar".to_string(),
+                            },
+                            _ => "Unknown or incomplete command: /bossbar".to_string(),
+                        }
+                    }
                     (Some("set"), Some(world)) => {
                         let mut bars = world
                             .bossbars
@@ -35744,6 +35771,49 @@ mod tests {
     }
 
     #[test]
+    fn bossbar_get_reports_value_max_visible_and_players() {
+        let mut bar = BossBarState {
+            uuid: 1,
+            title: "Teste".into(),
+            value: 30,
+            max: 100,
+            color: 6,
+            overlay: 0,
+            visible: true,
+            players: None,
+        };
+        // No `set players` restriction: shown to everyone online.
+        assert_eq!(
+            bossbar_get_feedback("teste", &bar, "value", 3).as_deref(),
+            Some("Custom bossbar [teste] has value 30")
+        );
+        assert_eq!(
+            bossbar_get_feedback("teste", &bar, "max", 3).as_deref(),
+            Some("Custom bossbar [teste] has max 100")
+        );
+        assert_eq!(
+            bossbar_get_feedback("teste", &bar, "visible", 3).as_deref(),
+            Some("Custom bossbar [teste] is visible")
+        );
+        assert_eq!(
+            bossbar_get_feedback("teste", &bar, "players", 3).as_deref(),
+            Some("Custom bossbar [teste] has 3 player(s)")
+        );
+        bar.visible = false;
+        bar.players = Some(HashSet::from([7u128]));
+        assert_eq!(
+            bossbar_get_feedback("teste", &bar, "visible", 3).as_deref(),
+            Some("Custom bossbar [teste] is hidden")
+        );
+        assert_eq!(
+            bossbar_get_feedback("teste", &bar, "players", 3).as_deref(),
+            Some("Custom bossbar [teste] has 1 player(s)")
+        );
+        // Fields vanilla does not offer stay unimplemented.
+        assert_eq!(bossbar_get_feedback("teste", &bar, "color", 3), None);
+    }
+
+    #[test]
     fn command_tree_offers_every_implemented_command() {
         let tree = command_tree();
         assert_eq!(tree.root, 0);
@@ -35873,11 +35943,19 @@ mod tests {
         let clear = &tree.nodes[weather.children[0] as usize];
         let duration = &tree.nodes[clear.children[0] as usize];
         assert_eq!(duration.parser, Some((3, vec![0])));
-        // /bossbar offers only implemented verbs (no `get`).
+        // /bossbar offers only implemented verbs, `get` included
+        // with its vanilla fields; /team has no `get` (vanilla has
+        // none either).
+        let bossbar = by_name("bossbar");
         assert_eq!(
-            child_names(by_name("bossbar")),
-            ["list", "add", "remove", "set"]
+            child_names(bossbar),
+            ["list", "add", "remove", "set", "get"]
         );
+        let get = &tree.nodes[bossbar.children[4] as usize];
+        let id = &tree.nodes[get.children[0] as usize];
+        assert_eq!(id.parser, Some((36, Vec::new())));
+        assert_eq!(child_names(id), ["value", "max", "visible", "players"]);
+        assert!(!child_names(by_name("team")).contains(&"get".to_string()));
         // /datapack list and /loot give take no argument as
         // implemented.
         let datapack = by_name("datapack");

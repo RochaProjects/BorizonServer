@@ -3607,7 +3607,10 @@ impl PlayServer {
             .mob_entities
             .all()
             .iter()
-            .filter(|mob| villager_hostile_distance(&mob.kind).is_some())
+            .filter(|mob| {
+                villager_hostile_distance(&mob.kind).is_some()
+                    || trader_hostile_distance(&mob.kind).is_some()
+            })
             .map(|mob| (mob.kind.clone(), mob.position))
             .collect();
         let cat_positions: Vec<[f64; 3]> = world
@@ -3798,16 +3801,22 @@ impl PlayServer {
                     // sets a walk-away target inside 6 blocks and
                     // strolls in panic beyond it; fleeing through the
                     // whole acceptable distance is the simplification.
-                    if mob.kind == "minecraft:villager"
-                        && let Some((_, hostile)) = villager_hostiles
-                            .iter()
-                            .filter(|(kind, position)| {
-                                let distance_squared = (0..3)
-                                    .map(|axis| (position[axis] - mob.position[axis]).powi(2))
-                                    .sum::<f64>();
-                                villager_hostile_distance(kind).is_some_and(|acceptable| {
-                                    distance_squared <= acceptable * acceptable
-                                }) && has_line_of_sight(
+                    if matches!(
+                        mob.kind.as_str(),
+                        "minecraft:villager" | "minecraft:wandering_trader"
+                    ) && let Some((_, hostile)) = villager_hostiles
+                        .iter()
+                        .filter(|(kind, position)| {
+                            let distance_squared = (0..3)
+                                .map(|axis| (position[axis] - mob.position[axis]).powi(2))
+                                .sum::<f64>();
+                            (if mob.kind == "minecraft:wandering_trader" {
+                                trader_hostile_distance(kind)
+                            } else {
+                                villager_hostile_distance(kind)
+                            })
+                            .is_some_and(|acceptable| distance_squared <= acceptable * acceptable)
+                                && has_line_of_sight(
                                     [
                                         mob.position[0],
                                         mob.position[1] + mob.height * 0.85,
@@ -3826,25 +3835,33 @@ impl PlayServer {
                                                 != 0
                                     },
                                 )
-                            })
-                            .min_by(|a, b| {
-                                let dist = |pos: &[f64; 3]| {
-                                    (pos[0] - mob.position[0]).powi(2)
-                                        + (pos[2] - mob.position[2]).powi(2)
-                                };
-                                dist(&a.1).total_cmp(&dist(&b.1))
-                            })
+                        })
+                        .min_by(|a, b| {
+                            let dist = |pos: &[f64; 3]| {
+                                (pos[0] - mob.position[0]).powi(2)
+                                    + (pos[2] - mob.position[2]).powi(2)
+                            };
+                            dist(&a.1).total_cmp(&dist(&b.1))
+                        })
                     {
                         let dx = mob.position[0] - hostile[0];
                         let dz = mob.position[2] - hostile[2];
                         let horizontal = (dx * dx + dz * dz).sqrt();
                         if horizontal > 0.001 {
+                            // Villager panic modifier 0.75; the
+                            // wandering trader's avoid goals run at
+                            // walk/sprint 0.5.
+                            let modifier = if mob.kind == "minecraft:wandering_trader" {
+                                0.5
+                            } else {
+                                0.75
+                            };
                             let speed = world
                                 .resources
                                 .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
                                 .unwrap_or(0.5)
                                 / 2.0
-                                * 0.75;
+                                * modifier;
                             return Some(crate::mob_entity::MobSteer {
                                 velocity: [dx / horizontal * speed, dz / horizontal * speed],
                                 vertical_velocity: mob.in_water.then_some(0.04),
@@ -13600,6 +13617,25 @@ fn avoid_goal(kind: &str, threat: AvoidThreat, trusting: bool) -> Option<AvoidGo
 /// close each hostile species must be for a villager to panic about
 /// it, as registered in the main reference. Other hostiles (creeper,
 /// skeleton, spider) do not panic villagers.
+/// `WanderingTrader` avoid goals: per-species distance at walk/sprint
+/// modifier 0.5, as registered in the main reference (the zombie
+/// entry covers the zombie family).
+fn trader_hostile_distance(kind: &str) -> Option<f64> {
+    Some(match kind {
+        "minecraft:zombie"
+        | "minecraft:husk"
+        | "minecraft:drowned"
+        | "minecraft:zombie_villager"
+        | "minecraft:zombified_piglin"
+        | "minecraft:vindicator"
+        | "minecraft:vex" => 8.0,
+        "minecraft:evoker" | "minecraft:illusioner" => 12.0,
+        "minecraft:pillager" => 15.0,
+        "minecraft:zoglin" => 10.0,
+        _ => return None,
+    })
+}
+
 fn villager_hostile_distance(kind: &str) -> Option<f64> {
     Some(match kind {
         "minecraft:drowned"
@@ -33833,6 +33869,15 @@ mod tests {
         );
         assert_eq!(villager_hostile_distance("minecraft:creeper"), None);
         assert_eq!(villager_hostile_distance("minecraft:skeleton"), None);
+        // Wandering trader avoid table differs: vindicator 8 (not
+        // 10), zombified piglin included, ravager absent.
+        assert_eq!(trader_hostile_distance("minecraft:vindicator"), Some(8.0));
+        assert_eq!(
+            trader_hostile_distance("minecraft:zombified_piglin"),
+            Some(8.0)
+        );
+        assert_eq!(trader_hostile_distance("minecraft:pillager"), Some(15.0));
+        assert_eq!(trader_hostile_distance("minecraft:ravager"), None);
     }
 
     #[test]

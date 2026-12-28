@@ -15766,9 +15766,9 @@ fn parse_block_coords(args: &[&str], origin: [f64; 3]) -> Option<Vec<i32>> {
 /// including vanilla aliases. The client command tree is built from
 /// this list so tab-completion offers exactly what runs. Argument
 /// grammar is typed where the implemented syntax is fixed
-/// (`COMMAND_TYPED_ARGS`, `COMMAND_TREES`, `COMMAND_SUBLITERALS`);
-/// the rest keeps one greedy string node, unlike vanilla's full
-/// Brigadier tree.
+/// (`COMMAND_TYPED_ARGS`, `COMMAND_TREES`); a command with no
+/// grammar entry keeps one greedy string node, unlike vanilla's
+/// full Brigadier tree.
 const COMMAND_NAMES: &[&str] = &[
     "help",
     "?",
@@ -15833,47 +15833,6 @@ const COMMAND_NAMES: &[&str] = &[
 /// literal is executable with no children, instead of a greedy tail
 /// that would offer an argument the handler ignores.
 const COMMAND_NO_ARGS: &[&str] = &["help", "?", "list", "seed"];
-
-/// First-argument literals of commands whose handler dispatches on a
-/// fixed verb/mode word. Only verbs the handler actually implements
-/// are offered; each sub-literal keeps the greedy `args` tail for the
-/// rest of the line.
-const COMMAND_SUBLITERALS: &[(&str, &[&str])] = &[
-    ("time", &["set", "add", "query"]),
-    ("difficulty", &["peaceful", "easy", "normal", "hard"]),
-    (
-        "gamemode",
-        &["survival", "creative", "adventure", "spectator"],
-    ),
-    (
-        "defaultgamemode",
-        &["survival", "creative", "adventure", "spectator"],
-    ),
-    ("xp", &["add", "set", "query"]),
-    ("experience", &["add", "set", "query"]),
-    ("effect", &["give", "clear"]),
-    ("locate", &["biome", "structure"]),
-    (
-        "worldborder",
-        &["get", "set", "add", "center", "warning", "damage"],
-    ),
-    ("scoreboard", &["objectives", "players"]),
-    (
-        "team",
-        &["list", "add", "remove", "join", "leave", "modify"],
-    ),
-    ("bossbar", &["list", "add", "remove", "set", "get"]),
-    ("datapack", &["list"]),
-    ("whitelist", &["on", "off", "list", "add", "remove"]),
-    ("forceload", &["query", "add", "remove"]),
-    ("random", &["value", "roll"]),
-    ("advancement", &["grant", "revoke"]),
-    ("recipe", &["give", "take"]),
-    ("weather", &["clear", "rain", "thunder"]),
-    // Self form: /title <clear|title|subtitle|actionbar> [text].
-    ("title", &["clear", "title", "subtitle", "actionbar"]),
-    ("loot", &["give"]),
-];
 
 /// Typed argument chains (name, parser id in the 26.3
 /// `command_argument_type` registry, property bytes) for commands
@@ -16011,9 +15970,188 @@ const TELEPORT_TREE: &[CommandSpec] = &[
     ),
 ];
 
+/// Shared tails for the branched grammars below. Parser ids are the
+/// 26.3 `command_argument_type` registry (see `ARGUMENT_TYPES` in
+/// horizon-protocol): bool 0, double 2, integer 3, long 4, string 5
+/// (properties [0] = word), entity 6 (flags: 1 single, 2 players
+/// only), game_profile 7, team_color 16, message 20, objective 24,
+/// objective_criteria 25, scoreboard_slot 30, score_holder 31
+/// (flags [0] = single), team 33, resource_location 36, resource
+/// 46 (registry name, length-prefixed). Integer/long/double
+/// properties [0] = unbounded; [3, min, max] = bounded.
+const XP_UNIT: &[CommandSpec] = &[CmdLit("points", &[]), CmdLit("levels", &[])];
+const XP_AMOUNT: &[CommandSpec] = &[CmdArg("amount", 3, &[0], XP_UNIT)];
+/// /xp add|set: vanilla <targets> <amount> [points|levels] plus the
+/// implemented bare self form <amount> [points|levels].
+const XP_ADD_SET: &[CommandSpec] = &[
+    CmdArg("targets", 6, &[2], XP_AMOUNT),
+    CmdArg("amount", 3, &[0], XP_UNIT),
+];
+const XP_TREE: &[CommandSpec] = &[
+    CmdLit("add", XP_ADD_SET),
+    CmdLit("set", XP_ADD_SET),
+    CmdLit(
+        "query",
+        &[
+            CmdArg("targets", 6, &[2], XP_UNIT),
+            CmdLit("points", &[]),
+            CmdLit("levels", &[]),
+        ],
+    ),
+];
+
+const EFFECT_DURATION: &[CommandSpec] = &[CmdArg(
+    "seconds",
+    3,
+    &[0],
+    &[CmdArg("amplifier", 3, &[0], &[])],
+)];
+/// /effect give: <targets> <effect> [seconds] [amplifier] plus the
+/// implemented self form without targets.
+const EFFECT_GIVE: &[CommandSpec] = &[
+    CmdArg(
+        "targets",
+        6,
+        &[2],
+        &[CmdArg(
+            "effect",
+            46,
+            b"\x14minecraft:mob_effect",
+            EFFECT_DURATION,
+        )],
+    ),
+    CmdArg("effect", 46, b"\x14minecraft:mob_effect", EFFECT_DURATION),
+];
+/// /effect clear: [targets] [effect], self form included.
+const EFFECT_CLEAR: &[CommandSpec] = &[
+    CmdArg(
+        "targets",
+        6,
+        &[2],
+        &[CmdArg("effect", 46, b"\x14minecraft:mob_effect", &[])],
+    ),
+    CmdArg("effect", 46, b"\x14minecraft:mob_effect", &[]),
+];
+
+const GAMEMODE_TARGETS: &[CommandSpec] = &[CmdArg("targets", 6, &[2], &[])];
+/// Mode literals plus the implemented numeric form (integer 0..=3).
+const DIFFICULTY_TREE: &[CommandSpec] = &[
+    CmdLit("peaceful", &[]),
+    CmdLit("easy", &[]),
+    CmdLit("normal", &[]),
+    CmdLit("hard", &[]),
+    CmdArg("difficulty", 3, &[3, 0, 0, 0, 0, 0, 0, 0, 3], &[]),
+];
+const DEFAULTGAMEMODE_TREE: &[CommandSpec] = &[
+    CmdLit("survival", &[]),
+    CmdLit("creative", &[]),
+    CmdLit("adventure", &[]),
+    CmdLit("spectator", &[]),
+    CmdArg("gamemode", 3, &[3, 0, 0, 0, 0, 0, 0, 0, 3], &[]),
+];
+const GAMEMODE_TREE: &[CommandSpec] = &[
+    CmdLit("survival", GAMEMODE_TARGETS),
+    CmdLit("creative", GAMEMODE_TARGETS),
+    CmdLit("adventure", GAMEMODE_TARGETS),
+    CmdLit("spectator", GAMEMODE_TARGETS),
+    CmdArg(
+        "gamemode",
+        3,
+        &[3, 0, 0, 0, 0, 0, 0, 0, 3],
+        GAMEMODE_TARGETS,
+    ),
+];
+
+const WEATHER_DURATION: &[CommandSpec] = &[CmdArg("duration", 3, &[0], &[])];
+const WHITELIST_TARGET: &[CommandSpec] = &[CmdArg("target", 7, &[], &[])];
+const TITLE_TEXT: &[CommandSpec] = &[CmdArg("text", 20, &[], &[])];
+const RANDOM_RANGE: &[CommandSpec] = &[CmdArg("range", 5, &[0], &[])];
+
+/// /forceload add|remove <x> <z> [to <x> <z>] (block coords, as
+/// implemented; no `~` column_pos).
+const FORCELOAD_END: &[CommandSpec] = &[CmdArg(
+    "z",
+    3,
+    &[0],
+    &[CmdLit(
+        "to",
+        &[CmdArg("x", 3, &[0], &[CmdArg("z", 3, &[0], &[])])],
+    )],
+)];
+const FORCELOAD_FROM: &[CommandSpec] = &[CmdArg("x", 3, &[0], FORCELOAD_END)];
+
+const SCOREBOARD_OBJECTIVE: &[CommandSpec] = &[CmdArg("objective", 24, &[], &[])];
+const SCOREBOARD_SCORE: &[CommandSpec] = &[CmdArg(
+    "target",
+    31,
+    &[0],
+    &[CmdArg(
+        "objective",
+        24,
+        &[],
+        &[CmdArg("score", 3, &[0], &[])],
+    )],
+)];
+const SCOREBOARD_GET: &[CommandSpec] = &[CmdArg("target", 31, &[0], SCOREBOARD_OBJECTIVE)];
+const SCOREBOARD_RESET: &[CommandSpec] = &[CmdArg("target", 31, &[0], SCOREBOARD_OBJECTIVE)];
+
+const TEAM_MEMBER: &[CommandSpec] = &[CmdArg("member", 31, &[0], &[])];
+const TEAM_BOOL: &[CommandSpec] = &[CmdArg("value", 0, &[], &[])];
+const TEAM_TEXT: &[CommandSpec] = &[CmdArg("value", 20, &[], &[])];
+
+const BOSSBAR_FIELDS: &[CommandSpec] = &[
+    CmdLit("value", &[CmdArg("value", 3, &[0], &[])]),
+    CmdLit("max", &[CmdArg("max", 3, &[0], &[])]),
+    CmdLit("name", &[CmdArg("name", 20, &[], &[])]),
+    CmdLit(
+        "color",
+        &[
+            CmdLit("pink", &[]),
+            CmdLit("blue", &[]),
+            CmdLit("red", &[]),
+            CmdLit("green", &[]),
+            CmdLit("yellow", &[]),
+            CmdLit("purple", &[]),
+            CmdLit("white", &[]),
+        ],
+    ),
+    CmdLit(
+        "style",
+        &[
+            CmdLit("progress", &[]),
+            CmdLit("notched_6", &[]),
+            CmdLit("notched_10", &[]),
+            CmdLit("notched_12", &[]),
+            CmdLit("notched_20", &[]),
+        ],
+    ),
+    CmdLit("visible", TEAM_BOOL),
+    CmdLit("players", &[CmdArg("targets", 6, &[2], &[])]),
+];
+
+const RECIPE_TAIL: &[CommandSpec] = &[CmdArg(
+    "targets",
+    6,
+    &[3],
+    &[CmdArg("recipe", 5, &[0], &[])],
+)];
+const ADVANCEMENT_TAIL: &[CommandSpec] = &[CmdArg(
+    "targets",
+    6,
+    &[3],
+    &[
+        CmdLit("everything", &[]),
+        CmdLit("only", &[CmdArg("advancement", 5, &[0], &[])]),
+    ],
+)];
+
 /// Branched grammars for commands whose implemented syntax mixes
 /// literals and typed arguments or has several forms. Typed as
-/// implemented, like `COMMAND_TYPED_ARGS`.
+/// implemented, like `COMMAND_TYPED_ARGS`: only verbs and forms the
+/// handler actually runs are offered (so `/bossbar get`, which the
+/// handler does not implement, and the vanilla `/loot give <player>
+/// loot <table>` form, which rolls for the caller instead, are not
+/// in the tree).
 const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
     ("tp", TELEPORT_TREE),
     ("teleport", TELEPORT_TREE),
@@ -16068,6 +16206,249 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
             )],
         )],
     ),
+    // /time set <day|noon|night|midnight|value> | add <value> |
+    // query <daytime|gametime|day> (value is a long, as implemented)
+    (
+        "time",
+        &[
+            CmdLit(
+                "set",
+                &[
+                    CmdLit("day", &[]),
+                    CmdLit("noon", &[]),
+                    CmdLit("night", &[]),
+                    CmdLit("midnight", &[]),
+                    CmdArg("time", 4, &[0], &[]),
+                ],
+            ),
+            CmdLit("add", &[CmdArg("time", 4, &[0], &[])]),
+            CmdLit(
+                "query",
+                &[
+                    CmdLit("daytime", &[]),
+                    CmdLit("gametime", &[]),
+                    CmdLit("day", &[]),
+                ],
+            ),
+        ],
+    ),
+    ("difficulty", DIFFICULTY_TREE),
+    ("gamemode", GAMEMODE_TREE),
+    ("defaultgamemode", DEFAULTGAMEMODE_TREE),
+    ("xp", XP_TREE),
+    ("experience", XP_TREE),
+    (
+        "effect",
+        &[CmdLit("give", EFFECT_GIVE), CmdLit("clear", EFFECT_CLEAR)],
+    ),
+    // /locate biome|structure <id>
+    (
+        "locate",
+        &[
+            CmdLit(
+                "biome",
+                &[CmdArg("biome", 46, b"\x18minecraft:worldgen/biome", &[])],
+            ),
+            CmdLit(
+                "structure",
+                &[CmdArg(
+                    "structure",
+                    46,
+                    b"\x1cminecraft:worldgen/structure",
+                    &[],
+                )],
+            ),
+        ],
+    ),
+    // /worldborder get | set|add <size> | center <x> <z> |
+    // warning distance|time <value> | damage amount|buffer <value>
+    (
+        "worldborder",
+        &[
+            CmdLit("get", &[]),
+            CmdLit("set", &[CmdArg("distance", 2, &[0], &[])]),
+            CmdLit("add", &[CmdArg("distance", 2, &[0], &[])]),
+            CmdLit(
+                "center",
+                &[CmdArg("x", 2, &[0], &[CmdArg("z", 2, &[0], &[])])],
+            ),
+            CmdLit(
+                "warning",
+                &[
+                    CmdLit("distance", &[CmdArg("distance", 3, &[0], &[])]),
+                    CmdLit("time", &[CmdArg("time", 3, &[0], &[])]),
+                ],
+            ),
+            CmdLit(
+                "damage",
+                &[
+                    CmdLit("amount", &[CmdArg("damagePerBlock", 2, &[0], &[])]),
+                    CmdLit("buffer", &[CmdArg("buffer", 2, &[0], &[])]),
+                ],
+            ),
+        ],
+    ),
+    // /scoreboard objectives add|list|remove|setdisplay,
+    // players set|add|get|reset
+    (
+        "scoreboard",
+        &[
+            CmdLit(
+                "objectives",
+                &[
+                    CmdLit(
+                        "add",
+                        &[CmdArg(
+                            "objective",
+                            5,
+                            &[0],
+                            &[CmdArg("criteria", 25, &[], &[])],
+                        )],
+                    ),
+                    CmdLit("list", &[]),
+                    CmdLit("remove", SCOREBOARD_OBJECTIVE),
+                    CmdLit(
+                        "setdisplay",
+                        &[CmdArg("slot", 30, &[], SCOREBOARD_OBJECTIVE)],
+                    ),
+                ],
+            ),
+            CmdLit(
+                "players",
+                &[
+                    CmdLit("set", SCOREBOARD_SCORE),
+                    CmdLit("add", SCOREBOARD_SCORE),
+                    CmdLit("get", SCOREBOARD_GET),
+                    CmdLit("reset", SCOREBOARD_RESET),
+                ],
+            ),
+        ],
+    ),
+    // /team list | add|remove <team> | join <team> [member] |
+    // leave [member] | modify <team> <option> <value>
+    (
+        "team",
+        &[
+            CmdLit("list", &[]),
+            CmdLit("add", &[CmdArg("team", 5, &[0], &[])]),
+            CmdLit("remove", &[CmdArg("team", 33, &[], &[])]),
+            CmdLit("join", &[CmdArg("team", 33, &[], TEAM_MEMBER)]),
+            CmdLit("leave", TEAM_MEMBER),
+            CmdLit(
+                "modify",
+                &[CmdArg(
+                    "team",
+                    33,
+                    &[],
+                    &[
+                        CmdLit("color", &[CmdArg("value", 16, &[], &[])]),
+                        CmdLit("prefix", TEAM_TEXT),
+                        CmdLit("suffix", TEAM_TEXT),
+                        CmdLit("displayName", TEAM_TEXT),
+                        CmdLit(
+                            "nametagVisibility",
+                            &[
+                                CmdLit("always", &[]),
+                                CmdLit("never", &[]),
+                                CmdLit("hideForOtherTeams", &[]),
+                                CmdLit("hideForOwnTeam", &[]),
+                            ],
+                        ),
+                        CmdLit(
+                            "collisionRule",
+                            &[
+                                CmdLit("always", &[]),
+                                CmdLit("never", &[]),
+                                CmdLit("pushOtherTeams", &[]),
+                                CmdLit("pushOwnTeam", &[]),
+                            ],
+                        ),
+                        CmdLit("friendlyFire", TEAM_BOOL),
+                        CmdLit("seeFriendlyInvisibles", TEAM_BOOL),
+                    ],
+                )],
+            ),
+        ],
+    ),
+    // /bossbar list | add <id> [name] | remove <id> |
+    // set <id> <field> <value> (no `get`: not implemented)
+    (
+        "bossbar",
+        &[
+            CmdLit("list", &[]),
+            CmdLit(
+                "add",
+                &[CmdArg("id", 36, &[], &[CmdArg("name", 20, &[], &[])])],
+            ),
+            CmdLit("remove", &[CmdArg("id", 36, &[], &[])]),
+            CmdLit("set", &[CmdArg("id", 36, &[], BOSSBAR_FIELDS)]),
+        ],
+    ),
+    // /datapack list (the only implemented form)
+    ("datapack", &[CmdLit("list", &[])]),
+    (
+        "whitelist",
+        &[
+            CmdLit("on", &[]),
+            CmdLit("off", &[]),
+            CmdLit("list", &[]),
+            CmdLit("add", WHITELIST_TARGET),
+            CmdLit("remove", WHITELIST_TARGET),
+        ],
+    ),
+    (
+        "forceload",
+        &[
+            CmdLit(
+                "query",
+                &[CmdArg("x", 3, &[0], &[CmdArg("z", 3, &[0], &[])])],
+            ),
+            CmdLit("add", FORCELOAD_FROM),
+            CmdLit(
+                "remove",
+                &[CmdLit("all", &[]), CmdArg("x", 3, &[0], FORCELOAD_END)],
+            ),
+        ],
+    ),
+    // /random value|roll <range> (one word, as implemented: only
+    // the min..max form runs, so no int_range parser)
+    (
+        "random",
+        &[CmdLit("value", RANDOM_RANGE), CmdLit("roll", RANDOM_RANGE)],
+    ),
+    // /advancement grant|revoke <targets> everything | only <id>
+    (
+        "advancement",
+        &[
+            CmdLit("grant", ADVANCEMENT_TAIL),
+            CmdLit("revoke", ADVANCEMENT_TAIL),
+        ],
+    ),
+    // /recipe give|take <targets> <recipe>|*
+    (
+        "recipe",
+        &[CmdLit("give", RECIPE_TAIL), CmdLit("take", RECIPE_TAIL)],
+    ),
+    (
+        "weather",
+        &[
+            CmdLit("clear", WEATHER_DURATION),
+            CmdLit("rain", WEATHER_DURATION),
+            CmdLit("thunder", WEATHER_DURATION),
+        ],
+    ),
+    // Self form: /title clear | title|subtitle|actionbar <text>
+    (
+        "title",
+        &[
+            CmdLit("clear", &[]),
+            CmdLit("title", TITLE_TEXT),
+            CmdLit("subtitle", TITLE_TEXT),
+            CmdLit("actionbar", TITLE_TEXT),
+        ],
+    ),
+    // Self form: /loot give rolls for the caller, no argument.
+    ("loot", &[CmdLit("give", &[])]),
 ];
 
 fn command_node(
@@ -16171,20 +16552,6 @@ fn command_tree() -> play::Commands {
                 }
             }
             add_specs(&mut nodes, literal, specs);
-        } else if let Some((_, subliterals)) =
-            COMMAND_SUBLITERALS.iter().find(|(cmd, _)| cmd == name)
-        {
-            for sub in *subliterals {
-                let index = nodes.len() as i32;
-                nodes.push(command_node(1, sub, None, None));
-                nodes[literal as usize].children.push(index);
-                let tail = greedy_tail(&mut nodes);
-                nodes[index as usize].children.push(tail);
-            }
-            // Forms without a known verb (numeric difficulty/gamemode,
-            // bare `/time`) still parse through the greedy tail.
-            let tail = greedy_tail(&mut nodes);
-            nodes[literal as usize].children.push(tail);
         } else {
             let tail = greedy_tail(&mut nodes);
             nodes[literal as usize].children.push(tail);
@@ -35421,14 +35788,14 @@ mod tests {
             entity.parser,
             Some((46, b"\x15minecraft:entity_type".to_vec()))
         );
-        // Sub-literals plus the greedy fallback tail.
+        // Sub-literal verbs with typed tails, no greedy fallback.
         let time = by_name("time");
         let verbs: Vec<&str> = time
             .children
             .iter()
             .map(|child| tree.nodes[*child as usize].name.as_str())
             .collect();
-        assert_eq!(verbs, ["set", "add", "query", "args"]);
+        assert_eq!(verbs, ["set", "add", "query"]);
         // Typed chain: /fill <block_pos> <block_pos> <block_state>.
         let fill = by_name("fill");
         let from = &tree.nodes[fill.children[0] as usize];
@@ -35476,14 +35843,91 @@ mod tests {
         assert_eq!(target.parser, Some((6, vec![1])));
         let path = &tree.nodes[target.children[0] as usize];
         assert_eq!(path.parser, Some((23, Vec::new())));
-        // /title sub-literals plus the greedy fallback tail.
+        // /title sub-literals with a typed message tail.
         let title = by_name("title");
         let kinds: Vec<&str> = title
             .children
             .iter()
             .map(|child| tree.nodes[*child as usize].name.as_str())
             .collect();
-        assert_eq!(kinds, ["clear", "title", "subtitle", "actionbar", "args"]);
+        assert_eq!(kinds, ["clear", "title", "subtitle", "actionbar"]);
+        // No greedy string node is emitted anywhere: every
+        // implemented command has a typed grammar (the greedy tail
+        // only remains as the fallback for a future unlisted one).
+        assert!(
+            tree.nodes
+                .iter()
+                .all(|node| node.parser != Some((5, vec![2]))),
+            "greedy node in tree"
+        );
+        // Spot-check the typed sub-literal tails.
+        let child_names = |node: &play::CommandNode| {
+            node.children
+                .iter()
+                .map(|child| tree.nodes[*child as usize].name.clone())
+                .collect::<Vec<_>>()
+        };
+        // /weather clear [duration: integer]
+        let weather = by_name("weather");
+        assert_eq!(child_names(weather), ["clear", "rain", "thunder"]);
+        let clear = &tree.nodes[weather.children[0] as usize];
+        let duration = &tree.nodes[clear.children[0] as usize];
+        assert_eq!(duration.parser, Some((3, vec![0])));
+        // /bossbar offers only implemented verbs (no `get`).
+        assert_eq!(
+            child_names(by_name("bossbar")),
+            ["list", "add", "remove", "set"]
+        );
+        // /datapack list and /loot give take no argument as
+        // implemented.
+        let datapack = by_name("datapack");
+        assert_eq!(child_names(datapack), ["list"]);
+        assert!(
+            tree.nodes[datapack.children[0] as usize]
+                .children
+                .is_empty()
+        );
+        let loot = by_name("loot");
+        assert_eq!(child_names(loot), ["give"]);
+        assert!(tree.nodes[loot.children[0] as usize].children.is_empty());
+        // /whitelist add <game_profile>; /scoreboard objectives
+        // setdisplay <scoreboard_slot> [objective].
+        let whitelist = by_name("whitelist");
+        let add = &tree.nodes[whitelist.children[3] as usize];
+        let target = &tree.nodes[add.children[0] as usize];
+        assert_eq!(target.parser, Some((7, Vec::new())));
+        let scoreboard = by_name("scoreboard");
+        let objectives = &tree.nodes[scoreboard.children[0] as usize];
+        assert_eq!(
+            child_names(objectives),
+            ["add", "list", "remove", "setdisplay"]
+        );
+        let setdisplay = &tree.nodes[objectives.children[3] as usize];
+        let slot = &tree.nodes[setdisplay.children[0] as usize];
+        assert_eq!(slot.parser, Some((30, Vec::new())));
+        // /effect give branches: targets+effect and self effect,
+        // both resource-typed with the mob_effect registry.
+        let effect = by_name("effect");
+        let give = &tree.nodes[effect.children[0] as usize];
+        assert_eq!(child_names(give), ["targets", "effect"]);
+        let self_effect = &tree.nodes[give.children[1] as usize];
+        assert_eq!(
+            self_effect.parser,
+            Some((46, b"\x14minecraft:mob_effect".to_vec()))
+        );
+        // /time set offers the named times plus a long value;
+        // /gamemode the modes plus the numeric form with targets.
+        let set = &tree.nodes[time.children[0] as usize];
+        assert_eq!(
+            child_names(set),
+            ["day", "noon", "night", "midnight", "time"]
+        );
+        let value = &tree.nodes[set.children[4] as usize];
+        assert_eq!(value.parser, Some((4, vec![0])));
+        assert_eq!(
+            child_names(by_name("gamemode")),
+            ["survival", "creative", "adventure", "spectator", "gamemode"]
+        );
         // /execute [as|at <targets>]... run <command>: run redirects
         // to the root, modifier targets redirect back to execute.
         let execute_index = *tree.nodes[0]

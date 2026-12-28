@@ -3815,7 +3815,10 @@ impl PlayServer {
                 if (!definition.hostile
                     && !mob.is_killer_bunny()
                     && !(mob.aggro
-                        && matches!(mob.kind.as_str(), "minecraft:bee" | "minecraft:wolf")))
+                        && matches!(
+                            mob.kind.as_str(),
+                            "minecraft:bee" | "minecraft:wolf" | "minecraft:panda"
+                        )))
                     || spider_neutral
                     || piglin_calm
                     || (definition.neutral_until_provoked && !mob.aggro)
@@ -4553,6 +4556,13 @@ impl PlayServer {
         for mob in world.mob_entities.all() {
             if mob.attack_cooldown > 0
                 || !(mob.is_killer_bunny()
+                    // Angry neutral kinds bite back (bee sting, wolf,
+                    // panda); unprovoked they never melee.
+                    || (mob.aggro
+                        && matches!(
+                            mob.kind.as_str(),
+                            "minecraft:bee" | "minecraft:wolf" | "minecraft:panda"
+                        ))
                     || crate::mob_entity::definition(&mob.kind).is_some_and(|definition| {
                         definition.hostile
                             && !definition.ranged
@@ -4609,6 +4619,15 @@ impl PlayServer {
             if mob.kind == "minecraft:bee" {
                 // A stung bee loses its stinger and dies within a minute.
                 world.mob_entities.set_lifetime(mob.id, 1200);
+            }
+            if mob.kind == "minecraft:panda" {
+                world.publish_named_sound(mob.position, "minecraft:entity.panda.bite", 1.0, 1.0)?;
+                if !mob.panda_is_aggressive() {
+                    // `PandaHurtByTargetGoal`: a non-aggressive panda
+                    // bites once (`didBite`) and drops the target; the
+                    // aggressive gene keeps fighting.
+                    world.mob_entities.clear_aggro(mob.id);
+                }
             }
             let dx = target.position[0] - mob.position[0];
             let dz = target.position[2] - mob.position[2];
@@ -12452,15 +12471,23 @@ fn process_player_attack(
             | "minecraft:piglin"
             | "minecraft:zombified_piglin"
             | "minecraft:goat"
+            | "minecraft:panda"
     ) {
         world.mob_entities.set_aggro(target_id);
         if matches!(
             mob.kind.as_str(),
-            "minecraft:piglin" | "minecraft:zombified_piglin" | "minecraft:bee" | "minecraft:wolf"
+            "minecraft:piglin"
+                | "minecraft:zombified_piglin"
+                | "minecraft:bee"
+                | "minecraft:wolf"
+                | "minecraft:panda"
         ) {
             // Group anger: nearby kin join the fight.
             for other in world.mob_entities.all() {
-                if other.kind == mob.kind
+                if (other.kind == mob.kind
+                    // `PandaHurtByTargetGoal.alertOther`: only
+                    // aggressive-gene pandas join another panda's fight.
+                    && (mob.kind != "minecraft:panda" || other.panda_is_aggressive()))
                     || (matches!(
                         mob.kind.as_str(),
                         "minecraft:piglin" | "minecraft:zombified_piglin"

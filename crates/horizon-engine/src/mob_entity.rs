@@ -1506,6 +1506,17 @@ pub(crate) fn panda_gene_name(gene: u8) -> &'static str {
     ][usize::from(gene.min(6))]
 }
 
+/// `Panda.Gene.getVariantFromGenes`: brown (4) and weak (5) are
+/// recessive — they only show when both genes match, otherwise the
+/// panda looks normal; every other main gene is dominant.
+pub(crate) fn panda_variant(main: u8, hidden: u8) -> u8 {
+    if matches!(main, 4 | 5) && main != hidden {
+        0
+    } else {
+        main.min(6)
+    }
+}
+
 pub(crate) fn panda_gene_from_name(name: &str) -> u8 {
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
     (0..=6)
@@ -1959,6 +1970,13 @@ impl MobEntity {
     pub(crate) fn is_killer_bunny(&self) -> bool {
         self.kind == "minecraft:rabbit" && self.rabbit_variant == 99
     }
+
+    /// `Panda.isAggressive`: the expressed variant is the aggressive
+    /// gene (dominant, so main gene 6).
+    pub(crate) fn panda_is_aggressive(&self) -> bool {
+        self.kind == "minecraft:panda"
+            && panda_variant(self.panda_main_gene, self.panda_hidden_gene) == 6
+    }
 }
 
 impl MobEntityStore {
@@ -2410,6 +2428,13 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.aggro = true;
+        }
+    }
+
+    pub(crate) fn clear_aggro(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.aggro = false;
         }
     }
 
@@ -3101,6 +3126,19 @@ mod tests {
         }
         assert_eq!(panda_gene_from_name("minecraft:brown"), 4);
         assert_eq!(panda_gene_from_name("bogus"), 0);
+    }
+
+    #[test]
+    fn panda_variant_recessive_genes_need_both_copies() {
+        // Dominant main genes show regardless of the hidden gene.
+        assert_eq!(panda_variant(6, 0), 6); // aggressive
+        assert_eq!(panda_variant(2, 5), 2); // worried
+        assert_eq!(panda_variant(0, 6), 0); // normal hides aggressive
+        // Recessive brown/weak only show when both genes match.
+        assert_eq!(panda_variant(4, 4), 4);
+        assert_eq!(panda_variant(4, 0), 0);
+        assert_eq!(panda_variant(5, 5), 5);
+        assert_eq!(panda_variant(5, 4), 0);
     }
 
     #[test]

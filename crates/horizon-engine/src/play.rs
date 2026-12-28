@@ -3438,7 +3438,8 @@ impl PlayServer {
             None
         };
         // Prey hunting acquisition (`NearestAttackableTargetGoal`):
-        // a wild cat/ocelot/fox/wolf rolls 1-in-interval per tick to
+        // a wild cat/ocelot/fox/wolf (a tamed wolf only for the
+        // skeleton goal) rolls 1-in-interval per tick to
         // acquire the nearest visible prey of its best priority
         // inside follow range (line of sight always checked on
         // acquisition, as in `TargetingConditions.forCombat`); the
@@ -3457,16 +3458,17 @@ impl PlayServer {
                 ) {
                     continue;
                 }
-                // `NonTameRandomTargetGoal`: a tamed cat/wolf never
-                // hunts prey.
-                if matches!(predator.kind.as_str(), "minecraft:cat" | "minecraft:wolf")
-                    && predator.owner.is_some()
-                {
+                // `NonTameRandomTargetGoal`: a tamed cat never hunts
+                // prey, and a tamed wolf only keeps the skeleton
+                // goal, which has no NonTame wrapper in the main.
+                let tamed = predator.owner.is_some();
+                if predator.kind == "minecraft:cat" && tamed {
                     if predator.prey_target.is_some() {
                         world.mob_entities.set_prey_target(predator.id, None);
                     }
                     continue;
                 }
+                let skeleton_only = predator.kind == "minecraft:wolf" && tamed;
                 let follow_range = world
                     .resources
                     .entity_attribute_default(&predator.kind, "minecraft:follow_range")
@@ -3477,6 +3479,10 @@ impl PlayServer {
                     .filter_map(|prey| {
                         let (priority, interval) =
                             prey_goal(&predator.kind, &prey.kind, prey.baby, prey.in_water, false)?;
+                        // Priority 7 is the wolf skeleton goal.
+                        if skeleton_only && priority != 7 {
+                            return None;
+                        }
                         let distance_squared = (0..3)
                             .map(|axis| (prey.position[axis] - predator.position[axis]).powi(2))
                             .sum::<f64>();
@@ -3905,7 +3911,11 @@ impl PlayServer {
                 }
                 // Tamed pet: sit still when told, else follow the owner
                 // (teleport catch-up beyond 12 blocks is a later slice).
-                // Mounts keep an owner too but do not follow.
+                // Mounts keep an owner too but do not follow. A tamed
+                // wolf with a skeleton target hunts instead: in the
+                // main registration MeleeAttackGoal (5) sits above
+                // FollowOwnerGoal (6), SitWhenOrderedToGoal (2) above
+                // both.
                 if let Some(owner) = &mob.owner
                     && matches!(
                         mob.kind.as_str(),
@@ -3920,9 +3930,10 @@ impl PlayServer {
                             vertical_velocity: None,
                         });
                     }
-                    if let Some(player) = all_players
-                        .iter()
-                        .find(|player| player.name.eq_ignore_ascii_case(owner))
+                    if !(mob.kind == "minecraft:wolf" && mob.prey_target.is_some())
+                        && let Some(player) = all_players
+                            .iter()
+                            .find(|player| player.name.eq_ignore_ascii_case(owner))
                     {
                         let dx = player.position[0] - mob.position[0];
                         let dz = player.position[2] - mob.position[2];
@@ -14671,7 +14682,10 @@ fn leap_triggers(distance_squared: f64, on_ground: bool, roll: u64) -> bool {
 /// Prey target goals from the main registrations, as
 /// `(priority, acquisition interval)`: a wild cat hunts rabbits and
 /// baby turtles on land, an ocelot chickens and baby turtles, a wild
-/// wolf sheep/rabbits/foxes then baby turtles, and a fox chickens/
+/// wolf sheep/rabbits/foxes then baby turtles, any wolf (tame
+/// included: that goal has no `NonTameRandomTargetGoal` wrapper in
+/// the main registration) the skeleton family last, and a fox
+/// chickens/
 /// rabbits, baby turtles and schooling fish (cod/salmon/tropical),
 /// with the land/fish priorities swapped for the snow variant.
 /// Acquisition rolls 1-in-`interval` per tick
@@ -14700,6 +14714,12 @@ fn prey_goal(
         "minecraft:wolf" => match prey {
             "minecraft:sheep" | "minecraft:rabbit" | "minecraft:fox" => Some((5, 10)),
             _ if baby_turtle_on_land => Some((6, 10)),
+            // `NearestAttackableTargetGoal<AbstractSkeleton>` at
+            // priority 7, the species list as registered in the main.
+            "minecraft:skeleton"
+            | "minecraft:stray"
+            | "minecraft:bogged"
+            | "minecraft:wither_skeleton" => Some((7, 10)),
             _ => None,
         },
         "minecraft:fox" => {
@@ -36143,6 +36163,27 @@ mod tests {
         );
         assert_eq!(
             prey_goal("minecraft:wolf", "minecraft:chicken", false, false, false),
+            None
+        );
+        // Wolf skeleton family at priority 7 (the main registration's
+        // species list; parched is not in it), below every prey goal.
+        for prey in [
+            "minecraft:skeleton",
+            "minecraft:stray",
+            "minecraft:bogged",
+            "minecraft:wither_skeleton",
+        ] {
+            assert_eq!(
+                prey_goal("minecraft:wolf", prey, false, false, false),
+                Some((7, 10))
+            );
+        }
+        assert_eq!(
+            prey_goal("minecraft:wolf", "minecraft:parched", false, false, false),
+            None
+        );
+        assert_eq!(
+            prey_goal("minecraft:cat", "minecraft:skeleton", false, false, false),
             None
         );
         // Red fox: land prey and baby turtle at 4, schooling fish

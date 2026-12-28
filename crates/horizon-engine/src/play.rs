@@ -3068,7 +3068,7 @@ impl PlayServer {
         // Mob deaths inside this tick defer their loot until the runtime
         // lock drops: `spawn_mob_death_loot` reads game rules through the
         // same lock, so calling it here would deadlock the tick.
-        let mut deferred_mob_loot: Vec<(String, [f64; 3], f64)> = Vec::new();
+        let mut deferred_mob_loot: Vec<(String, [f64; 3], f64, Vec<String>)> = Vec::new();
         let day_time = runtime
             .dimension("minecraft:overworld")
             .map_or(0, |dimension| dimension.day_time())
@@ -4558,7 +4558,7 @@ impl PlayServer {
                 if event.died { "death" } else { "hurt" },
             )?;
             if event.died {
-                deferred_mob_loot.push((event.kind, event.position, event.width));
+                deferred_mob_loot.push((event.kind, event.position, event.width, event.equipment));
             }
         }
         for mob in world.mob_entities.all() {
@@ -4762,7 +4762,12 @@ impl PlayServer {
                     if outcome.died { "death" } else { "hurt" },
                 )?;
                 if outcome.died {
-                    deferred_mob_loot.push((target.kind.clone(), outcome.position, target.width));
+                    deferred_mob_loot.push((
+                        target.kind.clone(),
+                        outcome.position,
+                        target.width,
+                        target.equipment_drops(),
+                    ));
                 }
             }
         }
@@ -5263,7 +5268,12 @@ impl PlayServer {
                         if outcome.died { 3 } else { 2 },
                     )?;
                     if outcome.died {
-                        deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                        deferred_mob_loot.push((
+                            mob.kind.clone(),
+                            outcome.position,
+                            mob.width,
+                            mob.equipment_drops(),
+                        ));
                     } else if let Some(destination) =
                         enderman_teleport_destination(world, outcome.position)
                     {
@@ -5848,7 +5858,12 @@ impl PlayServer {
                         if outcome.died { "death" } else { "hurt" },
                     )?;
                     if outcome.died {
-                        deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                        deferred_mob_loot.push((
+                            mob.kind.clone(),
+                            outcome.position,
+                            mob.width,
+                            mob.equipment_drops(),
+                        ));
                         if projectile.kind == "minecraft:wither_skull"
                             && let Some(stack) =
                                 item_stack_by_name(world, "minecraft:wither_rose", 1)
@@ -5906,7 +5921,12 @@ impl PlayServer {
                         if outcome.died { "death" } else { "hurt" },
                     )?;
                     if outcome.died {
-                        deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                        deferred_mob_loot.push((
+                            mob.kind.clone(),
+                            outcome.position,
+                            mob.width,
+                            mob.equipment_drops(),
+                        ));
                     }
                 }
             }
@@ -6100,7 +6120,12 @@ impl PlayServer {
                         if outcome.died { 3 } else { 2 },
                     )?;
                     if outcome.died {
-                        deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                        deferred_mob_loot.push((
+                            mob.kind.clone(),
+                            outcome.position,
+                            mob.width,
+                            mob.equipment_drops(),
+                        ));
                     }
                 }
             }
@@ -6134,7 +6159,12 @@ impl PlayServer {
                         if outcome.died { 3 } else { 2 },
                     )?;
                     if outcome.died {
-                        deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                        deferred_mob_loot.push((
+                            mob.kind.clone(),
+                            outcome.position,
+                            mob.width,
+                            mob.equipment_drops(),
+                        ));
                     }
                 }
             }
@@ -6184,7 +6214,12 @@ impl PlayServer {
                     if outcome.died { 3 } else { 2 },
                 )?;
                 if outcome.died {
-                    deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                    deferred_mob_loot.push((
+                        mob.kind.clone(),
+                        outcome.position,
+                        mob.width,
+                        mob.equipment_drops(),
+                    ));
                 }
             }
         }
@@ -6266,6 +6301,7 @@ impl PlayServer {
                                         mob.kind.clone(),
                                         outcome.position,
                                         mob.width,
+                                        mob.equipment_drops(),
                                     ));
                                 }
                             }
@@ -6428,6 +6464,7 @@ impl PlayServer {
                             victim.kind.clone(),
                             outcome.position,
                             victim.width,
+                            victim.equipment_drops(),
                         ));
                     }
                 }
@@ -6552,7 +6589,12 @@ impl PlayServer {
                     if outcome.died { 3 } else { 2 },
                 )?;
                 if outcome.died {
-                    deferred_mob_loot.push((victim.kind.clone(), outcome.position, victim.width));
+                    deferred_mob_loot.push((
+                        victim.kind.clone(),
+                        outcome.position,
+                        victim.width,
+                        victim.equipment_drops(),
+                    ));
                 }
             }
         }
@@ -6697,7 +6739,12 @@ impl PlayServer {
                             if outcome.died { 3 } else { 2 },
                         )?;
                         if outcome.died {
-                            deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                            deferred_mob_loot.push((
+                                mob.kind.clone(),
+                                outcome.position,
+                                mob.width,
+                                mob.equipment_drops(),
+                            ));
                         } else if mob.kind == "minecraft:enderman"
                             && let Some(destination) =
                                 enderman_teleport_destination(world, outcome.position)
@@ -7663,6 +7710,7 @@ impl PlayServer {
                                     other.kind.clone(),
                                     outcome.position,
                                     other.width,
+                                    other.equipment_drops(),
                                 ));
                             }
                         }
@@ -7903,8 +7951,8 @@ impl PlayServer {
         if tick_beacon {
             tick_beacons(world);
         }
-        for (kind, position, width) in deferred_mob_loot {
-            spawn_mob_death_loot(world, &kind, position, width, false)?;
+        for (kind, position, width, equipment) in deferred_mob_loot {
+            spawn_mob_death_loot(world, &kind, position, width, false, &equipment)?;
         }
         save_result?;
         Ok(())
@@ -12495,7 +12543,14 @@ fn process_player_attack(
             None,
             false,
         ));
-        spawn_mob_death_loot(world, &mob.kind, outcome.position, mob.width, true)?;
+        spawn_mob_death_loot(
+            world,
+            &mob.kind,
+            outcome.position,
+            mob.width,
+            true,
+            &mob.equipment_drops(),
+        )?;
         if mob.kind == "minecraft:ender_dragon"
             && let Some(stack) = item_stack_by_name(world, "minecraft:dragon_egg", 1)
         {
@@ -13462,14 +13517,15 @@ fn item_stack_by_name(world: &PreparedPlayWorld, item: &str, count: i32) -> Opti
 /// Death drops for a mob: the entity loot table
 /// (`minecraft:entities/<kind>`, gated by the `mob_drops` gamerule), plus
 /// the kind's experience reward as orbs when a player landed the killing
-/// blow (vanilla drops no XP otherwise). Equipment drops wait for the
-/// equipment slice.
+/// blow (vanilla drops no XP otherwise) and worn equipment
+/// (`dropEquipment`: saddle/chest/BODY armor, also under `mob_drops`).
 fn spawn_mob_death_loot(
     world: &PreparedPlayWorld,
     kind: &str,
     position: [f64; 3],
     mob_width: f64,
     killed_by_player: bool,
+    equipment: &[String],
 ) -> Result<(), String> {
     // Slime family splits on death into 2-4 small children (size 1,
     // harmless in vanilla: they still hop but deal no melee damage —
@@ -13564,6 +13620,28 @@ fn spawn_mob_death_loot(
                 [position[0], position[1] + 0.5, position[2]],
                 velocity,
             )?;
+        }
+    }
+    if mob_drops {
+        for item in equipment {
+            if let Some(stack) = item_stack_by_name(world, item, 1) {
+                let velocity = {
+                    let mut random = world
+                        .loot_random
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    [
+                        random.next_double() * 0.2 - 0.1,
+                        0.2,
+                        random.next_double() * 0.2 - 0.1,
+                    ]
+                };
+                world.item_entities.spawn(
+                    stack,
+                    [position[0], position[1] + 0.5, position[2]],
+                    velocity,
+                )?;
+            }
         }
     }
     if killed_by_player
@@ -15663,6 +15741,7 @@ fn handle_chat_command(
                                         mob.position,
                                         mob.width,
                                         false,
+                                        &mob.equipment_drops(),
                                     );
                                 }
                             }
@@ -30311,7 +30390,7 @@ fn explode_at(
     block_count: i32,
     wind: bool,
     is_solid: &dyn Fn([i32; 3]) -> bool,
-    deferred_mob_loot: &mut Vec<(String, [f64; 3], f64)>,
+    deferred_mob_loot: &mut Vec<(String, [f64; 3], f64, Vec<String>)>,
 ) -> Result<(), String> {
     world.publish_named_sound(position, "minecraft:entity.generic.explode", 4.0, 0.7)?;
     world.publish_explosion(position, radius, block_count, wind)?;
@@ -30359,7 +30438,12 @@ fn explode_at(
                 if outcome.died { 3 } else { 2 },
             )?;
             if outcome.died {
-                deferred_mob_loot.push((mob.kind.clone(), outcome.position, mob.width));
+                deferred_mob_loot.push((
+                    mob.kind.clone(),
+                    outcome.position,
+                    mob.width,
+                    mob.equipment_drops(),
+                ));
             } else if mob.kind == "minecraft:sulfur_cube"
                 && let Some(content) = &mob.sulfur_content
                 && let Some(explosion) = sulfur_cube_archetypes(&world.resources.loot, content)

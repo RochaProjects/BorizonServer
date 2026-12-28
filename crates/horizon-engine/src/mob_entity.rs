@@ -1893,6 +1893,26 @@ pub(crate) struct MobFallEvent {
     pub(crate) position: [f64; 3],
     pub(crate) width: f64,
     pub(crate) died: bool,
+    pub(crate) equipment: Vec<String>,
+}
+
+impl MobEntity {
+    /// Equipment that drops on death (vanilla `dropEquipment`):
+    /// saddle, chest and BODY armor/carpet. Chest contents drop
+    /// with the chest menu slice.
+    pub(crate) fn equipment_drops(&self) -> Vec<String> {
+        let mut drops = Vec::new();
+        if self.saddled {
+            drops.push("minecraft:saddle".to_owned());
+        }
+        if self.has_chest {
+            drops.push("minecraft:chest".to_owned());
+        }
+        if let Some(body) = &self.body_armor {
+            drops.push(body.clone());
+        }
+        drops
+    }
 }
 
 /// Vanilla creeper fuse length (`maxSwell`, 1.5 seconds).
@@ -3095,6 +3115,7 @@ impl MobEntityStore {
                             position,
                             width: mob.width,
                             died: mob.health <= 0.0,
+                            equipment: mob.equipment_drops(),
                         });
                     }
                 }

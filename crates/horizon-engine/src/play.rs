@@ -9803,6 +9803,24 @@ impl PlayServer {
                 world.mob_entities.heal(mob.id, 1.0);
             }
         }
+        // Cats hiss at creepers and phantoms nearby.
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:cat" || mob.age_ticks % 100 != 0 {
+                continue;
+            }
+            let threat = world.mob_entities.all().into_iter().any(|other| {
+                matches!(
+                    other.kind.as_str(),
+                    "minecraft:creeper" | "minecraft:phantom"
+                ) && (0..3)
+                    .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
+                    .sum::<f64>()
+                    <= 36.0
+            });
+            if threat {
+                world.publish_named_sound(mob.position, "minecraft:entity.cat.hiss", 1.0, 1.0)?;
+            }
+        }
         // Copper golems oxidize over time; fully oxidized they
         // become statues.
         for mob in world.mob_entities.all() {

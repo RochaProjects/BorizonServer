@@ -247,11 +247,19 @@ public final class BorizonLoader {
     void ensureResources(Properties state, Path binary) throws Exception {
         Path resources = root.resolve("resources");
         String key = mcVersion + "+" + state.getProperty("toolsSha", "");
+        // Resources já gerados para esta versão do Minecraft servem mesmo
+        // se o tar de ferramentas mudou de sha num release novo: atualizar
+        // o servidor não pode regerar os resources à toa. Regenerar só com
+        // --force-update ou troca de versão do Minecraft.
         boolean ok = !force
-                && key.equals(state.getProperty("resourcesKey", ""))
+                && state.getProperty("resourcesKey", "").startsWith(mcVersion + "+")
                 && Files.isRegularFile(resources.resolve("facts.json"))
                 && Files.isRegularFile(resources.resolve("worldgen/blocks/structure-blocks.json"));
         if (ok) {
+            if (!key.equals(state.getProperty("resourcesKey", ""))) {
+                state.setProperty("resourcesKey", key);
+                saveState(state);
+            }
             log("resources " + mcVersion + " já gerados.");
             return;
         }

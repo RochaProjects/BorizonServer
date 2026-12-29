@@ -5631,6 +5631,164 @@ impl PlayServer {
                             });
                         }
                     }
+                    // Goat ram activity: prepare 20 ticks head-down
+                    // (event 58) 4-7 blocks from the nearest living
+                    // target within 16, then charge; impact knocks
+                    // back hard. Cooldown 600-6000 ticks (screaming
+                    // goats 100-300) approximated by its low end plus
+                    // a deterministic spread.
+                    if mob.kind == "minecraft:goat" && !mob.baby {
+                        let nearest = all_players
+                            .iter()
+                            .filter(|player| !matches!(player.game_mode, 1 | 3))
+                            .map(|player| (player.position, true, player.entity_id))
+                            .chain(
+                                prey_positions
+                                    .iter()
+                                    .filter(|(id, kind, _, _)| {
+                                        *id != mob.id && kind != "minecraft:goat"
+                                    })
+                                    .map(|(id, _, position, _)| (*position, false, *id)),
+                            )
+                            .min_by(|a, b| {
+                                let da = (0..3)
+                                    .map(|axis| (a.0[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                let db = (0..3)
+                                    .map(|axis| (b.0[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .filter(|(position, _, _)| {
+                                (0..3)
+                                    .map(|axis| (position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>()
+                                    <= 256.0
+                            });
+                        match mob.ram_phase {
+                            1 => {
+                                if mob.age_ticks >= mob.ram_until {
+                                    let _ = world.publish_named_sound(
+                                        mob.position,
+                                        "minecraft:entity.goat.prepare_ram",
+                                        1.0,
+                                        1.0,
+                                    );
+                                    world.mob_entities.set_ram(
+                                        mob.id,
+                                        2,
+                                        mob.age_ticks + 60,
+                                        mob.ram_cooldown_until,
+                                        mob.ram_target,
+                                    );
+                                }
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [0.0, 0.0],
+                                    vertical_velocity: None,
+                                    jump_velocity: None,
+                                    yaw: mob.yaw,
+                                });
+                            }
+                            2 => {
+                                let dx = mob.ram_target[0] - mob.position[0];
+                                let dz = mob.ram_target[2] - mob.position[2];
+                                let horizontal = (dx * dx + dz * dz).sqrt();
+                                let hit = nearest.filter(|(position, _, _)| {
+                                    (position[0] - mob.position[0]).powi(2)
+                                        + (position[2] - mob.position[2]).powi(2)
+                                        <= 1.44
+                                });
+                                if let Some((position, is_player, target_id)) = hit {
+                                    let _ = world.publish_named_sound(
+                                        mob.position,
+                                        "minecraft:entity.goat.ram_impact",
+                                        1.0,
+                                        1.0,
+                                    );
+                                    let damage = world
+                                        .resources
+                                        .entity_attribute_default(
+                                            &mob.kind,
+                                            "minecraft:attack_damage",
+                                        )
+                                        .unwrap_or(2.0);
+                                    if is_player {
+                                        world.player_broadcast.queue_attack(
+                                            target_id,
+                                            PendingPlayerAttack {
+                                                damage: damage as f32,
+                                                source_yaw: mob.yaw,
+                                                damage_name: "minecraft:mob_attack".into(),
+                                                attacker_name: None,
+                                                effect: None,
+                                                knockback: [
+                                                    dx / horizontal.max(0.001) * 0.9,
+                                                    0.4,
+                                                    dz / horizontal.max(0.001) * 0.9,
+                                                ],
+                                            },
+                                        );
+                                    } else {
+                                        let _ = world.mob_entities.hurt(
+                                            target_id,
+                                            damage as f32,
+                                            [
+                                                dx / horizontal.max(0.001) * 0.9,
+                                                0.4,
+                                                dz / horizontal.max(0.001) * 0.9,
+                                            ],
+                                        );
+                                    }
+                                    let _ = position;
+                                }
+                                if hit.is_some() || mob.age_ticks >= mob.ram_until {
+                                    world.mob_entities.set_ram(
+                                        mob.id,
+                                        0,
+                                        0,
+                                        mob.age_ticks + 600,
+                                        mob.ram_target,
+                                    );
+                                    let _ = world.publish_entity_status(mob.id, mob.position, 59);
+                                }
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [
+                                        dx / horizontal.max(0.001) * 0.75,
+                                        dz / horizontal.max(0.001) * 0.75,
+                                    ],
+                                    vertical_velocity: None,
+                                    jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
+                            _ => {
+                                if mob.age_ticks >= mob.ram_cooldown_until
+                                    && let Some((position, _, _)) = nearest
+                                {
+                                    let dx = position[0] - mob.position[0];
+                                    let dz = position[2] - mob.position[2];
+                                    let horizontal = (dx * dx + dz * dz).sqrt();
+                                    if (4.0..=7.0).contains(&horizontal) {
+                                        let _ =
+                                            world.publish_entity_status(mob.id, mob.position, 58);
+                                        world.mob_entities.set_ram(
+                                            mob.id,
+                                            1,
+                                            mob.age_ticks + 20,
+                                            mob.ram_cooldown_until,
+                                            position,
+                                        );
+                                        return Some(crate::mob_entity::MobSteer {
+                                            velocity: [0.0, 0.0],
+                                            vertical_velocity: None,
+                                            jump_velocity: None,
+                                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
                     // phase runs vanilla's look goals: LookAtPlayer

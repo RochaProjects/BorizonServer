@@ -1858,6 +1858,12 @@ pub(crate) struct MobEntity {
     pub(crate) armadillo_state: u8,
     pub(crate) armadillo_since: u64,
     pub(crate) danger_until: u64,
+    /// Goat ram: phase 0 idle, 1 prepare, 2 charge; phase end tick,
+    /// cooldown end tick, ram target position. Runtime only.
+    pub(crate) ram_phase: u8,
+    pub(crate) ram_until: u64,
+    pub(crate) ram_cooldown_until: u64,
+    pub(crate) ram_target: [f64; 3],
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2278,6 +2284,10 @@ impl MobEntityStore {
                 armadillo_state: 0,
                 armadillo_since: 0,
                 danger_until: 0,
+                ram_phase: 0,
+                ram_until: 0,
+                ram_cooldown_until: 0,
+                ram_target: [0.0; 3],
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2409,6 +2419,10 @@ impl MobEntityStore {
                 armadillo_state: 0,
                 armadillo_since: 0,
                 danger_until: 0,
+                ram_phase: 0,
+                ram_until: 0,
+                ram_cooldown_until: 0,
+                ram_target: [0.0; 3],
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -3120,6 +3134,23 @@ impl MobEntityStore {
             mob.armadillo_state = state;
             mob.armadillo_since = since;
             mob.danger_until = danger_until;
+        }
+    }
+
+    pub(crate) fn set_ram(
+        &self,
+        id: i32,
+        phase: u8,
+        until: u64,
+        cooldown_until: u64,
+        target: [f64; 3],
+    ) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.ram_phase = phase;
+            mob.ram_until = until;
+            mob.ram_cooldown_until = cooldown_until;
+            mob.ram_target = target;
         }
     }
 

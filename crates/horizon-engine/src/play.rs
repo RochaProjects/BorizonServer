@@ -21604,6 +21604,16 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
         "title",
         &[
             CmdLit("clear", &[]),
+            CmdLit("reset", &[]),
+            CmdLit(
+                "times",
+                &[CmdArg(
+                    "fadeIn",
+                    3,
+                    &[0],
+                    &[CmdArg("stay", 3, &[0], &[CmdArg("fadeOut", 3, &[0], &[])])],
+                )],
+            ),
             CmdLit("title", TITLE_TEXT),
             CmdLit("subtitle", TITLE_TEXT),
             CmdLit("actionbar", TITLE_TEXT),
@@ -25496,9 +25506,35 @@ fn handle_chat_command(
                 match args.get(1).copied() {
                     Some("clear") => {
                         writer
-                            .send(&play::Clientbound::ClearTitles(play::Bool1 { value: true }).encode())
+                            .send(&play::Clientbound::ClearTitles(play::Bool1 { value: false }).encode())
                             .map_err(|error| format!("clear titles: {error}"))?;
                         "Cleared titles".to_string()
+                    }
+                    Some("reset") => {
+                        writer
+                            .send(&play::Clientbound::ClearTitles(play::Bool1 { value: true }).encode())
+                            .map_err(|error| format!("reset titles: {error}"))?;
+                        "Reset titles".to_string()
+                    }
+                    Some("times") if args.len() >= 5 => {
+                        let parse = |index: usize| {
+                            args.get(index)
+                                .and_then(|value| value.parse::<i32>().ok())
+                                .unwrap_or(0)
+                        };
+                        writer
+                            .send(
+                                &play::Clientbound::SetTitlesAnimation(
+                                    play::TitlesAnimation {
+                                        fade_in: parse(2),
+                                        stay: parse(3),
+                                        fade_out: parse(4),
+                                    },
+                                )
+                                .encode(),
+                            )
+                            .map_err(|error| format!("set title times: {error}"))?;
+                        "Set title times".to_string()
                     }
                     Some(kind @ ("title" | "subtitle" | "actionbar")) if args.len() >= 3 => {
                         let text = play::Text { text: horizon_world::nbt::Tag::String(args[2..].join(" ").as_str().into()) };

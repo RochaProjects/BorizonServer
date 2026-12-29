@@ -1,0 +1,72 @@
+{
+    "_comment": "Egg do BorizonServer (Rust, Minecraft 26.3) via BorizonLoader",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-12-29T00:00:00-03:00",
+    "name": "BorizonServer",
+    "author": "RochaProjects",
+    "description": "Servidor Minecraft 26.3 em Rust (BorizonServer). O BorizonLoader baixa/atualiza o servidor do release público, gera os resources a partir do server jar oficial da Mojang e sobe o servidor. Porta automática do painel (SERVER_PORT).",
+    "features": null,
+    "docker_images": {
+        "Java 25": "ghcr.io/pterodactyl/yolks:java_25"
+    },
+    "file_denylist": [],
+    "startup": "java -jar BorizonLoader.jar",
+    "config": {
+        "files": "{}",
+        "startup": "{\"done\": [\"Horizon protocol listener bound\"], \"userInteraction\": []}",
+        "logs": "{}",
+        "stop": "stop"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/ash\n# Baixa o BorizonLoader.jar do release público; o resto o loader resolve\n# na primeira inicialização (servidor, resources do jar oficial, config).\ncd /mnt/server || exit 1\nif [ \"$BORIZON_VERSION\" = \"latest\" ] || [ -z \"$BORIZON_VERSION\" ]; then\n  URL=\"https://github.com/RochaProjects/BorizonServer/releases/latest/download/BorizonLoader.jar\"\nelse\n  URL=\"https://github.com/RochaProjects/BorizonServer/releases/download/$BORIZON_VERSION/BorizonLoader.jar\"\nfi\necho \"Baixando BorizonLoader de $URL\"\nwget -O BorizonLoader.jar \"$URL\" || curl -L -o BorizonLoader.jar \"$URL\"\necho \"Pronto. Na primeira inicialização o loader baixa o BorizonServer e gera os resources (pode demorar alguns minutos).\"\n",
+            "container": "ghcr.io/ptero-eggs/installers:alpine",
+            "entrypoint": "ash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Versão do BorizonServer",
+            "description": "Tag do release (ex.: v0.1.0) ou latest para sempre a mais nova.",
+            "env_variable": "BORIZON_VERSION",
+            "default_value": "latest",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "Forçar atualização",
+            "description": "1 = baixa o servidor e regenera os resources na próxima inicialização. Volte para 0 depois.",
+            "env_variable": "BORIZON_FORCE_UPDATE",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|in:0,1",
+            "field_type": "text"
+        },
+        {
+            "name": "Online mode",
+            "description": "false = offline (teste). true = exige conta Microsoft.",
+            "env_variable": "BORIZON_ONLINE_MODE",
+            "default_value": "false",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Aceitar EULA da Mojang",
+            "description": "true aceita a EULA (https://aka.ms/MinecraftEULA) e gera o eula.txt.",
+            "env_variable": "BORIZON_EULA",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|in:true,false",
+            "field_type": "text"
+        }
+    ]
+}

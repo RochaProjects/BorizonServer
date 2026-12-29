@@ -4720,6 +4720,16 @@ impl PlayServer {
                         yaw: 0.0,
                     });
                 }
+                // Warden only hunts once angry (anger >= 80); calm
+                // wardens stand and sniff.
+                if mob.kind == "minecraft:warden" && mob.anger < 80 {
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity: [0.0, 0.0],
+                        vertical_velocity: None,
+                        jump_velocity: None,
+                        yaw: mob.yaw,
+                    });
+                }
                 let piglin_calm = (mob.kind == "minecraft:piglin"
                     && !mob.aggro
                     && nearest_target(mob.position, 16.0)
@@ -9244,6 +9254,35 @@ impl PlayServer {
                 && mob.age_ticks % 20 == 0
             {
                 world.mob_entities.heal(mob.id, 1.0);
+            }
+        }
+        // Warden anger: decays 1 per second; a non-sneaking
+        // survival player within 16 blocks is sniffed out (+10
+        // every 5 seconds with the sniff sound).
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:warden" {
+                continue;
+            }
+            if mob.age_ticks % 20 == 0 && mob.anger > 0 {
+                world.mob_entities.set_anger(mob.id, mob.anger - 1);
+            }
+            if mob.age_ticks % 100 == 0 {
+                let detected = mob_targets.iter().any(|player| {
+                    player.shared_flags & 2 == 0
+                        && (0..3)
+                            .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                            .sum::<f64>()
+                            <= 256.0
+                });
+                if detected {
+                    world.mob_entities.set_anger(mob.id, mob.anger + 10);
+                    world.publish_named_sound(
+                        mob.position,
+                        "minecraft:entity.warden.sniff",
+                        2.0,
+                        1.0,
+                    )?;
+                }
             }
         }
         // Warden darkness aura already pulses; add heartbeat ambience
@@ -15022,6 +15061,10 @@ fn process_player_attack(
                     .set_playing_dead(target_id, mob.age_ticks + 200);
             }
         }
+    }
+    if mob.kind == "minecraft:warden" && !outcome.died {
+        // Being hurt angers the warden (+35).
+        world.mob_entities.set_anger(target_id, mob.anger + 35);
     }
     if mob.kind == "minecraft:armadillo" && !outcome.died {
         // A hit by a living thing curls it up, danger remembered.
@@ -35282,6 +35325,16 @@ fn send_mob_metadata(
             17,
             entity_data::serializer::BOOLEAN,
             EntityDataValue::Bool(mob.aggro),
+        ));
+    }
+    if mob.kind == "minecraft:warden"
+        && previous.map_or(mob.anger != 0, |prev| prev.anger != mob.anger)
+    {
+        // Warden.CLIENT_ANGER_LEVEL (16).
+        values.push((
+            16,
+            entity_data::serializer::INT,
+            EntityDataValue::Int(mob.anger),
         ));
     }
     if mob.kind == "minecraft:bee" {

@@ -1886,6 +1886,8 @@ pub(crate) struct MobEntity {
     /// Shulker raw peek amount 0/30/100 and idle peek end tick.
     pub(crate) peek: u8,
     pub(crate) peek_until: u64,
+    /// Warden anger 0..=150 (angry at 80). Runtime only.
+    pub(crate) anger: i32,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2324,6 +2326,7 @@ impl MobEntityStore {
                 held_count: 0,
                 peek: 0,
                 peek_until: 0,
+                anger: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2473,6 +2476,7 @@ impl MobEntityStore {
                 held_count: 0,
                 peek: 0,
                 peek_until: 0,
+                anger: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -3259,6 +3263,13 @@ impl MobEntityStore {
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.peek = peek;
             mob.peek_until = until;
+        }
+    }
+
+    pub(crate) fn set_anger(&self, id: i32, anger: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.anger = anger.clamp(0, 150);
         }
     }
 

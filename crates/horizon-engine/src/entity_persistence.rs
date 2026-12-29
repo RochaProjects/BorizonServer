@@ -1105,6 +1105,7 @@ mod tests {
             held_count: 0,
             peek: 0,
             peek_until: 0,
+            anger: 0,
             beam_target: 0,
             beam_charge: 0,
             spell_id: 0,

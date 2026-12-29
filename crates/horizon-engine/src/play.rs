@@ -169,8 +169,8 @@ pub(crate) struct PreparedPlayWorld {
     /// Dolphin treasure searches running off the tick thread:
     /// (dolphins searching, finished (dolphin, treasure) results).
     dolphin_treasure: Arc<Mutex<(HashSet<i32>, Vec<(i32, Option<[i32; 3]>)>)>>,
-    /// Active raids (runtime only; `raids.dat` persistence is a later
-    /// slice) and Hero of the Village awards waiting for their player
+    /// Active raids (persisted to `raids.dat`) and Hero of the
+    /// Village awards waiting for their player
     /// session, plus each player's raid-omen position.
     raids: Mutex<Vec<RaidState>>,
     pending_hero: Mutex<Vec<(u128, i32)>>,
@@ -12585,11 +12585,36 @@ impl PreparedPlayWorld {
             explorer_offers: Mutex::new(HashMap::new()),
             explorer_referenced: Mutex::new(HashSet::new()),
             dolphin_treasure: Arc::new(Mutex::new((HashSet::new(), Vec::new()))),
-            raids: Mutex::new(Vec::new()),
+            raids: Mutex::new(load_raids(world_root)),
             pending_hero: Mutex::new(Vec::new()),
             pending_breath: Mutex::new(Vec::new()),
             omen_positions: Mutex::new(HashMap::new()),
         };
+        // Loaded raids get their boss bars back.
+        {
+            let raids = prepared
+                .raids
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut bars = prepared
+                .bossbars
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for raid in raids.iter() {
+                bars.entry(raid.bar_id.clone()).or_insert(BossBarState {
+                    uuid: (raid.center[0] as i64 as u128) << 64
+                        | (raid.center[2] as i64 as u64 as u128)
+                        | 0x52414944,
+                    title: "Raid".to_owned(),
+                    value: 100,
+                    max: 100,
+                    color: 0,
+                    overlay: 0,
+                    visible: true,
+                    players: None,
+                });
+            }
+        }
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
     }
@@ -18411,6 +18436,162 @@ fn create_or_extend_raid(
     true
 }
 
+/// `dimensions/minecraft/overworld/data/minecraft/raids.dat` in the
+/// vanilla codec shape (`{data: {raids, next_id, tick}, DataVersion}`).
+/// Members are runtime entity ids and are not persisted; a loaded
+/// raid resumes from its wave counters with no members, as vanilla
+/// re-adopts raiders by their own saved raid id (not modelled).
+fn raids_path(world_root: &Path) -> PathBuf {
+    world_root.join("dimensions/minecraft/overworld/data/minecraft/raids.dat")
+}
+
+fn load_raids(world_root: &Path) -> Vec<RaidState> {
+    let Ok(Some(root)) = horizon_world::datafix::files::read_dat(&raids_path(world_root)) else {
+        return Vec::new();
+    };
+    let Some(data) = root.get("data") else {
+        return Vec::new();
+    };
+    let Some(Tag::List(items)) = data.get("raids") else {
+        return Vec::new();
+    };
+    let int = |tag: &Tag, key: &str| match tag.get(key) {
+        Some(Tag::Int(value)) => *value,
+        Some(Tag::Long(value)) => *value as i32,
+        Some(Tag::Byte(value)) => i32::from(*value),
+        _ => 0,
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let center = match item.get("center") {
+                Some(Tag::IntArray(values)) if values.len() == 3 => [
+                    f64::from(values[0]),
+                    f64::from(values[1]),
+                    f64::from(values[2]),
+                ],
+                _ => return None,
+            };
+            let heroes = match item.get("heroes_of_the_village") {
+                Some(Tag::List(list)) => list
+                    .iter()
+                    .filter_map(|hero| match hero {
+                        Tag::IntArray(parts) if parts.len() == 4 => Some(
+                            ((parts[0] as u32 as u128) << 96)
+                                | ((parts[1] as u32 as u128) << 64)
+                                | ((parts[2] as u32 as u128) << 32)
+                                | (parts[3] as u32 as u128),
+                        ),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let status = match item.get("status") {
+                Some(Tag::String(name)) if name.to_string_lossy() == "victory" => 1,
+                Some(Tag::String(name)) if name.to_string_lossy() == "ongoing" => 0,
+                _ => 2,
+            };
+            Some(RaidState {
+                center,
+                omen_level: int(item, "raid_omen_level"),
+                groups_spawned: int(item, "groups_spawned"),
+                num_groups: int(item, "group_count"),
+                cooldown: int(item, "cooldown_ticks"),
+                post_ticks: int(item, "post_raid_ticks"),
+                ticks_active: match item.get("ticks_active") {
+                    Some(Tag::Long(value)) => *value,
+                    _ => 0,
+                },
+                members: Vec::new(),
+                heroes,
+                total_health: match item.get("total_health") {
+                    Some(Tag::Float(bits)) => f32::from_bits(*bits),
+                    _ => 0.0,
+                },
+                status,
+                celebration: 0,
+                bar_id: format!("raid-{}-{}", center[0] as i32, center[2] as i32),
+            })
+        })
+        .collect()
+}
+
+fn save_raids(world_root: &Path, raids: &[RaidState]) {
+    let items: Vec<Tag> = raids
+        .iter()
+        .enumerate()
+        .map(|(index, raid)| {
+            Tag::compound([
+                ("id", Tag::Int(index as i32 + 1)),
+                ("started", Tag::Byte(1)),
+                ("active", Tag::Byte(i8::from(raid.status == 0))),
+                ("ticks_active", Tag::Long(raid.ticks_active)),
+                ("raid_omen_level", Tag::Int(raid.omen_level)),
+                ("groups_spawned", Tag::Int(raid.groups_spawned)),
+                ("cooldown_ticks", Tag::Int(raid.cooldown)),
+                ("post_raid_ticks", Tag::Int(raid.post_ticks)),
+                ("total_health", Tag::Float(raid.total_health.to_bits())),
+                ("group_count", Tag::Int(raid.num_groups)),
+                (
+                    "status",
+                    Tag::String(
+                        match raid.status {
+                            0 => "ongoing",
+                            1 => "victory",
+                            _ => "stopped",
+                        }
+                        .into(),
+                    ),
+                ),
+                (
+                    "center",
+                    Tag::IntArray(
+                        raid.center
+                            .iter()
+                            .map(|value| value.floor() as i32)
+                            .collect(),
+                    ),
+                ),
+                (
+                    "heroes_of_the_village",
+                    Tag::List(
+                        raid.heroes
+                            .iter()
+                            .map(|hero| {
+                                Tag::IntArray(vec![
+                                    (*hero >> 96) as u32 as i32,
+                                    (*hero >> 64) as u32 as i32,
+                                    (*hero >> 32) as u32 as i32,
+                                    *hero as u32 as i32,
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ])
+        })
+        .collect();
+    let mut data = Tag::compound([
+        ("next_id", Tag::Int(raids.len() as i32 + 1)),
+        ("tick", Tag::Int(0)),
+    ]);
+    if !items.is_empty()
+        && let Tag::Compound(map) = &mut data
+    {
+        map.insert("raids".into(), Tag::List(items));
+    }
+    let root = Tag::compound([
+        ("data", data),
+        ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+    ]);
+    let path = raids_path(world_root);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = horizon_world::datafix::files::write_dat(&path, &root);
+}
+
 /// Tick every raid: countdown, wave spawns on a ring around the
 /// centre, boss-bar progress from living member health, victory and
 /// the celebration bar. Members that died or despawned simply stop
@@ -18503,6 +18684,13 @@ fn tick_raids(world: &PreparedPlayWorld) -> Result<(), String> {
         }
     }
     raids.retain(|raid| !finished_bars.contains(&raid.bar_id));
+    let should_save = !finished_bars.is_empty()
+        || raids
+            .iter()
+            .any(|raid| raid.ticks_active > 0 && raid.ticks_active % 200 == 0);
+    if should_save {
+        save_raids(&world.world_root, &raids);
+    }
     drop(raids);
     if !finished_bars.is_empty() {
         let mut bars = world

@@ -1177,6 +1177,10 @@ mod tests {
             golem_interact_ticks: 0,
             fox_variant: 0,
             golem_waxed: false,
+            fox_crouching: false,
+            fox_pouncing: false,
+            fox_faceplanted_until: 0,
+            fox_crouch_since: 0,
         };
         let saved = encode_mob(&mob, Some(&raw), &nbt);
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

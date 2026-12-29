@@ -5804,6 +5804,79 @@ impl PlayServer {
                         let distance_squared = (0..3)
                             .map(|axis| (prey_position[axis] - mob.position[axis]).powi(2))
                             .sum::<f64>();
+                        // Fox StalkPrey/Pounce/Faceplant (simplified):
+                        // crouch still within 6 of a chicken/rabbit,
+                        // pounce after crouching, faceplant in snow
+                        // when the pounce lands short.
+                        if mob.kind == "minecraft:fox"
+                            && matches!(
+                                prey_kind.as_str(),
+                                "minecraft:chicken" | "minecraft:rabbit"
+                            )
+                            && !mob.sleeping
+                        {
+                            if mob.age_ticks < mob.fox_faceplanted_until {
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [0.0, 0.0],
+                                    vertical_velocity: None,
+                                    jump_velocity: None,
+                                    yaw,
+                                });
+                            }
+                            if mob.fox_pouncing && mob.on_ground {
+                                world.mob_entities.set_fox_stalk(
+                                    mob.id,
+                                    false,
+                                    false,
+                                    mob.age_ticks + 40,
+                                    0,
+                                );
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [0.0, 0.0],
+                                    vertical_velocity: None,
+                                    jump_velocity: None,
+                                    yaw,
+                                });
+                            }
+                            if distance_squared <= 36.0 && !mob.fox_pouncing {
+                                if !mob.fox_crouching {
+                                    world.mob_entities.set_fox_stalk(
+                                        mob.id,
+                                        true,
+                                        false,
+                                        0,
+                                        mob.age_ticks,
+                                    );
+                                    return Some(crate::mob_entity::MobSteer {
+                                        velocity: [0.0, 0.0],
+                                        vertical_velocity: None,
+                                        jump_velocity: None,
+                                        yaw,
+                                    });
+                                }
+                                if mob.age_ticks.saturating_sub(mob.fox_crouch_since) >= 20 {
+                                    world.mob_entities.set_fox_stalk(mob.id, false, true, 0, 0);
+                                    return Some(crate::mob_entity::MobSteer {
+                                        velocity: [
+                                            dx / horizontal.max(0.001) * 0.7,
+                                            dz / horizontal.max(0.001) * 0.7,
+                                        ],
+                                        vertical_velocity: None,
+                                        jump_velocity: Some(0.42),
+                                        yaw,
+                                    });
+                                }
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [0.0, 0.0],
+                                    vertical_velocity: None,
+                                    jump_velocity: None,
+                                    yaw,
+                                });
+                            }
+                            if mob.fox_crouching || mob.fox_pouncing {
+                                world.mob_entities.set_fox_stalk(mob.id, false, false, 0, 0);
+                            }
+                        }
                         let speed = world
                             .resources
                             .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
@@ -38697,9 +38770,19 @@ fn send_mob_metadata(
                 EntityDataValue::Int(i32::from(mob.fox_variant)),
             ));
         }
-        // Fox.DATA_FLAGS_ID (19): sleeping 32, defending 128.
-        let flags =
-            |m: &MobEntity| (if m.sleeping { 32 } else { 0 }) | (if m.defending { 128 } else { 0 });
+        // Fox.DATA_FLAGS_ID (19): crouching 4, interested 8,
+        // pouncing 16, sleeping 32, faceplanted 64, defending 128.
+        let flags = |m: &MobEntity| {
+            (if m.fox_crouching { 4 | 8 } else { 0 })
+                | (if m.fox_pouncing { 16 } else { 0 })
+                | (if m.sleeping { 32 } else { 0 })
+                | (if m.age_ticks < m.fox_faceplanted_until {
+                    64
+                } else {
+                    0
+                })
+                | (if m.defending { 128 } else { 0 })
+        };
         if previous.map_or(flags(mob) != 0, |prev| flags(prev) != flags(mob)) {
             values.push((
                 19,

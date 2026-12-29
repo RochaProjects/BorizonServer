@@ -2040,6 +2040,12 @@ pub(crate) struct MobEntity {
     pub(crate) fox_variant: u8,
     /// Copper golem waxed (honeycomb): oxidation stops.
     pub(crate) golem_waxed: bool,
+    /// Fox stalk flags (DATA_FLAGS_ID crouching 4 / interested 8 /
+    /// pouncing 16 / faceplanted 64) and crouch start age tick.
+    pub(crate) fox_crouching: bool,
+    pub(crate) fox_pouncing: bool,
+    pub(crate) fox_faceplanted_until: u64,
+    pub(crate) fox_crouch_since: u64,
 }
 
 /// `Fox.addTrustedEntity`: the first free slot, and once both are
@@ -2356,6 +2362,10 @@ impl MobEntityStore {
                 golem_interact_ticks: 0,
                 fox_variant: 0,
                 golem_waxed: false,
+                fox_crouching: false,
+                fox_pouncing: false,
+                fox_faceplanted_until: 0,
+                fox_crouch_since: 0,
                 eat_until: 0,
                 interested: false,
                 wake_at: 0,
@@ -2524,6 +2534,10 @@ impl MobEntityStore {
                 golem_interact_ticks: 0,
                 fox_variant: 0,
                 golem_waxed: false,
+                fox_crouching: false,
+                fox_pouncing: false,
+                fox_faceplanted_until: 0,
+                fox_crouch_since: 0,
                 eat_until: 0,
                 interested: false,
                 wake_at: 0,
@@ -2705,6 +2719,23 @@ impl MobEntityStore {
             mob.golem_visited = visited;
             mob.golem_cooldown_until = cooldown_until;
             mob.golem_interact_ticks = interact_ticks;
+        }
+    }
+
+    pub(crate) fn set_fox_stalk(
+        &self,
+        id: i32,
+        crouching: bool,
+        pouncing: bool,
+        faceplanted_until: u64,
+        crouch_since: u64,
+    ) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.fox_crouching = crouching;
+            mob.fox_pouncing = pouncing;
+            mob.fox_faceplanted_until = faceplanted_until;
+            mob.fox_crouch_since = crouch_since;
         }
     }
 

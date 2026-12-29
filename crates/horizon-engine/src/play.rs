@@ -9502,6 +9502,35 @@ impl PlayServer {
                 world.mob_entities.heal(mob.id, 1.0);
             }
         }
+        // Parrot imitation: a parrot near a hostile mob imitates
+        // its sound now and then.
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:parrot" || mob.age_ticks % 100 != 0 {
+                continue;
+            }
+            let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+            if roll % 3 != 0 {
+                continue;
+            }
+            if let Some(other) = world.mob_entities.all().into_iter().find(|other| {
+                other.id != mob.id
+                    && crate::mob_entity::definition(&other.kind)
+                        .is_some_and(|definition| definition.hostile)
+                    && (0..3)
+                        .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>()
+                        <= 400.0
+            }) {
+                let name = other.kind.strip_prefix("minecraft:").unwrap_or(&other.kind);
+                let _ = world.publish_named_sound(
+                    mob.position,
+                    &format!("minecraft:entity.parrot.imitate.{name}"),
+                    1.0,
+                    1.0,
+                );
+            }
+        }
         // Witch drinking potions: healing when hurt, fire
         // resistance while burning, water breathing in water;
         // 32-tick drink, then the effect lands.

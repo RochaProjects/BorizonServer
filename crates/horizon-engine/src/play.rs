@@ -9803,6 +9803,21 @@ impl PlayServer {
                 world.mob_entities.heal(mob.id, 1.0);
             }
         }
+        // Screaming goats occasionally scream instead of bleating.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:goat"
+                && mob.age_ticks % 900 == 0
+                && mob.age_ticks > 0
+                && (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15) % 4 == 0
+            {
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.goat.screaming.ambient",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        }
         // Iron golems occasionally offer a poppy to a nearby
         // villager (sound/particle stand-in for the held flower).
         for mob in world.mob_entities.all() {

@@ -21589,6 +21589,22 @@ fn command_tree() -> play::Commands {
                         nodes.push(arg_node);
                         nodes[branch_node as usize].children.push(arg);
                     }
+                    let biome_node = nodes.len() as i32;
+                    nodes.push(command_node(1, "biome", None, None));
+                    nodes[modifier_node as usize].children.push(biome_node);
+                    let biome_pos = nodes.len() as i32;
+                    nodes.push(command_node(2, "pos", Some((8, Vec::new())), None));
+                    nodes[biome_node as usize].children.push(biome_pos);
+                    let biome = nodes.len() as i32;
+                    let mut biome_arg = command_node(
+                        2,
+                        "biome",
+                        Some((46, b"\x18minecraft:worldgen/biome".to_vec())),
+                        None,
+                    );
+                    biome_arg.redirect = Some(literal);
+                    nodes.push(biome_arg);
+                    nodes[biome_pos as usize].children.push(biome);
                 }
             }
             // anchored eyes|feet, facing <pos> and facing entity
@@ -21954,6 +21970,38 @@ fn handle_chat_command(
                                 allowed = false;
                             }
                             i += 3;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"biome")
+                                && i + 5 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let mut at = [0i32; 3];
+                            for axis in 0..3 {
+                                at[axis] = parse_coord(modifiers[i + 2 + axis], position[axis])
+                                    .map(|value| value.floor() as i32)
+                                    .unwrap_or(0);
+                            }
+                            let want = modifiers[i + 5];
+                            let want = if want.contains(':') {
+                                want.to_owned()
+                            } else {
+                                format!("minecraft:{want}")
+                            };
+                            let matches_biome = world.is_some_and(|world| {
+                                let runtime = world
+                                    .runtime
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                biome_name_at(
+                                    runtime.dimension("minecraft:overworld"),
+                                    BlockPos::new(at[0], at[1], at[2]),
+                                ) == want
+                            });
+                            if matches_biome == negate {
+                                allowed = false;
+                            }
+                            i += 6;
                         }
                         "align" if i + 1 < modifiers.len() => {
                             for (axis, letter) in [(0, 'x'), (1, 'y'), (2, 'z')] {

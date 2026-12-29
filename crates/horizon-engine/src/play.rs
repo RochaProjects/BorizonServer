@@ -4870,6 +4870,61 @@ impl PlayServer {
                         });
                     }
                 }
+                // Piglins flee soul fire, hoglins flee warped fungus.
+                if matches!(mob.kind.as_str(), "minecraft:piglin" | "minecraft:hoglin")
+                    && mob.age_ticks % 20 == 0
+                {
+                    let feared = if mob.kind == "minecraft:piglin" {
+                        "minecraft:soul_fire"
+                    } else {
+                        "minecraft:warped_fungus"
+                    };
+                    let feet = BlockPos::new(
+                        mob.position[0].floor() as i32,
+                        mob.position[1].floor() as i32,
+                        mob.position[2].floor() as i32,
+                    );
+                    let threat = {
+                        let runtime = world
+                            .runtime
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let resident = runtime
+                            .dimension("minecraft:overworld")
+                            .expect("the PLAY Overworld is registered")
+                            .resident();
+                        let mut found = None;
+                        'scan: for dx in -6..=6 {
+                            for dz in -6..=6 {
+                                for dy in -2..=2 {
+                                    let pos = BlockPos::new(feet.x + dx, feet.y + dy, feet.z + dz);
+                                    if resident.level().is_loaded(pos)
+                                        && world
+                                            .resources
+                                            .registry
+                                            .state(resident.level().block_state(pos))
+                                            .is_some_and(|state| state.name.as_str() == feared)
+                                    {
+                                        found = Some(pos);
+                                        break 'scan;
+                                    }
+                                }
+                            }
+                        }
+                        found
+                    };
+                    if let Some(pos) = threat {
+                        let dx = mob.position[0] - (f64::from(pos.x) + 0.5);
+                        let dz = mob.position[2] - (f64::from(pos.z) + 0.5);
+                        let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * 0.35, dz / horizontal * 0.35],
+                            vertical_velocity: None,
+                            jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                        });
+                    }
+                }
                 let piglin_calm = (mob.kind == "minecraft:piglin"
                     && !mob.aggro
                     && nearest_target(mob.position, 16.0)

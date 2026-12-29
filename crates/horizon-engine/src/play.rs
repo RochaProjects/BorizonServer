@@ -16572,6 +16572,45 @@ fn process_mob_interact(
                 1.0,
             )?;
         }
+        ("minecraft:mooshroom", "minecraft:shears") => {
+            // Shearing a mooshroom turns it into a cow and drops
+            // five mushrooms of its colour.
+            convert_mob(world, &mob, "minecraft:cow");
+            let mushroom = if mob.wool_color == 12 {
+                "minecraft:brown_mushroom"
+            } else {
+                "minecraft:red_mushroom"
+            };
+            if let Some(stack) = item_stack_by_name(world, mushroom, 5) {
+                world.item_entities.spawn(
+                    stack,
+                    [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
+                    [0.0, 0.2, 0.0],
+                )?;
+            }
+            world.publish_named_sound(
+                mob.position,
+                "minecraft:entity.mooshroom.shear",
+                1.0,
+                1.0,
+            )?;
+        }
+        ("minecraft:snow_golem", "minecraft:shears") => {
+            // Shearing the carved pumpkin off a snow golem.
+            if let Some(stack) = item_stack_by_name(world, "minecraft:carved_pumpkin", 1) {
+                world.item_entities.spawn(
+                    stack,
+                    [mob.position[0], mob.position[1] + 1.5, mob.position[2]],
+                    [0.0, 0.2, 0.0],
+                )?;
+            }
+            world.publish_named_sound(
+                mob.position,
+                "minecraft:entity.snow_golem.shear",
+                1.0,
+                1.0,
+            )?;
+        }
         ("minecraft:sheep", "minecraft:shears") if world.mob_entities.try_shear(target_id) => {
             let wool_count = {
                 let mut random = world

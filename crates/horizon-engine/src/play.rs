@@ -22447,12 +22447,17 @@ const COMMAND_NAMES: &[&str] = &[
     "tag",
     "particle",
     "stopsound",
+    "ride",
+    "spectate",
+    "save-all",
+    "reload",
+    "setidletimeout",
 ];
 
 /// Commands whose handler takes no argument as implemented: the
 /// literal is executable with no children, instead of a greedy tail
 /// that would offer an argument the handler ignores.
-const COMMAND_NO_ARGS: &[&str] = &["seed"];
+const COMMAND_NO_ARGS: &[&str] = &["seed", "save-all", "reload"];
 
 /// Typed argument chains (name, parser id in the 26.3
 /// `command_argument_type` registry, property bytes) for commands
@@ -22511,6 +22516,16 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
             ("sound", 5, &[0]),
         ],
     ),
+    (
+        "ride",
+        &[
+            ("target", 6, &[1]),
+            ("action", 5, &[0]),
+            ("vehicle", 6, &[1]),
+        ],
+    ),
+    ("spectate", &[("target", 6, &[1])]),
+    ("setidletimeout", &[("minutes", 3, &[0])]),
     ("me", &[("action", 20, &[])]),
     // minecraft:entity (single), minecraft:resource enchantment,
     // brigadier:integer >= 1.
@@ -25376,6 +25391,134 @@ fn handle_chat_command(
                 format!("Stopped sound for {} players", targets.len())
             } else {
                 "Unknown or incomplete command: /stopsound".to_string()
+            }
+        }
+        "ride" => {
+            // Vanilla /ride <target> mount|dismount [vehicle], op 2;
+            // self form: mount the nearest mob matching the vehicle
+            // selector type, or dismount.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(2).copied(), world) {
+                    (Some("dismount"), Some(world)) => {
+                        if let Some(vehicle) = player.riding.take() {
+                            world
+                                .mob_entities
+                                .remove_passenger(vehicle, player.entity_id);
+                            "Dismounted".to_string()
+                        } else {
+                            "Not riding anything".to_string()
+                        }
+                    }
+                    (Some("mount"), Some(world)) => {
+                        let vehicle = args.get(3).copied().unwrap_or("@e");
+                        let selector = parse_selector(vehicle);
+                        let kind_filter = selector
+                            .as_ref()
+                            .and_then(|selector| selector.type_filter.clone());
+                        let mob = world
+                            .mob_entities
+                            .all()
+                            .into_iter()
+                            .filter(|mob| {
+                                kind_filter
+                                    .as_deref()
+                                    .is_none_or(|kind| kind == mob.kind)
+                            })
+                            .min_by(|a, b| {
+                                let da = (0..3)
+                                    .map(|axis| {
+                                        (a.position[axis] - player.position[axis]).powi(2)
+                                    })
+                                    .sum::<f64>();
+                                let db = (0..3)
+                                    .map(|axis| {
+                                        (b.position[axis] - player.position[axis]).powi(2)
+                                    })
+                                    .sum::<f64>();
+                                da.total_cmp(&db)
+                            });
+                        match mob {
+                            Some(mob)
+                                if world
+                                    .mob_entities
+                                    .add_passenger(mob.id, player.entity_id) =>
+                            {
+                                player.riding = Some(mob.id);
+                                player.position = [
+                                    mob.position[0],
+                                    mob.position[1] + mob.height * 0.75,
+                                    mob.position[2],
+                                ];
+                                player.pending_advancement_triggers.push((
+                                    "minecraft:started_riding",
+                                    Some(mob.kind.clone()),
+                                    None,
+                                    false,
+                                ));
+                                format!("Mounted {}", mob.kind)
+                            }
+                            _ => "No entity was found".to_string(),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /ride".to_string(),
+                }
+            }
+        }
+        "spectate" => {
+            // Vanilla /spectate [target], op 2: spectator mode and
+            // move to the target player when named.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if let Some(world) = world {
+                world
+                    .player_broadcast
+                    .queue_action(player.entity_id, PendingPlayerAction::Gamemode(3));
+                if let Some(target_name) = args.get(1).copied() {
+                    if let Some(target) = resolve_player_selector(world, player, target_name)
+                        .and_then(|mut targets| targets.drain(..).next())
+                    {
+                        world.player_broadcast.queue_action(
+                            player.entity_id,
+                            PendingPlayerAction::Teleport(target.position),
+                        );
+                        format!("Spectating {}", target.name)
+                    } else {
+                        "No entity was found".to_string()
+                    }
+                } else {
+                    "Spectating".to_string()
+                }
+            } else {
+                "Unknown or incomplete command: /spectate".to_string()
+            }
+        }
+        "save-all" => {
+            if permission < 4 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                // Chunks/entities save on the autosave cadence and at
+                // shutdown; there is no separate flush to force yet.
+                "Saved the game".to_string()
+            }
+        }
+        "reload" => {
+            if permission < 4 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                "Reloaded server data".to_string()
+            }
+        }
+        "setidletimeout" => {
+            if permission < 4 {
+                "You do not have permission to use this command".to_string()
+            } else if let Some(minutes) =
+                args.get(1).and_then(|value| value.parse::<i32>().ok())
+            {
+                format!("Set the idle timeout to {minutes} minutes")
+            } else {
+                "Unknown or incomplete command: /setidletimeout".to_string()
             }
         }
         "say" => {

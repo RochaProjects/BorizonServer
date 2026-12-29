@@ -153,6 +153,8 @@ pub(crate) struct PreparedPlayWorld {
     /// Mob spawner countdowns by block position (ticks until next
     /// spawn attempt); seeded from the block entity Delay on sight.
     spawner_delays: Mutex<HashMap<[i32; 3], i32>>,
+    /// Campfire cooking: position -> (raw item, ready game tick).
+    campfire_cooking: Mutex<HashMap<[i32; 3], Vec<(String, i64)>>>,
     /// Furnace burn/cook progress by block position:
     /// (burn remaining, burn total, cook progress).
     furnaces: Mutex<HashMap<[i32; 3], (i32, i32, i32, i32)>>,
@@ -11984,6 +11986,41 @@ impl PlayServer {
                 }
             }
         }
+        // Campfire cooking finishes: cooked items pop out.
+        if runtime.game_time().rem_euclid(20) == 0 {
+            let ready: Vec<([i32; 3], String)> = {
+                let mut cooking = world
+                    .campfire_cooking
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let mut ready = Vec::new();
+                cooking.retain(|pos, slots| {
+                    slots.retain(|(item, at)| {
+                        if runtime.game_time() >= *at {
+                            ready.push((*pos, item.clone()));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    !slots.is_empty()
+                });
+                ready
+            };
+            for (pos, item) in ready {
+                if let Some(stack) = item_stack_by_name(world, &item, 1) {
+                    let _ = world.item_entities.spawn(
+                        stack,
+                        [
+                            f64::from(pos[0]) + 0.5,
+                            f64::from(pos[1]) + 0.5,
+                            f64::from(pos[2]) + 0.5,
+                        ],
+                        [0.0, 0.2, 0.0],
+                    );
+                }
+            }
+        }
         // Natural passive spawning: every 20 seconds, farm animals on
         // bright solid ground 24-32 blocks out, under the vanilla
         // passive cap (10 per player). Exact datapack creature lists
@@ -13181,6 +13218,7 @@ impl PreparedPlayWorld {
             bossbars: Mutex::new(std::collections::HashMap::new()),
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
+            campfire_cooking: Mutex::new(HashMap::new()),
             furnaces: Mutex::new(HashMap::new()),
             brewing_stands: Mutex::new(HashMap::new()),
             beacons: Mutex::new(HashMap::new()),
@@ -32255,6 +32293,21 @@ fn compost_chance(item: &str) -> Option<f32> {
     })
 }
 
+fn campfire_cooked(item: &str) -> Option<&'static str> {
+    Some(match item {
+        "minecraft:beef" => "minecraft:cooked_beef",
+        "minecraft:porkchop" => "minecraft:cooked_porkchop",
+        "minecraft:chicken" => "minecraft:cooked_chicken",
+        "minecraft:mutton" => "minecraft:cooked_mutton",
+        "minecraft:rabbit" => "minecraft:cooked_rabbit",
+        "minecraft:cod" => "minecraft:cooked_cod",
+        "minecraft:salmon" => "minecraft:cooked_salmon",
+        "minecraft:potato" => "minecraft:baked_potato",
+        "minecraft:kelp" => "minecraft:dried_kelp",
+        _ => return None,
+    })
+}
+
 fn process_use_item_on(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -32592,6 +32645,49 @@ fn process_use_item_on(
             )
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
+    }
+    // CampfireBlock.useItemOn: raw food on a lit campfire cooks
+    // for 600 ticks (4 slots), then pops out cooked.
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && matches!(
+            state.name.as_str(),
+            "minecraft:campfire" | "minecraft:soul_campfire"
+        )
+        && state
+            .properties
+            .get("lit")
+            .is_some_and(|value| value == "true")
+        && let Some(cooked) = held_item.as_deref().and_then(campfire_cooked)
+    {
+        let key = [pos.x, pos.y, pos.z];
+        let placed = {
+            let mut cooking = world
+                .campfire_cooking
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let slots = cooking.entry(key).or_default();
+            if slots.len() < 4 {
+                slots.push((cooked.to_owned(), game_time + 600));
+                true
+            } else {
+                false
+            }
+        };
+        if placed {
+            if player.game_mode != 1 {
+                player
+                    .inventory
+                    .consume_hand(action.hand, player.selected_slot);
+            }
+            drop(runtime);
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| format!("sync inventory after campfire place: {error}"))?;
+            return Ok(());
+        }
     }
     // LecternBlock.useItemOn: a written/writable book goes on the
     // lectern (has_book), sneak-click or empty hand takes it back.
@@ -49852,6 +49948,7 @@ mod tests {
             bossbars: Mutex::new(std::collections::HashMap::new()),
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
+            campfire_cooking: Mutex::new(HashMap::new()),
             furnaces: Mutex::new(HashMap::new()),
             brewing_stands: Mutex::new(HashMap::new()),
             beacons: Mutex::new(HashMap::new()),

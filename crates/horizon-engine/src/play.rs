@@ -32593,6 +32593,124 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // LecternBlock.useItemOn: a written/writable book goes on the
+    // lectern (has_book), sneak-click or empty hand takes it back.
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && state.name == "minecraft:lectern"
+    {
+        use horizon_world::nbt::{Compound, JavaString, Tag};
+        let has_book = state
+            .properties
+            .get("has_book")
+            .is_some_and(|value| value == "true");
+        let is_book = matches!(
+            held_item.as_deref(),
+            Some("minecraft:written_book" | "minecraft:writable_book")
+        );
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        if !has_book && is_book {
+            if let Some(held) = player
+                .inventory
+                .hand(action.hand, player.selected_slot)
+                .cloned()
+            {
+                let mut one = held;
+                one.count = 1;
+                let dimension = runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered");
+                let mut block_entity = hive_block_entity(dimension, pos).unwrap_or_else(|| {
+                    let mut fields = Compound::new();
+                    fields.insert(
+                        JavaString::from("id"),
+                        Tag::String(JavaString::from("minecraft:lectern")),
+                    );
+                    fields.insert(JavaString::from("x"), Tag::Int(pos.x));
+                    fields.insert(JavaString::from("y"), Tag::Int(pos.y));
+                    fields.insert(JavaString::from("z"), Tag::Int(pos.z));
+                    fields
+                });
+                if let Ok(saved) = world.resources.saved_item_nbt.write(&one) {
+                    block_entity.insert(JavaString::from("Book"), saved);
+                    block_entity.insert(JavaString::from("Page"), Tag::Int(0));
+                    let _ =
+                        dimension.update_block_entities(pos.chunk(), [(pos, Some(block_entity))]);
+                }
+                let mut next = state.clone();
+                next.properties.insert("has_book".into(), "true".into());
+                if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                    runtime
+                        .dimension_mut("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered")
+                        .resident_mut()
+                        .set_block(&world.resources.behaviours, pos, state_id, 3);
+                }
+                if player.game_mode != 1 {
+                    player
+                        .inventory
+                        .consume_hand(action.hand, player.selected_slot);
+                }
+                world.publish_named_sound(at, "minecraft:item.book.put", 1.0, 1.0)?;
+                let changes = runtime.take_block_changes();
+                let events = runtime.take_level_events();
+                drop(runtime);
+                world.publish_block_changes(changes)?;
+                world.publish_level_events(events)?;
+                writer
+                    .send(
+                        &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                            .encode(),
+                    )
+                    .map_err(|error| format!("sync inventory after lectern place: {error}"))?;
+                return Ok(());
+            }
+        } else if has_book && held_item.is_none() {
+            let dimension = runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the PLAY Overworld is registered");
+            let mut block_entity = hive_block_entity(dimension, pos);
+            let book = block_entity.as_mut().and_then(|entity| {
+                let book = entity
+                    .get(&JavaString::from("Book"))
+                    .and_then(|item| world.resources.saved_item_nbt.read(item).ok());
+                entity.remove(&JavaString::from("Book"));
+                book
+            });
+            if let Some(entity) = block_entity {
+                let _ = dimension.update_block_entities(pos.chunk(), [(pos, Some(entity))]);
+            }
+            let mut next = state.clone();
+            next.properties.insert("has_book".into(), "false".into());
+            if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+            }
+            if let Some(book) = book {
+                if player.inventory.add_stack(&book, 1) == 0 {
+                    let _ = world.item_entities.spawn(book, at, [0.0, 0.2, 0.0]);
+                }
+            }
+            let changes = runtime.take_block_changes();
+            let events = runtime.take_level_events();
+            drop(runtime);
+            world.publish_block_changes(changes)?;
+            world.publish_level_events(events)?;
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| format!("sync inventory after lectern take: {error}"))?;
+            return Ok(());
+        }
+    }
     // FlowerPotBlock.useItemOn: planting a flower/sapling turns
     // the pot into its potted variant; clicking a potted plant
     // with an empty hand takes the plant back.

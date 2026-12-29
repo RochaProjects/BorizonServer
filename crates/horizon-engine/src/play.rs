@@ -1405,6 +1405,20 @@ enum PublishedLevelEvent {
         block_count: i32,
         wind: bool,
     },
+    /// `/particle` simple particle (no extra data).
+    Particle {
+        name: String,
+        position: [f64; 3],
+        delta: [f32; 3],
+        speed: f32,
+        count: i32,
+    },
+    /// `/stopsound` for one recipient.
+    StopSound {
+        recipient: i32,
+        source: Option<i32>,
+        sound: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -14473,6 +14487,48 @@ impl PreparedPlayWorld {
             )
     }
 
+    fn publish_particle(
+        &self,
+        name: String,
+        position: [f64; 3],
+        delta: [f32; 3],
+        speed: f32,
+        count: i32,
+    ) -> Result<(), String> {
+        self.level_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append(
+                "minecraft:overworld".into(),
+                PublishedLevelEvent::Particle {
+                    name,
+                    position,
+                    delta,
+                    speed,
+                    count,
+                },
+            )
+    }
+
+    fn publish_stop_sound(
+        &self,
+        recipient: i32,
+        source: Option<i32>,
+        sound: Option<String>,
+    ) -> Result<(), String> {
+        self.level_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append(
+                "minecraft:overworld".into(),
+                PublishedLevelEvent::StopSound {
+                    recipient,
+                    source,
+                    sound,
+                },
+            )
+    }
+
     fn publish_entity_status(
         &self,
         entity_id: i32,
@@ -22389,6 +22445,8 @@ const COMMAND_NAMES: &[&str] = &[
     "tellraw",
     "banlist",
     "tag",
+    "particle",
+    "stopsound",
 ];
 
 /// Commands whose handler takes no argument as implemented: the
@@ -22443,6 +22501,15 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
     (
         "tag",
         &[("targets", 6, &[0]), ("action", 5, &[0]), ("name", 5, &[0])],
+    ),
+    ("particle", &[("name", 5, &[0]), ("pos", 10, &[])]),
+    (
+        "stopsound",
+        &[
+            ("targets", 6, &[2]),
+            ("source", 5, &[0]),
+            ("sound", 5, &[0]),
+        ],
     ),
     ("me", &[("action", 20, &[])]),
     // minecraft:entity (single), minecraft:resource enchantment,
@@ -25224,6 +25291,91 @@ fn handle_chat_command(
                     }
                     _ => "Unknown or incomplete command: /tag".to_string(),
                 }
+            }
+        }
+        "particle" => {
+            // Vanilla /particle <name> [pos] [delta] [speed] [count]
+            // [force|normal] [viewers]; simple particles only.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if let (Some(raw_name), Some(world)) = (args.get(1).copied(), world) {
+                let name = if raw_name.contains(':') {
+                    raw_name.to_string()
+                } else {
+                    format!("minecraft:{raw_name}")
+                };
+                let known = world
+                    .resources
+                    .builtin_registries
+                    .get("minecraft:particle_type")
+                    .is_some_and(|ids| ids.id(&name).is_some());
+                if !known {
+                    format!("Unknown particle: {name}")
+                } else {
+                    let parse = |index: usize, fallback: f64| {
+                        args.get(index)
+                            .and_then(|value| value.parse::<f64>().ok())
+                            .unwrap_or(fallback)
+                    };
+                    let position = [
+                        parse(2, player.position[0]),
+                        parse(3, player.position[1] + 1.0),
+                        parse(4, player.position[2]),
+                    ];
+                    let delta = [
+                        parse(5, 0.0) as f32,
+                        parse(6, 0.0) as f32,
+                        parse(7, 0.0) as f32,
+                    ];
+                    let speed = parse(8, 0.0) as f32;
+                    let count = args
+                        .get(9)
+                        .and_then(|value| value.parse::<i32>().ok())
+                        .unwrap_or(1);
+                    let _ = world.publish_particle(name.clone(), position, delta, speed, count);
+                    format!("Displaying particle {name}")
+                }
+            } else {
+                "Unknown or incomplete command: /particle".to_string()
+            }
+        }
+        "stopsound" => {
+            // Vanilla /stopsound <targets> [source] [sound], op 2.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if let (Some(target), Some(world)) = (args.get(1).copied(), world) {
+                let source = match args.get(2).copied() {
+                    Some("master") => Some(0),
+                    Some("music") => Some(1),
+                    Some("record") => Some(2),
+                    Some("weather") => Some(3),
+                    Some("block") => Some(4),
+                    Some("hostile") => Some(5),
+                    Some("neutral") => Some(6),
+                    Some("player") => Some(7),
+                    Some("ambient") => Some(8),
+                    Some("voice") => Some(9),
+                    Some("*") | None => None,
+                    Some(_) => None,
+                };
+                let sound = args.get(3).map(|value| {
+                    if value.contains(':') {
+                        value.to_string()
+                    } else {
+                        format!("minecraft:{value}")
+                    }
+                });
+                let targets = resolve_player_selector(world, player, target).unwrap_or_default();
+                for recipient in &targets {
+                    let _ = world.publish_stop_sound(
+                        recipient.entity_id,
+                        source,
+                        sound.clone(),
+                    );
+                }
+                format!("Stopped sound for {} players", targets.len())
+            } else {
+                "Unknown or incomplete command: /stopsound".to_string()
             }
         }
         "say" => {
@@ -40805,6 +40957,55 @@ fn send_pending_level_events(
                     )
                     .map_err(|error| format!("send PLAY consumable particle: {error}"))?;
             }
+            PublishedLevelEvent::Particle {
+                name,
+                position,
+                delta,
+                speed,
+                count,
+            } => {
+                if distance_squared > 32.0 * 32.0 {
+                    continue;
+                }
+                let Some(particle_id) = world
+                    .resources
+                    .builtin_registries
+                    .get("minecraft:particle_type")
+                    .and_then(|ids| ids.id(&name))
+                else {
+                    continue;
+                };
+                writer
+                    .send(
+                        &play::Clientbound::LevelParticles(play::LevelParticles {
+                            particle: horizon_protocol::entity_data::Particle {
+                                id: particle_id,
+                                data: None,
+                            },
+                            override_limiter: false,
+                            always_show: false,
+                            pos: position,
+                            dist: delta,
+                            max_speed: [speed; 3],
+                            count,
+                            randomization: 0,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send PLAY particle: {error}"))?;
+            }
+            PublishedLevelEvent::StopSound {
+                recipient,
+                source,
+                sound,
+            } => {
+                if recipient != player.entity_id {
+                    continue;
+                }
+                writer
+                    .send(&play::Clientbound::StopSound(play::StopSound { source, sound }).encode())
+                    .map_err(|error| format!("send PLAY stop sound: {error}"))?;
+            }
             PublishedLevelEvent::GameEvent { event, param } => {
                 writer
                     .send(&play::Clientbound::GameEvent(play::GameEvent { event, param }).encode())
@@ -41272,10 +41473,11 @@ fn event_pos(event: &PublishedLevelEvent) -> [i32; 3] {
         | PublishedLevelEvent::EntityStatus { position, .. }
         | PublishedLevelEvent::TakeItem { position, .. }
         | PublishedLevelEvent::Explosion { position, .. }
+        | PublishedLevelEvent::Particle { position, .. }
         | PublishedLevelEvent::EntityLink { position, .. } => {
             position.map(|value| value.floor() as i32)
         }
-        PublishedLevelEvent::GameEvent { .. } => [0, 0, 0],
+        PublishedLevelEvent::GameEvent { .. } | PublishedLevelEvent::StopSound { .. } => [0, 0, 0],
     }
 }
 
@@ -41290,8 +41492,11 @@ fn event_location(event: &PublishedLevelEvent) -> [f64; 3] {
         | PublishedLevelEvent::EntityStatus { position, .. }
         | PublishedLevelEvent::TakeItem { position, .. }
         | PublishedLevelEvent::Explosion { position, .. }
+        | PublishedLevelEvent::Particle { position, .. }
         | PublishedLevelEvent::EntityLink { position, .. } => *position,
-        PublishedLevelEvent::GameEvent { .. } => [0.0, 0.0, 0.0],
+        PublishedLevelEvent::GameEvent { .. } | PublishedLevelEvent::StopSound { .. } => {
+            [0.0, 0.0, 0.0]
+        }
     }
 }
 

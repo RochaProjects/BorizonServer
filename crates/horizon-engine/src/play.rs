@@ -21230,6 +21230,23 @@ fn damage_fishing_rod(
         .map_err(|error| format!("sync inventory after fishing rod damage: {error}"))
 }
 
+/// Vanilla fishing cast velocity (`FishingHook` constructor): the
+/// look vector `(-sin yaw, -tan pitch, cos yaw)` scaled per axis by
+/// `0.6/len + triangle(0.5, 0.0103365)`. `rolls` are six uniform
+/// [0,1) values for the three triangle rolls.
+fn fishing_cast_velocity(yaw_deg: f32, pitch_deg: f32, rolls: [f64; 6]) -> [f64; 3] {
+    let yaw = f64::from(yaw_deg).to_radians();
+    let pitch = f64::from(pitch_deg).to_radians();
+    let v = [-yaw.sin(), (-pitch.tan()).clamp(-5.0, 5.0), yaw.cos()];
+    let len = v.iter().map(|c| c * c).sum::<f64>().sqrt();
+    let mut velocity = [0.0; 3];
+    for axis in 0..3 {
+        let triangle = 0.5 + (rolls[axis * 2] - rolls[axis * 2 + 1]) * 0.0103365;
+        velocity[axis] = v[axis] * (0.6 / len + triangle);
+    }
+    velocity
+}
+
 /// Enchantment level on a held stack by name (0 when absent).
 fn stack_enchantment_by_name(world: &PreparedPlayWorld, stack: &Stack, name: &str) -> i32 {
     let id = world
@@ -31283,20 +31300,28 @@ fn start_food_use(
             }
         } else {
             let yaw = f64::from(player.yaw).to_radians();
-            let pitch = f64::from(player.pitch).to_radians();
-            let speed = 1.5;
+            let rolls = {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                [
+                    random.next_double(),
+                    random.next_double(),
+                    random.next_double(),
+                    random.next_double(),
+                    random.next_double(),
+                    random.next_double(),
+                ]
+            };
             let bobber_id = world.projectile_entities.spawn(
                 "minecraft:fishing_bobber",
                 [
-                    player.position[0],
-                    player.position[1] + player.eye_height() - 0.1,
-                    player.position[2],
+                    player.position[0] - yaw.sin() * 0.3,
+                    player.position[1] + player.eye_height(),
+                    player.position[2] + yaw.cos() * 0.3,
                 ],
-                [
-                    -yaw.sin() * pitch.cos() * speed,
-                    -pitch.sin() * speed,
-                    yaw.cos() * pitch.cos() * speed,
-                ],
+                fishing_cast_velocity(player.yaw, player.pitch, rolls),
                 0.0,
                 player.entity_id,
                 None,
@@ -49836,6 +49861,13 @@ mod tests {
         assert!(advancement_conditions_match(&conditions, &context, &loot));
         context.fishing_open_water = Some(false);
         assert!(!advancement_conditions_match(&conditions, &context, &loot));
+        // Cast velocity: level look south (yaw 0) is +z at ~1.1,
+        // looking up (pitch -45) adds +y.
+        let flat = fishing_cast_velocity(0.0, 0.0, [0.5; 6]);
+        assert!(flat[0].abs() < 1e-9 && flat[1].abs() < 1e-9);
+        assert!((flat[2] - 1.1).abs() < 1e-9, "{flat:?}");
+        let up = fishing_cast_velocity(0.0, -45.0, [0.5; 6]);
+        assert!(up[1] > 0.9 && up[2] > 0.9, "{up:?}");
     }
 
     #[test]

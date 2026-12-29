@@ -11837,6 +11837,7 @@ impl PlayServer {
                                         .is_some_and(|block| {
                                             block.name == "minecraft:spawner"
                                                 || block.name == "minecraft:mob_spawner"
+                                                || block.name == "minecraft:trial_spawner"
                                         })
                                     && !spawners.contains(&pos)
                                 {
@@ -11852,13 +11853,42 @@ impl PlayServer {
                         .and_then(|dimension| dimension.retained_chunk_data(pos.chunk()))
                         .and_then(|chunk| read_chest_block_entity(&chunk.root().tag, pos))
                         .and_then(|entity| {
-                            let data =
-                                entity.get(&horizon_world::nbt::JavaString::from("SpawnData"))?;
-                            let id = data.get("entity")?.get("id")?;
-                            match id {
+                            // Classic spawner SpawnData, or trial
+                            // spawner spawn_potentials (normal or
+                            // ominous config), first entry.
+                            let id_of = |data: &horizon_world::nbt::Tag| match data
+                                .get("entity")?
+                                .get("id")?
+                            {
                                 horizon_world::nbt::Tag::String(name) => name.to_string().ok(),
                                 _ => None,
+                            };
+                            if let Some(data) =
+                                entity.get(&horizon_world::nbt::JavaString::from("SpawnData"))
+                                && let Some(id) = id_of(data)
+                            {
+                                return Some(id);
                             }
+                            for config in ["normal_config", "ominous_config"] {
+                                let Some(config_tag) =
+                                    entity.get(&horizon_world::nbt::JavaString::from(config))
+                                else {
+                                    continue;
+                                };
+                                let Some(horizon_world::nbt::Tag::List(potentials)) =
+                                    config_tag.get("spawn_potentials")
+                                else {
+                                    continue;
+                                };
+                                for potential in potentials {
+                                    if let Some(data) = potential.get("data")
+                                        && let Some(id) = id_of(data)
+                                    {
+                                        return Some(id);
+                                    }
+                                }
+                            }
+                            None
                         })
                         .unwrap_or_else(|| "minecraft:pig".to_owned());
                     let Some(definition) = crate::mob_entity::definition(&kind) else {

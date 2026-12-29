@@ -22358,6 +22358,8 @@ const COMMAND_NAMES: &[&str] = &[
     "ban",
     "pardon",
     "whitelist",
+    "tellraw",
+    "banlist",
 ];
 
 /// Commands whose handler takes no argument as implemented: the
@@ -22407,6 +22409,8 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
     ("tell", &[("target", 6, &[3]), ("message", 20, &[])]),
     ("w", &[("target", 6, &[3]), ("message", 20, &[])]),
     ("say", &[("message", 20, &[])]),
+    ("tellraw", &[("targets", 6, &[2]), ("message", 20, &[])]),
+    ("banlist", &[("type", 5, &[0])]),
     ("me", &[("action", 20, &[])]),
     // minecraft:entity (single), minecraft:resource enchantment,
     // brigadier:integer >= 1.
@@ -25030,6 +25034,98 @@ fn handle_chat_command(
                     }
                 }
                 _ => "Unknown or incomplete command: /msg".to_string(),
+            }
+        }
+        "tellraw" => {
+            // Vanilla /tellraw <targets> <json>, operator level 2.
+            // Plain-text extraction from the component (text/extra/
+            // translate keys); styling is not carried yet.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if args.len() >= 3 {
+                let raw = args[2..].join(" ");
+                fn component_text(value: &serde_json::Value) -> String {
+                    match value {
+                        serde_json::Value::String(text) => text.clone(),
+                        serde_json::Value::Array(items) => {
+                            items.iter().map(component_text).collect()
+                        }
+                        serde_json::Value::Object(map) => {
+                            let mut text = map
+                                .get("text")
+                                .and_then(|value| value.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            if text.is_empty()
+                                && let Some(translate) =
+                                    map.get("translate").and_then(|value| value.as_str())
+                            {
+                                text = translate.to_string();
+                            }
+                            if let Some(extra) = map.get("extra") {
+                                text.push_str(&component_text(extra));
+                            }
+                            text
+                        }
+                        _ => String::new(),
+                    }
+                }
+                let message = serde_json::from_str::<serde_json::Value>(&raw)
+                    .map(|value| component_text(&value))
+                    .unwrap_or(raw);
+                if let Some(world) = world {
+                    let target = args[1];
+                    for other in world.player_broadcast.all() {
+                        if target == "@a"
+                            || (target == "@s" && other.entity_id == player.entity_id)
+                            || other.name.eq_ignore_ascii_case(target)
+                        {
+                            if other.entity_id == player.entity_id {
+                                // Sender sees it as the command reply.
+                                continue;
+                            }
+                            world
+                                .player_broadcast
+                                .queue_message(other.entity_id, message.clone());
+                        }
+                    }
+                }
+                message
+            } else {
+                "Unknown or incomplete command: /tellraw".to_string()
+            }
+        }
+        "banlist" => {
+            // Vanilla /banlist [players|ips], operator level 3.
+            if permission < 3 {
+                "You do not have permission to use this command".to_string()
+            } else if let Some(world) = world {
+                let names = world
+                    .world_root
+                    .parent()
+                    .map(|server_root| {
+                        let mut list =
+                            horizon_server_files::user_lists::BanList::new(
+                                server_root.join("banned-players.json"),
+                            );
+                        let _ = list.load();
+                        list.entries()
+                            .into_iter()
+                            .map(|entry| entry.user.name.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                if names.is_empty() {
+                    "There are no bans".to_string()
+                } else {
+                    format!(
+                        "There are {} banned players: {}",
+                        names.len(),
+                        names.join(", ")
+                    )
+                }
+            } else {
+                "Unknown or incomplete command: /banlist".to_string()
             }
         }
         "say" => {

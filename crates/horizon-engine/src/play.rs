@@ -174,6 +174,7 @@ pub(crate) struct PreparedPlayWorld {
     /// session, plus each player's raid-omen position.
     raids: Mutex<Vec<RaidState>>,
     pending_hero: Mutex<Vec<(u128, i32)>>,
+    pending_breath: Mutex<Vec<u128>>,
     omen_positions: Mutex<HashMap<u128, [i32; 3]>>,
 }
 
@@ -6280,6 +6281,63 @@ impl PlayServer {
                             }
                         }
                     }
+                    // Nautilus charge: a wild adult in water rushes
+                    // the nearest pufferfish within 16 and rams it
+                    // (attack_damage 3); the reference's long
+                    // cooldown/coin gate is simplified to a periodic
+                    // window.
+                    if matches!(
+                        mob.kind.as_str(),
+                        "minecraft:nautilus" | "minecraft:zombie_nautilus"
+                    ) && mob.in_water
+                        && !mob.baby
+                        && mob.owner.is_none()
+                        && mob.passengers.is_empty()
+                    {
+                        let prey = world
+                            .mob_entities
+                            .all()
+                            .into_iter()
+                            .filter(|other| {
+                                other.kind == "minecraft:pufferfish"
+                                    && other.in_water
+                                    && (0..3)
+                                        .map(|axis| {
+                                            (other.position[axis] - mob.position[axis]).powi(2)
+                                        })
+                                        .sum::<f64>()
+                                        <= 256.0
+                            })
+                            .min_by(|a, b| {
+                                let dist = |other: &crate::mob_entity::MobEntity| {
+                                    (0..3)
+                                        .map(|axis| {
+                                            (other.position[axis] - mob.position[axis]).powi(2)
+                                        })
+                                        .sum::<f64>()
+                                };
+                                dist(a).total_cmp(&dist(b))
+                            });
+                        if let Some(prey) = prey {
+                            let dx = prey.position[0] - mob.position[0];
+                            let dy = prey.position[1] - mob.position[1];
+                            let dz = prey.position[2] - mob.position[2];
+                            let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+                            if distance < 1.2 && mob.attack_cooldown <= 0 {
+                                world
+                                    .mob_entities
+                                    .hurt(prey.id, 3.0, [dx * 0.4, 0.2, dz * 0.4]);
+                                world.mob_entities.try_attack(mob.id);
+                            }
+                            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * 0.6, dz / horizontal * 0.6],
+                                vertical_velocity: Some(dy.clamp(-0.3, 0.3)),
+                                jump_velocity: None,
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
+                    }
                     // DolphinSwimToTreasureGoal (1): a dolphin fed a
                     // fish leads to its treasure until within four
                     // blocks of it, happy particles now and then.
@@ -10425,6 +10483,24 @@ impl PlayServer {
             }
         }
         tick_copper_golems(world)?;
+        // AbstractNautilus.applyEffects: the rider breathes.
+        if runtime.game_time().rem_euclid(40) == 0 {
+            let players = world.player_broadcast.all();
+            for mob in world.mob_entities.all() {
+                if matches!(
+                    mob.kind.as_str(),
+                    "minecraft:nautilus" | "minecraft:zombie_nautilus"
+                ) && let Some(rider) = mob.passengers.first()
+                    && let Some(player) = players.iter().find(|player| player.entity_id == *rider)
+                {
+                    world
+                        .pending_breath
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(player.uuid);
+                }
+            }
+        }
         // Frogs lay frogspawn on water next to lily pads or
         // mangrove roots.
         for mob in world.mob_entities.all() {
@@ -12220,6 +12296,7 @@ impl PreparedPlayWorld {
             dolphin_treasure: Arc::new(Mutex::new((HashSet::new(), Vec::new()))),
             raids: Mutex::new(Vec::new()),
             pending_hero: Mutex::new(Vec::new()),
+            pending_breath: Mutex::new(Vec::new()),
             omen_positions: Mutex::new(HashMap::new()),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
@@ -27153,6 +27230,38 @@ fn advance_status_effects(
                 },
             )?;
         }
+    }
+    // Breath of the Nautilus for its rider (60 ticks, ambient).
+    let breath = {
+        let mut pending = world
+            .pending_breath
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mine = pending.contains(&player.uuid);
+        pending.retain(|uuid| *uuid != player.uuid);
+        mine
+    };
+    if breath
+        && let Some(id) = world
+            .resources
+            .mob_effect_ids
+            .id("minecraft:breath_of_the_nautilus")
+    {
+        add_status_effect(
+            writer,
+            player,
+            world,
+            &crate::resources::StatusEffectSpec {
+                id,
+                name: "minecraft:breath_of_the_nautilus".to_owned(),
+                duration: 60,
+                amplifier: 0,
+                ambient: true,
+                show_particles: true,
+                show_icon: true,
+                hidden: None,
+            },
+        )?;
     }
     // Bad Omen inside a village becomes Raid Omen (600 ticks); Raid
     // Omen's expiry starts or extends the raid where it began.
@@ -43443,6 +43552,7 @@ mod tests {
             dolphin_treasure: Arc::new(Mutex::new((HashSet::new(), Vec::new()))),
             raids: Mutex::new(Vec::new()),
             pending_hero: Mutex::new(Vec::new()),
+            pending_breath: Mutex::new(Vec::new()),
             omen_positions: Mutex::new(HashMap::new()),
         };
         PlayServer::tick_shared_world(&world, false)

@@ -17496,6 +17496,41 @@ fn process_mob_interact(
         // wax or one oxidation stage, empty hand throws the carried
         // stack back (handled in the empty-hand branch below via
         // golem_held).
+        // Antenna flower: a poppy (the shearable_from_copper_golem
+        // tag) goes on the antenna (BODY slot here), shears take it
+        // off again dropping it.
+        ("minecraft:copper_golem", "minecraft:poppy") if mob.body_armor.is_none() => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world
+                .mob_entities
+                .set_body_armor(target_id, Some("minecraft:poppy".to_owned()));
+            world.publish_named_sound(
+                mob.position,
+                "minecraft:entity.copper_golem.equip",
+                1.0,
+                1.0,
+            )?;
+        }
+        ("minecraft:copper_golem", "minecraft:shears") if mob.body_armor.is_some() => {
+            let flower = mob.body_armor.clone().unwrap_or_default();
+            world.mob_entities.set_body_armor(target_id, None);
+            if let Some(stack) = item_stack_by_name(world, &flower, 1) {
+                let _ = world.item_entities.spawn(
+                    stack,
+                    [mob.position[0], mob.position[1] + 1.5, mob.position[2]],
+                    [0.0, 0.2, 0.0],
+                );
+            }
+            world.publish_named_sound(
+                mob.position,
+                "minecraft:entity.copper_golem.shear",
+                1.0,
+                1.0,
+            )?;
+        }
         ("minecraft:copper_golem", "minecraft:honeycomb") if !mob.golem_waxed => {
             if !creative {
                 player.inventory.consume_hand(hand, player.selected_slot);

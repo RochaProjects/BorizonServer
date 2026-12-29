@@ -5513,6 +5513,124 @@ impl PlayServer {
                             }
                         }
                     }
+                    // Defensive states: pufferfish puff, axolotl play
+                    // dead, armadillo ball-up.
+                    if mob.kind == "minecraft:pufferfish" {
+                        let threat = all_players.iter().any(|player| {
+                            !matches!(player.game_mode, 1 | 3)
+                                && (0..3)
+                                    .map(|axis| {
+                                        (player.position[axis] - mob.position[axis]).powi(2)
+                                    })
+                                    .sum::<f64>()
+                                    <= 4.0
+                        }) || prey_positions.iter().any(|(id, kind, position, _)| {
+                            *id != mob.id
+                                && kind != "minecraft:pufferfish"
+                                && (0..3)
+                                    .map(|axis| (position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>()
+                                    <= 4.0
+                        });
+                        let age = mob.age_ticks.saturating_sub(mob.puff_since);
+                        let next = if threat {
+                            match mob.puff_state {
+                                0 => Some(1),
+                                1 if age > 40 => Some(2),
+                                _ => None,
+                            }
+                        } else {
+                            match mob.puff_state {
+                                2 if age > 60 => Some(1),
+                                1 if age > 100 => Some(0),
+                                _ => None,
+                            }
+                        };
+                        if let Some(state) = next {
+                            let sound = if state > mob.puff_state {
+                                "minecraft:entity.puffer_fish.blow_up"
+                            } else {
+                                "minecraft:entity.puffer_fish.blow_out"
+                            };
+                            let _ = world.publish_named_sound(mob.position, sound, 1.0, 1.0);
+                            world.mob_entities.set_puff(mob.id, state, mob.age_ticks);
+                        }
+                    }
+                    if mob.kind == "minecraft:axolotl" && mob.age_ticks < mob.playing_dead_until {
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            vertical_velocity: Some(-0.02),
+                            jump_velocity: None,
+                            yaw: mob.yaw,
+                        });
+                    }
+                    if mob.kind == "minecraft:armadillo" {
+                        let sprinting_player = all_players.iter().any(|player| {
+                            player.game_mode != 3
+                                && player.shared_flags & 8 != 0
+                                && (player.position[0] - mob.position[0]).abs() <= 7.0
+                                && (player.position[1] - mob.position[1]).abs() <= 2.0
+                                && (player.position[2] - mob.position[2]).abs() <= 7.0
+                        });
+                        let undead_near = prey_positions.iter().any(|(id, kind, position, _)| {
+                            *id != mob.id
+                                && matches!(
+                                    kind.as_str(),
+                                    "minecraft:skeleton"
+                                        | "minecraft:stray"
+                                        | "minecraft:wither_skeleton"
+                                        | "minecraft:bogged"
+                                        | "minecraft:zombie"
+                                        | "minecraft:zombie_villager"
+                                        | "minecraft:drowned"
+                                        | "minecraft:husk"
+                                        | "minecraft:zombified_piglin"
+                                        | "minecraft:zoglin"
+                                        | "minecraft:wither"
+                                        | "minecraft:phantom"
+                                )
+                                && (position[0] - mob.position[0]).abs() <= 7.0
+                                && (position[1] - mob.position[1]).abs() <= 2.0
+                                && (position[2] - mob.position[2]).abs() <= 7.0
+                        });
+                        let danger = sprinting_player || undead_near;
+                        let danger_until = if danger {
+                            mob.age_ticks + 80
+                        } else {
+                            mob.danger_until
+                        };
+                        let in_state = mob.age_ticks.saturating_sub(mob.armadillo_since);
+                        let next = match mob.armadillo_state {
+                            0 if danger && mob.on_ground && !mob.in_water => Some(1),
+                            1 if in_state > 10 => Some(2),
+                            2 if mob.age_ticks >= danger_until => Some(3),
+                            3 if in_state > 30 => Some(0),
+                            _ => None,
+                        };
+                        if let Some(state) = next {
+                            world.mob_entities.set_armadillo(
+                                mob.id,
+                                state,
+                                mob.age_ticks,
+                                danger_until,
+                            );
+                        } else if danger && danger_until != mob.danger_until {
+                            world.mob_entities.set_armadillo(
+                                mob.id,
+                                mob.armadillo_state,
+                                mob.armadillo_since,
+                                danger_until,
+                            );
+                        }
+                        if mob.armadillo_state != 0 || next.is_some() {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw: mob.yaw,
+                            });
+                        }
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
                     // phase runs vanilla's look goals: LookAtPlayer
@@ -14224,9 +14342,41 @@ fn process_player_attack(
     } else {
         [0.0, knockback_vertical, 0.0]
     };
+    // Armadillo ball: half the damage past the first point.
+    let damage = if mob.kind == "minecraft:armadillo" && matches!(mob.armadillo_state, 1 | 2) {
+        ((damage - 1.0) / 2.0).max(0.0)
+    } else {
+        damage
+    };
     let Some(outcome) = world.mob_entities.hurt(target_id, damage as f32, knockback) else {
         return Ok(());
     };
+    if mob.kind == "minecraft:axolotl" && mob.in_water && !outcome.died {
+        // Axolotl.hurtServer play-dead roll: 1/3, then damage or
+        // health below half, non-lethal, in water.
+        let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+            ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+        if roll % 3 == 0 && ((roll / 3 % 3) as f64) < damage || mob.health / mob.max_health < 0.5 {
+            if roll % 3 == 0 && damage < f64::from(mob.health) {
+                world
+                    .mob_entities
+                    .set_playing_dead(target_id, mob.age_ticks + 200);
+            }
+        }
+    }
+    if mob.kind == "minecraft:armadillo" && !outcome.died {
+        // A hit by a living thing curls it up, danger remembered.
+        world.mob_entities.set_armadillo(
+            target_id,
+            if mob.armadillo_state == 0 {
+                1
+            } else {
+                mob.armadillo_state
+            },
+            mob.age_ticks,
+            mob.age_ticks + 80,
+        );
+    }
     world
         .mob_entities
         .record_hurt_by(target_id, attacker.entity_id, next_hurt_seq());
@@ -34349,6 +34499,43 @@ fn send_mob_metadata(
             21,
             entity_data::serializer::INT,
             EntityDataValue::Int(i32::from(mob.llama_variant)),
+        ));
+    }
+    if mob.kind == "minecraft:pufferfish"
+        && previous.map_or(mob.puff_state != 0, |prev| {
+            prev.puff_state != mob.puff_state
+        })
+    {
+        // Pufferfish.PUFF_STATE (17).
+        values.push((
+            17,
+            entity_data::serializer::INT,
+            EntityDataValue::Int(i32::from(mob.puff_state)),
+        ));
+    }
+    if mob.kind == "minecraft:axolotl" {
+        let playing_dead = |m: &MobEntity| m.age_ticks < m.playing_dead_until;
+        if previous.map_or(playing_dead(mob), |prev| {
+            playing_dead(prev) != playing_dead(mob)
+        }) {
+            // Axolotl.DATA_PLAYING_DEAD (19).
+            values.push((
+                19,
+                entity_data::serializer::BOOLEAN,
+                EntityDataValue::Bool(playing_dead(mob)),
+            ));
+        }
+    }
+    if mob.kind == "minecraft:armadillo"
+        && previous.map_or(mob.armadillo_state != 0, |prev| {
+            prev.armadillo_state != mob.armadillo_state
+        })
+    {
+        // Armadillo.ARMADILLO_STATE (18).
+        values.push((
+            18,
+            entity_data::serializer::ARMADILLO_STATE,
+            EntityDataValue::Id(i32::from(mob.armadillo_state)),
         ));
     }
     if mob.kind == "minecraft:bee" {

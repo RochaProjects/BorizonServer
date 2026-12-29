@@ -1848,6 +1848,16 @@ pub(crate) struct MobEntity {
     pub(crate) panda_flags: u8,
     pub(crate) panda_rest_until: u64,
     pub(crate) panda_cooldown_until: u64,
+    /// Pufferfish puff state 0/1/2 and when it last changed;
+    /// axolotl playing-dead end tick; armadillo state
+    /// (0 idle, 1 rolling, 2 scared, 3 unrolling), its start tick
+    /// and danger-memory end tick. Runtime only.
+    pub(crate) puff_state: u8,
+    pub(crate) puff_since: u64,
+    pub(crate) playing_dead_until: u64,
+    pub(crate) armadillo_state: u8,
+    pub(crate) armadillo_since: u64,
+    pub(crate) danger_until: u64,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2262,6 +2272,12 @@ impl MobEntityStore {
                 panda_flags: 0,
                 panda_rest_until: 0,
                 panda_cooldown_until: 0,
+                puff_state: 0,
+                puff_since: 0,
+                playing_dead_until: 0,
+                armadillo_state: 0,
+                armadillo_since: 0,
+                danger_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2387,6 +2403,12 @@ impl MobEntityStore {
                 panda_flags: 0,
                 panda_rest_until: 0,
                 panda_cooldown_until: 0,
+                puff_state: 0,
+                puff_since: 0,
+                playing_dead_until: 0,
+                armadillo_state: 0,
+                armadillo_since: 0,
+                danger_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -3074,6 +3096,30 @@ impl MobEntityStore {
             mob.panda_flags = flags;
             mob.panda_rest_until = rest_until;
             mob.panda_cooldown_until = cooldown;
+        }
+    }
+
+    pub(crate) fn set_puff(&self, id: i32, state: u8, since: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.puff_state = state;
+            mob.puff_since = since;
+        }
+    }
+
+    pub(crate) fn set_playing_dead(&self, id: i32, until: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.playing_dead_until = until;
+        }
+    }
+
+    pub(crate) fn set_armadillo(&self, id: i32, state: u8, since: u64, danger_until: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.armadillo_state = state;
+            mob.armadillo_since = since;
+            mob.danger_until = danger_until;
         }
     }
 

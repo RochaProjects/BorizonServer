@@ -20416,7 +20416,7 @@ const COMMAND_NAMES: &[&str] = &[
 /// Commands whose handler takes no argument as implemented: the
 /// literal is executable with no children, instead of a greedy tail
 /// that would offer an argument the handler ignores.
-const COMMAND_NO_ARGS: &[&str] = &["help", "?", "list", "seed"];
+const COMMAND_NO_ARGS: &[&str] = &["seed"];
 
 /// Typed argument chains (name, parser id in the 26.3
 /// `command_argument_type` registry, property bytes) for commands
@@ -20801,6 +20801,10 @@ const PLAYSOUND_SOURCES: &[CommandSpec] = &[
 /// `/loot give <player> loot <table>` form, which rolls for the
 /// caller instead, is not in the tree).
 const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
+    // /help [command] (brigadier:string greedy), /list [uuids]
+    ("help", &[CmdArg("command", 5, &[2], &[])]),
+    ("?", &[CmdArg("command", 5, &[2], &[])]),
+    ("list", &[CmdLit("uuids", &[])]),
     ("tp", TELEPORT_TREE),
     ("teleport", TELEPORT_TREE),
     // /attribute <target> <attribute> get [scale]
@@ -21349,10 +21353,18 @@ fn handle_chat_command(
     let args: Vec<&str> = command.trim_start_matches('/').split_whitespace().collect();
     let name = args.first().copied().unwrap_or_default();
     let content = match name {
-        "help" | "?" => {
-            "Available commands: /help, /list, /time, /seed, /difficulty, /gamerule, /summon, /gamemode, /defaultgamemode, /tp, /kill, /give, /clear, /xp, /effect, /enchant, /setblock, /fill, /clone, /msg, /say, /me, /spawnpoint, /setworldspawn, /worldborder, /attribute, /data, /locate, /scoreboard, /team, /item, /loot, /execute, /title, /kick, /weather, /playsound, /datapack, /bossbar, /advancement, /recipe, /damage, /forceload, /spreadplayers, /rotate, /trigger, /random, /op, /deop, /ban, /pardon, /whitelist"
-                .to_string()
-        }
+        "help" | "?" => match args.get(1) {
+            None => "Available commands: /help, /list, /time, /seed, /difficulty, /gamerule, /summon, /gamemode, /defaultgamemode, /tp, /kill, /give, /clear, /xp, /effect, /enchant, /setblock, /fill, /clone, /msg, /say, /me, /spawnpoint, /setworldspawn, /worldborder, /attribute, /data, /locate, /scoreboard, /team, /item, /loot, /execute, /title, /kick, /weather, /playsound, /datapack, /bossbar, /advancement, /recipe, /damage, /forceload, /spreadplayers, /rotate, /trigger, /random, /op, /deop, /ban, /pardon, /whitelist"
+                .to_string(),
+            Some(command) => {
+                let command = command.trim_start_matches('/');
+                if COMMAND_NAMES.contains(&command) {
+                    format!("/{command}")
+                } else {
+                    format!("Unknown command: {command}")
+                }
+            }
+        },
         "summon" => {
             // Vanilla /summon <entity> [x y z], operator level 2. Only
             // kinds with a mob definition can be summoned so far.
@@ -24736,12 +24748,38 @@ fn handle_chat_command(
                 names.push(player_name.to_string());
             }
             names.sort();
-            format!(
-                "There are {} of a max of {} players online: {}",
-                names.len(),
-                world.map_or(names.len(), |world| world.max_players),
-                names.join(", ")
-            )
+            if args.get(1).copied() == Some("uuids") {
+                // Vanilla /list uuids: name (uuid) pairs.
+                let mut pairs: Vec<String> = world
+                    .map(|world| {
+                        world
+                            .player_broadcast
+                            .all()
+                            .into_iter()
+                            .map(|player| {
+                                format!("{} ({:032x})", player.name, player.uuid)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if pairs.is_empty() {
+                    pairs.push(format!("{player_name} ({:032x})", player.uuid));
+                }
+                pairs.sort();
+                format!(
+                    "There are {} of a max of {} players online: {}",
+                    pairs.len(),
+                    world.map_or(pairs.len(), |world| world.max_players),
+                    pairs.join(", ")
+                )
+            } else {
+                format!(
+                    "There are {} of a max of {} players online: {}",
+                    names.len(),
+                    world.map_or(names.len(), |world| world.max_players),
+                    names.join(", ")
+                )
+            }
         }
         "time" => {
             // Vanilla /time query <daytime|gametime|day> for everyone;

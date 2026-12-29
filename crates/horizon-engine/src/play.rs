@@ -6556,6 +6556,46 @@ impl PlayServer {
                             }
                         }
                     }
+                    // Llama caravan: a llama follows the nearest
+                    // other llama within 12 blocks, keeping about
+                    // 4 blocks behind.
+                    if matches!(
+                        mob.kind.as_str(),
+                        "minecraft:llama" | "minecraft:trader_llama"
+                    ) && mob.owner.is_none()
+                    {
+                        let leader = prey_positions
+                            .iter()
+                            .filter(|(id, kind, _, _)| {
+                                *id != mob.id
+                                    && matches!(
+                                        kind.as_str(),
+                                        "minecraft:llama" | "minecraft:trader_llama"
+                                    )
+                            })
+                            .min_by(|a, b| {
+                                let da = (0..3)
+                                    .map(|axis| (a.2[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                let db = (0..3)
+                                    .map(|axis| (b.2[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                        if let Some((_, _, position, _)) = leader {
+                            let dx = position[0] - mob.position[0];
+                            let dz = position[2] - mob.position[2];
+                            let horizontal = (dx * dx + dz * dz).sqrt();
+                            if (4.0..=12.0).contains(&horizontal) {
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [dx / horizontal * 0.2, dz / horizontal * 0.2],
+                                    vertical_velocity: None,
+                                    jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
+                        }
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
                     // phase runs vanilla's look goals: LookAtPlayer

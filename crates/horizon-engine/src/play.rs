@@ -30800,6 +30800,18 @@ fn start_food_use(
         send_player_use_flags(writer, player.entity_id, None)?;
         return Ok(());
     }
+    if world.resources.item_ids.name(stack.item) == Some("minecraft:goat_horn") {
+        // Goat horn: instrument variant from the stack component,
+        // default ponder; sound carries 256 blocks in vanilla.
+        world.publish_named_sound(
+            player.position,
+            "minecraft:item.goat_horn.sound.0",
+            16.0,
+            1.0,
+        )?;
+        send_player_use_flags(writer, player.entity_id, Some(packet.hand))?;
+        return Ok(());
+    }
     if world.resources.item_ids.name(stack.item) == Some("minecraft:shield") {
         player.blocking_since = Some(player.server_tick);
         send_player_use_flags(writer, player.entity_id, Some(packet.hand))?;

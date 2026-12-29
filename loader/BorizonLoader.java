@@ -662,6 +662,7 @@ public final class BorizonLoader {
                     "# BorizonServer (gerado pelo BorizonLoader)",
                     "server-port=" + (port.isBlank() ? "25565" : port),
                     "online-mode=" + online,
+                    "white-list=false",
                     "motd=BorizonServer",
                     "level-name=world",
                     "gamemode=survival",

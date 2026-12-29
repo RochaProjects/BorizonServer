@@ -15999,26 +15999,56 @@ fn refresh_advancement_triggers(
         let done = player.advancements_done.entry(id.clone()).or_default();
         let mut granted = Vec::new();
         for (name, criterion) in criteria {
-            if done.contains(name)
-                || criterion["trigger"].as_str() != Some("minecraft:inventory_changed")
-            {
+            if done.contains(name) {
+                continue;
+            }
+            // RecipeUnlockedTrigger: the recipe holder set against
+            // the player's known recipes.
+            if criterion["trigger"].as_str() == Some("minecraft:recipe_unlocked") {
+                let satisfied = player.known_recipes.iter().any(|recipe| {
+                    holder_set_matches(
+                        &criterion["conditions"]["recipes"],
+                        "recipe",
+                        recipe,
+                        &world.resources.loot,
+                    )
+                });
+                if satisfied {
+                    done.push(name.clone());
+                    granted.push((name.clone(), Some(now)));
+                }
+                continue;
+            }
+            if criterion["trigger"].as_str() != Some("minecraft:inventory_changed") {
                 continue;
             }
             let Some(items) = criterion["conditions"]["items"].as_array() else {
                 continue;
             };
             let satisfied = items.iter().all(|condition| {
-                let wanted: Vec<&str> = match &condition["items"] {
-                    serde_json::Value::String(single) => vec![single.as_str()],
-                    serde_json::Value::Array(list) => {
-                        list.iter().filter_map(|v| v.as_str()).collect()
-                    }
-                    _ => Vec::new(),
-                };
-                !wanted.is_empty()
-                    && wanted
-                        .iter()
-                        .any(|item| inventory.get(*item).copied().unwrap_or(0) > 0)
+                // Component predicates do not grant yet.
+                if condition
+                    .as_object()
+                    .is_none_or(|fields| fields.keys().any(|key| key != "items" && key != "count"))
+                {
+                    return false;
+                }
+                let total: i32 = inventory
+                    .iter()
+                    .filter(|(item, count)| {
+                        **count > 0
+                            && holder_set_matches(
+                                &condition["items"],
+                                "item",
+                                item,
+                                &world.resources.loot,
+                            )
+                    })
+                    .map(|(_, count)| *count)
+                    .sum();
+                let min = condition["count"]["min"].as_i64().unwrap_or(1);
+                let max = condition["count"]["max"].as_i64().unwrap_or(i64::MAX);
+                i64::from(total) >= min && i64::from(total) <= max
             });
             if satisfied && !items.is_empty() {
                 done.push(name.clone());
@@ -16496,6 +16526,22 @@ fn drain_advancement_triggers(
             (name, item)
         })
         .collect();
+    let feet_block = {
+        let pos = BlockPos::new(
+            player.position[0].floor() as i32,
+            player.position[1].floor() as i32,
+            player.position[2].floor() as i32,
+        );
+        let runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        runtime
+            .dimension("minecraft:overworld")
+            .map(|dimension| dimension.resident().level().block_state(pos))
+            .and_then(|state| world.resources.registry.state(state))
+            .map(|block| block.name.clone())
+    };
     let stepping_on = {
         let pos = BlockPos::new(
             player.position[0].floor() as i32,
@@ -16568,6 +16614,19 @@ fn drain_advancement_triggers(
                     location_due
                         && advancement_conditions_match(&criterion["conditions"], &context, loot)
                 }
+                // EnterBlockTrigger: block at the player's feet
+                // (water for boats, powder snow, end gateway).
+                "minecraft:enter_block" => {
+                    location_due
+                        && feet_block.as_deref().is_some_and(|block| {
+                            holder_set_matches(
+                                &criterion["conditions"]["blocks"],
+                                "block",
+                                block,
+                                loot,
+                            )
+                        })
+                }
                 _ => events.iter().any(|(event_trigger, kind, item, baby)| {
                     *event_trigger == trigger
                         && advancement_conditions_match(
@@ -16620,7 +16679,6 @@ fn refresh_recipe_unlocks(
     entered_water: bool,
 ) -> Result<(), String> {
     let inventory = player.inventory.item_counts(&world.resources.item_ids);
-    refresh_advancement_triggers(writer, player, world, &inventory)?;
     let unlocked = crate::crafting::unlock_recipes_from_inventory(
         world.resources.loot.advancements(),
         &inventory,
@@ -16630,7 +16688,7 @@ fn refresh_recipe_unlocks(
         &world.resources.loot,
     );
     if unlocked.is_empty() {
-        return Ok(());
+        return refresh_advancement_triggers(writer, player, world, &inventory);
     }
     let additions = unlocked.iter().cloned().collect::<BTreeSet<_>>();
     player.recipes_to_display.extend(additions.iter().cloned());
@@ -16653,7 +16711,10 @@ fn refresh_recipe_unlocks(
             })
             .encode(),
         )
-        .map_err(|error| format!("send newly unlocked crafting recipes: {error}"))
+        .map_err(|error| format!("send newly unlocked crafting recipes: {error}"))?;
+    // After unlocking, so recipe_unlocked criteria grant in the
+    // same refresh as the inventory_changed ones that caused them.
+    refresh_advancement_triggers(writer, player, world, &inventory)
 }
 
 fn advance_player_survival(

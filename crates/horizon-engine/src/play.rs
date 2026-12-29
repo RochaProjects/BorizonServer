@@ -21794,6 +21794,16 @@ fn command_tree() -> play::Commands {
                     nodes.push(biome_arg);
                     nodes[biome_pos as usize].children.push(biome);
                 }
+                if modifier == "positioned" || modifier == "rotated" {
+                    let as_node = nodes.len() as i32;
+                    nodes.push(command_node(1, "as", None, None));
+                    nodes[modifier_node as usize].children.push(as_node);
+                    let targets = nodes.len() as i32;
+                    let mut targets_node = command_node(2, "targets", Some((6, vec![1])), None);
+                    targets_node.redirect = Some(literal);
+                    nodes.push(targets_node);
+                    nodes[as_node as usize].children.push(targets);
+                }
                 if modifier == "positioned" {
                     let over = nodes.len() as i32;
                     nodes.push(command_node(1, "over", None, None));
@@ -22006,6 +22016,23 @@ fn handle_chat_command(
                 let mut i = 0;
                 while i < modifiers.len() {
                     match modifiers[i] {
+                        "positioned"
+                            if modifiers.get(i + 1) == Some(&"as") && i + 2 < modifiers.len() =>
+                        {
+                            if modifiers[i + 2] == "@s" || modifiers[i + 2] == player.name {
+                                position = player.position;
+                            }
+                            i += 3;
+                        }
+                        "rotated"
+                            if modifiers.get(i + 1) == Some(&"as") && i + 2 < modifiers.len() =>
+                        {
+                            if modifiers[i + 2] == "@s" || modifiers[i + 2] == player.name {
+                                yaw = player.yaw;
+                                pitch = player.pitch;
+                            }
+                            i += 3;
+                        }
                         "positioned"
                             if modifiers.get(i + 1) == Some(&"over") && i + 2 < modifiers.len() =>
                         {

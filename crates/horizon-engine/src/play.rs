@@ -155,6 +155,8 @@ pub(crate) struct PreparedPlayWorld {
     spawner_delays: Mutex<HashMap<[i32; 3], i32>>,
     /// Campfire cooking: position -> (raw item, ready game tick).
     campfire_cooking: Mutex<HashMap<[i32; 3], Vec<(String, i64)>>>,
+    /// Primed TNT: (position, explode game tick).
+    primed_tnt: Mutex<Vec<([f64; 3], i64)>>,
     /// Furnace burn/cook progress by block position:
     /// (burn remaining, burn total, cook progress).
     furnaces: Mutex<HashMap<[i32; 3], (i32, i32, i32, i32)>>,
@@ -12021,6 +12023,61 @@ impl PlayServer {
                 }
             }
         }
+        // Primed TNT explodes at fuse end (radius 4; block
+        // destruction follows mob_griefing via the explosion
+        // publisher's destroyed count only, declared).
+        if runtime.game_time().rem_euclid(4) == 0 {
+            let ready: Vec<[f64; 3]> = {
+                let mut primed = world
+                    .primed_tnt
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let mut ready = Vec::new();
+                primed.retain(|(at, tick)| {
+                    if runtime.game_time() >= *tick {
+                        ready.push(*at);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                ready
+            };
+            for at in ready {
+                world.publish_named_sound(at, "minecraft:entity.generic.explode", 4.0, 0.7)?;
+                world.publish_explosion(at, 4.0, 0, false)?;
+                for player in world.player_broadcast.all() {
+                    let distance = (0..3)
+                        .map(|axis| (player.position[axis] - at[axis]).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    let damage = explosion_damage(4.0, distance, 1.0);
+                    if damage > 0.0 && matches!(player.game_mode, 0 | 2) {
+                        world.player_broadcast.queue_attack(
+                            player.entity_id,
+                            PendingPlayerAttack {
+                                damage,
+                                source_yaw: player.yaw,
+                                damage_name: "minecraft:explosion".into(),
+                                attacker_name: None,
+                                effect: None,
+                                knockback: [0.0, 0.4, 0.0],
+                            },
+                        );
+                    }
+                }
+                for mob in world.mob_entities.all() {
+                    let distance = (0..3)
+                        .map(|axis| (mob.position[axis] - at[axis]).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    let damage = explosion_damage(4.0, distance, 1.0);
+                    if damage > 0.0 {
+                        let _ = world.mob_entities.hurt(mob.id, damage, [0.0; 3]);
+                    }
+                }
+            }
+        }
         // Natural passive spawning: every 20 seconds, farm animals on
         // bright solid ground 24-32 blocks out, under the vanilla
         // passive cap (10 per player). Exact datapack creature lists
@@ -13219,6 +13276,7 @@ impl PreparedPlayWorld {
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
             campfire_cooking: Mutex::new(HashMap::new()),
+            primed_tnt: Mutex::new(Vec::new()),
             furnaces: Mutex::new(HashMap::new()),
             brewing_stands: Mutex::new(HashMap::new()),
             beacons: Mutex::new(HashMap::new()),
@@ -32663,6 +32721,43 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // TntBlock.useItemOn: flint and steel / fire charge primes
+    // the TNT (80-tick fuse, explosion radius 4).
+    if matches!(
+        held_item.as_deref(),
+        Some("minecraft:flint_and_steel" | "minecraft:fire_charge")
+    ) && let Some(state) = block_state_at(world, &runtime, pos)
+        && state.name == "minecraft:tnt"
+        && runtime.game_rules().bool("tnt_explodes")
+    {
+        let mut next = state.clone();
+        next.name = "minecraft:air".to_owned();
+        next.properties = Default::default();
+        if let Some(state_id) = world.resources.registry.id(&next) {
+            runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the PLAY Overworld is registered")
+                .resident_mut()
+                .set_block(&world.resources.behaviours, pos, state_id, 3);
+        }
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y),
+            f64::from(pos.z) + 0.5,
+        ];
+        world
+            .primed_tnt
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((at, game_time + 80));
+        world.publish_named_sound(at, "minecraft:entity.tnt.primed", 1.0, 1.0)?;
+        let changes = runtime.take_block_changes();
+        let events = runtime.take_level_events();
+        drop(runtime);
+        world.publish_block_changes(changes)?;
+        world.publish_level_events(events)?;
+        return Ok(());
+    }
     // CakeBlock.useItemOn: eat a slice (2 nutrition, 0.1
     // saturation modifier) when hungry; last slice removes it.
     if let Some(state) = block_state_at(world, &runtime, pos)
@@ -50345,6 +50440,7 @@ mod tests {
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
             campfire_cooking: Mutex::new(HashMap::new()),
+            primed_tnt: Mutex::new(Vec::new()),
             furnaces: Mutex::new(HashMap::new()),
             brewing_stands: Mutex::new(HashMap::new()),
             beacons: Mutex::new(HashMap::new()),

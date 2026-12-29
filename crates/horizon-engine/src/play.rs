@@ -166,6 +166,9 @@ pub(crate) struct PreparedPlayWorld {
     /// (structure, chunk): `skip_existing_chunks` searches pass them by.
     /// Starts referenced by maps from before this session are not known.
     explorer_referenced: Mutex<HashSet<(String, (i32, i32))>>,
+    /// Dolphin treasure searches running off the tick thread:
+    /// (dolphins searching, finished (dolphin, treasure) results).
+    dolphin_treasure: Arc<Mutex<(HashSet<i32>, Vec<(i32, Option<[i32; 3]>)>)>>,
 }
 
 /// Custom boss bar (`/bossbar`); shown to every session while visible
@@ -2818,6 +2821,82 @@ impl PlayServer {
                     weather.raining = false;
                     weather.thundering = false;
                     weather.clear_time = weather.clear_time.max(12_000);
+                }
+            }
+        }
+        // DolphinSwimToTreasureGoal start: a dolphin fed a fish
+        // asks for the nearest #dolphin_located structure (ocean
+        // ruin or shipwreck) within 50 sectors; the search runs
+        // off the tick thread like /locate and the answer lands
+        // here. No treasure clears gotFish, as the goal's stop.
+        {
+            let results: Vec<(i32, Option<[i32; 3]>)> = {
+                let mut state = world
+                    .dolphin_treasure
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                std::mem::take(&mut state.1)
+            };
+            for (id, treasure) in results {
+                if let Some(mob) = world.mob_entities.get(id)
+                    && mob.kind == "minecraft:dolphin"
+                    && mob.got_fish
+                {
+                    world
+                        .mob_entities
+                        .set_dolphin_treasure(id, treasure.is_some(), treasure);
+                    if treasure.is_some() {
+                        let _ = world.publish_entity_status(id, mob.position, 38);
+                    }
+                }
+            }
+            for mob in world.mob_entities.all() {
+                if mob.kind != "minecraft:dolphin"
+                    || !mob.got_fish
+                    || mob.home_pos.is_some()
+                    || mob.air < 100
+                {
+                    continue;
+                }
+                let searching = {
+                    let mut state = world
+                        .dolphin_treasure
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    !state.0.insert(mob.id)
+                };
+                if searching {
+                    continue;
+                }
+                let generator = world.generator.clone();
+                let state = Arc::clone(&world.dolphin_treasure);
+                let origin = mob.position.map(|value| value.floor() as i32);
+                let id = mob.id;
+                let spawned = std::thread::Builder::new()
+                    .name("borizon-dolphin-treasure".into())
+                    .spawn(move || {
+                        let names: Vec<String> = [
+                            "minecraft:ocean_ruin_cold",
+                            "minecraft:ocean_ruin_warm",
+                            "minecraft:shipwreck",
+                            "minecraft:shipwreck_beached",
+                        ]
+                        .iter()
+                        .map(|name| name.to_string())
+                        .collect();
+                        let mut worker = generator.worker();
+                        let found = worker.locate(&names, origin, 50).map(|(_, pos)| pos);
+                        let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+                        state.0.remove(&id);
+                        state.1.push((id, found));
+                    });
+                if spawned.is_err() {
+                    let mut state = world
+                        .dolphin_treasure
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    state.0.remove(&mob.id);
+                    world.mob_entities.set_dolphin_treasure(mob.id, false, None);
                 }
             }
         }
@@ -6049,6 +6128,33 @@ impl PlayServer {
                                     yaw: mob.yaw,
                                 });
                             }
+                        }
+                    }
+                    // DolphinSwimToTreasureGoal (1): a dolphin fed a
+                    // fish leads to its treasure until within four
+                    // blocks of it, happy particles now and then.
+                    if mob.kind == "minecraft:dolphin"
+                        && mob.in_water
+                        && mob.got_fish
+                        && mob.air >= 100
+                        && let Some(treasure) = mob.home_pos
+                    {
+                        let dx = f64::from(treasure[0]) + 0.5 - mob.position[0];
+                        let dz = f64::from(treasure[2]) + 0.5 - mob.position[2];
+                        let dy = f64::from(treasure[1]) + 0.5 - mob.position[1];
+                        if dx * dx + dz * dz < 16.0 {
+                            world.mob_entities.set_dolphin_treasure(mob.id, false, None);
+                        } else {
+                            if mob.age_ticks % 80 == 0 {
+                                let _ = world.publish_entity_status(mob.id, mob.position, 38);
+                            }
+                            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * 0.52, dz / horizontal * 0.52],
+                                vertical_velocity: Some(dy.clamp(-0.2, 0.2)),
+                                jump_velocity: None,
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
                         }
                     }
                     // DolphinSwimWithPlayerGoal (2) and DolphinJumpGoal
@@ -11899,6 +12005,7 @@ impl PreparedPlayWorld {
             maps: Mutex::new(horizon_world::map_data::MapStore::default()),
             explorer_offers: Mutex::new(HashMap::new()),
             explorer_referenced: Mutex::new(HashSet::new()),
+            dolphin_treasure: Arc::new(Mutex::new((HashSet::new(), Vec::new()))),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -17042,6 +17149,29 @@ fn process_mob_interact(
             }
             world.mob_entities.heal(target_id, 4.0);
             world.publish_entity_status(target_id, mob.position, 7)?;
+        }
+        (
+            "minecraft:dolphin",
+            "minecraft:cod"
+            | "minecraft:cooked_cod"
+            | "minecraft:salmon"
+            | "minecraft:cooked_salmon"
+            | "minecraft:pufferfish"
+            | "minecraft:tropical_fish",
+        ) => {
+            // Dolphin.mobInteract: a #fishes item; an adult
+            // remembers it (gotFish) and swims to a treasure.
+            // Baby growth by a tenth is not modeled (no age).
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            if !mob.baby {
+                world
+                    .mob_entities
+                    .set_dolphin_treasure(target_id, true, None);
+            }
+            world.publish_named_sound(mob.position, "minecraft:entity.dolphin.eat", 1.0, 1.0)?;
         }
         ("minecraft:ocelot", "minecraft:cod" | "minecraft:salmon") if mob.owner.is_none() => {
             if !creative {
@@ -34985,7 +35115,14 @@ fn destroy_player_block(
             world.publish_crack_progress(player.entity_id, digging.pos, -1)?;
         }
         if player.game_mode != 1 && correct_tool && block_drops {
-            spawn_block_loot(player, world, &old_state, pos, block_entity.clone(), locations)?;
+            spawn_block_loot(
+                player,
+                world,
+                &old_state,
+                pos,
+                block_entity.clone(),
+                locations,
+            )?;
         }
         // InfestedBlock.spawnAfterBreak: the silverfish comes out
         // when the block drops.
@@ -42194,6 +42331,7 @@ mod tests {
             maps: Mutex::new(horizon_world::map_data::MapStore::default()),
             explorer_offers: Mutex::new(HashMap::new()),
             explorer_referenced: Mutex::new(HashSet::new()),
+            dolphin_treasure: Arc::new(Mutex::new((HashSet::new(), Vec::new()))),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

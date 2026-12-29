@@ -1876,6 +1876,9 @@ pub(crate) struct MobEntity {
     /// Turtle home beach, carried egg, digging to lay it and when
     /// digging started. Runtime only.
     pub(crate) home_pos: Option<[i32; 3]>,
+    /// Dolphin `gotFish`: fed a fish, leads to its treasure
+    /// (`home_pos` holds `treasurePos`). Runtime only.
+    pub(crate) got_fish: bool,
     pub(crate) has_egg: bool,
     pub(crate) laying_egg: bool,
     pub(crate) lay_since: u64,
@@ -2328,6 +2331,7 @@ impl MobEntityStore {
                 camel_sitting: false,
                 pose_change_age: 0,
                 home_pos: None,
+                got_fish: false,
                 has_egg: false,
                 laying_egg: false,
                 lay_since: 0,
@@ -2483,6 +2487,7 @@ impl MobEntityStore {
                 camel_sitting: false,
                 pose_change_age: 0,
                 home_pos: None,
+                got_fish: false,
                 has_egg: false,
                 laying_egg: false,
                 lay_since: 0,
@@ -3182,6 +3187,14 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.bee_hive = hive;
+        }
+    }
+
+    pub(crate) fn set_dolphin_treasure(&self, id: i32, got_fish: bool, treasure: Option<[i32; 3]>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.got_fish = got_fish;
+            mob.home_pos = treasure;
         }
     }
 

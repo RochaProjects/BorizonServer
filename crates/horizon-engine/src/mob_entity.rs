@@ -1932,6 +1932,8 @@ pub(crate) struct MobEntity {
     /// 3 water breathing) and finish tick. Runtime only.
     pub(crate) drink_kind: u8,
     pub(crate) drink_until: u64,
+    /// Witch swiftness effect end (age tick); runtime only.
+    pub(crate) speed_until: u64,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2419,6 +2421,7 @@ impl MobEntityStore {
                 anger: 0,
                 drink_kind: 0,
                 drink_until: 0,
+                speed_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2591,6 +2594,7 @@ impl MobEntityStore {
                 anger: 0,
                 drink_kind: 0,
                 drink_until: 0,
+                speed_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -3611,6 +3615,17 @@ impl MobEntityStore {
             mob.drink_until = until;
         }
     }
+    pub(crate) fn set_speed_until(&self, id: i32, until: u64) {
+        if let Some(mob) = self
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mobs
+            .get_mut(&id)
+        {
+            mob.speed_until = until;
+        }
+    }
 
     pub(crate) fn set_fire_ticks(&self, id: i32, ticks: i32) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
@@ -3945,6 +3960,17 @@ impl MobEntityStore {
                     velocity[1] = vertical;
                 }
                 yaw = steer.yaw;
+            }
+            // Witch drinking stands still (SPEED_MODIFIER_DRINKING
+            // -0.25 on a 0.25 base); swiftness multiplies by 1.2.
+            if snapshot.kind == "minecraft:witch" {
+                if snapshot.drink_kind != 0 {
+                    velocity[0] = 0.0;
+                    velocity[2] = 0.0;
+                } else if snapshot.age_ticks < snapshot.speed_until {
+                    velocity[0] *= 1.2;
+                    velocity[2] *= 1.2;
+                }
             }
             // FloatGoal: a land mob whose feet are in water and that
             // is not standing on the bottom swims up (the same 0.04

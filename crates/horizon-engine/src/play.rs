@@ -11145,9 +11145,10 @@ impl PlayServer {
                 )?;
             }
         }
-        // Witch drinking potions: healing when hurt, fire
-        // resistance while burning, water breathing in water;
-        // 32-tick drink, then the effect lands.
+        // Witch drinking potions (main witch.rs drink): water
+        // breathing in water, fire resistance while burning,
+        // healing when hurt, swiftness when the target is far
+        // (>11 blocks); 32-tick drink, then the effect lands.
         for mob in world.mob_entities.all() {
             if mob.kind != "minecraft:witch" {
                 continue;
@@ -11159,6 +11160,9 @@ impl PlayServer {
                             world.mob_entities.heal(mob.id, 4.0);
                         }
                         2 => world.mob_entities.set_fire_ticks(mob.id, 0),
+                        4 => world
+                            .mob_entities
+                            .set_speed_until(mob.id, mob.age_ticks + 3600),
                         _ => {}
                     }
                     world.mob_entities.set_drink(mob.id, 0, 0);
@@ -11167,12 +11171,20 @@ impl PlayServer {
             }
             let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
                 ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+            let target_far = mob_targets.iter().any(|player| {
+                let distance_squared = (0..3)
+                    .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                    .sum::<f64>();
+                distance_squared > 121.0 && distance_squared <= 256.0
+            });
             let kind = if mob.in_water && roll % 100 < 15 {
                 3
             } else if mob.fire_ticks > 0 && roll % 100 < 15 {
                 2
             } else if mob.health < mob.max_health && roll % 100 < 5 {
                 1
+            } else if target_far && mob.age_ticks >= mob.speed_until && roll % 100 < 50 {
+                4
             } else {
                 0
             };

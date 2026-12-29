@@ -32593,6 +32593,140 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // Cauldron interactions: water bucket fills, empty bucket
+    // scoops a full water cauldron, glass bottle fills from water,
+    // water bottle pours one level. Lava/powder snow buckets fill
+    // their cauldrons; empty bucket scoops them too.
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && matches!(
+            state.name.as_str(),
+            "minecraft:cauldron"
+                | "minecraft:water_cauldron"
+                | "minecraft:lava_cauldron"
+                | "minecraft:powder_snow_cauldron"
+        )
+    {
+        let level = state
+            .properties
+            .get("level")
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or(0);
+        let held = held_item.as_deref().unwrap_or_default();
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        // (new block, new level, item given, sound)
+        let outcome: Option<(&str, Option<i32>, Option<&str>, &str)> =
+            match (state.name.as_str(), held) {
+                ("minecraft:cauldron", "minecraft:water_bucket") => Some((
+                    "minecraft:water_cauldron",
+                    Some(3),
+                    Some("minecraft:bucket"),
+                    "minecraft:item.bucket.empty",
+                )),
+                ("minecraft:cauldron", "minecraft:lava_bucket") => Some((
+                    "minecraft:lava_cauldron",
+                    None,
+                    Some("minecraft:bucket"),
+                    "minecraft:item.bucket.empty_lava",
+                )),
+                ("minecraft:cauldron", "minecraft:powder_snow_bucket") => Some((
+                    "minecraft:powder_snow_cauldron",
+                    Some(3),
+                    Some("minecraft:bucket"),
+                    "minecraft:item.bucket.empty_powder_snow",
+                )),
+                ("minecraft:water_cauldron", "minecraft:bucket") if level >= 3 => Some((
+                    "minecraft:cauldron",
+                    None,
+                    Some("minecraft:water_bucket"),
+                    "minecraft:item.bucket.fill",
+                )),
+                ("minecraft:lava_cauldron", "minecraft:bucket") => Some((
+                    "minecraft:cauldron",
+                    None,
+                    Some("minecraft:lava_bucket"),
+                    "minecraft:item.bucket.fill_lava",
+                )),
+                ("minecraft:powder_snow_cauldron", "minecraft:bucket") if level >= 3 => Some((
+                    "minecraft:cauldron",
+                    None,
+                    Some("minecraft:powder_snow_bucket"),
+                    "minecraft:item.bucket.fill_powder_snow",
+                )),
+                ("minecraft:water_cauldron", "minecraft:glass_bottle") if level >= 1 => Some((
+                    if level <= 1 {
+                        "minecraft:cauldron"
+                    } else {
+                        "minecraft:water_cauldron"
+                    },
+                    if level <= 1 { None } else { Some(level - 1) },
+                    Some("minecraft:potion"),
+                    "minecraft:item.bottle.fill",
+                )),
+                ("minecraft:cauldron", "minecraft:potion") => Some((
+                    "minecraft:water_cauldron",
+                    Some(1),
+                    Some("minecraft:glass_bottle"),
+                    "minecraft:item.bottle.empty",
+                )),
+                ("minecraft:water_cauldron", "minecraft:potion") if level < 3 => Some((
+                    "minecraft:water_cauldron",
+                    Some(level + 1),
+                    Some("minecraft:glass_bottle"),
+                    "minecraft:item.bottle.empty",
+                )),
+                _ => None,
+            };
+        if let Some((block, new_level, given, sound)) = outcome {
+            let mut next = state.clone();
+            next.name = block.to_owned();
+            next.properties = Default::default();
+            if let Some(level) = new_level {
+                next.properties.insert("level".into(), level.to_string());
+            }
+            if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+            }
+            if player.game_mode != 1 {
+                player
+                    .inventory
+                    .consume_hand(action.hand, player.selected_slot);
+            }
+            if let Some(given) = given
+                && let Some(stack) = item_stack_by_name(world, given, 1)
+                && !player.inventory.set_hand_if_empty(
+                    action.hand,
+                    player.selected_slot,
+                    stack.clone(),
+                )
+            {
+                let max_stack = world.resources.loot.max_stack(given).max(1);
+                if player.inventory.add_stack(&stack, max_stack) == 0 {
+                    let _ = world.item_entities.spawn(stack, at, [0.0, 0.2, 0.0]);
+                }
+            }
+            world.publish_named_sound(at, sound, 1.0, 1.0)?;
+            let changes = runtime.take_block_changes();
+            let events = runtime.take_level_events();
+            drop(runtime);
+            world.publish_block_changes(changes)?;
+            world.publish_level_events(events)?;
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| format!("sync inventory after cauldron use: {error}"))?;
+            return Ok(());
+        }
+    }
     // ChiseledBookShelfBlock.useItemOn: a book goes into the first
     // empty of six slots; an empty hand takes the last book back.
     // (Vanilla picks the slot by hit position; declared simplification.)

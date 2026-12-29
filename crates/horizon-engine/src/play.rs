@@ -3318,7 +3318,30 @@ impl PlayServer {
                         ];
                         let dot =
                             (view[0] * diff[0] + view[1] * diff[1] + view[2] * diff[2]) / distance;
-                        if dot > 1.0 - 0.025 / distance {
+                        // Line of sight: a full-collision block
+                        // between eye and enderman breaks the stare.
+                        let clear = {
+                            let resident = runtime
+                                .dimension("minecraft:overworld")
+                                .expect("the PLAY Overworld is registered")
+                                .resident();
+                            has_line_of_sight(
+                                eye,
+                                [mob.position[0], mob.position[1] + 2.9, mob.position[2]],
+                                |cell| {
+                                    let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                                    resident.level().is_loaded(pos)
+                                        && world
+                                            .resources
+                                            .behaviours
+                                            .facts(resident.level().block_state(pos))
+                                            .flags
+                                            & state_flags::FULL_COLLISION
+                                            != 0
+                                },
+                            )
+                        };
+                        if clear && dot > 1.0 - 0.025 / distance {
                             world.mob_entities.set_aggro(mob.id);
                             let _ = world.publish_named_sound(
                                 mob.position,

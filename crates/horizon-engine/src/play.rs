@@ -21628,8 +21628,31 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
             CmdLit("actionbar", TITLE_TEXT),
         ],
     ),
-    // Self form: /loot give rolls for the caller, no argument.
-    ("loot", &[CmdLit("give", &[])]),
+    // /loot give <targets> loot <table> | spawn <pos> loot <table>
+    // (loot_table = 52).
+    (
+        "loot",
+        &[
+            CmdLit(
+                "give",
+                &[CmdArg(
+                    "targets",
+                    6,
+                    &[2],
+                    &[CmdLit("loot", &[CmdArg("lootTable", 52, &[], &[])])],
+                )],
+            ),
+            CmdLit(
+                "spawn",
+                &[CmdArg(
+                    "targetPos",
+                    10,
+                    &[],
+                    &[CmdLit("loot", &[CmdArg("lootTable", 52, &[], &[])])],
+                )],
+            ),
+        ],
+    ),
     // /playsound <sound> [source [targets [pos [volume [pitch
     // [minVolume]]]]]]: source is the eleven vanilla SoundSource
     // literals; the self form without source also runs (master).
@@ -24598,39 +24621,133 @@ fn handle_chat_command(
             }
         }
         "loot" => {
-            // Vanilla /loot give <player> loot <table>; this slice
-            // rolls a simple treasure pool until loot tables wire in.
+            // Vanilla /loot give <targets> loot <table> and
+            // /loot spawn <pos> loot <table>: roll the real table.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
-            } else if args.get(1).copied() == Some("give") && world.is_some() {
-                let world = world.expect("checked above");
-                let roll = {
-                    let mut random = world
-                        .loot_random
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    random.next_double()
-                };
-                let (item, count) = match roll {
-                    r if r < 0.2 => ("minecraft:diamond", 2),
-                    r if r < 0.4 => ("minecraft:gold_ingot", 4),
-                    r if r < 0.6 => ("minecraft:iron_ingot", 6),
-                    r if r < 0.8 => ("minecraft:emerald", 2),
-                    _ => ("minecraft:enchanted_golden_apple", 1),
-                };
-                if let Some(stack) = item_stack_by_name(world, item, count) {
-                    let max_stack = world.resources.loot.max_stack(item);
-                    player.inventory.add_stack(&stack, max_stack);
-                    writer
-                        .send(
-                            &play::Clientbound::ContainerSetContent(
-                                player.inventory.content_packet(),
+            } else if let Some(world) = world {
+                let parsed: Option<(bool, [f64; 3], String)> = match args.get(1).copied() {
+                    Some("give")
+                        if args.get(3).copied() == Some("loot")
+                            && args
+                                .get(2)
+                                .is_some_and(|target| {
+                                    *target == "@s"
+                                        || target.eq_ignore_ascii_case(player_name)
+                                }) =>
+                    {
+                        args.get(4).map(|table| {
+                            (
+                                true,
+                                player.position,
+                                if table.contains(':') {
+                                    table.to_string()
+                                } else {
+                                    format!("minecraft:{table}")
+                                },
                             )
-                            .encode(),
-                        )
-                        .map_err(|error| format!("sync inventory after /loot: {error}"))?;
+                        })
+                    }
+                    Some("spawn") if args.get(5).copied() == Some("loot") => {
+                        let origin = player.position;
+                        let coords: Option<Vec<f64>> = args
+                            .get(2..5)
+                            .map(|words| {
+                                words
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(axis, word)| {
+                                        if let Some(rest) = word.strip_prefix('~') {
+                                            if rest.is_empty() {
+                                                Some(origin[axis])
+                                            } else {
+                                                rest.parse::<f64>()
+                                                    .ok()
+                                                    .map(|delta| origin[axis] + delta)
+                                            }
+                                        } else {
+                                            word.parse().ok()
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .flatten();
+                        match (coords, args.get(6)) {
+                            (Some(coords), Some(table)) => Some((
+                                false,
+                                [coords[0], coords[1], coords[2]],
+                                if table.contains(':') {
+                                    table.to_string()
+                                } else {
+                                    format!("minecraft:{table}")
+                                },
+                            )),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                match parsed {
+                    Some((give, position, table)) => {
+                        let drops = {
+                            let mut random = world
+                                .loot_random
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            world.resources.loot.roll(&table, &mut *random, 0.0, None, None)
+                        };
+                        let mut given = 0;
+                        for drop in drops {
+                            if drop.count <= 0 {
+                                continue;
+                            }
+                            let Ok(stack) = block_loot_stack(&drop, world, position) else {
+                                continue;
+                            };
+                            given += stack.count;
+                            if give {
+                                let max_stack = world
+                                    .resources
+                                    .item_ids
+                                    .name(stack.item)
+                                    .map(|name| world.resources.loot.max_stack(name))
+                                    .unwrap_or(64);
+                                let moved = player.inventory.add_stack(&stack, max_stack);
+                                if moved < stack.count {
+                                    let mut overflow = stack.clone();
+                                    overflow.count -= moved;
+                                    let _ = world.item_entities.spawn(
+                                        overflow,
+                                        player.death_drop_position(),
+                                        [0.0, 0.1, 0.0],
+                                    );
+                                }
+                            } else {
+                                let _ = world.item_entities.spawn(
+                                    stack,
+                                    position,
+                                    [0.0, 0.1, 0.0],
+                                );
+                            }
+                        }
+                        if give {
+                            writer
+                                .send(
+                                    &play::Clientbound::ContainerSetContent(
+                                        player.inventory.content_packet(),
+                                    )
+                                    .encode(),
+                                )
+                                .map_err(|error| {
+                                    format!("sync inventory after /loot: {error}")
+                                })?;
+                            format!("Gave {given} items from loot table [{table}] to {player_name}")
+                        } else {
+                            format!("Spawned {given} items from loot table [{table}]")
+                        }
+                    }
+                    None => "Unknown or incomplete command: /loot".to_string(),
                 }
-                format!("Gave loot [{item}] to {player_name}")
             } else {
                 "Unknown or incomplete command: /loot".to_string()
             }

@@ -30,6 +30,10 @@ import javax.tools.*;
  *   BORIZON_GITHUB_REPO  owner/repo (padrão: RochaProjects/BorizonServer)
  *   BORIZON_ASSET_BASE   URL base alternativa dos assets (espelho/teste);
  *                        aceita https://, http:// e file://
+ * Arquivo borizon-loader.properties (criado na raiz, painéis não
+ * reescrevem): internal-port=<porta> para host com proxy de hibernação
+ * (msh e similares) que segura a porta pública e espera o servidor numa
+ * porta interna alocada; vazio = comportamento vanilla padrão.
  * Args depois de "--" vão direto para o binário do servidor. Qualquer outro
  * arg desconhecido (ex.: "nogui", que painéis/hosts de Minecraft acrescentam
  * ao startup) é ignorado com aviso: o engine recusa arg desconhecido e a
@@ -244,8 +248,19 @@ public final class BorizonLoader {
 
     // ---------- resources (gerados localmente do jar oficial) ----------
 
+    Path resourcesDir() {
+        return cache.resolve("resources");
+    }
+
     void ensureResources(Properties state, Path binary) throws Exception {
-        Path resources = root.resolve("resources");
+        Path resources = resourcesDir();
+        // Migração: resources antigos na raiz viram cache, sem regerar.
+        Path legacy = root.resolve("resources");
+        if (!Files.exists(resources) && Files.isDirectory(legacy)) {
+            Files.createDirectories(cache);
+            Files.move(legacy, resources);
+            log("resources movidos da raiz para .borizon/resources (cache).");
+        }
         String key = mcVersion + "+" + state.getProperty("toolsSha", "");
         // Resources já gerados para esta versão do Minecraft servem mesmo
         // se o tar de ferramentas mudou de sha num release novo: atualizar
@@ -261,6 +276,7 @@ public final class BorizonLoader {
                 saveState(state);
             }
             log("resources " + mcVersion + " já gerados.");
+            linkLegacyResources(resources);
             return;
         }
         Path tools = toolsDir(state).resolve("server-data");
@@ -306,8 +322,21 @@ public final class BorizonLoader {
             state.setProperty("resourcesKey", key);
             saveState(state);
             log("resources gerados e validados.");
+            linkLegacyResources(resources);
         } finally {
             deleteTree(work);
+        }
+    }
+
+    /** Engine antigo procura ./resources; symlink mantém compatível
+     * enquanto o novo usa BORIZON_RESOURCES. Raiz fica limpa. */
+    void linkLegacyResources(Path resources) {
+        try {
+            Path legacy = root.resolve("resources");
+            if (!Files.exists(legacy) && Files.isDirectory(resources))
+                Files.createSymbolicLink(legacy, Path.of(".borizon", "resources"));
+        } catch (Exception ignored) {
+            // sem symlink (ex.: FS sem suporte): engine novo usa a env
         }
     }
 
@@ -694,6 +723,7 @@ public final class BorizonLoader {
     // ---------- config ----------
 
     void ensureConfig() throws IOException {
+        loaderConfigInternalPort();
         Path eula = root.resolve("eula.txt");
         if (!Files.exists(eula)) {
             boolean accept = truthy(env("BORIZON_EULA", "true"));
@@ -703,6 +733,9 @@ public final class BorizonLoader {
         }
         Path props = root.resolve("server.properties");
         if (!Files.exists(props)) {
+            String internal = env("BORIZON_PORT", "");
+            if (internal.isBlank()) internal = loaderConfigInternalPort();
+            if (!internal.isBlank()) port = internal;
             String online = env("BORIZON_ONLINE_MODE", "false");
             Files.writeString(props, String.join("\n",
                     "# BorizonServer (gerado pelo BorizonLoader)",
@@ -730,6 +763,7 @@ public final class BorizonLoader {
             // 3) senão, SERVER_PORT vence (Egg Pterodactyl comum).
             String existing = getProperty(props, "server-port");
             String forced = env("BORIZON_PORT", "");
+            if (forced.isBlank()) forced = loaderConfigInternalPort();
             if (!forced.isBlank()) {
                 setProperty(props, "server-port", forced);
                 port = forced;
@@ -739,7 +773,9 @@ public final class BorizonLoader {
                 port = existing;
             } else if (!port.isBlank() && !port.equals("25565") && portOccupied(port)) {
                 log("porta pública " + port + " já ocupada (proxy de hibernação?); "
-                        + "subindo na porta interna 25565");
+                        + "subindo na porta interna 25565. Se o proxy só alcança portas "
+                        + "alocadas no painel, crie uma segunda alocação e ponha "
+                        + "internal-port=<porta alocada> em borizon-loader.properties");
                 setProperty(props, "server-port", "25565");
                 port = "25565";
             } else if (!port.isBlank()) {
@@ -753,6 +789,25 @@ public final class BorizonLoader {
             if (!whitelist.equals(getProperty(props, "white-list")))
                 setProperty(props, "white-list", whitelist);
         }
+    }
+
+    /** Config própria do loader: painel/wrapper reescreve
+     * server.properties no boot, mas não este arquivo. Criado com
+     * padrão vazio (comportamento vanilla) se não existir. */
+    String loaderConfigInternalPort() throws IOException {
+        Path file = root.resolve("borizon-loader.properties");
+        if (!Files.exists(file)) {
+            Files.writeString(file, String.join("\n",
+                    "# BorizonLoader — configuração do loader (o painel não reescreve este arquivo)",
+                    "# internal-port: só para host com proxy de hibernação (ex.: msh) que",
+                    "# segura a porta pública e espera o servidor numa porta interna.",
+                    "# Ponha aqui uma porta ALOCADA no painel (segunda alocação).",
+                    "# Vazio = padrão vanilla: porta do SERVER_PORT/server.properties.",
+                    "internal-port=",
+                    ""));
+            return "";
+        }
+        return getProperty(file, "internal-port");
     }
 
     String getProperty(Path file, String key) throws IOException {
@@ -791,7 +846,9 @@ public final class BorizonLoader {
         cmd.add(binary.toAbsolutePath().toString());
         cmd.addAll(serverArgs);
         log("iniciando BorizonServer" + (port.isBlank() ? "" : " na porta " + port) + " ...");
-        Process process = new ProcessBuilder(cmd).directory(root.toFile()).inheritIO().start();
+        ProcessBuilder builder = new ProcessBuilder(cmd).directory(root.toFile()).inheritIO();
+        builder.environment().put("BORIZON_RESOURCES", resourcesDir().toString());
+        Process process = builder.start();
         // Sinais (Ctrl+C / stop do painel) chegam no servidor, não só no loader.
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             if (process.isAlive()) {

@@ -2687,6 +2687,139 @@ impl PlayServer {
         self.shutdown.store(true, Ordering::Release);
     }
 
+    /// Server console command (panel stdin), vanilla-style: runs with
+    /// full operator authority against the live world. Supported:
+    /// op/deop, give <player|@a> <item> [count], gamemode <mode>
+    /// <player>, list, say, help. Anything else is answered as
+    /// unknown instead of being silently dropped.
+    pub(crate) fn console_command(&self, line: &str) -> String {
+        let world = &self.world;
+        let args: Vec<&str> = line.split_whitespace().collect();
+        let name = args.first().copied().unwrap_or_default();
+        let find = |target: &str| {
+            world
+                .player_broadcast
+                .all()
+                .into_iter()
+                .find(|player| player.name.eq_ignore_ascii_case(target))
+        };
+        match name {
+            "help" | "?" => {
+                "Console commands: op, deop, give, gamemode, list, say, stop".to_string()
+            }
+            "list" => {
+                let players = world.player_broadcast.all();
+                let names: Vec<&str> = players.iter().map(|p| p.name.as_str()).collect();
+                format!(
+                    "There are {} of a max of {} players online: {}",
+                    players.len(),
+                    self.world.max_players,
+                    names.join(", ")
+                )
+            }
+            "say" => format!("[Server] {}", args[1..].join(" ")),
+            "op" | "deop" => {
+                let Some(target_name) = args.get(1).copied() else {
+                    return format!("Unknown or incomplete command: /{name}");
+                };
+                let target = find(target_name);
+                let (uuid, display_name) = match &target {
+                    Some(target) => (target.uuid, target.name.clone()),
+                    None => (0, target_name.to_string()),
+                };
+                let granting = name == "op";
+                {
+                    let mut ops = world.ops.lock().unwrap_or_else(|e| e.into_inner());
+                    ops.retain(|(_, op_name, _)| !op_name.eq_ignore_ascii_case(&display_name));
+                    if granting {
+                        ops.push((uuid, display_name.clone(), 4));
+                    }
+                }
+                if let Some(server_root) = world.world_root.parent() {
+                    let mut list =
+                        horizon_server_files::user_lists::OpList::new(server_root.join("ops.json"));
+                    let _ = list.load();
+                    let user = horizon_server_files::user_lists::NameAndId {
+                        id: uuid,
+                        name: display_name.clone(),
+                    };
+                    if granting {
+                        list.add(horizon_server_files::user_lists::OpEntry {
+                            user,
+                            level: 4,
+                            bypasses_player_limit: false,
+                        });
+                    } else {
+                        list.remove(&user);
+                    }
+                    let _ = list.save();
+                }
+                if granting {
+                    format!("Made {display_name} a server operator")
+                } else {
+                    format!("Made {display_name} no longer a server operator")
+                }
+            }
+            "give" => {
+                let (Some(target), Some(item)) = (args.get(1).copied(), args.get(2).copied())
+                else {
+                    return "Unknown or incomplete command: /give".to_string();
+                };
+                let item = if item.contains(':') {
+                    item.to_string()
+                } else {
+                    format!("minecraft:{item}")
+                };
+                if world.resources.item_ids.id(&item).is_none() {
+                    return format!("Unknown item: {item}");
+                }
+                let count = match args.get(3) {
+                    None => 1,
+                    Some(value) => match value.parse::<i32>() {
+                        Ok(count) if count > 0 => count,
+                        _ => return "Unknown or incomplete command: /give".to_string(),
+                    },
+                };
+                let targets: Vec<BroadcastedPlayer> = if target == "@a" {
+                    world.player_broadcast.all()
+                } else {
+                    find(target).into_iter().collect()
+                };
+                if targets.is_empty() {
+                    return "No entity was found".to_string();
+                }
+                for target in &targets {
+                    world.player_broadcast.queue_action(
+                        target.entity_id,
+                        PendingPlayerAction::GiveItem(item.clone(), count),
+                    );
+                }
+                format!("Gave {count} [{item}] to {} players", targets.len())
+            }
+            "gamemode" => {
+                let (Some(mode), Some(target_name)) = (args.get(1).copied(), args.get(2).copied())
+                else {
+                    return "Unknown or incomplete command: /gamemode".to_string();
+                };
+                let mode_id = match mode {
+                    "survival" | "0" => 0,
+                    "creative" | "1" => 1,
+                    "adventure" | "2" => 2,
+                    "spectator" | "3" => 3,
+                    _ => return format!("Unknown game mode: {mode}"),
+                };
+                let Some(target) = find(target_name) else {
+                    return "No entity was found".to_string();
+                };
+                world
+                    .player_broadcast
+                    .queue_action(target.entity_id, PendingPlayerAction::Gamemode(mode_id));
+                format!("Set {target_name}'s game mode to {mode} mode")
+            }
+            _ => format!("Unknown command: {line}"),
+        }
+    }
+
     /// Start one server-owned world clock. Connection threads never advance
     /// global time, so adding players cannot accelerate the world.
     pub(crate) fn start_world_tick_loop(self: &Arc<Self>) -> std::io::Result<WorldTickLoop> {
@@ -12999,6 +13132,10 @@ impl PreparedPlayWorld {
             "Horizon: entered initial PLAY for {} at ({:.1}, {:.1}, {:.1}); gameplay simulation is incomplete",
             configured.profile.name, player_position[0], player_position[1], player_position[2]
         );
+        println!(
+            "[Server thread/INFO]: {} joined the game",
+            configured.profile.name
+        );
         // Publish this player into the shared broadcast store so other sessions
         // can replicate them immediately on their next tick.
         self.player_broadcast.publish(BroadcastedPlayer {
@@ -13021,6 +13158,7 @@ impl PreparedPlayWorld {
             experience_total,
         });
         let player_name = configured.profile.name.clone();
+        let left_name = player_name.clone();
         let player_uuid = configured.profile.uuid;
         admission.release_on_drop = false;
         let result = serve_until_disconnect_with_player_data(
@@ -13054,6 +13192,7 @@ impl PreparedPlayWorld {
             view_distance,
             player_chunk,
         );
+        println!("[Server thread/INFO]: {left_name} left the game");
         let cleanup = self.finish_player_session(player_id);
         match (result, cleanup) {
             (Err(error), _) => Err(error),

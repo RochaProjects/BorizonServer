@@ -26,6 +26,11 @@ use std::{
 };
 
 const VERSION_NAME: &str = "26.3";
+
+/// Process start, set at engine entry so the vanilla `Done (Xs)!`
+/// line reports real boot time (world build included).
+pub(crate) static PROCESS_START: std::sync::OnceLock<std::time::Instant> =
+    std::sync::OnceLock::new();
 const PROTOCOL_VERSION: i32 = 777;
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -114,10 +119,14 @@ fn listen_inner(
     online: Option<Arc<login::OnlineAuthenticator>>,
 ) -> io::Result<()> {
     install_shutdown_signal_handlers()?;
+    let started = *PROCESS_START.get_or_init(std::time::Instant::now);
+    // Vanilla-format boot lines: panels/hosts (Pterodactyl eggs, msh
+    // wrappers) recognize these to flip status to online.
+    println!("[ServerMain/INFO]: Starting minecraft server version {VERSION_NAME}");
     let shutdown = Arc::new(AtomicBool::new(false));
 
-    // Support the literal `stop` console command alongside Unix signal handlers.
-    start_console_stop_reader(Arc::clone(&shutdown));
+    // Console stdin (panel/Pterodactyl): `stop` plus server commands.
+    start_console_reader(Arc::clone(&shutdown), play_server.clone());
 
     let listener = bind_with_retry(address, &shutdown)?;
 
@@ -126,11 +135,15 @@ fn listen_inner(
         .map(|server| server.start_world_tick_loop())
         .transpose()?;
     println!(
-        "Horizon protocol listener bound to {}; type `stop` in console to stop accepting connections",
+        "[ServerMain/INFO]: Starting Minecraft server on {}",
         listener.local_addr()?
     );
     println!(
-        "Done! BorizonServer pronto, escutando na porta {} — pode entrar.",
+        "Done ({:.3}s)! For help, type \"help\"",
+        started.elapsed().as_secs_f64()
+    );
+    println!(
+        "BorizonServer pronto, escutando na porta {} — pode entrar.",
         listener.local_addr()?.port()
     );
 
@@ -304,16 +317,32 @@ fn finish_listener_shutdown(
     }
 }
 
-/// Spawn the manual console shutdown reader for the literal `stop` command.
-fn start_console_stop_reader(flag: Arc<std::sync::atomic::AtomicBool>) {
+/// Console reader: panel stdin reaches the engine like vanilla.
+/// `stop` shuts down; other lines run as server commands (op/give/
+/// gamemode/list/help/say) against the live world, answer on stdout.
+/// Unknown commands are logged, never silently ignored.
+fn start_console_reader(
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    play_server: Option<Arc<PlayServer>>,
+) {
     thread::Builder::new()
         .name("borizon-console".into())
         .spawn(move || {
             use std::io::BufRead;
             for line in std::io::stdin().lock().lines() {
-                if matches!(line.as_deref(), Ok("stop")) {
+                let Ok(line) = line else { continue };
+                let line = line.trim().trim_start_matches('/');
+                if line.is_empty() {
+                    continue;
+                }
+                if line == "stop" {
+                    println!("[ServerMain/INFO]: Stopping the server");
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
                     return;
+                }
+                match &play_server {
+                    Some(server) => println!("[Server] {}", server.console_command(line)),
+                    None => println!("[Server] Unknown command: {line}"),
                 }
             }
         })
@@ -554,7 +583,7 @@ mod tests {
         // so the worker is still active after the accept loop sees shutdown.
         client.write_all(&[1]).unwrap();
         std::thread::sleep(Duration::from_millis(150));
-        let started = std::time::Instant::now();
+        let started = *PROCESS_START.get_or_init(std::time::Instant::now);
         shutdown.store(true, Ordering::SeqCst);
         server.join().unwrap().unwrap();
         assert!(started.elapsed() >= Duration::from_secs(4));

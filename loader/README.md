@@ -17,12 +17,14 @@ Na primeira vez ele:
 
 1. baixa o binário do BorizonServer e as ferramentas de exportação do
    release público (`RochaProjects/BorizonServer`), conferindo sha256;
-2. baixa o **server jar oficial 26.3 da Mojang** e gera os `resources/`
+2. baixa o **server jar oficial 26.3 da Mojang** e gera os resources em `.borizon/resources/` (cache)
    localmente com os exportadores do repo — dado Mojang não é
    redistribuído no release;
 3. cria `eula.txt` e `server.properties` se faltarem
    (`online-mode=false`, porta 25565);
-4. sobe o servidor repassando console e sinais (`stop` funciona).
+4. sobe o servidor repassando console e sinais. Console aceita
+   `op`, `deop`, `give <jogador> <item>`, `gamemode`, `list`, `say`,
+   `help` e `stop`, como no vanilla.
 
 Nas próximas vezes, se já estiver atualizado, sobe direto sem baixar nada.
 Se o GitHub estiver fora do ar e já houver instalação, sobe a existente.
@@ -42,6 +44,24 @@ Se o GitHub estiver fora do ar e já houver instalação, sobe a existente.
 
 Args: `--version=<tag>`, `--port=<porta>`, `--force-update` e, depois de
 `--`, args direto para o binário do servidor.
+
+## Host com proxy de hibernação (msh e similares)
+
+Padrão é vanilla: o servidor escuta na porta do `SERVER_PORT`/
+`server.properties`, como qualquer servidor Minecraft.
+
+Algumas hosts seguram a porta pública com um proxy de hibernação e
+esperam o servidor numa porta interna **alocada no painel**. Nesse caso,
+crie uma segunda alocação no painel e ponha a porta dela em
+`borizon-loader.properties` (arquivo criado pelo loader na raiz; o
+painel não reescreve esse arquivo, diferente do `server.properties`):
+
+```properties
+internal-port=<porta da segunda alocação>
+```
+
+O loader aplica essa porta a cada boot. Sem isso, se a porta pública já
+estiver ocupada pelo proxy, ele sobe em 25565 e avisa no log.
 
 Download que falha ou checksum que não bate **não apaga** a instalação boa
 anterior: a troca só acontece depois de baixar, verificar e extrair.

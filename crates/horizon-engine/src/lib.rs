@@ -179,6 +179,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
 
 /// Run the bootstrap command in the current directory.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
+    let _ = status::PROCESS_START.set(std::time::Instant::now());
     let command = parse_args(args)?;
     match command {
         Command::Help => Ok(HELP.into()),
@@ -278,7 +279,10 @@ fn run_default_server() -> Result<String, String> {
     } else {
         format!("{host}:{}", properties.server_port)
     };
-    let resources = std::sync::Arc::new(resources::load(Path::new("resources"))?);
+    let resources_dir = std::env::var_os("BORIZON_RESOURCES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("resources"));
+    let resources = std::sync::Arc::new(resources::load(&resources_dir)?);
     let world_root = PathBuf::from(&properties.level_name);
     let world = play::PreparedPlayWorld::build_with_settings(
         resources.clone(),

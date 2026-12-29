@@ -32721,6 +32721,63 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // PumpkinBlock.useItemOn with shears: carve it, dropping
+    // 4 pumpkin seeds, facing the player.
+    if held_item.as_deref() == Some("minecraft:shears")
+        && let Some(state) = block_state_at(world, &runtime, pos)
+        && state.name == "minecraft:pumpkin"
+    {
+        let facing = match player.yaw {
+            yaw if (-45.0..45.0).contains(&yaw) => "north",
+            yaw if (45.0..135.0).contains(&yaw) => "east",
+            yaw if (-135.0..-45.0).contains(&yaw) => "west",
+            _ => "south",
+        };
+        let mut next = state.clone();
+        next.name = "minecraft:carved_pumpkin".to_owned();
+        next.properties = Default::default();
+        next.properties.insert("facing".into(), facing.into());
+        if let Ok(state_id) = world.resources.registry.resolve(&next) {
+            runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the PLAY Overworld is registered")
+                .resident_mut()
+                .set_block(&world.resources.behaviours, pos, state_id, 3);
+        }
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        if let Some(stack) = item_stack_by_name(world, "minecraft:pumpkin_seeds", 4) {
+            let _ = world.item_entities.spawn(stack, at, [0.0, 0.2, 0.0]);
+        }
+        world.publish_named_sound(at, "minecraft:block.pumpkin.carve", 1.0, 1.0)?;
+        if player.game_mode != 1 && action.hand == 0 {
+            let mut random = world
+                .loot_random
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            player.inventory.damage_hotbar_tool_with_unbreaking(
+                player.selected_slot,
+                1,
+                world.resources.loot.max_damage("minecraft:shears"),
+                world.resources.unbreaking_enchantment_id,
+                &mut *random,
+            );
+        }
+        let changes = runtime.take_block_changes();
+        let events = runtime.take_level_events();
+        drop(runtime);
+        world.publish_block_changes(changes)?;
+        world.publish_level_events(events)?;
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after carving: {error}"))?;
+        return Ok(());
+    }
     // SweetBerryBushBlock / CaveVines harvest: age 2-3 bush drops
     // 1-2 berries (2-3 at age 3) and resets to age 1; cave vines
     // with berries drop one glow berry and lose the berries.

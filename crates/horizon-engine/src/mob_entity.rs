@@ -1864,6 +1864,9 @@ pub(crate) struct MobEntity {
     pub(crate) ram_until: u64,
     pub(crate) ram_cooldown_until: u64,
     pub(crate) ram_target: [f64; 3],
+    /// Camel sitting pose and the age it last changed. Runtime only.
+    pub(crate) camel_sitting: bool,
+    pub(crate) pose_change_age: u64,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2288,6 +2291,8 @@ impl MobEntityStore {
                 ram_until: 0,
                 ram_cooldown_until: 0,
                 ram_target: [0.0; 3],
+                camel_sitting: false,
+                pose_change_age: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2423,6 +2428,8 @@ impl MobEntityStore {
                 ram_until: 0,
                 ram_cooldown_until: 0,
                 ram_target: [0.0; 3],
+                camel_sitting: false,
+                pose_change_age: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -3151,6 +3158,14 @@ impl MobEntityStore {
             mob.ram_until = until;
             mob.ram_cooldown_until = cooldown_until;
             mob.ram_target = target;
+        }
+    }
+
+    pub(crate) fn set_camel_sitting(&self, id: i32, sitting: bool, age: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.camel_sitting = sitting;
+            mob.pose_change_age = age;
         }
     }
 

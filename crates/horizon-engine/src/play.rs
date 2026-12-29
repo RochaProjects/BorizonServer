@@ -5789,6 +5789,40 @@ impl PlayServer {
                             }
                         }
                     }
+                    // Camel RandomSitting: after 400 ticks in a pose,
+                    // 1/4 per tick to sit or stand; water stands it
+                    // up at once; sitting camels refuse to move.
+                    if matches!(
+                        mob.kind.as_str(),
+                        "minecraft:camel" | "minecraft:camel_husk"
+                    ) {
+                        if mob.camel_sitting && mob.in_water {
+                            world
+                                .mob_entities
+                                .set_camel_sitting(mob.id, false, mob.age_ticks);
+                        } else if mob.on_ground
+                            && !mob.in_water
+                            && mob.age_ticks.saturating_sub(mob.pose_change_age) >= 400
+                        {
+                            let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                                ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                            if roll % 4 == 0 {
+                                world.mob_entities.set_camel_sitting(
+                                    mob.id,
+                                    !mob.camel_sitting,
+                                    mob.age_ticks,
+                                );
+                            }
+                        }
+                        if mob.camel_sitting {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw: mob.yaw,
+                            });
+                        }
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
                     // phase runs vanilla's look goals: LookAtPlayer
@@ -34694,6 +34728,24 @@ fn send_mob_metadata(
             18,
             entity_data::serializer::ARMADILLO_STATE,
             EntityDataValue::Id(i32::from(mob.armadillo_state)),
+        ));
+    }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:camel" | "minecraft:camel_husk"
+    ) && previous.map_or(mob.pose_change_age != 0, |prev| {
+        prev.camel_sitting != mob.camel_sitting || prev.pose_change_age != mob.pose_change_age
+    }) {
+        // Camel.LAST_POSE_CHANGE_TICK (20), negative while sitting.
+        let tick = mob.pose_change_age as i64;
+        values.push((
+            20,
+            entity_data::serializer::LONG,
+            EntityDataValue::Long(if mob.camel_sitting {
+                -tick.max(1)
+            } else {
+                tick
+            }),
         ));
     }
     if mob.kind == "minecraft:bee" {

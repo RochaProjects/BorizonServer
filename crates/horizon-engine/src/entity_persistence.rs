@@ -1091,6 +1091,8 @@ mod tests {
             ram_until: 0,
             ram_cooldown_until: 0,
             ram_target: [0.0; 3],
+            camel_sitting: false,
+            pose_change_age: 0,
             beam_target: 0,
             beam_charge: 0,
             spell_id: 0,

@@ -21660,6 +21660,15 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
                     &[CmdLit("loot", &[CmdArg("lootTable", 52, &[], &[])])],
                 )],
             ),
+            CmdLit(
+                "mine",
+                &[CmdArg(
+                    "targetPos",
+                    10,
+                    &[],
+                    &[CmdArg("tool", 14, &[], &[])],
+                )],
+            ),
         ],
     ),
     // /playsound <sound> [source [targets [pos [volume [pitch
@@ -24696,11 +24705,79 @@ fn handle_chat_command(
                             _ => None,
                         }
                     }
+                    Some("mine") => {
+                        let origin = player.position;
+                        let coords: Option<Vec<f64>> = args
+                            .get(2..5)
+                            .map(|words| {
+                                words
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(axis, word)| {
+                                        if let Some(rest) = word.strip_prefix('~') {
+                                            if rest.is_empty() {
+                                                Some(origin[axis])
+                                            } else {
+                                                rest.parse::<f64>()
+                                                    .ok()
+                                                    .map(|delta| origin[axis] + delta)
+                                            }
+                                        } else {
+                                            word.parse().ok()
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .flatten();
+                        coords.map(|coords| {
+                            (
+                                3,
+                                [coords[0], coords[1], coords[2]],
+                                String::new(),
+                            )
+                        })
+                    }
                     _ => None,
                 };
                 match parsed {
                     Some((mode, position, table)) => {
-                        let drops = {
+                        let drops = if mode == 3 {
+                            let pos = BlockPos::new(
+                                position[0].floor() as i32,
+                                position[1].floor() as i32,
+                                position[2].floor() as i32,
+                            );
+                            let state = {
+                                let runtime = world
+                                    .runtime
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                block_state_at(world, &runtime, pos)
+                            };
+                            match state {
+                                Some(state) => {
+                                    let table = format!(
+                                        "minecraft:blocks/{}",
+                                        state.name.trim_start_matches("minecraft:")
+                                    );
+                                    let context = BlockLootContext {
+                                        block: state.name.clone(),
+                                        properties: state.properties.iter().map(|(k,v)|(k.clone(),v.clone())).collect(),
+                                        this_entity: true,
+                                        ..BlockLootContext::default()
+                                    };
+                                    let mut random = world
+                                        .loot_random
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    world
+                                        .resources
+                                        .loot
+                                        .roll_block(&table, &mut *random, &context)
+                                }
+                                None => Vec::new(),
+                            }
+                        } else {
                             let mut random = world
                                 .loot_random
                                 .lock()
@@ -24808,7 +24885,11 @@ fn handle_chat_command(
                         } else {
                             format!(
                                 "{} {given} items from loot table [{table}]",
-                                if mode == 2 { "Inserted" } else { "Spawned" }
+                                match mode {
+                                    2 => "Inserted",
+                                    3 => "Mined",
+                                    _ => "Spawned",
+                                }
                             )
                         }
                     }

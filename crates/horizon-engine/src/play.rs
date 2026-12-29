@@ -9168,6 +9168,14 @@ impl PlayServer {
                                     convert_mob(world, &mob, "minecraft:witch");
                                     continue;
                                 }
+                                "minecraft:mooshroom" => {
+                                    // Lightning swaps red/brown.
+                                    world.mob_entities.set_wool_color(
+                                        mob.id,
+                                        if mob.wool_color == 12 { 14 } else { 12 },
+                                    );
+                                    continue;
+                                }
                                 _ => {}
                             }
                             if mob.kind == "minecraft:creeper" {

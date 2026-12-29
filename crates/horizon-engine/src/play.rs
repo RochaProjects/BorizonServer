@@ -21495,7 +21495,7 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
     (
         "team",
         &[
-            CmdLit("list", &[]),
+            CmdLit("list", &[CmdArg("team", 33, &[], &[])]),
             CmdLit("add", &[CmdArg("team", 5, &[0], &[])]),
             CmdLit("remove", &[CmdArg("team", 33, &[], &[])]),
             CmdLit("join", &[CmdArg("team", 33, &[], TEAM_MEMBER)]),
@@ -24428,12 +24428,33 @@ fn handle_chat_command(
                             .teams
                             .lock()
                             .unwrap_or_else(|error| error.into_inner());
-                        if teams.is_empty() {
-                            "There are no teams".to_string()
-                        } else {
-                            let mut names: Vec<_> = teams.keys().cloned().collect();
-                            names.sort();
-                            format!("There are {} teams: {}", names.len(), names.join(", "))
+                        match args.get(2) {
+                            Some(name) => match teams.get(*name) {
+                                Some(team) => {
+                                    let mut members = team.members.clone();
+                                    members.sort();
+                                    if members.is_empty() {
+                                        format!("Team [{name}] has no members")
+                                    } else {
+                                        format!(
+                                            "Team [{name}] has {} members: {}",
+                                            members.len(),
+                                            members.join(", ")
+                                        )
+                                    }
+                                }
+                                None => "Unknown team".to_string(),
+                            },
+                            None if teams.is_empty() => "There are no teams".to_string(),
+                            None => {
+                                let mut names: Vec<_> = teams.keys().cloned().collect();
+                                names.sort();
+                                format!(
+                                    "There are {} teams: {}",
+                                    names.len(),
+                                    names.join(", ")
+                                )
+                            }
                         }
                     }
                     (Some("remove"), Some(world)) => match args.get(2) {

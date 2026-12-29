@@ -16720,6 +16720,19 @@ fn drain_advancement_triggers(
                                 })
                     })
                 }
+                // RideEntityInLavaTrigger: riding a strider with
+                // lava at/below the player's feet.
+                "minecraft:ride_entity_in_lava" => {
+                    location_due
+                        && player.riding.is_some_and(|vehicle| {
+                            world
+                                .mob_entities
+                                .get(vehicle)
+                                .is_some_and(|mob| mob.kind == "minecraft:strider")
+                        })
+                        && (feet_block.as_deref() == Some("minecraft:lava")
+                            || stepping_on.as_deref() == Some("minecraft:lava"))
+                }
                 // TickTrigger fires every tick (recipe root).
                 "minecraft:tick" => location_due,
                 // EffectsChangedTrigger: every listed effect active

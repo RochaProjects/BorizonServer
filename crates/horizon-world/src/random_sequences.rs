@@ -108,6 +108,28 @@ impl RandomSequences {
         result
     }
 
+    /// `/random reset`: recreate one sequence from a seed (the low
+    /// 32 bits act as the salt) and the include flags.
+    pub fn reset(
+        &mut self,
+        id: &str,
+        world_seed: i64,
+        seed: i64,
+        include_world_seed: bool,
+        include_sequence_id: bool,
+    ) {
+        self.sequences.insert(
+            id.to_owned(),
+            create(
+                id,
+                world_seed,
+                seed as i32,
+                include_world_seed,
+                include_sequence_id,
+            ),
+        );
+    }
+
     pub fn is_empty(&self) -> bool {
         self.sequences.is_empty()
     }

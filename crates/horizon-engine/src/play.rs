@@ -18219,8 +18219,28 @@ const GAMEMODE_TREE: &[CommandSpec] = &[
 const WEATHER_DURATION: &[CommandSpec] = &[CmdArg("duration", 3, &[0], &[])];
 const WHITELIST_TARGET: &[CommandSpec] = &[CmdArg("target", 7, &[], &[])];
 const TITLE_TEXT: &[CommandSpec] = &[CmdArg("text", 20, &[], &[])];
-/// minecraft:int_range = 39, no properties.
-const RANDOM_RANGE: &[CommandSpec] = &[CmdArg("range", 39, &[], &[])];
+/// minecraft:int_range = 39; optional sequence id
+/// (minecraft:resource_location = 36).
+const RANDOM_SEQUENCE: &[CommandSpec] = &[CmdArg("sequence", 36, &[], &[])];
+const RANDOM_RANGE: &[CommandSpec] = &[CmdArg("range", 39, &[], RANDOM_SEQUENCE)];
+/// /random reset <sequence> [seed] [includeWorldSeed]
+/// [includeSequenceId]: long = 4, bool = 0.
+const RANDOM_RESET: &[CommandSpec] = &[CmdArg(
+    "sequence",
+    36,
+    &[],
+    &[CmdArg(
+        "seed",
+        4,
+        &[0],
+        &[CmdArg(
+            "includeWorldSeed",
+            0,
+            &[],
+            &[CmdArg("includeSequenceId", 0, &[], &[])],
+        )],
+    )],
+)];
 
 /// /forceload add|remove <x> <z> [to <x> <z>] (block coords, as
 /// implemented; no `~` column_pos).
@@ -18631,11 +18651,14 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
             ),
         ],
     ),
-    // /random value|roll <range> (minecraft:int_range; the
-    // optional sequence argument is not implemented)
+    // /random value|roll <range> [sequence] | reset <sequence> ...
     (
         "random",
-        &[CmdLit("value", RANDOM_RANGE), CmdLit("roll", RANDOM_RANGE)],
+        &[
+            CmdLit("value", RANDOM_RANGE),
+            CmdLit("roll", RANDOM_RANGE),
+            CmdLit("reset", RANDOM_RESET),
+        ],
     ),
     // /advancement grant|revoke <targets> everything |
     // only <id> [criterion] | from|through|until <id>
@@ -21514,8 +21537,39 @@ fn handle_chat_command(
             }
         }
         "random" => {
-            // Vanilla /random value <range>|roll <range>.
-            match (args.get(1).copied(), args.get(2), world) {
+            // Vanilla /random value|roll <range> [sequence] and
+            // /random reset <sequence> [seed] [includeWorldSeed]
+            // [includeSequenceId].
+            if args.get(1).copied() == Some("reset") {
+                match (args.get(2), world) {
+                    (Some(sequence), Some(world)) => {
+                        let seed = args
+                            .get(3)
+                            .and_then(|value| value.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        let include_world = args.get(4).copied() != Some("false");
+                        let include_id = args.get(5).copied() != Some("false");
+                        let mut sequences = world
+                            .random_sequences
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        sequences.reset(
+                            sequence,
+                            world.world_seed,
+                            seed,
+                            include_world,
+                            include_id,
+                        );
+                        let _ = horizon_world::world_saved_data::WorldSavedData::new(
+                            &world.world_root,
+                        )
+                        .save_random_sequences(&sequences);
+                        format!("Reset random sequence {sequence}")
+                    }
+                    _ => "Unknown or incomplete command: /random".to_string(),
+                }
+            } else {
+                match (args.get(1).copied(), args.get(2), world) {
                 (Some("value" | "roll"), Some(range), Some(world)) => {
                     // minecraft:int_range forms: `5`, `5..10`, `5..`,
                     // `..10` (open ends are the i32 bounds, as vanilla).
@@ -21544,7 +21598,22 @@ fn handle_chat_command(
                     };
                     match bounds {
                         Some((min, max)) if max >= min => {
-                            let roll = {
+                            let roll = if let Some(sequence) = args.get(3) {
+                                use horizon_core::random::RandomSource as _;
+                                let mut sequences = world
+                                    .random_sequences
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let value = sequences
+                                    .get(sequence, world.world_seed)
+                                    .next_double();
+                                let _ =
+                                    horizon_world::world_saved_data::WorldSavedData::new(
+                                        &world.world_root,
+                                    )
+                                    .save_random_sequences(&sequences);
+                                value
+                            } else {
                                 let mut random = world
                                     .loot_random
                                     .lock()
@@ -21557,7 +21626,8 @@ fn handle_chat_command(
                         _ => "Unknown or incomplete command: /random".to_string(),
                     }
                 }
-                _ => "Unknown or incomplete command: /random".to_string(),
+                    _ => "Unknown or incomplete command: /random".to_string(),
+                }
             }
         }
         "kick" => {
@@ -38803,14 +38873,22 @@ mod tests {
         }
         // /random value|roll <range>: minecraft:int_range.
         let random = by_name("random");
-        assert_eq!(child_names(random), ["value", "roll"]);
-        for verb in &random.children {
+        assert_eq!(child_names(random), ["value", "roll", "reset"]);
+        for verb in &random.children[..2] {
             let verb = &tree.nodes[*verb as usize];
             let range = &tree.nodes[verb.children[0] as usize];
             assert_eq!(range.name, "range");
             assert_eq!(range.parser, Some((39, Vec::new())), "{} range", verb.name);
-            assert!(range.children.is_empty(), "{} end", verb.name);
+            let sequence = &tree.nodes[range.children[0] as usize];
+            assert_eq!(sequence.name, "sequence");
+            assert_eq!(sequence.parser, Some((36, Vec::new())));
         }
+        let reset = &tree.nodes[random.children[2] as usize];
+        let sequence = &tree.nodes[reset.children[0] as usize];
+        assert_eq!(sequence.parser, Some((36, Vec::new())));
+        let seed = &tree.nodes[sequence.children[0] as usize];
+        assert_eq!(seed.name, "seed");
+        assert_eq!(seed.parser, Some((4, vec![0])));
         // /gamerule offers exactly the catalog rules without
         // experimental features, each a literal whose only child is
         // the value parser the handler enforces (bool, or integer

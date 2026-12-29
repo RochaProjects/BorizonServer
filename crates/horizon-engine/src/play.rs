@@ -9781,6 +9781,38 @@ impl PlayServer {
                         outcome.position,
                         if outcome.died { "death" } else { "hurt" },
                     )?;
+                    if projectile.kind == "minecraft:trident" && projectile.channeling {
+                        let thundering = world
+                            .weather
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .thundering;
+                        if thundering {
+                            let _ = world.publish_named_sound(
+                                mob.position,
+                                "minecraft:entity.lightning_bolt.thunder",
+                                10000.0,
+                                1.0,
+                            );
+                            world.player_broadcast.queue_trigger(
+                                projectile.owner_id,
+                                "minecraft:channeled_lightning",
+                                Some(mob.kind.clone()),
+                                None,
+                                false,
+                            );
+                            match mob.kind.as_str() {
+                                "minecraft:pig" => {
+                                    convert_mob(world, &mob, "minecraft:zombified_piglin")
+                                }
+                                "minecraft:villager" => convert_mob(world, &mob, "minecraft:witch"),
+                                "minecraft:creeper" => world.mob_entities.set_powered(mob.id),
+                                _ => {}
+                            }
+                            world.mob_entities.ignite(mob.id, 160);
+                            let _ = world.mob_entities.hurt(mob.id, 5.0, [0.0; 3]);
+                        }
+                    }
                     if outcome.died {
                         // Projectile kill credit for the shooter.
                         world.player_broadcast.queue_trigger(
@@ -29578,18 +29610,22 @@ fn start_food_use(
                 player.entity_id,
                 None,
             )?;
-            if trident && player.game_mode != 1 {
+            if trident {
                 // The thrown stack rides the entity: pickup stuck, and
                 // Loyalty flies it back to the thrower.
                 let loyalty = PlayerInventory::stack_enchantment_level(
                     &stack,
                     world.resources.loyalty_enchantment_id,
                 );
+                let channeling = PlayerInventory::stack_enchantment_level(
+                    &stack,
+                    world.resources.channeling_enchantment_id,
+                ) > 0;
                 let mut thrown = stack.clone();
                 thrown.count = 1;
                 world
                     .projectile_entities
-                    .attach_trident(thrown_id, loyalty, thrown);
+                    .attach_trident(thrown_id, loyalty, channeling, thrown);
             }
             if player.game_mode != 1 {
                 if trident {

@@ -37,6 +37,8 @@ pub(crate) struct ProjectileEntity {
     /// stack, the stack itself for pickup/return, and the arrow state the
     /// return keys on. Other projectiles keep the defaults.
     pub(crate) loyalty: i32,
+    /// Channeling trident: lightning on hit during thunder.
+    pub(crate) channeling: bool,
     pub(crate) return_stack: Option<Stack>,
     /// `ThrownTrident.dealtDamage`: hit an entity, or stuck past 4 ticks.
     pub(crate) dealt_damage: bool,
@@ -135,6 +137,7 @@ impl ProjectileEntityStore {
                     MAX_AGE_TICKS
                 },
                 loyalty: 0,
+                channeling: false,
                 return_stack: None,
                 dealt_damage: false,
                 in_ground_time: 0,
@@ -162,10 +165,11 @@ impl ProjectileEntityStore {
 
     /// Attach the thrown trident's stack and Loyalty level so it can be
     /// picked up stuck or fly back to its owner.
-    pub(crate) fn attach_trident(&self, id: i32, loyalty: i32, stack: Stack) {
+    pub(crate) fn attach_trident(&self, id: i32, loyalty: i32, channeling: bool, stack: Stack) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(projectile) = store.projectiles.get_mut(&id) {
             projectile.loyalty = loyalty;
+            projectile.channeling = channeling;
             projectile.return_stack = Some(stack);
         }
     }
@@ -390,7 +394,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        store.attach_trident(id, 3, Stack::new(1, 1));
+        store.attach_trident(id, 3, false, Stack::new(1, 1));
         // Stuck past 4 ticks: dealt damage, Loyalty may call it back.
         store
             .tick(|projectile, _| Ok(Some((projectile.position, true))))

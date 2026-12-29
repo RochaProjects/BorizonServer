@@ -1873,6 +1873,13 @@ pub(crate) struct MobEntity {
     pub(crate) has_egg: bool,
     pub(crate) laying_egg: bool,
     pub(crate) lay_since: u64,
+    /// Sniffer state (0 idle, 1 happy, 2 scenting, 3 sniffing,
+    /// 4 searching, 5 digging, 6 rising), when it started, the dig
+    /// target and sniff cooldown end. Runtime only.
+    pub(crate) sniffer_state: u8,
+    pub(crate) sniffer_since: u64,
+    pub(crate) dig_target: Option<[i32; 3]>,
+    pub(crate) sniff_cooldown_until: u64,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2303,6 +2310,10 @@ impl MobEntityStore {
                 has_egg: false,
                 laying_egg: false,
                 lay_since: 0,
+                sniffer_state: 0,
+                sniffer_since: 0,
+                dig_target: None,
+                sniff_cooldown_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2444,6 +2455,10 @@ impl MobEntityStore {
                 has_egg: false,
                 laying_egg: false,
                 lay_since: 0,
+                sniffer_state: 0,
+                sniffer_since: 0,
+                dig_target: None,
+                sniff_cooldown_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -3197,6 +3212,23 @@ impl MobEntityStore {
             mob.has_egg = has_egg;
             mob.laying_egg = laying_egg;
             mob.lay_since = lay_since;
+        }
+    }
+
+    pub(crate) fn set_sniffer(
+        &self,
+        id: i32,
+        state: u8,
+        since: u64,
+        dig_target: Option<[i32; 3]>,
+        cooldown_until: u64,
+    ) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.sniffer_state = state;
+            mob.sniffer_since = since;
+            mob.dig_target = dig_target;
+            mob.sniff_cooldown_until = cooldown_until;
         }
     }
 

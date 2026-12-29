@@ -5968,6 +5968,149 @@ impl PlayServer {
                             }
                         }
                     }
+                    // Sniffer brain cycle: scenting, sniffing,
+                    // searching for diggable ground, digging up a
+                    // seed, rising, feeling happy; sniff cooldown
+                    // 9600 ticks after a dig.
+                    if mob.kind == "minecraft:sniffer" && !mob.baby && !mob.in_water {
+                        let feet = [
+                            mob.position[0].floor() as i32,
+                            mob.position[1].floor() as i32,
+                            mob.position[2].floor() as i32,
+                        ];
+                        let in_state = mob.age_ticks.saturating_sub(mob.sniffer_since);
+                        let set = |state: u8, target: Option<[i32; 3]>, cooldown: u64| {
+                            world.mob_entities.set_sniffer(
+                                mob.id,
+                                state,
+                                mob.age_ticks,
+                                target,
+                                cooldown,
+                            );
+                        };
+                        match mob.sniffer_state {
+                            0 => {
+                                if mob.age_ticks >= mob.sniff_cooldown_until {
+                                    let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                                        ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                                    if roll % 200 == 0 {
+                                        set(2, None, mob.sniff_cooldown_until);
+                                    }
+                                }
+                            }
+                            2 if in_state >= 40 => {
+                                set(3, None, mob.sniff_cooldown_until);
+                            }
+                            3 if in_state >= 40 => {
+                                // Nearest diggable block within 16.
+                                let mut best: Option<(i32, [i32; 3])> = None;
+                                for dx in -16..=16 {
+                                    for dz in -16..=16 {
+                                        for dy in -2..=1 {
+                                            let pos = BlockPos::new(
+                                                feet[0] + dx,
+                                                feet[1] + dy,
+                                                feet[2] + dz,
+                                            );
+                                            if !resident.level().is_loaded(pos) {
+                                                continue;
+                                            }
+                                            let name = world
+                                                .resources
+                                                .registry
+                                                .state(resident.level().block_state(pos))
+                                                .map(|state| state.name.to_string())
+                                                .unwrap_or_default();
+                                            if world.resources.loot.in_tag(
+                                                "block",
+                                                "minecraft:sniffer_diggable_block",
+                                                &name,
+                                            ) {
+                                                let d = dx * dx + dz * dz;
+                                                if best.is_none_or(|(bd, _)| d < bd) {
+                                                    best = Some((d, [pos.x, pos.y, pos.z]));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                match best {
+                                    Some((_, target)) => {
+                                        set(4, Some(target), mob.sniff_cooldown_until);
+                                    }
+                                    None => {
+                                        set(0, None, mob.age_ticks + 600);
+                                    }
+                                }
+                            }
+                            4 => {
+                                if let Some(target) = mob.dig_target {
+                                    let dx = f64::from(target[0]) + 0.5 - mob.position[0];
+                                    let dz = f64::from(target[2]) + 0.5 - mob.position[2];
+                                    let horizontal = (dx * dx + dz * dz).sqrt();
+                                    if horizontal < 2.0 {
+                                        set(5, Some(target), mob.sniff_cooldown_until);
+                                    } else if in_state > 400 {
+                                        set(0, None, mob.age_ticks + 600);
+                                    } else {
+                                        return Some(crate::mob_entity::MobSteer {
+                                            velocity: [
+                                                dx / horizontal * 0.14,
+                                                dz / horizontal * 0.14,
+                                            ],
+                                            vertical_velocity: None,
+                                            jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                        });
+                                    }
+                                } else {
+                                    set(0, None, mob.age_ticks + 600);
+                                }
+                            }
+                            5 => {
+                                if in_state >= 100 {
+                                    let seed = if mob.uuid % 2 == 0 {
+                                        "minecraft:torchflower_seeds"
+                                    } else {
+                                        "minecraft:pitcher_pod"
+                                    };
+                                    if let Some(stack) = item_stack_by_name(world, seed, 1) {
+                                        let _ = world.item_entities.spawn(
+                                            stack,
+                                            [
+                                                mob.position[0],
+                                                mob.position[1] + 0.5,
+                                                mob.position[2],
+                                            ],
+                                            [0.0, 0.2, 0.0],
+                                        );
+                                    }
+                                    let _ = world.publish_named_sound(
+                                        mob.position,
+                                        "minecraft:entity.sniffer.drop_seed",
+                                        1.0,
+                                        1.0,
+                                    );
+                                    set(6, None, mob.age_ticks + 9600);
+                                }
+                            }
+                            6 if in_state >= 40 => {
+                                set(1, None, mob.sniff_cooldown_until);
+                            }
+                            1 if in_state >= 40 => {
+                                set(0, None, mob.sniff_cooldown_until);
+                            }
+                            _ => {}
+                        }
+                        if mob.sniffer_state != 0 && mob.sniffer_state != 4 {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw: mob.yaw,
+                            });
+                        }
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
                     // phase runs vanilla's look goals: LookAtPlayer
@@ -8690,29 +8833,6 @@ impl PlayServer {
                         [0.0, 0.2, 0.0],
                     );
                 }
-            }
-        }
-        // Sniffer digs up ancient seeds periodically.
-        for mob in world.mob_entities.all() {
-            if mob.kind == "minecraft:sniffer" && mob.age_ticks % 6000 == 3000 {
-                let seed = if mob.uuid % 2 == 0 {
-                    "minecraft:torchflower_seeds"
-                } else {
-                    "minecraft:pitcher_pod"
-                };
-                if let Some(stack) = item_stack_by_name(world, seed, 1) {
-                    let _ = world.item_entities.spawn(
-                        stack,
-                        [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
-                        [0.0, 0.2, 0.0],
-                    );
-                }
-                world.publish_named_sound(
-                    mob.position,
-                    "minecraft:entity.sniffer.digging",
-                    1.0,
-                    1.0,
-                )?;
             }
         }
         // Johnny vindicator attacks every mob it reaches.
@@ -34917,6 +35037,18 @@ fn send_mob_metadata(
                 EntityDataValue::Bool(mob.laying_egg),
             ));
         }
+    }
+    if mob.kind == "minecraft:sniffer"
+        && previous.map_or(mob.sniffer_state != 0, |prev| {
+            prev.sniffer_state != mob.sniffer_state
+        })
+    {
+        // Sniffer.DATA_STATE (18).
+        values.push((
+            18,
+            entity_data::serializer::SNIFFER_STATE,
+            EntityDataValue::Id(i32::from(mob.sniffer_state)),
+        ));
     }
     if mob.kind == "minecraft:bee" {
         // Bee.DATA_FLAGS_ID (18): stung 4, nectar 8.

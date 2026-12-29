@@ -16586,6 +16586,44 @@ fn drain_advancement_triggers(
             .and_then(|state| world.resources.registry.state(state))
             .map(|block| block.name.clone())
     };
+    // AvoidVibrationTrigger approximation: sneaking near a sculk
+    // sensor/shrieker (vibration listeners are not simulated).
+    let sculk_listener_near = location_due && player.input_flags & 0x20 != 0 && {
+        let center = BlockPos::new(
+            player.position[0].floor() as i32,
+            player.position[1].floor() as i32,
+            player.position[2].floor() as i32,
+        );
+        let runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        runtime
+            .dimension("minecraft:overworld")
+            .is_some_and(|dimension| {
+                let level = dimension.resident().level();
+                (-8..=8).any(|dx| {
+                    (-8..=8).any(|dy| {
+                        (-8..=8).any(|dz| {
+                            let pos = BlockPos::new(center.x + dx, center.y + dy, center.z + dz);
+                            level.is_loaded(pos)
+                                && world
+                                    .resources
+                                    .registry
+                                    .state(level.block_state(pos))
+                                    .is_some_and(|block| {
+                                        matches!(
+                                            block.name.as_str(),
+                                            "minecraft:sculk_sensor"
+                                                | "minecraft:calibrated_sculk_sensor"
+                                                | "minecraft:sculk_shrieker"
+                                        )
+                                    })
+                        })
+                    })
+                })
+            })
+    };
     if location_due {
         let levitating = player
             .active_effects
@@ -16742,6 +16780,7 @@ fn drain_advancement_triggers(
                         && (feet_block.as_deref() == Some("minecraft:lava")
                             || stepping_on.as_deref() == Some("minecraft:lava"))
                 }
+                "minecraft:avoid_vibration" => sculk_listener_near,
                 // TickTrigger fires every tick (recipe root).
                 "minecraft:tick" => location_due,
                 // EffectsChangedTrigger: every listed effect active

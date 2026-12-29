@@ -17566,6 +17566,34 @@ fn advance_player_survival(
     };
     advance_food_use(writer, player, world)?;
     advance_status_effects(writer, player, world)?;
+    // FishingHook tick: the hook discards itself when the owner no
+    // longer holds a fishing rod or is over 32 blocks away.
+    if let Some(bobber_id) = player.fishing_bobber {
+        let holds_rod = [0, 1].iter().any(|hand| {
+            player
+                .inventory
+                .hand(*hand, player.selected_slot)
+                .is_some_and(|stack| {
+                    world.resources.item_ids.name(stack.item) == Some("minecraft:fishing_rod")
+                })
+        });
+        let too_far = world
+            .projectile_entities
+            .all()
+            .into_iter()
+            .find(|projectile| projectile.id == bobber_id)
+            .is_none_or(|bobber| {
+                (0..3)
+                    .map(|axis| (bobber.position[axis] - player.position[axis]).powi(2))
+                    .sum::<f64>()
+                    > 1024.0
+            });
+        if !holds_rod || too_far {
+            world.projectile_entities.remove(bobber_id);
+            player.fishing_bobber = None;
+            player.fishing_bite = None;
+        }
+    }
     let (natural_regeneration, drowning_damage_enabled) = {
         let runtime = world
             .runtime

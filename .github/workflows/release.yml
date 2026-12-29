@@ -1,0 +1,135 @@
+name: release
+
+# Publica um release do BorizonServer: binário Linux, ferramentas de
+# exportação, BorizonLoader.jar e checksums. Dado Mojang NÃO entra no
+# release — o loader gera os resources localmente do server jar oficial.
+#
+# Uso: push de tag v* ou Actions > release > Run workflow (informar a tag).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag do release (ex.: v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'BorizonV26.3' || github.ref }}
+
+      - id: tag
+        run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Build do servidor (release)
+        run: cargo build --release -p horizon-engine
+
+      - name: Empacotar assets
+        run: |
+          mkdir -p dist/assets
+          strip target/release/horizon-engine
+          tar -czf dist/assets/borizon-linux-x86_64.tar.gz -C target/release horizon-engine
+          tar -czf dist/assets/borizon-tools.tar.gz tools/server-data
+          bash loader/build.sh dist/assets/BorizonLoader.jar
+          cp egg/egg-borizon.json dist/assets/
+          cd dist/assets && sha256sum borizon-linux-x86_64.tar.gz borizon-tools.tar.gz BorizonLoader.jar egg-borizon.json > checksums.txt
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/assets/
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'BorizonV26.3' || github.ref }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: assets
+
+      - name: Pasta limpa, só o loader (baixa tudo, gera resources, sobe)
+        run: |
+          mkdir -p /tmp/borizon-smoke && cd /tmp/borizon-smoke
+          cp "$GITHUB_WORKSPACE/assets/BorizonLoader.jar" .
+          mkfifo console
+          BORIZON_ASSET_BASE="file://$GITHUB_WORKSPACE/assets/" \
+          BORIZON_VERSION="${{ needs.build.outputs.tag }}" \
+          SERVER_PORT=25599 \
+            java -jar BorizonLoader.jar < console > server.log 2>&1 &
+          echo $! > loader.pid
+          exec 3>console
+          for i in $(seq 1 90); do
+            if python3 "$GITHUB_WORKSPACE/loader/smoke_status.py" 127.0.0.1 25599; then
+              echo "STATUS ok"
+              break
+            fi
+            if ! kill -0 "$(cat loader.pid)" 2>/dev/null; then
+              echo "loader morreu:"; cat server.log; exit 1
+            fi
+            sleep 10
+          done
+          python3 "$GITHUB_WORKSPACE/loader/smoke_status.py" 127.0.0.1 25599
+          echo "stop" >&3
+          for i in $(seq 1 30); do
+            kill -0 "$(cat loader.pid)" 2>/dev/null || break
+            sleep 2
+          done
+          if kill -0 "$(cat loader.pid)" 2>/dev/null; then
+            echo "servidor não parou com stop"; cat server.log; exit 1
+          fi
+          tail -20 server.log
+          echo "smoke ok: loader baixou, gerou resources, STATUS 26.3, stop limpo"
+
+  release:
+    needs: [build, smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: assets
+      - name: Publicar release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          notes="BorizonServer $TAG (Linux x86_64)
+
+          Uso rápido: baixe o BorizonLoader.jar, rode \`java -jar BorizonLoader.jar\`
+          numa pasta vazia (JDK 25) e entre com o cliente Java 26.3.
+          O loader baixa o servidor, gera os resources do server jar oficial
+          da Mojang e sobe em online-mode=false na porta 25565 (SERVER_PORT muda).
+          Egg do Pterodactyl: egg-borizon.json."
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" assets/* --repo "$GITHUB_REPOSITORY" \
+              --title "BorizonServer $TAG" --notes "$notes" \
+              --target "$GITHUB_SHA"
+          fi

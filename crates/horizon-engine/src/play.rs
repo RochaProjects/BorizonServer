@@ -9639,6 +9639,16 @@ impl PlayServer {
                 world.mob_entities.heal(mob.id, 1.0);
             }
         }
+        // Endermites despawn after 2 minutes unless persistent.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:endermite"
+                && mob.age_ticks >= 2_400
+                && !mob.persistent
+                && mob.custom_name.is_none()
+            {
+                world.mob_entities.remove(mob.id);
+            }
+        }
         // Tadpoles grow into frogs after 20 minutes.
         for mob in world.mob_entities.all() {
             if mob.kind == "minecraft:tadpole" && mob.age_ticks >= 24_000 {

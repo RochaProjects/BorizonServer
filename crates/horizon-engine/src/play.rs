@@ -6480,6 +6480,82 @@ impl PlayServer {
                             }
                         }
                     }
+                    // Panda sit-to-eat: a dropped bamboo within 8
+                    // blocks is picked up and eaten sitting (flag 8)
+                    // for 100 ticks.
+                    if mob.kind == "minecraft:panda" && !mob.baby {
+                        if mob.panda_flags & 8 != 0 {
+                            if mob.age_ticks >= mob.panda_rest_until {
+                                world.mob_entities.set_panda_rest(
+                                    mob.id,
+                                    0,
+                                    0,
+                                    mob.age_ticks + 200,
+                                );
+                            } else {
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [0.0, 0.0],
+                                    vertical_velocity: None,
+                                    jump_velocity: None,
+                                    yaw: mob.yaw,
+                                });
+                            }
+                        } else if mob.age_ticks >= mob.panda_cooldown_until {
+                            let bamboo = world
+                                .item_entities
+                                .all()
+                                .into_iter()
+                                .filter(|item| {
+                                    world.resources.item_ids.name(item.stack.item)
+                                        == Some("minecraft:bamboo")
+                                })
+                                .min_by(|a, b| {
+                                    let da = (0..3)
+                                        .map(|axis| (a.position[axis] - mob.position[axis]).powi(2))
+                                        .sum::<f64>();
+                                    let db = (0..3)
+                                        .map(|axis| (b.position[axis] - mob.position[axis]).powi(2))
+                                        .sum::<f64>();
+                                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .filter(|item| {
+                                    (0..3)
+                                        .map(|axis| {
+                                            (item.position[axis] - mob.position[axis]).powi(2)
+                                        })
+                                        .sum::<f64>()
+                                        <= 64.0
+                                });
+                            if let Some(item) = bamboo {
+                                let dx = item.position[0] - mob.position[0];
+                                let dz = item.position[2] - mob.position[2];
+                                let horizontal = (dx * dx + dz * dz).sqrt();
+                                if horizontal < 1.5 {
+                                    if world.item_entities.remove(item.id) {
+                                        world.mob_entities.set_panda_rest(
+                                            mob.id,
+                                            8,
+                                            mob.age_ticks + 100,
+                                            mob.panda_cooldown_until,
+                                        );
+                                        let _ = world.publish_named_sound(
+                                            mob.position,
+                                            "minecraft:entity.panda.eat",
+                                            1.0,
+                                            1.0,
+                                        );
+                                    }
+                                } else {
+                                    return Some(crate::mob_entity::MobSteer {
+                                        velocity: [dx / horizontal * 0.15, dz / horizontal * 0.15],
+                                        vertical_velocity: None,
+                                        jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                        yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
                     // phase runs vanilla's look goals: LookAtPlayer

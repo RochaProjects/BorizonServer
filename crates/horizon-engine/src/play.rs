@@ -26185,7 +26185,7 @@ fn handle_chat_command(
                     );
                     format!("Playing {name}")
                 } else if action == "stop" {
-                    world.publish_stop_sound(
+                    let _ = world.publish_stop_sound(
                         player.entity_id,
                         Some(2),
                         Some(format!("minecraft:music_disc.{name}")),
@@ -32866,23 +32866,22 @@ fn process_use_item_on(
                 let dimension = runtime
                     .dimension_mut("minecraft:overworld")
                     .expect("the PLAY Overworld is registered");
-                let mut place =
-                    |dimension: &mut horizon_world::world_runtime::WorldDimension<'_>,
-                     at: BlockPos,
-                     name: &str| {
-                        let block = horizon_world::chunk::BlockState {
-                            name: name.to_owned(),
-                            properties: Default::default(),
-                        };
-                        if let Some(state_id) = world.resources.registry.id(&block) {
-                            dimension.resident_mut().set_block(
-                                &world.resources.behaviours,
-                                at,
-                                state_id,
-                                3,
-                            );
-                        }
+                let place = |dimension: &mut horizon_world::world_runtime::WorldDimension<'_>,
+                             at: BlockPos,
+                             name: &str| {
+                    let block = horizon_world::chunk::BlockState {
+                        name: name.to_owned(),
+                        properties: Default::default(),
                     };
+                    if let Some(state_id) = world.resources.registry.id(&block) {
+                        dimension.resident_mut().set_block(
+                            &world.resources.behaviours,
+                            at,
+                            state_id,
+                            3,
+                        );
+                    }
+                };
                 for dy in 0..4 {
                     place(dimension, BlockPos::new(pos.x, pos.y + dy, pos.z), &log);
                 }
@@ -32956,7 +32955,7 @@ fn process_use_item_on(
                     .inventory
                     .consume_hand(action.hand, player.selected_slot);
             }
-            world.publish_particle(
+            let _ = world.publish_particle(
                 "minecraft:happy_villager".to_owned(),
                 at,
                 [0.5, 0.5, 0.5],

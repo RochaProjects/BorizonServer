@@ -21588,6 +21588,14 @@ fn command_tree() -> play::Commands {
                 nodes.push(anchor_node);
                 nodes[anchored as usize].children.push(node);
             }
+            let align = nodes.len() as i32;
+            nodes.push(command_node(1, "align", None, None));
+            nodes[literal as usize].children.push(align);
+            let axes = nodes.len() as i32;
+            let mut axes_node = command_node(2, "axes", Some((5, vec![0])), None);
+            axes_node.redirect = Some(literal);
+            nodes.push(axes_node);
+            nodes[align as usize].children.push(axes);
             let facing = nodes.len() as i32;
             nodes.push(command_node(1, "facing", None, None));
             nodes[literal as usize].children.push(facing);
@@ -21858,6 +21866,14 @@ fn handle_chat_command(
                                 allowed = false;
                             }
                             i += consumed;
+                        }
+                        "align" if i + 1 < modifiers.len() => {
+                            for (axis, letter) in [(0, 'x'), (1, 'y'), (2, 'z')] {
+                                if modifiers[i + 1].contains(letter) {
+                                    position[axis] = position[axis].floor();
+                                }
+                            }
+                            i += 2;
                         }
                         "anchored" if i + 1 < modifiers.len() => {
                             // Eyes anchor raises the execution

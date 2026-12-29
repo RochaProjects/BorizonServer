@@ -90,6 +90,10 @@ pub(crate) fn login_after_intention(
         packet => return Err(format!("expected login hello, got {}", packet.name())),
     };
     validate_username(&hello.name)?;
+    println!(
+        "Horizon: LOGIN {} with client protocol {} (server {})",
+        hello.name, intention.protocol, PROTOCOL_VERSION
+    );
     let (profile, properties) = if let Some(online) = online {
         let mut challenge = [0u8; 4];
         crypto::random_bytes(&mut challenge).map_err(|error| error.to_string())?;

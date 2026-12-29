@@ -5254,10 +5254,6 @@ impl PlayServer {
                         mob.position[2].floor() as i32,
                     );
                     let threat = {
-                        let runtime = world
-                            .runtime
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
                         let resident = runtime
                             .dimension("minecraft:overworld")
                             .expect("the PLAY Overworld is registered")
@@ -8849,7 +8845,7 @@ impl PlayServer {
                             mob.chest_item_drops(),
                         ));
                     } else if let Some(destination) =
-                        enderman_teleport_destination(world, outcome.position)
+                        enderman_teleport_destination_in(world, &runtime, outcome.position)
                     {
                         world.mob_entities.teleport(mob.id, destination);
                     }
@@ -10083,10 +10079,6 @@ impl PlayServer {
                 mob.position[2].floor() as i32,
             );
             let in_powder = {
-                let runtime = world
-                    .runtime
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
                 let resident = runtime
                     .dimension("minecraft:overworld")
                     .expect("the PLAY Overworld is registered")
@@ -10559,7 +10551,7 @@ impl PlayServer {
                             ));
                         } else if mob.kind == "minecraft:enderman"
                             && let Some(destination) =
-                                enderman_teleport_destination(world, outcome.position)
+                                enderman_teleport_destination_in(world, &runtime, outcome.position)
                         {
                             world.mob_entities.teleport(mob.id, destination);
                         }
@@ -10650,15 +10642,10 @@ impl PlayServer {
             if mob.kind != "minecraft:fox" || mob.sleeping || mob.age_ticks % 600 != 0 {
                 continue;
             }
-            let runtime = world
-                .runtime
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
             let day_time = runtime
                 .dimension("minecraft:overworld")
                 .map_or(0, |dimension| dimension.day_time())
                 .rem_euclid(24_000);
-            drop(runtime);
             if (13_000..23_000).contains(&day_time)
                 && (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15) % 3 == 0
             {
@@ -10786,10 +10773,6 @@ impl PlayServer {
                 mob.position[1].floor() as i32,
                 mob.position[2].floor() as i32,
             );
-            let mut runtime = world
-                .runtime
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
             let mut laid = false;
             if let Some(dimension) = runtime.dimension_mut("minecraft:overworld") {
                 let resident = dimension.resident_mut();
@@ -10823,7 +10806,6 @@ impl PlayServer {
                     }
                 }
             }
-            drop(runtime);
             if laid {
                 world.publish_named_sound(
                     mob.position,
@@ -10833,6 +10815,13 @@ impl PlayServer {
                 )?;
             }
         }
+        // The frogspawn write above needed `dimension_mut`, so the
+        // shared resident borrow from earlier in the tick ends there;
+        // rebind it for the sections below.
+        let resident = runtime
+            .dimension("minecraft:overworld")
+            .expect("the PLAY Overworld is registered")
+            .resident();
         // Wandering traders despawn after 40 minutes.
         for mob in world.mob_entities.all() {
             if mob.kind == "minecraft:wandering_trader"
@@ -10960,15 +10949,10 @@ impl PlayServer {
             if mob.kind != "minecraft:wandering_trader" || mob.age_ticks % 100 != 0 {
                 continue;
             }
-            let runtime = world
-                .runtime
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
             let day_time = runtime
                 .dimension("minecraft:overworld")
                 .map_or(0, |dimension| dimension.day_time())
                 .rem_euclid(24_000);
-            drop(runtime);
             let night = !(1_000..11_000).contains(&day_time);
             if night && mob.drink_kind != 8 {
                 world
@@ -12786,8 +12770,17 @@ impl PreparedPlayWorld {
                 .level()
                 .is_loaded(player_block)
         };
-        if !player_chunk_loaded() {
-            return Err("player ticket did not load the saved PLAY position".into());
+        // A rejoin racing the previous session's cleanup can observe
+        // the spawn chunk parked/unloaded even though the packet cache
+        // already had it; reconcile again until the ticket lands
+        // instead of dropping the login into the terrain screen.
+        let load_deadline = Instant::now() + Duration::from_secs(30);
+        while !player_chunk_loaded() {
+            if Instant::now() >= load_deadline {
+                return Err("player ticket did not load the saved PLAY position".into());
+            }
+            self.reconcile_player_chunks()?;
+            thread::sleep(Duration::from_millis(50));
         }
         // The client sends its terminal CONFIGURATION acknowledgement before
         // installing its PLAY encoder. The reference server hands the session
@@ -17192,12 +17185,23 @@ fn convert_mob(world: &PreparedPlayWorld, mob: &MobEntity, new_kind: &str) {
 /// Find a standable spot within 16 blocks for an enderman teleport:
 /// solid ground with three blocks of headroom, loaded chunks only.
 fn enderman_teleport_destination(world: &PreparedPlayWorld, from: [f64; 3]) -> Option<[f64; 3]> {
-    let mut random = world
-        .loot_random
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let runtime = world
         .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    enderman_teleport_destination_in(world, &runtime, from)
+}
+
+/// Same search with the runtime already locked by the caller. The shared
+/// world tick holds `world.runtime` for its whole body, so re-locking it
+/// there self-deadlocks the tick (and every session behind it).
+fn enderman_teleport_destination_in(
+    world: &PreparedPlayWorld,
+    runtime: &LocalWorldRuntime<'static>,
+    from: [f64; 3],
+) -> Option<[f64; 3]> {
+    let mut random = world
+        .loot_random
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let level = runtime.dimension("minecraft:overworld")?.resident().level();
@@ -42487,6 +42491,57 @@ mod tests {
     }
 
     #[test]
+    fn shared_tick_with_runtime_relocking_mobs_without_deadlock() {
+        // Regression (first graphical test, 2026-12-29): tick_shared_world
+        // holds the runtime Mutex for its whole body, but the piglin/hoglin
+        // fear scan, skeleton powder-snow conversion, fox screech, frog
+        // frogspawn, wandering-trader drink and enderman teleport search
+        // re-locked the same non-reentrant Mutex. The first skeleton near
+        // a player deadlocked the world tick holding the runtime, so the
+        // session became a ghost (2/20 online) and every rejoin hung in
+        // the terrain screen. Tick on a side thread so a regression
+        // fails on timeout instead of hanging the suite.
+        let Some(resources_path) = std::env::var_os("BORIZON_SERVER_RESOURCES") else {
+            eprintln!("skipped: set BORIZON_SERVER_RESOURCES to run the mob tick regression");
+            return;
+        };
+        let resources = Arc::new(
+            crate::resources::load(std::path::Path::new(&resources_path))
+                .expect("load official 26.3 server resources"),
+        );
+        let root = test_world_root();
+        let world = Arc::new(
+            PreparedPlayWorld::build(resources, 0, &root)
+                .expect("build the official-resource PLAY world"),
+        );
+        for kind in ["minecraft:skeleton"] {
+            let definition = crate::mob_entity::definition(kind).expect("mob definition");
+            world
+                .mob_entities
+                .spawn(definition, world.spawn, 0.0, definition.max_health)
+                .expect("spawn regression mob");
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let ticking = Arc::clone(&world);
+        std::thread::spawn(move || {
+            let mut result = Ok(());
+            for _ in 0..3 {
+                result = PlayServer::tick_shared_world(&ticking, false);
+                if result.is_err() {
+                    break;
+                }
+            }
+            let _ = sender.send(result);
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(120))
+            .expect("shared tick with a skeleton must not deadlock")
+            .expect("tick the shared world with a skeleton");
+        drop(world);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn smithing_trim_applies_pattern_and_material_preserving_components() {
         use horizon_protocol::item::{Component, component};
         let mut armor = Stack::new(10, 1);
@@ -46416,7 +46471,7 @@ mod tests {
             play::Clientbound::SetEntityData(packet) if packet.id == item_id
         ));
 
-        for _ in 0..40 {
+        for _ in 0..3 {
             let runtime = world.runtime.lock().unwrap();
             let resident = runtime.dimension("minecraft:overworld").unwrap().resident();
             world

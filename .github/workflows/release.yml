@@ -45,7 +45,7 @@ jobs:
           mkdir -p dist/assets
           strip target/release/horizon-engine
           tar -czf dist/assets/borizon-linux-x86_64.tar.gz -C target/release horizon-engine
-          tar -czf dist/assets/borizon-tools.tar.gz tools/server-data
+          tar -czf dist/assets/borizon-tools.tar.gz -C tools server-data
           bash loader/build.sh dist/assets/BorizonLoader.jar
           cp egg/egg-borizon.json dist/assets/
           cd dist/assets && sha256sum borizon-linux-x86_64.tar.gz borizon-tools.tar.gz BorizonLoader.jar egg-borizon.json > checksums.txt

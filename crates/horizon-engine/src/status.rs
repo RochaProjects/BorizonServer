@@ -119,7 +119,7 @@ fn listen_inner(
     // Support the literal `stop` console command alongside Unix signal handlers.
     start_console_stop_reader(Arc::clone(&shutdown));
 
-    let listener = TcpListener::bind(address)?;
+    let listener = bind_with_retry(address, &shutdown)?;
 
     let mut world_tick_loop = play_server
         .as_ref()
@@ -129,6 +129,10 @@ fn listen_inner(
         "Horizon protocol listener bound to {}; type `stop` in console to stop accepting connections",
         listener.local_addr()?
     );
+    println!(
+        "Done! BorizonServer pronto, escutando na porta {} — pode entrar.",
+        listener.local_addr()?.port()
+    );
 
     let listener_result =
         listen_accept_loop(listener, shutdown, registries, play_server, motd, online);
@@ -137,6 +141,56 @@ fn listen_inner(
         None => Ok(()),
     };
     finish_listener_shutdown(listener_result, world_save_result)
+}
+
+/// Bind, retrying only `AddrInUse` for a bounded window. Panels with a
+/// hibernation proxy (and restarts racing the previous process) can hold
+/// the port for a few seconds after startup is requested; vanilla dies
+/// instantly there, but a server that never comes up is worse. A port
+/// genuinely owned by another server still fails, just after the window,
+/// with the reason logged while waiting. `stop`/signal ends the wait.
+fn bind_with_retry(address: impl ToSocketAddrs, shutdown: &AtomicBool) -> io::Result<TcpListener> {
+    bind_with_retry_window(address, shutdown, Duration::from_secs(60))
+}
+
+fn bind_with_retry_window(
+    address: impl ToSocketAddrs,
+    shutdown: &AtomicBool,
+    window: Duration,
+) -> io::Result<TcpListener> {
+    let addrs: Vec<std::net::SocketAddr> = address.to_socket_addrs()?.collect();
+    let deadline = std::time::Instant::now() + window;
+    let mut announced = false;
+    loop {
+        match TcpListener::bind(addrs.as_slice()) {
+            Ok(listener) => return Ok(listener),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                if shutdown.load(Ordering::SeqCst) || operating_system_shutdown_requested() {
+                    return Err(error);
+                }
+                if std::time::Instant::now() >= deadline {
+                    eprintln!(
+                        "Horizon: porta {} continua ocupada após {}s; desistindo. \
+                         Outro servidor está usando essa porta?",
+                        addrs.first().map(|a| a.port()).unwrap_or(0),
+                        window.as_secs()
+                    );
+                    return Err(error);
+                }
+                if !announced {
+                    println!(
+                        "Horizon: porta {} ocupada (proxy de hibernação ou processo anterior?); \
+                         aguardando liberar por até {}s...",
+                        addrs.first().map(|a| a.port()).unwrap_or(0),
+                        window.as_secs()
+                    );
+                    announced = true;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn listen_accept_loop(
@@ -191,7 +245,17 @@ fn listen_accept_loop(
             .name("horizon-protocol-client".into())
             .spawn(move || {
                 if let Err(error) = handle(stream, registries, play_server, motd, online) {
-                    eprintln!("Horizon protocol connection: {error}");
+                    // Cliente fechando a conexão (ping, scan, sair do jogo)
+                    // não é erro do servidor; não poluir o log com isso.
+                    if !matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionAborted
+                    ) {
+                        eprintln!("Horizon protocol connection: {error}");
+                    }
                 }
             }) {
             Ok(worker) => worker,
@@ -576,5 +640,31 @@ mod tests {
             .send(&configuration::Serverbound::FinishConfiguration(Empty).encode())
             .unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn bind_waits_for_a_port_that_frees_up() {
+        // Hibernation proxy / previous process holding the port briefly.
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = held.local_addr().unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1200));
+            drop(held);
+        });
+        let shutdown = AtomicBool::new(false);
+        let listener = bind_with_retry_window(addr, &shutdown, Duration::from_secs(10)).unwrap();
+        assert_eq!(listener.local_addr().unwrap(), addr);
+        releaser.join().unwrap();
+    }
+
+    #[test]
+    fn bind_gives_up_on_a_port_that_stays_taken() {
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = held.local_addr().unwrap();
+        let shutdown = AtomicBool::new(false);
+        let error =
+            bind_with_retry_window(addr, &shutdown, Duration::from_millis(600)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        drop(held);
     }
 }

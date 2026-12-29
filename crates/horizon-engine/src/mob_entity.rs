@@ -3755,7 +3755,7 @@ mod tests {
                     store.set_peek(mob.id, 30, 0);
                     None
                 },
-                |mob, wanted| Ok(Some((wanted, true))),
+                |_mob, wanted| Ok(Some((wanted, true))),
             )
             .expect("tick");
         assert!(events.is_empty());

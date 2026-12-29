@@ -268,7 +268,8 @@ public final class BorizonLoader {
             throw new IOException("ferramentas de exportação não encontradas em " + tools);
 
         log("gerando resources do Minecraft " + mcVersion
-                + " a partir do server jar oficial da Mojang (só na primeira vez)...");
+                + " a partir do server jar oficial da Mojang (só na primeira vez; "
+                + "log completo em .borizon/generation.log)...");
         Path official = downloadOfficialServerJar();
         Path work = Files.createTempDirectory(cache, "resources-");
         try {
@@ -280,10 +281,17 @@ public final class BorizonLoader {
             generateResources(tools, runtimeJar, libraries, out, work);
 
             // Valida com o próprio binário antes de trocar.
-            Process v = new ProcessBuilder(binary.toString(), "--validate-resources", out.toString())
-                    .directory(root.toFile()).inheritIO().start();
-            if (v.waitFor() != 0)
+            genLogHeader("validação dos resources");
+            ProcessBuilder vb = new ProcessBuilder(binary.toString(),
+                    "--validate-resources", out.toString()).directory(root.toFile());
+            if (debug()) vb.inheritIO();
+            else vb.redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.appendTo(genLog().toFile()));
+            Process v = vb.start();
+            if (v.waitFor() != 0) {
+                if (!debug()) showGenLogTail("validação dos resources");
                 throw new IOException("resources gerados não validaram; instalação anterior mantida");
+            }
 
             Path backup = cache.resolve("resources-backup");
             deleteTree(backup);
@@ -359,6 +367,7 @@ public final class BorizonLoader {
     void generateResources(Path tools, Path runtimeJar, Path libraries, Path out, Path work)
             throws Exception {
         // 1) bundles worldgen + templates (equivale a export-worldgen-bundles.py)
+        log("[resources 1/7] bundles do worldgen...");
         worldgenBundles(runtimeJar, out);
         Files.copy(out.resolve("worldgen/block_tags.json"), out.resolve("block-tags.json"));
         expandFluidTags(out);
@@ -372,6 +381,7 @@ public final class BorizonLoader {
         String cp = joinCp(jars);
 
         // 2) relatórios de bioma/registries do gerador oficial
+        log("[resources 2/7] relatórios do gerador oficial...");
         Path gen = work.resolve("generated");
         runJava(cp, "net.minecraft.data.Main",
                 List.of("--server", "--reports", "--output", gen.toString()));
@@ -382,11 +392,13 @@ public final class BorizonLoader {
         copy(gen.resolve("reports/registries.json"), out.resolve("registries.json"));
 
         // 3) compila os exportadores do repo (uma vez)
+        log("[resources 3/7] compilando exportadores...");
         Path classes = work.resolve("exporter-classes");
         compileExporters(tools, cp, classes);
         String ecp = classes + File.pathSeparator + cp;
 
         // 4) fatos de bloco/gameplay (export-server-block-data.sh)
+        log("[resources 4/7] fatos de bloco e gameplay...");
         Path blockWork = work.resolve("block-work");
         Files.createDirectories(blockWork);
         runJava(ecp, "dev.horizonlab.parity.VanillaHeightmapOracle",
@@ -411,9 +423,11 @@ public final class BorizonLoader {
         copyChecked(blockWork.resolve("block_flags.json"), out.resolve("worldgen/block_flags.json"));
 
         // 5) registries sincronizados + itens (export-registry-sync.sh)
+        log("[resources 5/7] registries e itens...");
         runJava(ecp, "RegistryBundleExporter", List.of(out.toString()));
 
         // 6) blocos do worldgen (export-worldgen-blocks.sh)
+        log("[resources 6/7] blocos do worldgen...");
         Path wgWork = work.resolve("worldgen-work");
         Files.createDirectories(wgWork);
         Files.copy(out.resolve("facts.json"), wgWork.resolve("facts.json"));
@@ -430,6 +444,7 @@ public final class BorizonLoader {
             copyChecked(wgWork.resolve(f), out.resolve("worldgen/blocks/" + f));
 
         // 7) loot/receitas/etc (export-gameplay-data.py)
+        log("[resources 7/7] loot, receitas e dados de gameplay...");
         gameplayData(runtimeJar, out);
         Files.copy(out.resolve("worldgen/blocks/cached-collision.nbt"),
                 out.resolve("cached-collision.nbt"));
@@ -448,16 +463,36 @@ public final class BorizonLoader {
         Files.createDirectories(classes);
         List<String> opts = new ArrayList<>(List.of("-cp", cp, "-d", classes.toString()));
         sources.forEach(s -> opts.add(s.toString()));
-        int rc = compiler.run(null, System.out, System.err, opts.toArray(new String[0]));
-        if (rc != 0) throw new IOException("compilação dos exportadores falhou");
+        genLogHeader("compilação dos exportadores");
+        int rc;
+        if (debug()) {
+            rc = compiler.run(null, System.out, System.err, opts.toArray(new String[0]));
+        } else {
+            try (OutputStream logOut = Files.newOutputStream(genLog(),
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
+                rc = compiler.run(null, logOut, logOut, opts.toArray(new String[0]));
+            }
+        }
+        if (rc != 0) {
+            if (!debug()) showGenLogTail("compilação dos exportadores");
+            throw new IOException("compilação dos exportadores falhou");
+        }
     }
 
     void runJava(String cp, String mainClass, List<String> args) throws Exception {
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         List<String> cmd = new ArrayList<>(List.of(java, "-cp", cp, mainClass));
         cmd.addAll(args);
-        Process p = new ProcessBuilder(cmd).directory(root.toFile()).inheritIO().start();
-        if (p.waitFor() != 0) throw new IOException("exportador " + mainClass + " falhou");
+        genLogHeader(mainClass);
+        ProcessBuilder pb = new ProcessBuilder(cmd).directory(root.toFile());
+        if (debug()) pb.inheritIO();
+        else pb.redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.appendTo(genLog().toFile()));
+        Process p = pb.start();
+        if (p.waitFor() != 0) {
+            if (!debug()) showGenLogTail(mainClass);
+            throw new IOException("exportador " + mainClass + " falhou");
+        }
     }
 
     // ----- portas dos scripts python (mesma saída) -----
@@ -684,10 +719,55 @@ public final class BorizonLoader {
                     ""));
             log("server.properties criado (online-mode=" + online + ")");
         } else {
-            // Porta do painel (Egg) e online-mode explícito sempre vencem.
-            if (!port.isBlank()) setProperty(props, "server-port", port);
+            // Porta: SERVER_PORT é a pública do painel. Mas host com proxy
+            // de hibernação (msh) segura a pública e espera o servidor numa
+            // porta interna, arranjada no server.properties pelo wrapper.
+            // Forçar SERVER_PORT aqui desfaz o arranjo e disputa a porta
+            // com o proxy (Address already in use). Regras:
+            // 1) properties já tem porta diferente da pública: respeita.
+            // 2) pública já ocupada antes de subir (proxy escutando) e
+            //    properties aponta pra ela: usa a interna padrão 25565.
+            // 3) senão, SERVER_PORT vence (Egg Pterodactyl comum).
+            String existing = getProperty(props, "server-port");
+            String forced = env("BORIZON_PORT", "");
+            if (!forced.isBlank()) {
+                setProperty(props, "server-port", forced);
+                port = forced;
+            } else if (!port.isBlank() && !existing.isBlank() && !existing.equals(port)) {
+                log("porta interna do server.properties (" + existing + ") mantida; "
+                        + "SERVER_PORT=" + port + " é a porta pública (proxy/painel)");
+                port = existing;
+            } else if (!port.isBlank() && !port.equals("25565") && portOccupied(port)) {
+                log("porta pública " + port + " já ocupada (proxy de hibernação?); "
+                        + "subindo na porta interna 25565");
+                setProperty(props, "server-port", "25565");
+                port = "25565";
+            } else if (!port.isBlank()) {
+                setProperty(props, "server-port", port);
+            }
             String online = System.getenv("BORIZON_ONLINE_MODE");
             if (online != null && !online.isBlank()) setProperty(props, "online-mode", online);
+            // Painel/wrapper às vezes reescreve white-list=true e barra a
+            // entrada; padrão do loader é desligada, salvo pedido explícito.
+            String whitelist = env("BORIZON_WHITELIST", "false");
+            if (!whitelist.equals(getProperty(props, "white-list")))
+                setProperty(props, "white-list", whitelist);
+        }
+    }
+
+    String getProperty(Path file, String key) throws IOException {
+        for (String line : Files.readAllLines(file))
+            if (line.startsWith(key + "=")) return line.substring(key.length() + 1).trim();
+        return "";
+    }
+
+    boolean portOccupied(String port) {
+        try (ServerSocket socket = new ServerSocket()) {
+            socket.setReuseAddress(true);
+            socket.bind(new InetSocketAddress("0.0.0.0", Integer.parseInt(port)));
+            return false;
+        } catch (IOException | NumberFormatException e) {
+            return true;
         }
     }
 
@@ -980,6 +1060,31 @@ public final class BorizonLoader {
 
     static void log(String msg) {
         OUT.println("[BorizonLoader] " + msg);
+    }
+
+    // Saída completa dos exportadores/validação vai para arquivo; o console
+    // mostra só progresso curto. Erro de verdade volta pro console com o
+    // trecho relevante — limpar log não é esconder erro.
+    Path genLog() { return cache.resolve("generation.log"); }
+
+    boolean debug() { return truthy(env("BORIZON_DEBUG", "0")); }
+
+    void genLogHeader(String what) throws IOException {
+        Files.createDirectories(cache);
+        Files.writeString(genLog(), "\n=== " + what + " ===\n",
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+    }
+
+    void showGenLogTail(String what) {
+        try {
+            List<String> lines = Files.readAllLines(genLog());
+            int from = Math.max(0, lines.size() - 30);
+            System.err.println("[BorizonLoader] últimas linhas de " + what
+                    + " (log completo em .borizon/generation.log):");
+            lines.subList(from, lines.size()).forEach(System.err::println);
+        } catch (IOException ignored) {
+            // sem log legível, o erro original já diz o essencial
+        }
     }
 
     /** JSON mínimo: parse (objeto/lista/string/número/bool/null) e escrita compacta. */

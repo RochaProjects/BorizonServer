@@ -16843,33 +16843,6 @@ fn process_mob_interact(
             world.mob_entities.heal(target_id, 4.0);
             world.publish_entity_status(target_id, mob.position, 7)?;
         }
-        ("minecraft:armadillo", "minecraft:brush") => {
-            if let Some(stack) = item_stack_by_name(world, "minecraft:armadillo_scute", 1) {
-                let max_stack = world.resources.loot.max_stack("minecraft:armadillo_scute");
-                player.inventory.add_stack(&stack, max_stack);
-            }
-            sync_inventory = true;
-            world.publish_named_sound(
-                mob.position,
-                "minecraft:entity.armadillo.brush",
-                1.0,
-                1.0,
-            )?;
-        }
-        ("minecraft:parrot", "minecraft:cookie") => {
-            // Cookies are poisonous to parrots.
-            if !creative {
-                player.inventory.consume_hand(hand, player.selected_slot);
-                sync_inventory = true;
-            }
-            if let Some(outcome) = world.mob_entities.hurt(target_id, 1000.0, [0.0; 3]) {
-                world.publish_entity_status(
-                    target_id,
-                    outcome.position,
-                    if outcome.died { 3 } else { 2 },
-                )?;
-            }
-        }
         ("minecraft:ocelot", "minecraft:cod" | "minecraft:salmon") if mob.owner.is_none() => {
             if !creative {
                 player.inventory.consume_hand(hand, player.selected_slot);
@@ -39466,9 +39439,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
-    #[test]
-    #[test]
     fn explosion_exposure_is_blocked_by_a_wall() {
         let center = [0.5, 65.0, 0.5];
         let target = [4.5, 64.0, 0.5];
@@ -39488,7 +39458,6 @@ mod tests {
         assert!(partial > 0.0 && partial < 1.0, "partial={partial}");
     }
 
-    #[test]
     #[test]
     fn shield_blocks_only_frontal_hits() {
         // Knockback heading south (yaw 0): attacker is north, player
@@ -40159,7 +40128,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn wolf_wants_to_attack_matches_vanilla_exclusions() {
         assert!(wolf_wants_to_attack("minecraft:zombie", false, false));
         assert!(!wolf_wants_to_attack("minecraft:creeper", false, false));
@@ -40172,6 +40140,7 @@ mod tests {
         assert!(!wolf_wants_to_attack("minecraft:horse", true, false));
     }
 
+    #[test]
     fn wolf_beg_interesting_items_match_vanilla() {
         for item in [
             "minecraft:bone",

@@ -39628,7 +39628,35 @@ fn open_chest_menu(
         .get("minecraft:menu")
         .and_then(|ids| ids.id(menu_name))
         .ok_or_else(|| format!("built-in menu registry has no {menu_name}"))?;
+    // player_generates_container_loot: opening a container that
+    // still carries a loot table generates it for this player.
+    let loot_table = {
+        let runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        runtime
+            .dimension("minecraft:overworld")
+            .and_then(|dimension| {
+                positions.into_iter().take(part_count).find_map(|part| {
+                    let chunk = dimension.retained_chunk_data(part.chunk())?;
+                    let entity = read_chest_block_entity(&chunk.root().tag, part)?;
+                    match entity.get(&JavaString::from("LootTable")) {
+                        Some(Tag::String(table)) => Some(table.to_string_lossy()),
+                        _ => None,
+                    }
+                })
+            })
+    };
     let slots = load_chest_menu_slots(world, positions, part_count)?;
+    if let Some(table) = loot_table {
+        player.pending_advancement_triggers.push((
+            "minecraft:player_generates_container_loot",
+            Some(table),
+            None,
+            false,
+        ));
+    }
     let is_barrel = {
         let runtime = world
             .runtime

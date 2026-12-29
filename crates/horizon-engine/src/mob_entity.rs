@@ -1055,14 +1055,36 @@ variant!(
     false,
     (5, 5)
 );
-variant!(
+flyer!(
     HAPPY_GHAST,
     "minecraft:happy_ghast",
     4.0,
     4.0,
     20.0,
     false,
+    (1, 3)
+);
+// Nautili: 15 health from the attribute bundle; dimensions are
+// the vanilla 0.875 x 0.95 (not in the server bundle, unverified).
+variant!(
+    NAUTILUS,
+    "minecraft:nautilus",
+    0.875,
+    0.95,
+    15.0,
     false,
+    false,
+    false,
+    (1, 3)
+);
+variant!(
+    ZOMBIE_NAUTILUS,
+    "minecraft:zombie_nautilus",
+    0.875,
+    0.95,
+    15.0,
+    false,
+    true,
     false,
     (1, 3)
 );
@@ -1347,6 +1369,8 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
         "minecraft:bogged" => Some(BOGGED),
         "minecraft:creaking" => Some(CREAKING),
         "minecraft:happy_ghast" => Some(HAPPY_GHAST),
+        "minecraft:nautilus" => Some(NAUTILUS),
+        "minecraft:zombie_nautilus" => Some(ZOMBIE_NAUTILUS),
         "minecraft:ghast" => Some(GHAST),
         "minecraft:zombified_piglin" => Some(ZOMBIFIED_PIGLIN),
         "minecraft:ender_dragon" => Some(ENDER_DRAGON),
@@ -2953,7 +2977,11 @@ impl MobEntityStore {
 
     /// Seat capacity: camel two, other mounts one.
     pub(crate) fn seat_capacity(kind: &str) -> usize {
-        if kind == "minecraft:camel" || (is_boat(kind) && !kind.contains("chest")) {
+        if kind == "minecraft:happy_ghast" {
+            4
+        } else if matches!(kind, "minecraft:camel" | "minecraft:camel_husk")
+            || (is_boat(kind) && !kind.contains("chest"))
+        {
             2
         } else {
             1
@@ -3345,6 +3373,43 @@ impl MobEntityStore {
                 mob.dashing = true;
                 mob.dash_cooldown_until = mob.age_ticks + 55;
                 mob.on_ground = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `AbstractNautilus.executeRidersJump`: dash along the
+    /// rider's look, 1.2 in water and 0.5 on land, 40-tick
+    /// cooldown.
+    pub(crate) fn nautilus_dash(
+        &self,
+        id: i32,
+        amount: f64,
+        movement_speed: f64,
+        yaw: f32,
+        pitch: f32,
+    ) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        match store.mobs.get_mut(&id) {
+            Some(mob)
+                if mob.saddled
+                    && mob.age_ticks >= mob.dash_cooldown_until
+                    && !mob.passengers.is_empty() =>
+            {
+                let (yaw, pitch) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
+                let look = [
+                    -yaw.sin() * pitch.cos(),
+                    -pitch.sin(),
+                    yaw.cos() * pitch.cos(),
+                ];
+                let power = if mob.in_water { 1.2 } else { 0.5 };
+                let k = power * amount * movement_speed;
+                for axis in 0..3 {
+                    mob.velocity[axis] += look[axis] * k;
+                }
+                mob.dashing = true;
+                mob.dash_cooldown_until = mob.age_ticks + 40;
                 true
             }
             _ => false,

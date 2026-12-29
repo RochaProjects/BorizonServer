@@ -3413,6 +3413,19 @@ impl PlayServer {
                         }
                     }
                 }
+                if mob.kind == "minecraft:happy_ghast" && mob.health < mob.max_health {
+                    // HappyGhast continuousHeal: 1 per 30s, 1 per
+                    // second in rain (clouds not modeled).
+                    let raining = world
+                        .weather
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .raining;
+                    let interval = if raining { 20 } else { 600 };
+                    if mob.age_ticks % interval == 0 {
+                        world.mob_entities.heal(mob.id, 1.0);
+                    }
+                }
                 if matches!(
                     mob.kind.as_str(),
                     "minecraft:camel" | "minecraft:camel_husk"
@@ -5489,6 +5502,73 @@ impl PlayServer {
                             } else {
                                 return None;
                             }
+                        }
+                    }
+                    // HappyGhast: still timeout under a player
+                    // standing on top, GhastTempt toward snowballs
+                    // (or a harness for a bare adult) within 16,
+                    // stopping at 7.
+                    if mob.kind == "minecraft:happy_ghast" && !mob.baby {
+                        let top = mob.position[1] + mob.height;
+                        let player_above = mob.passengers.is_empty()
+                            && all_players.iter().any(|player| {
+                                (player.position[0] - mob.position[0]).abs() <= 3.0
+                                    && (player.position[2] - mob.position[2]).abs() <= 3.0
+                                    && player.position[1] >= top - 0.01
+                                    && player.position[1] <= top + mob.height / 2.0
+                            });
+                        if player_above {
+                            world.mob_entities.set_stand(
+                                mob.id,
+                                mob.age_ticks + 10,
+                                mob.stand_next,
+                            );
+                        }
+                        if mob.age_ticks < mob.stand_until {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: Some(0.0),
+                                jump_velocity: None,
+                                yaw: mob.yaw,
+                            });
+                        }
+                        if let Some(player) = all_players.iter().find(|player| {
+                            player.equipment.iter().any(|(slot, stack)| {
+                                matches!(slot, 0 | 1)
+                                    && stack
+                                        .as_ref()
+                                        .and_then(|stack| world.resources.item_ids.name(stack.item))
+                                        .is_some_and(|item| {
+                                            item == "minecraft:snowball"
+                                                || (mob.body_armor.is_none()
+                                                    && item.ends_with("_harness"))
+                                        })
+                            }) && (0..3)
+                                .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                                .sum::<f64>()
+                                <= 256.0
+                        }) {
+                            let dx = player.position[0] - mob.position[0];
+                            let dy = player.position[1] + 1.62 - mob.position[1];
+                            let dz = player.position[2] - mob.position[2];
+                            let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+                            if distance < 7.0 {
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [0.0, 0.0],
+                                    vertical_velocity: Some(0.0),
+                                    jump_velocity: None,
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
+                            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * 0.083, dz / horizontal * 0.083],
+                                vertical_velocity: Some(
+                                    (dy / distance.max(0.001) * 0.083).clamp(-0.083, 0.083),
+                                ),
+                                jump_velocity: None,
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
                         }
                     }
                     // Tempt: a passive follows a player holding its
@@ -16701,6 +16781,9 @@ fn is_mountable(kind: &str) -> bool {
             | "minecraft:zombie_horse"
             | "minecraft:pig"
             | "minecraft:strider"
+            | "minecraft:camel_husk"
+            | "minecraft:nautilus"
+            | "minecraft:zombie_nautilus"
     )
 }
 
@@ -16835,9 +16918,11 @@ fn process_mob_interact(
     // success tames it to the rider.
     if held.is_none()
         && (is_mountable(&mob.kind)
+            || mob.kind == "minecraft:happy_ghast"
             || crate::mob_entity::is_boat(&mob.kind)
             || mob.kind == "minecraft:minecart")
         && (mob.saddled
+            || (mob.kind == "minecraft:happy_ghast" && mob.body_armor.is_some())
             || crate::mob_entity::is_boat(&mob.kind)
             || mob.kind == "minecraft:minecart")
         && mob.passengers.len() < crate::mob_entity::MobEntityStore::seat_capacity(&mob.kind)
@@ -16989,6 +17074,78 @@ fn process_mob_interact(
                 "minecraft:entity.llama.swag"
             };
             world.publish_named_sound(mob.position, sound, 1.0, 1.0)?;
+        }
+        // HappyGhast.mobInteract: a harness on a bare adult,
+        // shears take it off again (dropped).
+        ("minecraft:happy_ghast", item)
+            if !mob.baby && mob.body_armor.is_none() && item.ends_with("_harness") =>
+        {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world
+                .mob_entities
+                .set_body_armor(target_id, Some(item.to_owned()));
+            world.publish_named_sound(
+                mob.position,
+                "minecraft:entity.happy_ghast.equip",
+                1.0,
+                1.0,
+            )?;
+        }
+        ("minecraft:happy_ghast", "minecraft:shears") if mob.body_armor.is_some() => {
+            let harness = mob.body_armor.clone().unwrap_or_default();
+            world.mob_entities.set_body_armor(target_id, None);
+            if let Some(stack) = item_stack_by_name(world, &harness, 1) {
+                let _ = world
+                    .item_entities
+                    .spawn(stack, mob.position, [0.0, 0.2, 0.0]);
+            }
+            world.publish_named_sound(
+                mob.position,
+                "minecraft:entity.happy_ghast.unequip",
+                1.0,
+                1.0,
+            )?;
+        }
+        // AbstractNautilus: pufferfish tames a wild adult (one in
+        // three); nautilus armour on a tamed one.
+        ("minecraft:nautilus" | "minecraft:zombie_nautilus", "minecraft:pufferfish")
+            if mob.owner.is_none() && !mob.baby =>
+        {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            let roll = {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                random.next_double()
+            };
+            if roll < 1.0 / 3.0 {
+                world.mob_entities.set_owner(target_id, player.name.clone());
+                world.publish_entity_status(target_id, mob.position, 7)?;
+            } else {
+                world.publish_entity_status(target_id, mob.position, 6)?;
+            }
+        }
+        ("minecraft:nautilus" | "minecraft:zombie_nautilus", item)
+            if mob.owner.is_some()
+                && !mob.baby
+                && mob.body_armor.is_none()
+                && item.ends_with("_nautilus_armor") =>
+        {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world
+                .mob_entities
+                .set_body_armor(target_id, Some(item.to_owned()));
+            world.publish_named_sound(mob.position, "minecraft:entity.nautilus.armor", 1.0, 1.0)?;
         }
         (kind, "minecraft:saddle") if is_mountable(kind) && !mob.saddled && !mob.baby => {
             if !creative {
@@ -24042,6 +24199,42 @@ fn process_play_packet(
                             0.4 + 0.4 * f64::from(packet.data.max(0)) / 90.0
                         };
                         if matches!(
+                            mob.kind.as_str(),
+                            "minecraft:nautilus" | "minecraft:zombie_nautilus"
+                        ) {
+                            // AbstractNautilus dash: along the look,
+                            // 1.2 in water / 0.5 on land, 40-tick
+                            // cooldown, saddled only.
+                            if mob.saddled && mob.age_ticks >= mob.dash_cooldown_until {
+                                let speed = world
+                                    .resources
+                                    .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                                    .unwrap_or(1.0);
+                                if world.mob_entities.nautilus_dash(
+                                    vehicle,
+                                    amount,
+                                    speed,
+                                    player.yaw,
+                                    player.pitch,
+                                ) {
+                                    world.publish_named_sound(
+                                        mob.position,
+                                        match (mob.kind.as_str(), mob.in_water) {
+                                            ("minecraft:zombie_nautilus", true) => {
+                                                "minecraft:entity.zombie_nautilus.dash"
+                                            }
+                                            ("minecraft:zombie_nautilus", false) => {
+                                                "minecraft:entity.zombie_nautilus.dash_land"
+                                            }
+                                            (_, true) => "minecraft:entity.nautilus.dash",
+                                            _ => "minecraft:entity.nautilus.dash_land",
+                                        },
+                                        1.0,
+                                        1.0,
+                                    )?;
+                                }
+                            }
+                        } else if matches!(
                             mob.kind.as_str(),
                             "minecraft:camel" | "minecraft:camel_husk"
                         ) {

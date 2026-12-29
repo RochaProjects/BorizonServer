@@ -1835,6 +1835,14 @@ pub(crate) struct MobEntity {
     /// age tick the relax-on-owner bed timer started.
     pub(crate) cat_block_target: Option<([i32; 3], bool)>,
     pub(crate) relax_since: u64,
+    /// Bee state: nectar/stung flags (DATA_FLAGS_ID bits 8/4),
+    /// crops grown since nectar (max 10), flower target and the
+    /// pollinate start age tick. Runtime only.
+    pub(crate) bee_nectar: bool,
+    pub(crate) bee_stung: bool,
+    pub(crate) bee_crops: u8,
+    pub(crate) flower_target: Option<[i32; 3]>,
+    pub(crate) pollinate_since: u64,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2241,6 +2249,11 @@ impl MobEntityStore {
                 pose_sitting: false,
                 cat_block_target: None,
                 relax_since: 0,
+                bee_nectar: false,
+                bee_stung: false,
+                bee_crops: 0,
+                flower_target: None,
+                pollinate_since: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2358,6 +2371,11 @@ impl MobEntityStore {
                 pose_sitting: false,
                 cat_block_target: None,
                 relax_since: 0,
+                bee_nectar: false,
+                bee_stung: false,
+                bee_crops: 0,
+                flower_target: None,
+                pollinate_since: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -3016,6 +3034,26 @@ impl MobEntityStore {
             mob.pose_sitting = pose_sitting;
             mob.cat_block_target = target;
             mob.relax_since = relax_since;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_bee_state(
+        &self,
+        id: i32,
+        nectar: bool,
+        stung: bool,
+        crops: u8,
+        flower: Option<[i32; 3]>,
+        pollinate_since: u64,
+    ) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.bee_nectar = nectar;
+            mob.bee_stung = stung;
+            mob.bee_crops = crops;
+            mob.flower_target = flower;
+            mob.pollinate_since = pollinate_since;
         }
     }
 

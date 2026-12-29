@@ -3183,6 +3183,86 @@ impl PlayServer {
                         }
                     }
                 }
+                if mob.kind == "minecraft:bee" && mob.bee_nectar && mob.bee_crops < 10 {
+                    // BeeGrowCropGoal (7): 1-in-30 ticks, grow a
+                    // bee_growables crop 1-2 blocks below by one age
+                    // (max 10 crops per nectar load). Hive validity
+                    // is not modeled.
+                    let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                        ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                    if roll % 30 == 0 {
+                        for below in 1..=2 {
+                            let pos = BlockPos::new(feet.x, feet.y - below, feet.z);
+                            let resident = runtime
+                                .dimension("minecraft:overworld")
+                                .expect("the PLAY Overworld is registered")
+                                .resident();
+                            if !resident.level().is_loaded(pos) {
+                                continue;
+                            }
+                            let Some(state) = world
+                                .resources
+                                .registry
+                                .state(resident.level().block_state(pos))
+                                .cloned()
+                            else {
+                                continue;
+                            };
+                            if !world.resources.loot.in_tag(
+                                "block",
+                                "minecraft:bee_growables",
+                                &state.name,
+                            ) {
+                                continue;
+                            }
+                            let max_age = match state.name.as_str() {
+                                "minecraft:beetroots" | "minecraft:sweet_berry_bush" => 3,
+                                "minecraft:torchflower_crop" => 2,
+                                _ => 7,
+                            };
+                            let Some(age) = state
+                                .properties
+                                .get("age")
+                                .and_then(|value| value.parse::<i32>().ok())
+                            else {
+                                continue;
+                            };
+                            if age >= max_age {
+                                continue;
+                            }
+                            let grown =
+                                if state.name == "minecraft:torchflower_crop" && age + 1 >= 2 {
+                                    world
+                                        .resources
+                                        .registry
+                                        .default_state("minecraft:torchflower")
+                                } else {
+                                    let mut grown = state.clone();
+                                    grown
+                                        .properties
+                                        .insert("age".to_owned(), (age + 1).to_string());
+                                    world.resources.registry.id(&grown)
+                                };
+                            if let Some(grown) = grown {
+                                runtime
+                                    .dimension_mut("minecraft:overworld")
+                                    .expect("the PLAY Overworld is registered")
+                                    .resident_mut()
+                                    .set_block(&world.resources.behaviours, pos, grown, 3);
+                                changes_made = true;
+                                world.mob_entities.set_bee_state(
+                                    mob.id,
+                                    true,
+                                    mob.bee_stung,
+                                    mob.bee_crops + 1,
+                                    mob.flower_target,
+                                    mob.pollinate_since,
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
                 if mob.kind == "minecraft:zombie"
                     && world.difficulty() == 3
                     && mob.blocked_horizontal
@@ -5170,6 +5250,115 @@ impl PlayServer {
                                 .set_cat_pose(mob.id, false, false, false, None, 0);
                         }
                     }
+                    // BeePollinateGoal (4): a calm bee without nectar
+                    // finds a flower within 5 blocks, hovers over it
+                    // and gains nectar after 400 successful ticks.
+                    // Rain and hive goals are not modeled.
+                    if mob.kind == "minecraft:bee" && !mob.aggro && !mob.bee_nectar {
+                        let feet = BlockPos::new(
+                            mob.position[0].floor() as i32,
+                            mob.position[1].floor() as i32,
+                            mob.position[2].floor() as i32,
+                        );
+                        let mut flower = mob.flower_target;
+                        if flower.is_none() && mob.age_ticks % 20 == 0 {
+                            let mut best: Option<([i32; 3], i32)> = None;
+                            for dy in -5..=5 {
+                                for dx in -5..=5 {
+                                    for dz in -5..=5 {
+                                        let pos =
+                                            BlockPos::new(feet.x + dx, feet.y + dy, feet.z + dz);
+                                        if !resident.level().is_loaded(pos) {
+                                            continue;
+                                        }
+                                        let name = world
+                                            .resources
+                                            .registry
+                                            .state(resident.level().block_state(pos))
+                                            .map(|state| state.name.as_ref())
+                                            .unwrap_or("");
+                                        if !world.resources.loot.in_tag(
+                                            "block",
+                                            "minecraft:flowers",
+                                            name,
+                                        ) {
+                                            continue;
+                                        }
+                                        let distance = dx * dx + dy * dy + dz * dz;
+                                        if best.is_none_or(|(_, best_d)| distance < best_d) {
+                                            best = Some(([pos.x, pos.y, pos.z], distance));
+                                        }
+                                    }
+                                }
+                            }
+                            flower = best.map(|(pos, _)| pos);
+                            if flower != mob.flower_target {
+                                world.mob_entities.set_bee_state(
+                                    mob.id,
+                                    false,
+                                    mob.bee_stung,
+                                    mob.bee_crops,
+                                    flower,
+                                    0,
+                                );
+                            }
+                        }
+                        if let Some(pos) = flower {
+                            let target = [
+                                f64::from(pos[0]) + 0.5,
+                                f64::from(pos[1]) + 0.6,
+                                f64::from(pos[2]) + 0.5,
+                            ];
+                            let dx = target[0] - mob.position[0];
+                            let dy = target[1] - mob.position[1];
+                            let dz = target[2] - mob.position[2];
+                            let distance_squared = dx * dx + dy * dy + dz * dz;
+                            if distance_squared < 1.44 {
+                                let since = if mob.pollinate_since == 0 {
+                                    mob.age_ticks
+                                } else {
+                                    mob.pollinate_since
+                                };
+                                if mob.age_ticks.saturating_sub(since) > 400 {
+                                    world.mob_entities.set_bee_state(
+                                        mob.id,
+                                        true,
+                                        mob.bee_stung,
+                                        0,
+                                        None,
+                                        0,
+                                    );
+                                } else if mob.pollinate_since != since {
+                                    world.mob_entities.set_bee_state(
+                                        mob.id,
+                                        false,
+                                        mob.bee_stung,
+                                        mob.bee_crops,
+                                        flower,
+                                        since,
+                                    );
+                                }
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [dx * 0.1, dz * 0.1],
+                                    vertical_velocity: Some(dy * 0.1),
+                                    jump_velocity: None,
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
+                            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                            let speed = world
+                                .resources
+                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                                .unwrap_or(0.3)
+                                / 2.0;
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                                vertical_velocity: Some(dy.clamp(-0.1, 0.1)),
+                                jump_velocity: None,
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
                     // phase runs vanilla's look goals: LookAtPlayer
@@ -5718,6 +5907,14 @@ impl PlayServer {
             if mob.kind == "minecraft:bee" {
                 // A stung bee loses its stinger and dies within a minute.
                 world.mob_entities.set_lifetime(mob.id, 1200);
+                world.mob_entities.set_bee_state(
+                    mob.id,
+                    mob.bee_nectar,
+                    true,
+                    mob.bee_crops,
+                    None,
+                    0,
+                );
             }
             if mob.kind == "minecraft:panda" {
                 world.publish_named_sound(mob.position, "minecraft:entity.panda.bite", 1.0, 1.0)?;
@@ -33987,6 +34184,18 @@ fn send_mob_metadata(
             entity_data::serializer::INT,
             EntityDataValue::Int(i32::from(mob.llama_variant)),
         ));
+    }
+    if mob.kind == "minecraft:bee" {
+        // Bee.DATA_FLAGS_ID (18): stung 4, nectar 8.
+        let flags =
+            |m: &MobEntity| (if m.bee_stung { 4 } else { 0 }) | (if m.bee_nectar { 8 } else { 0 });
+        if previous.map_or(flags(mob) != 0, |prev| flags(prev) != flags(mob)) {
+            values.push((
+                18,
+                entity_data::serializer::BYTE,
+                EntityDataValue::Byte(flags(mob)),
+            ));
+        }
     }
     if mob.kind == "minecraft:fox" {
         // Fox.DATA_FLAGS_ID (19): sleeping 32, defending 128.

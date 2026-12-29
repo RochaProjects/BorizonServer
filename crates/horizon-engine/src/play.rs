@@ -7238,20 +7238,6 @@ impl PlayServer {
             if damage <= 0.0 {
                 continue;
             }
-            if matches!(mob.kind.as_str(), "minecraft:cat" | "minecraft:wolf")
-                && mob.owner.is_some()
-                && previous.map_or(mob.wool_color != 0, |prev| {
-                    prev.wool_color != mob.wool_color || prev.owner != mob.owner
-                })
-            {
-                // Collar colour: wolf index 21, cat index 23.
-                let index = if mob.kind == "minecraft:wolf" { 21 } else { 23 };
-                values.push((
-                    index,
-                    entity_data::serializer::INT,
-                    EntityDataValue::Int(i32::from(mob.wool_color)),
-                ));
-            }
             if mob.kind == "minecraft:bee" {
                 // A stung bee loses its stinger and dies within a minute.
                 world.mob_entities.set_lifetime(mob.id, 1200);
@@ -36163,6 +36149,20 @@ fn send_mob_metadata(
             16,
             entity_data::serializer::INT,
             EntityDataValue::Int(mob.anger),
+        ));
+    }
+    if matches!(mob.kind.as_str(), "minecraft:cat" | "minecraft:wolf")
+        && mob.owner.is_some()
+        && previous.map_or(mob.wool_color != 0, |prev| {
+            prev.wool_color != mob.wool_color || prev.owner != mob.owner
+        })
+    {
+        // Collar colour: wolf index 21, cat index 23.
+        let index = if mob.kind == "minecraft:wolf" { 21 } else { 23 };
+        values.push((
+            index,
+            entity_data::serializer::INT,
+            EntityDataValue::Int(i32::from(mob.wool_color)),
         ));
     }
     if mob.kind == "minecraft:bee" {

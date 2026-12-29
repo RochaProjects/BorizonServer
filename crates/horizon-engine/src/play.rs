@@ -6701,6 +6701,48 @@ impl PlayServer {
                             }
                         }
                     }
+                    // Dolphin plays with a dropped item nearby.
+                    if mob.kind == "minecraft:dolphin" && mob.in_water {
+                        let toy = world
+                            .item_entities
+                            .all()
+                            .into_iter()
+                            .min_by(|a, b| {
+                                let da = (0..3)
+                                    .map(|axis| (a.position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                let db = (0..3)
+                                    .map(|axis| (b.position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .filter(|item| {
+                                (0..3)
+                                    .map(|axis| (item.position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>()
+                                    <= 64.0
+                            });
+                        if let Some(item) = toy {
+                            let dx = item.position[0] - mob.position[0];
+                            let dz = item.position[2] - mob.position[2];
+                            let horizontal = (dx * dx + dz * dz).sqrt();
+                            if horizontal < 1.0 {
+                                let _ = world.publish_named_sound(
+                                    mob.position,
+                                    "minecraft:entity.dolphin.play",
+                                    1.0,
+                                    1.0,
+                                );
+                            } else {
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [dx / horizontal * 0.3, dz / horizontal * 0.3],
+                                    vertical_velocity: None,
+                                    jump_velocity: None,
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
+                        }
+                    }
                     // Piglin bartering: a calm adult piglin goes for
                     // a dropped gold ingot within 8 blocks, examines
                     // it for 6 seconds, then throws barter loot.

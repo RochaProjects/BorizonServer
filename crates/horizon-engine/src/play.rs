@@ -16357,7 +16357,8 @@ const GAMEMODE_TREE: &[CommandSpec] = &[
 const WEATHER_DURATION: &[CommandSpec] = &[CmdArg("duration", 3, &[0], &[])];
 const WHITELIST_TARGET: &[CommandSpec] = &[CmdArg("target", 7, &[], &[])];
 const TITLE_TEXT: &[CommandSpec] = &[CmdArg("text", 20, &[], &[])];
-const RANDOM_RANGE: &[CommandSpec] = &[CmdArg("range", 5, &[0], &[])];
+/// minecraft:int_range = 39, no properties.
+const RANDOM_RANGE: &[CommandSpec] = &[CmdArg("range", 39, &[], &[])];
 
 /// /forceload add|remove <x> <z> [to <x> <z>] (block coords, as
 /// implemented; no `~` column_pos).
@@ -16429,19 +16430,34 @@ const BOSSBAR_GET_FIELDS: &[CommandSpec] = &[
     CmdLit("players", &[]),
 ];
 
+/// /recipe give|take <targets> <recipe>|* (resource_location = 36).
 const RECIPE_TAIL: &[CommandSpec] = &[CmdArg(
     "targets",
     6,
     &[3],
-    &[CmdArg("recipe", 5, &[0], &[])],
+    &[CmdLit("*", &[]), CmdArg("recipe", 36, &[], &[])],
 )];
+/// /advancement grant|revoke <targets> everything |
+/// only <id> [criterion] | from|through|until <id>.
+const ADVANCEMENT_ID: &[CommandSpec] = &[CmdArg("advancement", 36, &[], &[])];
 const ADVANCEMENT_TAIL: &[CommandSpec] = &[CmdArg(
     "targets",
     6,
     &[3],
     &[
         CmdLit("everything", &[]),
-        CmdLit("only", &[CmdArg("advancement", 5, &[0], &[])]),
+        CmdLit(
+            "only",
+            &[CmdArg(
+                "advancement",
+                36,
+                &[],
+                &[CmdArg("criterion", 5, &[0], &[])],
+            )],
+        ),
+        CmdLit("from", ADVANCEMENT_ID),
+        CmdLit("through", ADVANCEMENT_ID),
+        CmdLit("until", ADVANCEMENT_ID),
     ],
 )];
 
@@ -16753,13 +16769,14 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
             ),
         ],
     ),
-    // /random value|roll <range> (one word, as implemented: only
-    // the min..max form runs, so no int_range parser)
+    // /random value|roll <range> (minecraft:int_range; the
+    // optional sequence argument is not implemented)
     (
         "random",
         &[CmdLit("value", RANDOM_RANGE), CmdLit("roll", RANDOM_RANGE)],
     ),
-    // /advancement grant|revoke <targets> everything | only <id>
+    // /advancement grant|revoke <targets> everything |
+    // only <id> [criterion] | from|through|until <id>
     (
         "advancement",
         &[
@@ -18943,8 +18960,9 @@ fn handle_chat_command(
             }
         }
         "advancement" => {
-            // Vanilla /advancement grant|revoke <targets> only <id> |
-            // everything; self form over session progress.
+            // Vanilla /advancement grant|revoke <targets> everything |
+            // only <id> [criterion] | from|through|until <id>; self
+            // form over session progress.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
             } else {
@@ -18953,25 +18971,84 @@ fn handle_chat_command(
                         if target == "@s" || target.eq_ignore_ascii_case(player_name) =>
                     {
                         let definitions = world.resources.loot.advancements();
+                        let resolve = |raw: &str| -> Option<String> {
+                            let id = if raw.contains(':') {
+                                raw.to_string()
+                            } else {
+                                format!("minecraft:{raw}")
+                            };
+                            definitions
+                                .iter()
+                                .any(|(candidate, _)| *candidate == id)
+                                .then_some(id)
+                        };
+                        // Parent links for from/through/until.
+                        let parent_of = |id: &str| -> Option<String> {
+                            definitions
+                                .iter()
+                                .find(|(candidate, _)| candidate == id)
+                                .and_then(|(_, value)| value["parent"].as_str())
+                                .map(str::to_string)
+                        };
+                        let ancestors = |id: &str| -> Vec<String> {
+                            let mut chain = Vec::new();
+                            let mut current = parent_of(id);
+                            while let Some(parent) = current {
+                                if chain.contains(&parent) {
+                                    break;
+                                }
+                                current = parent_of(&parent);
+                                chain.push(parent);
+                            }
+                            chain
+                        };
+                        let descendants = |id: &str| -> Vec<String> {
+                            let mut found: Vec<String> = Vec::new();
+                            let mut frontier = vec![id.to_string()];
+                            while let Some(current) = frontier.pop() {
+                                for (candidate, _) in definitions.iter() {
+                                    if parent_of(candidate).as_deref() == Some(&current)
+                                        && !found.contains(candidate)
+                                    {
+                                        found.push(candidate.clone());
+                                        frontier.push(candidate.clone());
+                                    }
+                                }
+                            }
+                            found
+                        };
+                        let criterion: Option<&str> = match args.get(3).copied() {
+                            Some("only") => args.get(5).copied(),
+                            _ => None,
+                        };
                         let ids: Vec<String> = match args.get(3).copied() {
                             Some("everything") => {
                                 definitions.iter().map(|(id, _)| id.clone()).collect()
                             }
-                            Some("only") => match args.get(4) {
-                                Some(raw) => {
-                                    let id = if raw.contains(':') {
-                                        raw.to_string()
-                                    } else {
-                                        format!("minecraft:{raw}")
-                                    };
-                                    if definitions.iter().any(|(candidate, _)| *candidate == id) {
-                                        vec![id]
-                                    } else {
-                                        Vec::new()
-                                    }
+                            Some(mode @ ("only" | "from" | "through" | "until")) => {
+                                match args.get(4).and_then(|raw| resolve(raw)) {
+                                    Some(id) => match mode {
+                                        "only" => vec![id],
+                                        "from" => {
+                                            let mut ids = vec![id.clone()];
+                                            ids.extend(descendants(&id));
+                                            ids
+                                        }
+                                        "until" => {
+                                            let mut ids = ancestors(&id);
+                                            ids.push(id);
+                                            ids
+                                        }
+                                        _ => {
+                                            let mut ids = ancestors(&id);
+                                            ids.push(id.clone());
+                                            ids.extend(descendants(&id));
+                                            ids
+                                        }
+                                    },
+                                    None => Vec::new(),
                                 }
-                                None => Vec::new(),
-                            },
+                            }
                             _ => Vec::new(),
                         };
                         if ids.is_empty() {
@@ -18998,7 +19075,40 @@ fn handle_chat_command(
                                             .collect()
                                     })
                                     .unwrap_or_default();
-                                if action == "grant" {
+                                if let Some(criterion) = criterion {
+                                    // only <id> <criterion>: one criterion
+                                    // of the single advancement.
+                                    if !criteria.iter().any(|name| name == criterion) {
+                                        progress.clear();
+                                        break;
+                                    }
+                                    if action == "grant" {
+                                        let entry = player
+                                            .advancements_done
+                                            .entry(id.clone())
+                                            .or_default();
+                                        if !entry.iter().any(|name| name == criterion) {
+                                            entry.push(criterion.to_string());
+                                        }
+                                        progress.push((
+                                            id.clone(),
+                                            vec![(criterion.to_string(), Some(now))],
+                                        ));
+                                    } else {
+                                        if let Some(entry) =
+                                            player.advancements_done.get_mut(id)
+                                        {
+                                            entry.retain(|name| name != criterion);
+                                            if entry.is_empty() {
+                                                player.advancements_done.remove(id);
+                                            }
+                                        }
+                                        progress.push((
+                                            id.clone(),
+                                            vec![(criterion.to_string(), None)],
+                                        ));
+                                    }
+                                } else if action == "grant" {
                                     player
                                         .advancements_done
                                         .insert(id.clone(), criteria.clone());
@@ -19020,6 +19130,7 @@ fn handle_chat_command(
                                     ));
                                 }
                             }
+                            let unknown_criterion = progress.is_empty();
                             let _ = writer.send(
                                 &play::Clientbound::UpdateAdvancements(
                                     horizon_protocol::packets::play::UpdateAdvancements {
@@ -19032,11 +19143,15 @@ fn handle_chat_command(
                                 )
                                 .encode(),
                             );
-                            format!(
-                                "{} {} advancement(s) for {player_name}",
-                                if action == "grant" { "Granted" } else { "Revoked" },
-                                ids.len()
-                            )
+                            if unknown_criterion {
+                                "Unknown criterion".to_string()
+                            } else {
+                                format!(
+                                    "{} {} advancement(s) for {player_name}",
+                                    if action == "grant" { "Granted" } else { "Revoked" },
+                                    ids.len()
+                                )
+                            }
                         }
                     }
                     _ => "Unknown or incomplete command: /advancement".to_string(),
@@ -19540,9 +19655,31 @@ fn handle_chat_command(
             // Vanilla /random value <range>|roll <range>.
             match (args.get(1).copied(), args.get(2), world) {
                 (Some("value" | "roll"), Some(range), Some(world)) => {
-                    let bounds: Option<(i64, i64)> = range
-                        .split_once("..")
-                        .and_then(|(min, max)| Some((min.parse().ok()?, max.parse().ok()?)));
+                    // minecraft:int_range forms: `5`, `5..10`, `5..`,
+                    // `..10` (open ends are the i32 bounds, as vanilla).
+                    let bounds: Option<(i64, i64)> = match range.split_once("..") {
+                        Some(("", "")) => None,
+                        Some((min, max)) => {
+                            let min = if min.is_empty() {
+                                Some(i64::from(i32::MIN))
+                            } else {
+                                min.parse::<i32>().ok().map(i64::from)
+                            };
+                            let max = if max.is_empty() {
+                                Some(i64::from(i32::MAX))
+                            } else {
+                                max.parse::<i32>().ok().map(i64::from)
+                            };
+                            match (min, max) {
+                                    (Some(min), Some(max)) => Some((min, max)),
+                                    _ => None,
+                                }
+                        }
+                        None => range
+                            .parse::<i32>()
+                            .ok()
+                            .map(|value| (i64::from(value), i64::from(value))),
+                    };
                     match bounds {
                         Some((min, max)) if max >= min => {
                             let roll = {
@@ -36568,6 +36705,53 @@ mod tests {
                 source.name
             );
             assert!(min_volume.children.is_empty(), "{} end", source.name);
+        }
+        // /recipe give|take <targets> <recipe>|*: resource_location
+        // id plus the star literal.
+        let recipe = by_name("recipe");
+        assert_eq!(child_names(recipe), ["give", "take"]);
+        for verb in &recipe.children {
+            let verb = &tree.nodes[*verb as usize];
+            let targets = &tree.nodes[verb.children[0] as usize];
+            assert_eq!(targets.parser, Some((6, vec![3])), "{} targets", verb.name);
+            assert_eq!(child_names(targets), ["*", "recipe"], "{} tail", verb.name);
+            let id = &tree.nodes[targets.children[1] as usize];
+            assert_eq!(id.parser, Some((36, Vec::new())), "{} id", verb.name);
+            assert!(id.children.is_empty(), "{} end", verb.name);
+        }
+        // /advancement grant|revoke <targets> everything |
+        // only <id> [criterion] | from|through|until <id>.
+        let advancement = by_name("advancement");
+        assert_eq!(child_names(advancement), ["grant", "revoke"]);
+        for verb in &advancement.children {
+            let verb = &tree.nodes[*verb as usize];
+            let targets = &tree.nodes[verb.children[0] as usize];
+            assert_eq!(
+                child_names(targets),
+                ["everything", "only", "from", "through", "until"],
+                "{} modes",
+                verb.name
+            );
+            let only = &tree.nodes[targets.children[1] as usize];
+            let id = &tree.nodes[only.children[0] as usize];
+            assert_eq!(id.parser, Some((36, Vec::new())), "{} only id", verb.name);
+            assert_eq!(child_names(id), ["criterion"], "{} criterion", verb.name);
+            for mode in &targets.children[2..] {
+                let mode = &tree.nodes[*mode as usize];
+                let id = &tree.nodes[mode.children[0] as usize];
+                assert_eq!(id.parser, Some((36, Vec::new())), "{} id", mode.name);
+                assert!(id.children.is_empty(), "{} end", mode.name);
+            }
+        }
+        // /random value|roll <range>: minecraft:int_range.
+        let random = by_name("random");
+        assert_eq!(child_names(random), ["value", "roll"]);
+        for verb in &random.children {
+            let verb = &tree.nodes[*verb as usize];
+            let range = &tree.nodes[verb.children[0] as usize];
+            assert_eq!(range.name, "range");
+            assert_eq!(range.parser, Some((39, Vec::new())), "{} range", verb.name);
+            assert!(range.children.is_empty(), "{} end", verb.name);
         }
         // /gamerule offers exactly the catalog rules without
         // experimental features, each a literal whose only child is

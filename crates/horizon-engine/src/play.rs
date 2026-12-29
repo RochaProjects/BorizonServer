@@ -32721,6 +32721,68 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // Honeycomb waxes copper; an axe scrapes wax or one
+    // oxidation stage off copper blocks.
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && state.name.contains("copper")
+    {
+        let waxed = state.name.contains("waxed_");
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        let mut next = state.clone();
+        let mut sound = None;
+        if held_item.as_deref() == Some("minecraft:honeycomb") && !waxed {
+            next.name = state.name.replacen("minecraft:", "minecraft:waxed_", 1);
+            sound = Some("minecraft:item.honeycomb.wax_on");
+        } else if held_item
+            .as_deref()
+            .is_some_and(|item| item.ends_with("_axe"))
+        {
+            if waxed {
+                next.name = state.name.replace("waxed_", "");
+                sound = Some("minecraft:item.axe.wax_off");
+            } else {
+                next.name = state
+                    .name
+                    .replace("oxidized_", "weathered_")
+                    .replace("weathered_", "exposed_")
+                    .replace("exposed_", "");
+                if next.name != state.name {
+                    sound = Some("minecraft:item.axe.scrape");
+                }
+            }
+        }
+        if let Some(sound) = sound {
+            if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+            }
+            if held_item.as_deref() == Some("minecraft:honeycomb") && player.game_mode != 1 {
+                player
+                    .inventory
+                    .consume_hand(action.hand, player.selected_slot);
+            }
+            world.publish_named_sound(at, sound, 1.0, 1.0)?;
+            let changes = runtime.take_block_changes();
+            let events = runtime.take_level_events();
+            drop(runtime);
+            world.publish_block_changes(changes)?;
+            world.publish_level_events(events)?;
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| format!("sync inventory after wax: {error}"))?;
+            return Ok(());
+        }
+    }
     // Sign dye/glow: dye sets the front text color, glow ink sac
     // makes it glow, ink sac removes the glow.
     if let Some(held) = held_item.as_deref()

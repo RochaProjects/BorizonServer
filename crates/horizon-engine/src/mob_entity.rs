@@ -1843,6 +1843,12 @@ pub(crate) struct MobEntity {
     pub(crate) bee_crops: u8,
     pub(crate) flower_target: Option<[i32; 3]>,
     pub(crate) pollinate_since: u64,
+    /// Bee home hive (`Bee.hivePos`), the age tick until which it
+    /// stays out (`CannotEnterHiveTicks`) and ticks without nectar
+    /// (`TicksSincePollination`, tired past 3600). Runtime only.
+    pub(crate) bee_hive: Option<[i32; 3]>,
+    pub(crate) bee_stay_out_until: u64,
+    pub(crate) bee_without_nectar: u32,
     /// Panda DATA_ID_FLAGS (sneeze 2, roll 4, sit 8, on-back 16)
     /// with rest/cooldown end age ticks. Runtime only.
     pub(crate) panda_flags: u8,
@@ -2303,6 +2309,9 @@ impl MobEntityStore {
                 bee_crops: 0,
                 flower_target: None,
                 pollinate_since: 0,
+                bee_hive: None,
+                bee_stay_out_until: 0,
+                bee_without_nectar: 0,
                 panda_flags: 0,
                 panda_rest_until: 0,
                 panda_cooldown_until: 0,
@@ -2455,6 +2464,9 @@ impl MobEntityStore {
                 bee_crops: 0,
                 flower_target: None,
                 pollinate_since: 0,
+                bee_hive: None,
+                bee_stay_out_until: 0,
+                bee_without_nectar: 0,
                 panda_flags: 0,
                 panda_rest_until: 0,
                 panda_cooldown_until: 0,
@@ -3163,6 +3175,53 @@ impl MobEntityStore {
             mob.bee_crops = crops;
             mob.flower_target = flower;
             mob.pollinate_since = pollinate_since;
+        }
+    }
+
+    pub(crate) fn set_bee_hive(&self, id: i32, hive: Option<[i32; 3]>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.bee_hive = hive;
+        }
+    }
+
+    /// One shared tick of `TicksSincePollination` for a bee.
+    pub(crate) fn age_bee_without_nectar(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            if mob.bee_nectar {
+                mob.bee_without_nectar = 0;
+            } else {
+                mob.bee_without_nectar = mob.bee_without_nectar.saturating_add(1);
+            }
+        }
+    }
+
+    /// A bee let out of its hive: the occupant state it went in
+    /// with, its home hive and any stay-out countdown.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_bee(
+        &self,
+        id: i32,
+        health: f32,
+        baby: bool,
+        nectar: bool,
+        flower: Option<[i32; 3]>,
+        hive: [i32; 3],
+        stay_out_until: u64,
+    ) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.health = health.clamp(1.0, mob.max_health);
+            mob.baby = baby;
+            mob.bee_nectar = nectar;
+            mob.bee_crops = 0;
+            mob.flower_target = flower;
+            mob.pollinate_since = 0;
+            mob.bee_hive = Some(hive);
+            mob.bee_stay_out_until = stay_out_until;
+            mob.bee_without_nectar = 0;
+            mob.persistent = true;
         }
     }
 

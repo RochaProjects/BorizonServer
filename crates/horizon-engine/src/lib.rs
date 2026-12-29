@@ -1,3 +1,4 @@
+mod beehive;
 mod crafting;
 mod entity_ids;
 mod entity_persistence;

@@ -2901,6 +2901,17 @@ impl PlayServer {
         // Enderman block pickup/place and zombie door breaking (hard):
         // run before the resident borrow so blocks can change.
         {
+            let bees_stay = {
+                let daytime = runtime
+                    .dimension("minecraft:overworld")
+                    .map_or(0, |dimension| dimension.day_time());
+                let raining = world
+                    .weather
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .raining;
+                crate::beehive::bees_stay_in_hive(daytime, raining)
+            };
             let mut changes_made = false;
             for mob in world.mob_entities.all() {
                 let feet = BlockPos::new(
@@ -3323,56 +3334,76 @@ impl PlayServer {
                         }
                     }
                 }
-                if mob.kind == "minecraft:bee" && mob.bee_nectar {
-                    // Deposit nectar at the hive: honey_level +1
-                    // (max 5), nectar cleared.
-                    if let Some(hive) = mob.flower_target {
-                        let distance = ((f64::from(hive[0]) + 0.5 - mob.position[0]).powi(2)
-                            + (f64::from(hive[1]) + 0.5 - mob.position[1]).powi(2)
-                            + (f64::from(hive[2]) + 0.5 - mob.position[2]).powi(2))
-                        .sqrt();
-                        if distance < 2.0 {
+                if mob.kind == "minecraft:bee" {
+                    world.mob_entities.age_bee_without_nectar(mob.id);
+                    // BeeEnterHiveGoal (1): a bee that wants in
+                    // (nectar, tired of looking, night or rain)
+                    // beside its hive goes inside; honey is
+                    // delivered when it comes back out. A full
+                    // hive is forgotten.
+                    let wants = crate::beehive::wants_to_enter(
+                        mob.bee_nectar,
+                        mob.bee_without_nectar,
+                        bees_stay,
+                        mob.bee_stung,
+                        mob.aggro,
+                        mob.age_ticks < mob.bee_stay_out_until,
+                    );
+                    if wants && let Some(hive) = mob.bee_hive {
+                        let distance_squared = (0..3)
+                            .map(|axis| (f64::from(hive[axis]) + 0.5 - mob.position[axis]).powi(2))
+                            .sum::<f64>();
+                        if distance_squared < 4.0 {
                             let pos = BlockPos::new(hive[0], hive[1], hive[2]);
-                            let resident = runtime
-                                .dimension("minecraft:overworld")
-                                .expect("the PLAY Overworld is registered")
-                                .resident();
-                            if resident.level().is_loaded(pos)
-                                && let Some(mut state) = world
-                                    .resources
-                                    .registry
-                                    .state(resident.level().block_state(pos))
-                                    .cloned()
-                                && matches!(
-                                    state.name.as_ref(),
-                                    "minecraft:beehive" | "minecraft:bee_nest"
-                                )
-                            {
-                                let level: i32 = state
-                                    .properties
-                                    .get("honey_level")
-                                    .and_then(|value| value.parse().ok())
-                                    .unwrap_or(0);
-                                state
-                                    .properties
-                                    .insert("honey_level".into(), (level + 1).min(5).to_string());
-                                if let Ok(state_id) = world.resources.registry.resolve(&state) {
-                                    runtime
-                                        .dimension_mut("minecraft:overworld")
-                                        .expect("the PLAY Overworld is registered")
-                                        .resident_mut()
-                                        .set_block(&world.resources.behaviours, pos, state_id, 3);
-                                    changes_made = true;
+                            let is_hive = block_state_at(world, &runtime, pos)
+                                .is_some_and(|state| is_hive_block(&state.name));
+                            let fire_near = (-1..=1).any(|dx| {
+                                (-1..=1).any(|dy| {
+                                    (-1..=1).any(|dz| {
+                                        block_state_at(
+                                            world,
+                                            &runtime,
+                                            BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz),
+                                        )
+                                        .is_some_and(|state| state.name == "minecraft:fire")
+                                    })
+                                })
+                            });
+                            if is_hive && !fire_near {
+                                let dimension = runtime
+                                    .dimension_mut("minecraft:overworld")
+                                    .expect("the PLAY Overworld is registered");
+                                let block_entity = hive_block_entity(dimension, pos);
+                                let mut occupants = block_entity
+                                    .as_ref()
+                                    .map(crate::beehive::occupants)
+                                    .unwrap_or_default();
+                                if occupants.len() >= crate::beehive::MAX_OCCUPANTS {
+                                    world.mob_entities.set_bee_hive(mob.id, None);
+                                } else {
+                                    let mut flower =
+                                        block_entity.as_ref().and_then(crate::beehive::flower_pos);
+                                    if let Some(bee_flower) = mob.flower_target
+                                        && (flower.is_none() || mob.uuid % 2 == 0)
+                                    {
+                                        flower = Some(bee_flower);
+                                    }
+                                    occupants.push(crate::beehive::Occupant::new(
+                                        mob.bee_nectar,
+                                        mob.health,
+                                        mob.baby,
+                                        mob.custom_name.clone(),
+                                    ));
+                                    write_hive_occupants(dimension, pos, &occupants, flower);
+                                    world.mob_entities.remove(mob.id);
+                                    let _ = world.publish_named_sound(
+                                        [f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)],
+                                        "minecraft:block.beehive.enter",
+                                        1.0,
+                                        1.0,
+                                    );
                                 }
                             }
-                            world.mob_entities.set_bee_state(
-                                mob.id,
-                                false,
-                                mob.bee_stung,
-                                0,
-                                None,
-                                0,
-                            );
                         }
                     }
                 }
@@ -3516,6 +3547,160 @@ impl PlayServer {
 
                 world.publish_block_changes(changes)?;
                 world.publish_level_events(events)?;
+            }
+            // BeehiveBlockEntity.serverTick, batched every 20
+            // ticks: occupants age, ready bees come out by day
+            // (honey delivered), fire beside the hive empties it
+            // in an emergency, and an occupied hive hums now and
+            // then. Release timing is within the batch window.
+            if runtime.game_time().rem_euclid(20) == 0 {
+                let hive_positions: Vec<BlockPos> = {
+                    let dimension = runtime
+                        .dimension("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered");
+                    let mut positions = Vec::new();
+                    for chunk in dimension.resident().level().loaded_chunks() {
+                        let Some(data) = dimension.retained_chunk_data(chunk) else {
+                            continue;
+                        };
+                        let Some(Tag::List(entities)) = data.root().tag.get("block_entities")
+                        else {
+                            continue;
+                        };
+                        for entity in entities {
+                            let is_beehive = matches!(
+                                entity.get("id"),
+                                Some(Tag::String(id)) if id.to_string_lossy() == "minecraft:beehive"
+                            );
+                            if is_beehive
+                                && let (Some(x), Some(y), Some(z)) = (
+                                    nbt_int(entity, "x"),
+                                    nbt_int(entity, "y"),
+                                    nbt_int(entity, "z"),
+                                )
+                            {
+                                positions.push(BlockPos::new(x, y, z));
+                            }
+                        }
+                    }
+                    positions
+                };
+                let mut honey_changed = false;
+                for pos in hive_positions {
+                    let Some(state) = block_state_at(world, &runtime, pos) else {
+                        continue;
+                    };
+                    if !is_hive_block(&state.name) {
+                        continue;
+                    }
+                    let dimension = runtime
+                        .dimension_mut("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered");
+                    let Some(block_entity) = hive_block_entity(dimension, pos) else {
+                        continue;
+                    };
+                    let mut occupants = crate::beehive::occupants(&block_entity);
+                    if occupants.is_empty() {
+                        continue;
+                    }
+                    let flower = crate::beehive::flower_pos(&block_entity);
+                    let fire = [
+                        (1, 0, 0),
+                        (-1, 0, 0),
+                        (0, 1, 0),
+                        (0, -1, 0),
+                        (0, 0, 1),
+                        (0, 0, -1),
+                    ]
+                    .iter()
+                    .any(|(dx, dy, dz)| {
+                        block_state_at(
+                            world,
+                            &runtime,
+                            BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz),
+                        )
+                        .is_some_and(|state| state.name == "minecraft:fire")
+                    });
+                    if fire {
+                        let released = std::mem::take(&mut occupants);
+                        honey_changed |= release_hive_bees(
+                            world,
+                            &mut runtime,
+                            pos,
+                            &released,
+                            flower,
+                            false,
+                            None,
+                            false,
+                        );
+                    } else {
+                        for occupant in &mut occupants {
+                            occupant.ticks_in_hive += 20;
+                        }
+                        let facing = crate::beehive::facing_step(
+                            state.properties.get("facing").map(String::as_str),
+                        );
+                        let front = BlockPos::new(pos.x + facing[0], pos.y, pos.z + facing[1]);
+                        let front_blocked = {
+                            let resident = runtime
+                                .dimension("minecraft:overworld")
+                                .expect("the PLAY Overworld is registered")
+                                .resident();
+                            resident.level().is_loaded(front)
+                                && world
+                                    .resources
+                                    .behaviours
+                                    .facts(resident.level().block_state(front))
+                                    .flags
+                                    & state_flags::FULL_COLLISION
+                                    != 0
+                        };
+                        if !bees_stay && !front_blocked {
+                            let (ready, staying): (Vec<_>, Vec<_>) =
+                                occupants.into_iter().partition(|bee| bee.ready());
+                            occupants = staying;
+                            if !ready.is_empty() {
+                                honey_changed |= release_hive_bees(
+                                    world,
+                                    &mut runtime,
+                                    pos,
+                                    &ready,
+                                    flower,
+                                    true,
+                                    None,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    let dimension = runtime
+                        .dimension_mut("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered");
+                    write_hive_occupants(dimension, pos, &occupants, flower);
+                    if !occupants.is_empty() {
+                        let roll = (pos.x as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                            ^ (pos.z as u64).wrapping_mul(0xbf58476d1ce4e5b9)
+                            ^ runtime.game_time() as u64;
+                        if roll % 200 < 19 {
+                            let _ = world.publish_named_sound(
+                                [
+                                    f64::from(pos.x) + 0.5,
+                                    f64::from(pos.y),
+                                    f64::from(pos.z) + 0.5,
+                                ],
+                                "minecraft:block.beehive.work",
+                                1.0,
+                                1.0,
+                            );
+                        }
+                    }
+                }
+                if honey_changed {
+                    let changes = runtime.take_block_changes();
+                    let events = runtime.take_level_events();
+                    world.publish_block_changes(changes)?;
+                    world.publish_level_events(events)?;
+                }
             }
         }
         let resident = runtime
@@ -4611,6 +4796,17 @@ impl PlayServer {
         // threats (a rabbit flees wolves and monsters, creeper included,
         // so this is not the golem's non-exploding hostile list).
         let all_players = world.player_broadcast.all();
+        let bees_stay = {
+            let daytime = runtime
+                .dimension("minecraft:overworld")
+                .map_or(0, |dimension| dimension.day_time());
+            let raining = world
+                .weather
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .raining;
+            crate::beehive::bees_stay_in_hive(daytime, raining)
+        };
         let fall_events = world.mob_entities.tick(
             |mob| {
                 let definition = crate::mob_entity::definition(&mob.kind)?;
@@ -5603,16 +5799,27 @@ impl PlayServer {
                                 .set_cat_pose(mob.id, false, false, false, None, 0);
                         }
                     }
-                    // BeeGoToHiveGoal: a bee with nectar flies to a
-                    // beehive/bee nest within 16 blocks; the shared
-                    // tick deposits the honey on arrival.
-                    if mob.kind == "minecraft:bee" && !mob.aggro && mob.bee_nectar {
+                    // BeeGoToHiveGoal (5): a bee that wants in
+                    // (nectar, tired, night or rain) flies to its
+                    // hive, locating one nearby first
+                    // (BeeLocateHiveGoal); the shared tick puts it
+                    // inside on arrival.
+                    if mob.kind == "minecraft:bee"
+                        && crate::beehive::wants_to_enter(
+                            mob.bee_nectar,
+                            mob.bee_without_nectar,
+                            bees_stay,
+                            mob.bee_stung,
+                            mob.aggro,
+                            mob.age_ticks < mob.bee_stay_out_until,
+                        )
+                    {
                         let feet = BlockPos::new(
                             mob.position[0].floor() as i32,
                             mob.position[1].floor() as i32,
                             mob.position[2].floor() as i32,
                         );
-                        let mut hive = mob.flower_target;
+                        let mut hive = mob.bee_hive;
                         if hive.is_none() && mob.age_ticks % 20 == 0 {
                             let mut best: Option<([i32; 3], i32)> = None;
                             for dx in -16..=16 {
@@ -5643,14 +5850,7 @@ impl PlayServer {
                             }
                             hive = best.map(|(pos, _)| pos);
                             if hive.is_some() {
-                                world.mob_entities.set_bee_state(
-                                    mob.id,
-                                    true,
-                                    mob.bee_stung,
-                                    mob.bee_crops,
-                                    hive,
-                                    mob.pollinate_since,
-                                );
+                                world.mob_entities.set_bee_hive(mob.id, hive);
                             }
                         }
                         if let Some(hive) = hive {
@@ -5674,8 +5874,8 @@ impl PlayServer {
                     // BeePollinateGoal (4): a calm bee without nectar
                     // finds a flower within 5 blocks, hovers over it
                     // and gains nectar after 400 successful ticks.
-                    // Rain and hive goals are not modeled.
-                    if mob.kind == "minecraft:bee" && !mob.aggro && !mob.bee_nectar {
+                    // It does not run at night or in the rain.
+                    if mob.kind == "minecraft:bee" && !mob.aggro && !mob.bee_nectar && !bees_stay {
                         let feet = BlockPos::new(
                             mob.position[0].floor() as i32,
                             mob.position[1].floor() as i32,
@@ -5746,7 +5946,7 @@ impl PlayServer {
                                         true,
                                         mob.bee_stung,
                                         0,
-                                        None,
+                                        flower,
                                         0,
                                     );
                                 } else if mob.pollinate_since != since {
@@ -26013,11 +26213,11 @@ fn process_use_item_on(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let game_time = runtime.game_time();
-    let dimension = runtime
-        .dimension_mut("minecraft:overworld")
-        .expect("the Play Overworld is registered");
     {
-        let resident = dimension.resident();
+        let resident = runtime
+            .dimension("minecraft:overworld")
+            .expect("the PLAY Overworld is registered")
+            .resident();
         if !resident.level().is_loaded(pos)
             || !(resident.level().min_y()..resident.level().max_y()).contains(&pos.y)
         {
@@ -26030,6 +26230,155 @@ fn process_use_item_on(
         .hand(action.hand, player.selected_slot)
         .and_then(|stack| world.resources.item_ids.name(stack.item))
         .map(str::to_owned);
+    // BeehiveBlock.useItemOn: shears or a glass bottle on a full
+    // hive (honey_level 5) harvest it, reset the honey and, unless
+    // campfire smoke sedates it, let the occupants out angry.
+    if matches!(
+        held_item.as_deref(),
+        Some("minecraft:shears" | "minecraft:glass_bottle")
+    ) && let Some(state) = block_state_at(world, &runtime, pos)
+        && is_hive_block(&state.name)
+        && state
+            .properties
+            .get("honey_level")
+            .and_then(|value| value.parse::<i32>().ok())
+            == Some(5)
+    {
+        let shears = held_item.as_deref() == Some("minecraft:shears");
+        let smokey = hive_smokey(world, &runtime, pos);
+        let (occupants, flower) = {
+            let dimension = runtime
+                .dimension("minecraft:overworld")
+                .expect("the PLAY Overworld is registered");
+            let block_entity = hive_block_entity(dimension, pos);
+            (
+                block_entity
+                    .as_ref()
+                    .map(crate::beehive::occupants)
+                    .unwrap_or_default(),
+                block_entity.as_ref().and_then(crate::beehive::flower_pos),
+            )
+        };
+        if shears {
+            let drops = {
+                let context = BlockLootContext {
+                    block: state.name.clone(),
+                    ..BlockLootContext::default()
+                };
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                world
+                    .resources
+                    .loot
+                    .roll_block("minecraft:harvest/beehive", &mut *random, &context)
+            };
+            for drop in drops {
+                if let Some(stack) = item_stack_by_name(world, &drop.item, drop.count) {
+                    let _ = world.item_entities.spawn(
+                        stack,
+                        [
+                            f64::from(pos.x) + 0.5,
+                            f64::from(pos.y) + 0.5,
+                            f64::from(pos.z) + 0.5,
+                        ],
+                        [0.0, 0.2, 0.0],
+                    );
+                }
+            }
+            world.publish_named_sound(
+                player.position,
+                "minecraft:block.beehive.shear",
+                1.0,
+                1.0,
+            )?;
+            if player.game_mode != 1 && action.hand == 0 {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                player.inventory.damage_hotbar_tool_with_unbreaking(
+                    player.selected_slot,
+                    1,
+                    world.resources.loot.max_damage("minecraft:shears"),
+                    world.resources.unbreaking_enchantment_id,
+                    &mut *random,
+                );
+            }
+        } else {
+            world.publish_named_sound(player.position, "minecraft:item.bottle.fill", 1.0, 1.0)?;
+            if player.game_mode != 1 {
+                player
+                    .inventory
+                    .consume_hand(action.hand, player.selected_slot);
+            }
+            if let Some(bottle) = item_stack_by_name(world, "minecraft:honey_bottle", 1)
+                && !player.inventory.set_hand_if_empty(
+                    action.hand,
+                    player.selected_slot,
+                    bottle.clone(),
+                )
+            {
+                let max_stack = world.resources.loot.max_stack("minecraft:honey_bottle");
+                if player.inventory.add_stack(&bottle, max_stack) == 0 {
+                    let _ = world.item_entities.spawn(
+                        bottle,
+                        [
+                            player.position[0],
+                            player.position[1] + 0.5,
+                            player.position[2],
+                        ],
+                        [0.0, 0.2, 0.0],
+                    );
+                }
+            }
+        }
+        // resetHoneyLevel, then emptyAllLivingFromHive when not
+        // sedated (angerNearbyBees first, as the reference does).
+        let mut reset = state.clone();
+        reset.properties.insert("honey_level".into(), "0".into());
+        if let Ok(state_id) = world.resources.registry.resolve(&reset) {
+            runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the PLAY Overworld is registered")
+                .resident_mut()
+                .set_block(&world.resources.behaviours, pos, state_id, 3);
+        }
+        if !smokey {
+            if !occupants.is_empty() {
+                anger_nearby_bees(world, pos);
+            }
+            release_hive_bees(
+                world,
+                &mut runtime,
+                pos,
+                &occupants,
+                flower,
+                false,
+                Some(player.position),
+                false,
+            );
+            let dimension = runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the PLAY Overworld is registered");
+            write_hive_occupants(dimension, pos, &[], flower);
+        }
+        let changes = runtime.take_block_changes();
+        let events = runtime.take_level_events();
+        drop(runtime);
+        world.publish_block_changes(changes)?;
+        world.publish_level_events(events)?;
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after hive harvest: {error}"))?;
+        return Ok(());
+    }
+    let dimension = runtime
+        .dimension_mut("minecraft:overworld")
+        .expect("the Play Overworld is registered");
     // Block interaction gets first refusal. A Pass continues to vanilla
     // BlockItem placement if the selected stack has a registered block item.
     let interaction = dimension.resident_mut().use_without_item(
@@ -26622,6 +26971,275 @@ fn nbt_int(tag: &horizon_world::nbt::Tag, key: &str) -> Option<i32> {
         Tag::Long(value) => i32::try_from(*value).ok(),
         _ => None,
     }
+}
+
+/// A hive's block entity from the retained chunk, if any.
+fn hive_block_entity(
+    dimension: &horizon_world::world_runtime::WorldDimension<'_>,
+    pos: BlockPos,
+) -> Option<horizon_world::nbt::Compound> {
+    let chunk = dimension.retained_chunk_data(pos.chunk())?;
+    read_chest_block_entity(&chunk.root().tag, pos)
+}
+
+/// Store a hive's occupants (and flower) back into its block
+/// entity, creating it when the hive has none yet.
+fn write_hive_occupants(
+    dimension: &mut horizon_world::world_runtime::WorldDimension<'_>,
+    pos: BlockPos,
+    occupants: &[crate::beehive::Occupant],
+    flower: Option<[i32; 3]>,
+) {
+    use horizon_world::nbt::{Compound, JavaString, Tag};
+    let mut block_entity = hive_block_entity(dimension, pos).unwrap_or_else(|| {
+        let mut fields = Compound::new();
+        fields.insert(
+            JavaString::from("id"),
+            Tag::String(JavaString::from("minecraft:beehive")),
+        );
+        fields.insert(JavaString::from("x"), Tag::Int(pos.x));
+        fields.insert(JavaString::from("y"), Tag::Int(pos.y));
+        fields.insert(JavaString::from("z"), Tag::Int(pos.z));
+        fields
+    });
+    block_entity.insert(
+        JavaString::from("bees"),
+        Tag::List(occupants.iter().map(|bee| bee.to_nbt()).collect()),
+    );
+    match flower {
+        Some(flower) => {
+            block_entity.insert(
+                JavaString::from("flower_pos"),
+                Tag::IntArray(flower.to_vec()),
+            );
+        }
+        None => {
+            block_entity.remove(&JavaString::from("flower_pos"));
+        }
+    }
+    let _ = dimension.update_block_entities(pos.chunk(), [(pos, Some(block_entity))]);
+}
+
+/// Block name and properties at `pos` in the resident Overworld.
+fn block_state_at(
+    world: &PreparedPlayWorld,
+    runtime: &LocalWorldRuntime<'static>,
+    pos: BlockPos,
+) -> Option<horizon_world::chunk::BlockState> {
+    let resident = runtime.dimension("minecraft:overworld")?.resident();
+    if !resident.level().is_loaded(pos) {
+        return None;
+    }
+    world
+        .resources
+        .registry
+        .state(resident.level().block_state(pos))
+        .cloned()
+}
+
+fn is_hive_block(name: &str) -> bool {
+    matches!(name, "minecraft:beehive" | "minecraft:bee_nest")
+}
+
+/// `CampfireBlock.isSmokeyPos`: a lit campfire up to five blocks
+/// below, unless a full-collision block crosses the smoke post
+/// first (a lit campfire right under that block still counts).
+fn hive_smokey(
+    world: &PreparedPlayWorld,
+    runtime: &LocalWorldRuntime<'static>,
+    pos: BlockPos,
+) -> bool {
+    let lit = |y: i32| {
+        block_state_at(world, runtime, BlockPos::new(pos.x, y, pos.z)).is_some_and(|state| {
+            world
+                .resources
+                .loot
+                .in_tag("block", "minecraft:campfires", &state.name)
+                && state.properties.get("lit").map(String::as_str) == Some("true")
+        })
+    };
+    for i in 1..=5 {
+        let y = pos.y - i;
+        if lit(y) {
+            return true;
+        }
+        let resident = runtime
+            .dimension("minecraft:overworld")
+            .expect("the PLAY Overworld is registered")
+            .resident();
+        let blocked = resident.level().is_loaded(BlockPos::new(pos.x, y, pos.z))
+            && world
+                .resources
+                .behaviours
+                .facts(resident.level().block_state(BlockPos::new(pos.x, y, pos.z)))
+                .flags
+                & state_flags::FULL_COLLISION
+                != 0;
+        if blocked {
+            return lit(y - 1);
+        }
+    }
+    false
+}
+
+/// `BeehiveBlock.angerNearbyBees`: calm bees in the box around the
+/// hive go for a player in the same box.
+fn anger_nearby_bees(world: &PreparedPlayWorld, pos: BlockPos) {
+    let in_box = |p: [f64; 3]| {
+        (f64::from(pos.x) - 8.0..f64::from(pos.x) + 9.0).contains(&p[0])
+            && (f64::from(pos.y) - 6.0..f64::from(pos.y) + 7.0).contains(&p[1])
+            && (f64::from(pos.z) - 8.0..f64::from(pos.z) + 9.0).contains(&p[2])
+    };
+    if !world
+        .player_broadcast
+        .all()
+        .iter()
+        .any(|player| in_box(player.position))
+    {
+        return;
+    }
+    for mob in world.mob_entities.all() {
+        if mob.kind == "minecraft:bee" && !mob.aggro && in_box(mob.position) {
+            world.mob_entities.set_aggro(mob.id);
+        }
+    }
+}
+
+/// Let occupants out of the hive at `pos` (`releaseOccupant`):
+/// honey delivered for nectar carriers when `deliver_honey`, bees
+/// angry at `angry_at` within four blocks unless `sedated` (then
+/// they stay out for 400 ticks). Returns the spawned bee ids and
+/// whether the block state changed (honey level).
+#[allow(clippy::too_many_arguments)]
+fn release_hive_bees(
+    world: &PreparedPlayWorld,
+    runtime: &mut LocalWorldRuntime<'static>,
+    pos: BlockPos,
+    occupants: &[crate::beehive::Occupant],
+    flower: Option<[i32; 3]>,
+    deliver_honey: bool,
+    angry_at: Option<[f64; 3]>,
+    sedated: bool,
+) -> bool {
+    let Some(definition) = crate::mob_entity::definition("minecraft:bee") else {
+        return false;
+    };
+    let state = block_state_at(world, runtime, pos);
+    let facing = crate::beehive::facing_step(
+        state
+            .as_ref()
+            .and_then(|state| state.properties.get("facing").map(String::as_str)),
+    );
+    let front = BlockPos::new(pos.x + facing[0], pos.y, pos.z + facing[1]);
+    let blocked = {
+        let resident = runtime
+            .dimension("minecraft:overworld")
+            .expect("the PLAY Overworld is registered")
+            .resident();
+        resident.level().is_loaded(front)
+            && world
+                .resources
+                .behaviours
+                .facts(resident.level().block_state(front))
+                .flags
+                & state_flags::FULL_COLLISION
+                != 0
+    };
+    let mut honey = state.as_ref().and_then(|state| {
+        state
+            .properties
+            .get("honey_level")
+            .and_then(|value| value.parse::<i32>().ok())
+    });
+    let mut changed = false;
+    for (index, occupant) in occupants.iter().enumerate() {
+        let roll = (pos.x as u64).wrapping_mul(0x9e3779b97f4a7c15)
+            ^ (pos.y as u64).wrapping_mul(0xbf58476d1ce4e5b9)
+            ^ (pos.z as u64).wrapping_mul(0x94d049bb133111eb)
+            ^ (occupant.ticks_in_hive as u64).wrapping_mul(0x2545f4914f6cdd1d)
+            ^ (index as u64).wrapping_mul(0x9e3779b97f4a7c15);
+        let nectar = occupant.nectar && !deliver_honey;
+        if occupant.nectar
+            && deliver_honey
+            && let Some(level) = honey
+            && let Some(next) = crate::beehive::honey_after_delivery(level, roll)
+        {
+            honey = Some(next);
+            if let Some(mut hive_state) = state.clone() {
+                hive_state
+                    .properties
+                    .insert("honey_level".into(), next.to_string());
+                if let Ok(state_id) = world.resources.registry.resolve(&hive_state) {
+                    runtime
+                        .dimension_mut("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered")
+                        .resident_mut()
+                        .set_block(&world.resources.behaviours, pos, state_id, 3);
+                    changed = true;
+                }
+            }
+        }
+        let delta = if blocked {
+            0.0
+        } else {
+            0.55 + definition.width / 2.0
+        };
+        let position = [
+            f64::from(pos.x) + 0.5 + delta * f64::from(facing[0]),
+            f64::from(pos.y) + 0.5 - definition.height / 2.0,
+            f64::from(pos.z) + 0.5 + delta * f64::from(facing[1]),
+        ];
+        let Ok(id) = world
+            .mob_entities
+            .spawn(definition, position, 0.0, definition.max_health)
+        else {
+            continue;
+        };
+        // The hive's flower is adopted nine times in ten.
+        let flower = flower.filter(|_| roll % 10 < 9);
+        world.mob_entities.restore_bee(
+            id,
+            occupant.health,
+            occupant.baby,
+            nectar,
+            flower,
+            [pos.x, pos.y, pos.z],
+            if sedated {
+                crate::beehive::STAY_OUT_TICKS
+            } else {
+                0
+            },
+        );
+        if let Some(name) = &occupant.custom_name {
+            world.mob_entities.set_custom_name(id, name.clone());
+        }
+        if let Some(target) = angry_at
+            && !sedated
+        {
+            let distance_squared = (0..3)
+                .map(|axis| (target[axis] - position[axis]).powi(2))
+                .sum::<f64>();
+            if distance_squared <= 16.0 {
+                world.mob_entities.set_aggro(id);
+            }
+        }
+        world
+            .entity_chunks_to_save
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(entity_chunk(position));
+        let _ = world.publish_named_sound(
+            [
+                f64::from(pos.x) + 0.5,
+                f64::from(pos.y) + 0.5,
+                f64::from(pos.z) + 0.5,
+            ],
+            "minecraft:block.beehive.exit",
+            1.0,
+            1.0,
+        );
+    }
+    changed
 }
 
 fn read_chest_block_entity(
@@ -34367,7 +34985,7 @@ fn destroy_player_block(
             world.publish_crack_progress(player.entity_id, digging.pos, -1)?;
         }
         if player.game_mode != 1 && correct_tool && block_drops {
-            spawn_block_loot(player, world, &old_state, pos, block_entity, locations)?;
+            spawn_block_loot(player, world, &old_state, pos, block_entity.clone(), locations)?;
         }
         // InfestedBlock.spawnAfterBreak: the silverfish comes out
         // when the block drops.
@@ -34386,6 +35004,34 @@ fn destroy_player_block(
                 0.0,
                 definition.max_health,
             );
+        }
+        // BeehiveBlock.playerDestroy: without silk touch the
+        // occupants come out angry at the breaker unless campfire
+        // smoke sedates them, and nearby bees are angered too.
+        if player.game_mode != 1
+            && is_hive_block(&old_state.name)
+            && !player_has_enchantment(player, world, "minecraft:silk_touch")
+            && let Some(block_entity) = &block_entity
+        {
+            let occupants = crate::beehive::occupants(block_entity);
+            let flower = crate::beehive::flower_pos(block_entity);
+            let mut runtime = world
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let sedated = hive_smokey(world, &runtime, pos);
+            release_hive_bees(
+                world,
+                &mut runtime,
+                pos,
+                &occupants,
+                flower,
+                false,
+                Some(player.position),
+                sedated,
+            );
+            drop(runtime);
+            anger_nearby_bees(world, pos);
         }
         spawn_block_experience(player, world, &old_state, pos, block_drops)?;
         let prevents_ice_melting = player_has_enchantment(player, world, "minecraft:silk_touch");

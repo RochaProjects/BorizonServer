@@ -14778,6 +14778,8 @@ struct PlayerSession {
     client_is_floating: bool,
     above_ground_ticks: u32,
     fall_distance: f64,
+    /// Y where the current levitation started (LevitationTrigger).
+    levitation_start_y: Option<f64>,
     last_teleport_id: i32,
     awaiting_teleport: Option<(i32, [f64; 3])>,
     loaded: bool,
@@ -15223,6 +15225,7 @@ impl PlayerSession {
             client_is_floating: false,
             above_ground_ticks: 0,
             fall_distance: 0.0,
+            levitation_start_y: None,
             last_teleport_id: teleport_id,
             awaiting_teleport: Some((teleport_id, spawn)),
             loaded: false,
@@ -16567,6 +16570,17 @@ fn drain_advancement_triggers(
             .and_then(|state| world.resources.registry.state(state))
             .map(|block| block.name.clone())
     };
+    if location_due {
+        let levitating = player
+            .active_effects
+            .values()
+            .any(|effect| effect.name == "minecraft:levitation");
+        if levitating {
+            player.levitation_start_y.get_or_insert(player.position[1]);
+        } else {
+            player.levitation_start_y = None;
+        }
+    }
     let loot = &world.resources.loot;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -16650,6 +16664,30 @@ fn drain_advancement_triggers(
                             })
                         })
                     }
+                }
+                // FallFromHeightTrigger: still falling past the
+                // distance/start/end heights in the conditions.
+                "minecraft:fall_from_height" => {
+                    location_due
+                        && player.fall_distance
+                            >= criterion["conditions"]["distance"]["y"]["min"]
+                                .as_f64()
+                                .unwrap_or(f64::MAX)
+                        && player.position[1] + player.fall_distance
+                            >= criterion["conditions"]["start_position"]["position"]["y"]["min"]
+                                .as_f64()
+                                .unwrap_or(f64::MAX)
+                }
+                // LevitationTrigger: risen far enough under the
+                // levitation effect since it started.
+                "minecraft:levitation" => {
+                    location_due
+                        && player.levitation_start_y.is_some_and(|start| {
+                            player.position[1] - start
+                                >= criterion["conditions"]["distance"]["y"]["min"]
+                                    .as_f64()
+                                    .unwrap_or(f64::MAX)
+                        })
                 }
                 // TickTrigger fires every tick (recipe root).
                 "minecraft:tick" => location_due,

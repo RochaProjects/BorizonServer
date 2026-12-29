@@ -146,6 +146,8 @@ pub(crate) struct PreparedPlayWorld {
     tick_frozen: AtomicBool,
     /// `/save-off` disables autosave.
     autosave_enabled: AtomicBool,
+    /// `/data storage` command storages (raw NBT text per id/path).
+    command_storage: Mutex<std::collections::HashMap<String, String>>,
     bossbars: Mutex<std::collections::HashMap<String, BossBarState>>,
     forced_chunks: Mutex<HashSet<ChunkPos>>,
     /// Mob spawner countdowns by block position (ticks until next
@@ -13134,6 +13136,7 @@ impl PreparedPlayWorld {
             tick_rate: std::sync::atomic::AtomicU32::new(20),
             tick_frozen: AtomicBool::new(false),
             autosave_enabled: AtomicBool::new(true),
+            command_storage: Mutex::new(std::collections::HashMap::new()),
             bossbars: Mutex::new(std::collections::HashMap::new()),
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
@@ -24403,6 +24406,26 @@ fn handle_chat_command(
                             }
                             i += 12;
                         }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"data")
+                                && modifiers.get(i + 2) == Some(&"storage")
+                                && i + 3 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let id = modifiers[i + 3];
+                            let path = modifiers.get(i + 4).copied().unwrap_or_default();
+                            let exists = world.is_some_and(|world| {
+                                world
+                                    .command_storage
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .contains_key(&format!("{id}|{path}"))
+                            });
+                            if exists == negate {
+                                allowed = false;
+                            }
+                            i += if path.is_empty() { 4 } else { 5 };
+                        }
                         "align" if i + 1 < modifiers.len() => {
                             for (axis, letter) in [(0, 'x'), (1, 'y'), (2, 'z')] {
                                 if modifiers[i + 1].contains(letter) {
@@ -26511,6 +26534,63 @@ fn handle_chat_command(
                             }
                             None => "Unknown or incomplete command: /data".to_string(),
                         }
+                    }
+                    (Some("get"), Some("storage"), Some(id), Some(world)) => {
+                        let path = args.get(4).copied().unwrap_or_default();
+                        let key = format!("{id}|{path}");
+                        match world
+                            .command_storage
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .get(&key)
+                        {
+                            Some(value) => format!(
+                                "Storage {id} has the following contents: {value}"
+                            ),
+                            None => "Found no elements matching the path".to_string(),
+                        }
+                    }
+                    (Some("merge"), Some("storage"), Some(id), Some(world)) => {
+                        // Raw NBT text stored verbatim (not parsed).
+                        let value = args[4..].join(" ");
+                        if value.is_empty() {
+                            "Unknown or incomplete command: /data".to_string()
+                        } else {
+                            world
+                                .command_storage
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .insert(format!("{id}|"), value);
+                            format!("Modified storage {id}")
+                        }
+                    }
+                    (Some("modify"), Some("storage"), Some(id), Some(world)) => {
+                        // /data modify storage <id> <path> set value <nbt>
+                        match (
+                            args.get(4).copied(),
+                            args.get(5).copied(),
+                            args.get(6).copied(),
+                        ) {
+                            (Some(path), Some("set"), Some("value")) => {
+                                let value = args[7..].join(" ");
+                                world
+                                    .command_storage
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .insert(format!("{id}|{path}"), value);
+                                format!("Modified storage {id}")
+                            }
+                            _ => "Unknown or incomplete command: /data".to_string(),
+                        }
+                    }
+                    (Some("remove"), Some("storage"), Some(id), Some(world)) => {
+                        let path = args.get(4).copied().unwrap_or_default();
+                        world
+                            .command_storage
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .remove(&format!("{id}|{path}"));
+                        format!("Modified storage {id}")
                     }
                     _ => "Unknown or incomplete command: /data".to_string(),
                 }
@@ -48710,6 +48790,7 @@ mod tests {
             tick_rate: std::sync::atomic::AtomicU32::new(20),
             tick_frozen: AtomicBool::new(false),
             autosave_enabled: AtomicBool::new(true),
+            command_storage: Mutex::new(std::collections::HashMap::new()),
             bossbars: Mutex::new(std::collections::HashMap::new()),
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),

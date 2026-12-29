@@ -3108,6 +3108,58 @@ impl PlayServer {
                         .mob_entities
                         .set_turtle(mob.id, mob.home_pos, false, false, 0);
                 }
+                if mob.kind == "minecraft:enderman" && !mob.aggro {
+                    // EnderMan.isLookingAtMe: a survival player whose
+                    // view vector points at the enderman within 64
+                    // blocks (and no carved pumpkin) provokes it.
+                    for player in world.player_broadcast.all() {
+                        if matches!(player.game_mode, 1 | 3) {
+                            continue;
+                        }
+                        let pumpkin = player.equipment.iter().any(|(_, stack)| {
+                            stack.as_ref().is_some_and(|stack| {
+                                world.resources.item_ids.name(stack.item)
+                                    == Some("minecraft:carved_pumpkin")
+                            })
+                        });
+                        if pumpkin {
+                            continue;
+                        }
+                        let eye = [
+                            player.position[0],
+                            player.position[1] + 1.62,
+                            player.position[2],
+                        ];
+                        let diff = [
+                            mob.position[0] - eye[0],
+                            mob.position[1] + 2.9 - eye[1],
+                            mob.position[2] - eye[2],
+                        ];
+                        let distance = (diff[0].powi(2) + diff[1].powi(2) + diff[2].powi(2)).sqrt();
+                        if distance > 64.0 || distance < 0.001 {
+                            continue;
+                        }
+                        let yaw = f64::from(player.yaw).to_radians();
+                        let pitch = f64::from(player.pitch).to_radians();
+                        let view = [
+                            -yaw.sin() * pitch.cos(),
+                            -pitch.sin(),
+                            yaw.cos() * pitch.cos(),
+                        ];
+                        let dot =
+                            (view[0] * diff[0] + view[1] * diff[1] + view[2] * diff[2]) / distance;
+                        if dot > 1.0 - 0.025 / distance {
+                            world.mob_entities.set_aggro(mob.id);
+                            let _ = world.publish_named_sound(
+                                mob.position,
+                                "minecraft:entity.enderman.stare",
+                                1.0,
+                                1.0,
+                            );
+                            break;
+                        }
+                    }
+                }
                 if mob.kind == "minecraft:silverfish" {
                     let griefing = runtime.game_rules().bool("mob_griefing");
                     let name_at = |runtime: &LocalWorldRuntime<'static>, pos: BlockPos| -> String {
@@ -35220,6 +35272,16 @@ fn send_mob_metadata(
             17,
             entity_data::serializer::BYTE,
             EntityDataValue::Byte(mob.peek as i8),
+        ));
+    }
+    if mob.kind == "minecraft:enderman"
+        && previous.map_or(mob.aggro, |prev| prev.aggro != mob.aggro)
+    {
+        // EnderMan.DATA_CREEPY (17): open mouth while angry.
+        values.push((
+            17,
+            entity_data::serializer::BOOLEAN,
+            EntityDataValue::Bool(mob.aggro),
         ));
     }
     if mob.kind == "minecraft:bee" {

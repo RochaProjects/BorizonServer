@@ -1918,6 +1918,7 @@ fn load_runtime_entity_chunk(
                 chest_items,
                 body_armor,
                 trusted,
+                fox_variant,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
                     .ok_or_else(|| format!("mob kind {kind} lost its definition during restore"));
@@ -1936,6 +1937,9 @@ fn load_runtime_entity_chunk(
                         }
                         if rabbit_variant != 0 {
                             stores.mob_entities.set_rabbit_variant(id, rabbit_variant);
+                        }
+                        if fox_variant != 0 {
+                            stores.mob_entities.set_fox_variant(id, fox_variant);
                         }
                         if matches!(kind.as_str(), "minecraft:llama" | "minecraft:trader_llama") {
                             stores
@@ -20801,9 +20805,9 @@ const PLAYSOUND_SOURCES: &[CommandSpec] = &[
 /// `/loot give <player> loot <table>` form, which rolls for the
 /// caller instead, is not in the tree).
 const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
-    // /help [command] (brigadier:string greedy), /list [uuids]
-    ("help", &[CmdArg("command", 5, &[2], &[])]),
-    ("?", &[CmdArg("command", 5, &[2], &[])]),
+    // /help [command] (brigadier:string), /list [uuids]
+    ("help", &[CmdArg("command", 5, &[1], &[])]),
+    ("?", &[CmdArg("command", 5, &[1], &[])]),
     ("list", &[CmdLit("uuids", &[])]),
     ("tp", TELEPORT_TREE),
     ("teleport", TELEPORT_TREE),

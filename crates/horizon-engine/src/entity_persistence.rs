@@ -76,6 +76,7 @@ pub(crate) enum RestoredEntity {
         body_armor: Option<String>,
         /// Fox `Trusted` UUIDs, slot-folded (`addTrustedEntity`).
         trusted: [Option<u128>; 2],
+        fox_variant: u8,
     },
 }
 
@@ -455,6 +456,12 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 // Vanilla equipment compound, BODY slot.
                 // `Fox.readAdditionalSaveData`: clearTrusted, then
                 // addTrustedEntity for each of `Trusted`.
+                fox_variant: match tag.get("Type") {
+                    Some(Tag::String(kind)) if kind.to_string().ok().as_deref() == Some("snow") => {
+                        1
+                    }
+                    _ => 0,
+                },
                 trusted: {
                     let mut trusted = [None; 2];
                     if let Some(Tag::List(entries)) = tag.get("Trusted") {
@@ -1168,10 +1175,7 @@ mod tests {
             golem_visited: Vec::new(),
             golem_cooldown_until: 0,
             golem_interact_ticks: 0,
-            fox_variant: match tag.get("Type") {
-                Some(Tag::String(kind)) if kind.to_string().ok().as_deref() == Some("snow") => 1,
-                _ => 0,
-            },
+            fox_variant: 0,
             golem_waxed: false,
         };
         let saved = encode_mob(&mob, Some(&raw), &nbt);

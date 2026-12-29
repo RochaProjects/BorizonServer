@@ -2708,6 +2708,13 @@ impl MobEntityStore {
         }
     }
 
+    pub(crate) fn set_fox_variant(&self, id: i32, variant: u8) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.fox_variant = variant;
+        }
+    }
+
     pub(crate) fn set_golem_waxed(&self, id: i32, waxed: bool) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {

@@ -16842,6 +16842,56 @@ fn drain_advancement_triggers(
                             })
                     })
                 }
+                // UsingItemTrigger (spyglass): held item matches and
+                // a mob of the looking_at kind is in the view cone.
+                "minecraft:using_item" => {
+                    location_due
+                        && equipment.iter().any(|(slot, item)| {
+                            *slot == "mainhand"
+                                && item.as_deref().is_some_and(|item| {
+                                    holder_set_matches(
+                                        &criterion["conditions"]["item"]["items"],
+                                        "item",
+                                        item,
+                                        loot,
+                                    )
+                                })
+                        })
+                        && criterion["conditions"]["player"]["predicate"]
+                            ["minecraft:type_specific/player"]["looking_at"]
+                            ["minecraft:entity_type"]
+                            .as_str()
+                            .is_some_and(|want| {
+                                let yaw = f64::from(player.yaw).to_radians();
+                                let pitch = f64::from(player.pitch).to_radians();
+                                let look = [
+                                    -yaw.sin() * pitch.cos(),
+                                    -pitch.sin(),
+                                    yaw.cos() * pitch.cos(),
+                                ];
+                                world.mob_entities.all().iter().any(|mob| {
+                                    if mob.kind != want {
+                                        return false;
+                                    }
+                                    let delta = [
+                                        mob.position[0] - player.position[0],
+                                        mob.position[1] + mob.height / 2.0
+                                            - (player.position[1] + 1.62),
+                                        mob.position[2] - player.position[2],
+                                    ];
+                                    let distance =
+                                        delta.iter().map(|v| v * v).sum::<f64>().sqrt();
+                                    distance > 0.0
+                                        && distance < 128.0
+                                        && delta
+                                            .iter()
+                                            .zip(look)
+                                            .map(|(d, l)| d / distance * l)
+                                            .sum::<f64>()
+                                            > 0.995
+                                })
+                            })
+                }
                 "minecraft:avoid_vibration" => sculk_listener_near,
                 // TickTrigger fires every tick (recipe root).
                 "minecraft:tick" => location_due,

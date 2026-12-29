@@ -21576,6 +21576,39 @@ fn command_tree() -> play::Commands {
                     }
                 }
             }
+            // anchored eyes|feet, facing <pos> and facing entity
+            // <targets> eyes|feet, each chaining back.
+            let anchored = nodes.len() as i32;
+            nodes.push(command_node(1, "anchored", None, None));
+            nodes[literal as usize].children.push(anchored);
+            for anchor in ["eyes", "feet"] {
+                let node = nodes.len() as i32;
+                let mut anchor_node = command_node(1, anchor, None, None);
+                anchor_node.redirect = Some(literal);
+                nodes.push(anchor_node);
+                nodes[anchored as usize].children.push(node);
+            }
+            let facing = nodes.len() as i32;
+            nodes.push(command_node(1, "facing", None, None));
+            nodes[literal as usize].children.push(facing);
+            let facing_pos = nodes.len() as i32;
+            let mut facing_pos_node = command_node(2, "pos", Some((10, Vec::new())), None);
+            facing_pos_node.redirect = Some(literal);
+            nodes.push(facing_pos_node);
+            nodes[facing as usize].children.push(facing_pos);
+            let facing_entity = nodes.len() as i32;
+            nodes.push(command_node(1, "entity", None, None));
+            nodes[facing as usize].children.push(facing_entity);
+            let facing_targets = nodes.len() as i32;
+            nodes.push(command_node(2, "targets", Some((6, vec![1])), None));
+            nodes[facing_entity as usize].children.push(facing_targets);
+            for anchor in ["eyes", "feet"] {
+                let node = nodes.len() as i32;
+                let mut anchor_node = command_node(1, anchor, None, None);
+                anchor_node.redirect = Some(literal);
+                nodes.push(anchor_node);
+                nodes[facing_targets as usize].children.push(node);
+            }
         } else if COMMAND_NO_ARGS.contains(name) {
             // Executable literal only.
         } else if let Some((_, chain)) = COMMAND_TYPED_ARGS.iter().find(|(cmd, _)| cmd == name) {
@@ -21825,6 +21858,56 @@ fn handle_chat_command(
                                 allowed = false;
                             }
                             i += consumed;
+                        }
+                        "anchored" if i + 1 < modifiers.len() => {
+                            // Eyes anchor raises the execution
+                            // position to eye height; feet leaves it.
+                            if modifiers[i + 1] == "eyes" {
+                                position[1] = player.position[1] + player.eye_height();
+                            } else if modifiers[i + 1] == "feet" {
+                                position[1] = player.position[1];
+                            }
+                            i += 2;
+                        }
+                        "facing" if i + 3 < modifiers.len() && modifiers[i + 1] != "entity" => {
+                            let mut target = position;
+                            for axis in 0..3 {
+                                if let Some(value) =
+                                    parse_coord(modifiers[i + 1 + axis], position[axis])
+                                {
+                                    target[axis] = value;
+                                }
+                            }
+                            let dx = target[0] - position[0];
+                            let dy = target[1] - position[1];
+                            let dz = target[2] - position[2];
+                            let horizontal = (dx * dx + dz * dz).sqrt();
+                            yaw = (-dx.atan2(dz).to_degrees()) as f32;
+                            pitch = (-dy.atan2(horizontal).to_degrees()) as f32;
+                            i += 4;
+                        }
+                        "facing"
+                            if modifiers.get(i + 1) == Some(&"entity")
+                                && i + 3 < modifiers.len() =>
+                        {
+                            // Only @s / the caller's own name resolve
+                            // to a modelled entity position here.
+                            let target_name = modifiers[i + 2];
+                            if target_name == "@s" || target_name == player.name {
+                                let mut target = player.position;
+                                if modifiers[i + 3] == "eyes" {
+                                    target[1] += player.eye_height();
+                                }
+                                let dx = target[0] - position[0];
+                                let dy = target[1] - position[1];
+                                let dz = target[2] - position[2];
+                                let horizontal = (dx * dx + dz * dz).sqrt();
+                                if horizontal > 0.001 || dy.abs() > 0.001 {
+                                    yaw = (-dx.atan2(dz).to_degrees()) as f32;
+                                    pitch = (-dy.atan2(horizontal).to_degrees()) as f32;
+                                }
+                            }
+                            i += 4;
                         }
                         "as" | "at" => i += 2,
                         _ => i += 1,

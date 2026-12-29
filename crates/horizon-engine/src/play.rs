@@ -18256,6 +18256,58 @@ fn item_stack_by_name(world: &PreparedPlayWorld, item: &str, count: i32) -> Opti
     world.resources.saved_item_nbt.read(&saved).ok()
 }
 
+/// `Raid.getBannerComponentPatch`: the captain's white banner with
+/// the eight ominous pattern layers, ominous name, uncommon rarity
+/// and hidden pattern tooltip.
+fn ominous_banner_stack(world: &PreparedPlayWorld) -> Option<Stack> {
+    use horizon_protocol::item::{Component, component};
+    let mut stack = item_stack_by_name(world, "minecraft:white_banner", 1)?;
+    let layers: Option<Vec<(i32, i32)>> = [
+        ("rhombus", "cyan"),
+        ("stripe_bottom", "light_gray"),
+        ("stripe_center", "gray"),
+        ("border", "light_gray"),
+        ("stripe_middle", "black"),
+        ("half_horizontal", "light_gray"),
+        ("circle", "light_gray"),
+        ("border", "black"),
+    ]
+    .into_iter()
+    .map(|(pattern, color)| {
+        Some((
+            world
+                .resources
+                .dynamic_registries
+                .id("minecraft:banner_pattern", &format!("minecraft:{pattern}"))?,
+            dye_color_id(&format!("minecraft:{color}_dye"))?,
+        ))
+    })
+    .collect();
+    if let Some(layers) = layers {
+        stack.added.push((
+            component::BANNER_PATTERNS,
+            Component::BannerPatterns(layers),
+        ));
+    }
+    stack.added.push((
+        component::ITEM_NAME,
+        Component::Text(Tag::compound([(
+            "translate",
+            Tag::String("block.minecraft.ominous_banner".into()),
+        )])),
+    ));
+    stack.added.push((component::RARITY, Component::Int(1)));
+    stack.added.push((
+        component::TOOLTIP_DISPLAY,
+        Component::TooltipDisplay {
+            hide: false,
+            hidden: vec![component::BANNER_PATTERNS],
+        },
+    ));
+    stack.wire = Default::default();
+    Some(stack)
+}
+
 /// Death drops for a mob: the entity loot table
 /// (`minecraft:entities/<kind>`, gated by the `mob_drops` gamerule), plus
 /// the kind's experience reward as orbs when a player landed the killing
@@ -18898,7 +18950,12 @@ fn spawn_mob_death_loot(
             )?;
         }
         for item in equipment {
-            if let Some(stack) = item_stack_by_name(world, item, 1) {
+            let stack = if item == "minecraft:white_banner" {
+                ominous_banner_stack(world)
+            } else {
+                item_stack_by_name(world, item, 1)
+            };
+            if let Some(stack) = stack {
                 let velocity = {
                     let mut random = world
                         .loot_random
@@ -38305,10 +38362,9 @@ fn sync_mob_entities(
             slots.push((0, Some(stack.clone())));
         }
         if mob.patrol_leader
-            && let Some(stack) = item_stack_by_name(world, "minecraft:white_banner", 1)
+            && let Some(stack) = ominous_banner_stack(world)
         {
-            // EquipmentSlot.HEAD ordinal: the ominous banner (plain
-            // white here; raid patterns not modeled).
+            // EquipmentSlot.HEAD ordinal: the ominous banner.
             slots.push((5, Some(stack)));
         }
         if mob.saddled

@@ -43928,7 +43928,7 @@ mod tests {
         // /whitelist add <game_profile>; /scoreboard objectives
         // setdisplay <scoreboard_slot> [objective].
         let whitelist = by_name("whitelist");
-        let add = &tree.nodes[whitelist.children[3] as usize];
+        let add = &tree.nodes[whitelist.children[4] as usize];
         let target = &tree.nodes[add.children[0] as usize];
         assert_eq!(target.parser, Some((7, Vec::new())));
         let scoreboard = by_name("scoreboard");

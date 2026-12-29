@@ -31340,11 +31340,19 @@ fn start_food_use(
                 let hooked = 20 + (random.next_double() * 61.0) as u64;
                 (lured, lured + hooked)
             });
+            // Cast pitch: 0.4 / (random * 0.4 + 0.8) (main).
+            let pitch = {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                (0.4 / (random.next_double() * 0.4 + 0.8)) as f32
+            };
             world.publish_named_sound(
                 player.position,
                 "minecraft:entity.fishing_bobber.throw",
                 0.5,
-                1.0,
+                pitch,
             )?;
         }
         send_player_use_flags(writer, player.entity_id, None)?;

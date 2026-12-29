@@ -9240,6 +9240,43 @@ impl PlayServer {
                 }
             }
         }
+        // Skeletons standing in powder snow convert to strays
+        // after 7 seconds.
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:skeleton" {
+                continue;
+            }
+            let feet = BlockPos::new(
+                mob.position[0].floor() as i32,
+                mob.position[1].floor() as i32,
+                mob.position[2].floor() as i32,
+            );
+            let in_powder = {
+                let runtime = world
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let resident = runtime
+                    .dimension("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident();
+                resident.level().is_loaded(feet)
+                    && world
+                        .resources
+                        .registry
+                        .state(resident.level().block_state(feet))
+                        .is_some_and(|state| state.name.as_str() == "minecraft:powder_snow")
+            };
+            if in_powder {
+                if mob.drink_kind != 7 {
+                    world.mob_entities.set_drink(mob.id, 7, mob.age_ticks + 140);
+                } else if mob.age_ticks >= mob.drink_until {
+                    convert_mob(world, &mob, "minecraft:stray");
+                }
+            } else if mob.drink_kind == 7 {
+                world.mob_entities.set_drink(mob.id, 0, 0);
+            }
+        }
         // Phantom insomnia spawns at night above survival players
         // (sleep tracking is a later slice; cadence simplified).
         if (13_000..23_000).contains(&day_time)

@@ -33466,6 +33466,37 @@ fn load_chest_menu_slots(
                 }
             }
         }
+        // Container loot: a chest/barrel still carrying a LootTable
+        // (structure loot) generates its contents on first open
+        // (LootTable.fill); saving clears the table so it does not
+        // regenerate.
+        if slots.iter().all(Option::is_none)
+            && let Some(entity) = &block_entity
+            && let Some(Tag::String(table)) = entity.get(&JavaString::from("LootTable"))
+        {
+            let seed = match entity.get(&JavaString::from("LootTableSeed")) {
+                Some(Tag::Long(seed)) => *seed,
+                _ => 0,
+            };
+            let biome = biome_name_at(Some(dimension), pos);
+            let filled =
+                world
+                    .resources
+                    .loot
+                    .fill(&table.to_string_lossy(), seed, 27, Some(biome.as_str()));
+            for (slot, drop) in filled.into_iter().enumerate() {
+                if let Some(drop) = drop {
+                    let origin = [
+                        f64::from(pos.x) + 0.5,
+                        f64::from(pos.y) + 0.5,
+                        f64::from(pos.z) + 0.5,
+                    ];
+                    if let Ok(stack) = block_loot_stack(&drop, world, origin) {
+                        slots[slot] = Some(stack);
+                    }
+                }
+            }
+        }
         menu_slots.extend(slots);
     }
     Ok(menu_slots)
@@ -33526,6 +33557,8 @@ fn save_chest_menu_slots(
             fields.insert(JavaString::from("Slot"), Tag::Byte(slot as i8));
             items.push(saved);
         }
+        block_entity.remove(&JavaString::from("LootTable"));
+        block_entity.remove(&JavaString::from("LootTableSeed"));
         block_entity.insert(JavaString::from("Items"), Tag::List(items));
         dimension
             .update_block_entities(pos.chunk(), [(pos, Some(block_entity))])

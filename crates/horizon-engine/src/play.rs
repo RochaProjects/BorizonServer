@@ -10880,10 +10880,8 @@ impl PlayServer {
                         .collect(),
                     };
                     if let Some(state_id) = world.resources.registry.id(&state) {
-                        let mut runtime = world
-                            .runtime
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
+                        // The shared tick already holds the runtime
+                        // Mutex; re-locking it here deadlocks.
                         if let Some(dimension) = runtime.dimension_mut("minecraft:overworld") {
                             dimension.resident_mut().set_block(
                                 &world.resources.behaviours,
@@ -10892,7 +10890,6 @@ impl PlayServer {
                                 3,
                             );
                         }
-                        drop(runtime);
                         if let Some(held) = &mob.golem_held {
                             let _ = world.item_entities.spawn(
                                 held.clone(),
@@ -10911,7 +10908,9 @@ impl PlayServer {
                 }
             }
         }
-        tick_copper_golems(world)?;
+        // tick_copper_golems runs after drop(runtime) below: it
+        // locks the runtime itself (chest scan/menu), and the
+        // shared tick holds that Mutex for its whole body.
         // AbstractNautilus.applyEffects: the rider breathes.
         if runtime.game_time().rem_euclid(40) == 0 {
             let players = world.player_broadcast.all();
@@ -12571,6 +12570,7 @@ impl PlayServer {
                 &chest_items,
             )?;
         }
+        tick_copper_golems(world)?;
         tick_raids(world)?;
         save_result?;
         Ok(())
@@ -43361,7 +43361,7 @@ mod tests {
             PreparedPlayWorld::build(resources, 0, &root)
                 .expect("build the official-resource PLAY world"),
         );
-        for kind in ["minecraft:skeleton"] {
+        for kind in ["minecraft:skeleton", "minecraft:copper_golem"] {
             let definition = crate::mob_entity::definition(kind).expect("mob definition");
             world
                 .mob_entities

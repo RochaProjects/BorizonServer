@@ -6596,6 +6596,65 @@ impl PlayServer {
                             }
                         }
                     }
+                    // Piglin bartering: a calm adult piglin goes for
+                    // a dropped gold ingot within 8 blocks, examines
+                    // it for 6 seconds, then throws barter loot.
+                    if mob.kind == "minecraft:piglin" && !mob.baby && !mob.aggro {
+                        if mob.drink_kind == 9 {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw: mob.yaw,
+                            });
+                        }
+                        let gold = world
+                            .item_entities
+                            .all()
+                            .into_iter()
+                            .filter(|item| {
+                                world.resources.item_ids.name(item.stack.item)
+                                    == Some("minecraft:gold_ingot")
+                            })
+                            .min_by(|a, b| {
+                                let da = (0..3)
+                                    .map(|axis| (a.position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                let db = (0..3)
+                                    .map(|axis| (b.position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .filter(|item| {
+                                (0..3)
+                                    .map(|axis| (item.position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>()
+                                    <= 64.0
+                            });
+                        if let Some(item) = gold {
+                            let dx = item.position[0] - mob.position[0];
+                            let dz = item.position[2] - mob.position[2];
+                            let horizontal = (dx * dx + dz * dz).sqrt();
+                            if horizontal < 1.5 {
+                                if world.item_entities.remove(item.id) {
+                                    world.mob_entities.set_drink(mob.id, 9, mob.age_ticks + 120);
+                                    let _ = world.publish_named_sound(
+                                        mob.position,
+                                        "minecraft:entity.piglin.admiring_item",
+                                        1.0,
+                                        1.0,
+                                    );
+                                }
+                            } else {
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [dx / horizontal * 0.25, dz / horizontal * 0.25],
+                                    vertical_velocity: None,
+                                    jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
+                        }
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
                     // phase runs vanilla's look goals: LookAtPlayer
@@ -9575,6 +9634,40 @@ impl PlayServer {
                     1.0,
                     1.0,
                 );
+            }
+        }
+        // Piglin barter loot after examining the gold.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:piglin"
+                && mob.drink_kind == 9
+                && mob.age_ticks >= mob.drink_until
+            {
+                world.mob_entities.set_drink(mob.id, 0, 0);
+                let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                    ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                // gameplay/piglin_bartering weighted outcomes.
+                let (item, count) = match roll % 100 {
+                    0..=4 => ("minecraft:enchanted_book", 1),
+                    5..=12 => ("minecraft:iron_boots", 1),
+                    13..=20 => ("minecraft:splash_potion", 1),
+                    21..=28 => ("minecraft:potion", 1),
+                    29..=38 => ("minecraft:iron_nugget", 10),
+                    39..=48 => ("minecraft:ender_pearl", 4),
+                    49..=58 => ("minecraft:string", 9),
+                    59..=68 => ("minecraft:quartz", 12),
+                    69..=78 => ("minecraft:obsidian", 1),
+                    79..=88 => ("minecraft:crying_obsidian", 3),
+                    89..=93 => ("minecraft:fire_charge", 1),
+                    94..=97 => ("minecraft:leather", 4),
+                    _ => ("minecraft:soul_sand", 8),
+                };
+                if let Some(stack) = item_stack_by_name(world, item, count) {
+                    let _ = world.item_entities.spawn(
+                        stack,
+                        [mob.position[0], mob.position[1] + 1.0, mob.position[2]],
+                        [0.0, 0.2, 0.0],
+                    );
+                }
             }
         }
         // Witch drinking potions: healing when hurt, fire

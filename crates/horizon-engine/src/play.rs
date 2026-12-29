@@ -4929,6 +4929,14 @@ impl PlayServer {
                         });
                     }
                 }
+                if mob.kind == "minecraft:copper_golem" && mob.wool_color >= 3 {
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity: [0.0, 0.0],
+                        vertical_velocity: None,
+                        jump_velocity: None,
+                        yaw: mob.yaw,
+                    });
+                }
                 let piglin_calm = (mob.kind == "minecraft:piglin"
                     && !mob.aggro
                     && nearest_target(mob.position, 16.0)
@@ -9751,6 +9759,19 @@ impl PlayServer {
                 && mob.age_ticks % 20 == 0
             {
                 world.mob_entities.heal(mob.id, 1.0);
+            }
+        }
+        // Copper golems oxidize over time; fully oxidized they
+        // become statues.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:copper_golem"
+                && mob.wool_color < 3
+                && mob.age_ticks > 0
+                && mob.age_ticks % 50_000 == 0
+            {
+                world
+                    .mob_entities
+                    .set_wool_color(mob.id, mob.wool_color + 1);
             }
         }
         // Frogs lay frogspawn on water next to lily pads or
@@ -36352,6 +36373,17 @@ fn send_mob_metadata(
             index,
             entity_data::serializer::INT,
             EntityDataValue::Int(i32::from(mob.wool_color)),
+        ));
+    }
+    if mob.kind == "minecraft:copper_golem"
+        && previous.map_or(mob.wool_color != 0, |prev| {
+            prev.wool_color != mob.wool_color
+        })
+    {
+        values.push((
+            16,
+            entity_data::serializer::WEATHERING_COPPER_STATE,
+            EntityDataValue::Int(i32::from(mob.wool_color.min(3))),
         ));
     }
     if mob.kind == "minecraft:bee" {

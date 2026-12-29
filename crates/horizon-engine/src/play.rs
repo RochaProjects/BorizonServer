@@ -9398,6 +9398,64 @@ impl PlayServer {
                 Err(error) => Err(format!("tick projectile {}: {error}", projectile.id)),
             }
         })?;
+        // TargetHitTrigger (bullseye): an arrow just stuck in a
+        // target block near its face centre, shot from 30+ blocks.
+        for projectile in world.projectile_entities.all() {
+            if !projectile.in_ground || projectile.in_ground_time != 1 {
+                continue;
+            }
+            let cell = BlockPos::new(
+                projectile.position[0].floor() as i32,
+                projectile.position[1].floor() as i32,
+                projectile.position[2].floor() as i32,
+            );
+            let mut target_cell = None;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let pos = BlockPos::new(cell.x + dx, cell.y + dy, cell.z + dz);
+                        if block_name_at(world, pos).as_deref() == Some("minecraft:target") {
+                            target_cell = Some(pos);
+                        }
+                    }
+                }
+            }
+            let Some(target_cell) = target_cell else {
+                continue;
+            };
+            let centre = [
+                f64::from(target_cell.x) + 0.5,
+                f64::from(target_cell.y) + 0.5,
+                f64::from(target_cell.z) + 0.5,
+            ];
+            let offsets: Vec<f64> = (0..3)
+                .map(|axis| (projectile.position[axis] - centre[axis]).abs())
+                .collect();
+            // Face centre: two axes near centre, third at the face.
+            let near_centre = offsets.iter().filter(|offset| **offset < 0.2).count() >= 2;
+            if !near_centre {
+                continue;
+            }
+            if let Some(owner) = world
+                .player_broadcast
+                .all()
+                .into_iter()
+                .find(|player| player.entity_id == projectile.owner_id)
+            {
+                let horizontal = ((owner.position[0] - projectile.position[0]).powi(2)
+                    + (owner.position[2] - projectile.position[2]).powi(2))
+                .sqrt();
+                if horizontal >= 30.0 {
+                    world.player_broadcast.queue_trigger(
+                        owner.entity_id,
+                        "minecraft:target_hit",
+                        None,
+                        None,
+                        false,
+                    );
+                }
+            }
+        }
         // `ThrownTrident.playerTouch`: stuck or returning, only its
         // owner takes it back (shake time not modeled).
         for projectile in world.projectile_entities.all() {

@@ -22165,6 +22165,7 @@ struct Selector {
     tag_negated: bool,
     center: [Option<f64>; 3],
     scores: Vec<(String, Option<i32>, Option<i32>)>,
+    volume: [Option<f64>; 3],
 }
 
 fn parse_selector(arg: &str) -> Option<Selector> {
@@ -22194,6 +22195,7 @@ fn parse_selector(arg: &str) -> Option<Selector> {
         tag_negated: false,
         center: [None; 3],
         scores: Vec::new(),
+        volume: [None; 3],
     };
     if tail.is_empty() {
         return Some(selector);
@@ -22304,6 +22306,9 @@ fn parse_selector(arg: &str) -> Option<Selector> {
                 }
             }
             "name" => selector.name_filter = Some(value.to_string()),
+            "dx" => selector.volume[0] = value.parse().ok(),
+            "dy" => selector.volume[1] = value.parse().ok(),
+            "dz" => selector.volume[2] = value.parse().ok(),
             _ => return None,
         }
     }
@@ -22400,6 +22405,16 @@ fn resolve_player_selector(
                 .sqrt();
             selector.distance_min.is_none_or(|min| distance >= min)
                 && selector.distance_max.is_none_or(|max| distance <= max)
+        });
+    }
+    if selector.volume.iter().any(Option::is_some) {
+        candidates.retain(|candidate| {
+            (0..3).all(|axis| {
+                let delta = selector.volume[axis].unwrap_or(0.0);
+                let low = center[axis].min(center[axis] + delta);
+                let high = center[axis].max(center[axis] + delta) + 1.0;
+                candidate.position[axis] >= low && candidate.position[axis] < high
+            })
         });
     }
     let distance = |candidate: &BroadcastedPlayer| {

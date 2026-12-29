@@ -29231,7 +29231,11 @@ fn merchant_offers_packet(
     world: &PreparedPlayWorld,
     container: i32,
     mob: &MobEntity,
+    player: &PlayerSession,
 ) -> Option<play::MerchantOffers> {
+    // Hero of the Village discount: specialPriceDiff of
+    // -max(floor((0.3 + 0.0625 * amplifier) * base), 1).
+    let hero = player_effect_amplifier(player, "minecraft:hero_of_the_village");
     let mut offers = Vec::new();
     for (index, offer) in offers_for_mob(mob).into_iter().enumerate() {
         let cost =
@@ -29263,7 +29267,10 @@ fn merchant_offers_packet(
             uses: mob.trade_uses.get(index).copied().unwrap_or(0),
             max_uses: offer.max_uses,
             xp: offer.xp,
-            special_price: 0,
+            special_price: hero.map_or(0, |amplifier| {
+                let discount = 0.3 + 0.0625 * f64::from(amplifier);
+                -((discount * f64::from(offer.cost_a.1)).floor() as i32).max(1)
+            }),
             price_multiplier: 0.05,
             demand: 0,
         });
@@ -29706,7 +29713,7 @@ fn open_merchant_menu(
         selected: None,
         state_id: 1,
     };
-    if let Some(offers) = merchant_offers_packet(world, menu.container, &mob) {
+    if let Some(offers) = merchant_offers_packet(world, menu.container, &mob, player) {
         writer
             .send(&play::Clientbound::MerchantOffers(offers).encode())
             .map_err(|error| format!("send merchant offers: {error}"))?;
@@ -29933,7 +29940,8 @@ fn process_merchant_click(
                     )?;
                 }
                 if let Some(mob) = world.mob_entities.get(menu.villager_id)
-                    && let Some(offers) = merchant_offers_packet(world, menu.container, &mob)
+                    && let Some(offers) =
+                        merchant_offers_packet(world, menu.container, &mob, player)
                 {
                     writer
                         .send(&play::Clientbound::MerchantOffers(offers).encode())

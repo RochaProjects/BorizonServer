@@ -32721,6 +32721,106 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // Axe strips logs/wood/stems, shovel makes dirt path, hoe
+    // tills dirt/grass into farmland (vanilla tool interactions).
+    if let Some(state) = block_state_at(world, &runtime, pos) {
+        let held = held_item.as_deref().unwrap_or_default();
+        let replacement: Option<(String, &'static str)> = if held.ends_with("_axe")
+            && (state.name.ends_with("_log")
+                || state.name.ends_with("_wood")
+                || state.name.ends_with("_stem")
+                || state.name.ends_with("_hyphae"))
+            && !state.name.contains("stripped_")
+        {
+            Some((
+                state.name.replacen("minecraft:", "minecraft:stripped_", 1),
+                "minecraft:item.axe.strip",
+            ))
+        } else if held.ends_with("_shovel")
+            && matches!(
+                state.name.as_str(),
+                "minecraft:grass_block"
+                    | "minecraft:dirt"
+                    | "minecraft:podzol"
+                    | "minecraft:mycelium"
+                    | "minecraft:coarse_dirt"
+                    | "minecraft:rooted_dirt"
+            )
+        {
+            Some((
+                "minecraft:dirt_path".to_owned(),
+                "minecraft:item.shovel.flatten",
+            ))
+        } else if held.ends_with("_hoe")
+            && matches!(
+                state.name.as_str(),
+                "minecraft:grass_block"
+                    | "minecraft:dirt"
+                    | "minecraft:dirt_path"
+                    | "minecraft:coarse_dirt"
+                    | "minecraft:rooted_dirt"
+            )
+        {
+            Some((
+                if state.name == "minecraft:coarse_dirt" {
+                    "minecraft:dirt".to_owned()
+                } else {
+                    "minecraft:farmland".to_owned()
+                },
+                "minecraft:item.hoe.till",
+            ))
+        } else {
+            None
+        };
+        if let Some((name, sound)) = replacement {
+            let mut next = state.clone();
+            next.name = name;
+            if next.name == "minecraft:farmland" {
+                next.properties = Default::default();
+                next.properties.insert("moisture".into(), "0".into());
+            } else if next.name == "minecraft:dirt_path" || next.name == "minecraft:dirt" {
+                next.properties = Default::default();
+            }
+            if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+                let at = [
+                    f64::from(pos.x) + 0.5,
+                    f64::from(pos.y) + 0.5,
+                    f64::from(pos.z) + 0.5,
+                ];
+                world.publish_named_sound(at, sound, 1.0, 1.0)?;
+                if player.game_mode != 1 && action.hand == 0 {
+                    let mut random = world
+                        .loot_random
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    player.inventory.damage_hotbar_tool_with_unbreaking(
+                        player.selected_slot,
+                        1,
+                        world.resources.loot.max_damage(held),
+                        world.resources.unbreaking_enchantment_id,
+                        &mut *random,
+                    );
+                }
+                let changes = runtime.take_block_changes();
+                let events = runtime.take_level_events();
+                drop(runtime);
+                world.publish_block_changes(changes)?;
+                world.publish_level_events(events)?;
+                writer
+                    .send(
+                        &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                            .encode(),
+                    )
+                    .map_err(|error| format!("sync inventory after tool use: {error}"))?;
+                return Ok(());
+            }
+        }
+    }
     // Honeycomb waxes copper; an axe scrapes wax or one
     // oxidation stage off copper blocks.
     if let Some(state) = block_state_at(world, &runtime, pos)

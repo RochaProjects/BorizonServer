@@ -139,6 +139,8 @@ pub(crate) struct PreparedPlayWorld {
     scoreboard_scores: Mutex<std::collections::HashMap<(String, String), i32>>,
     scoreboard_display: Mutex<std::collections::HashMap<i32, String>>,
     teams: Mutex<std::collections::HashMap<String, TeamState>>,
+    /// Entity tags by entity id (`/tag`, selector `tag=`).
+    entity_tags: Mutex<std::collections::HashMap<i32, Vec<String>>>,
     bossbars: Mutex<std::collections::HashMap<String, BossBarState>>,
     forced_chunks: Mutex<HashSet<ChunkPos>>,
     /// Mob spawner countdowns by block position (ticks until next
@@ -13095,6 +13097,7 @@ impl PreparedPlayWorld {
             scoreboard_scores: Mutex::new(std::collections::HashMap::new()),
             scoreboard_display: Mutex::new(std::collections::HashMap::new()),
             teams: Mutex::new(std::collections::HashMap::new()),
+            entity_tags: Mutex::new(std::collections::HashMap::new()),
             bossbars: Mutex::new(std::collections::HashMap::new()),
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
@@ -22078,6 +22081,8 @@ struct Selector {
     name_filter: Option<String>,
     gamemode_filter: Option<i32>,
     team_filter: Option<String>,
+    tag_filter: Option<String>,
+    tag_negated: bool,
     center: [Option<f64>; 3],
 }
 
@@ -22104,6 +22109,8 @@ fn parse_selector(arg: &str) -> Option<Selector> {
         name_filter: None,
         gamemode_filter: None,
         team_filter: None,
+        tag_filter: None,
+        tag_negated: false,
         center: [None; 3],
     };
     if tail.is_empty() {
@@ -22138,6 +22145,14 @@ fn parse_selector(arg: &str) -> Option<Selector> {
                 });
             }
             "team" => selector.team_filter = Some(value.to_string()),
+            "tag" => {
+                let (negated, value) = match value.strip_prefix('!') {
+                    Some(rest) => (true, rest),
+                    None => (false, value),
+                };
+                selector.tag_negated = negated;
+                selector.tag_filter = Some(value.to_string());
+            }
             "x" => selector.center[0] = value.parse().ok(),
             "y" => selector.center[1] = value.parse().ok(),
             "z" => selector.center[2] = value.parse().ok(),
@@ -22215,6 +22230,19 @@ fn resolve_player_selector(
     }
     if let Some(gamemode) = selector.gamemode_filter {
         candidates.retain(|candidate| candidate.game_mode == gamemode);
+    }
+    if let Some(tag) = &selector.tag_filter {
+        let tags = world
+            .entity_tags
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        candidates.retain(|candidate| {
+            let has = tags
+                .get(&candidate.entity_id)
+                .is_some_and(|list| list.contains(tag));
+            has != selector.tag_negated
+        });
     }
     if let Some(team) = &selector.team_filter {
         let members = world
@@ -22360,6 +22388,7 @@ const COMMAND_NAMES: &[&str] = &[
     "whitelist",
     "tellraw",
     "banlist",
+    "tag",
 ];
 
 /// Commands whose handler takes no argument as implemented: the
@@ -22411,6 +22440,10 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
     ("say", &[("message", 20, &[])]),
     ("tellraw", &[("targets", 6, &[2]), ("message", 20, &[])]),
     ("banlist", &[("type", 5, &[0])]),
+    (
+        "tag",
+        &[("targets", 6, &[0]), ("action", 5, &[0]), ("name", 5, &[0])],
+    ),
     ("me", &[("action", 20, &[])]),
     // minecraft:entity (single), minecraft:resource enchantment,
     // brigadier:integer >= 1.
@@ -25126,6 +25159,71 @@ fn handle_chat_command(
                 }
             } else {
                 "Unknown or incomplete command: /banlist".to_string()
+            }
+        }
+        "tag" => {
+            // Vanilla /tag <targets> add|remove|list [name], op 2.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), args.get(2).copied(), world) {
+                    (Some(target), Some(action), Some(world)) => {
+                        let targets = resolve_player_selector(world, player, target)
+                            .unwrap_or_default();
+                        if targets.is_empty() {
+                            "No entity was found".to_string()
+                        } else {
+                            let mut tags = world
+                                .entity_tags
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            match (action, args.get(3).copied()) {
+                                ("add", Some(tag)) => {
+                                    let mut added = 0;
+                                    for target in &targets {
+                                        let list = tags.entry(target.entity_id).or_default();
+                                        if !list.contains(&tag.to_string()) {
+                                            list.push(tag.to_string());
+                                            added += 1;
+                                        }
+                                    }
+                                    format!("Added tag '{tag}' to {added} entities")
+                                }
+                                ("remove", Some(tag)) => {
+                                    let mut removed = 0;
+                                    for target in &targets {
+                                        if let Some(list) = tags.get_mut(&target.entity_id)
+                                            && list.contains(&tag.to_string())
+                                        {
+                                            list.retain(|existing| existing != tag);
+                                            removed += 1;
+                                        }
+                                    }
+                                    format!("Removed tag '{tag}' from {removed} entities")
+                                }
+                                ("list", _) => {
+                                    let first = &targets[0];
+                                    let list = tags
+                                        .get(&first.entity_id)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    if list.is_empty() {
+                                        format!("{} has no tags", first.name)
+                                    } else {
+                                        format!(
+                                            "{} has {} tags: {}",
+                                            first.name,
+                                            list.len(),
+                                            list.join(", ")
+                                        )
+                                    }
+                                }
+                                _ => "Unknown or incomplete command: /tag".to_string(),
+                            }
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /tag".to_string(),
+                }
             }
         }
         "say" => {
@@ -47718,6 +47816,7 @@ mod tests {
             scoreboard_scores: Mutex::new(std::collections::HashMap::new()),
             scoreboard_display: Mutex::new(std::collections::HashMap::new()),
             teams: Mutex::new(std::collections::HashMap::new()),
+            entity_tags: Mutex::new(std::collections::HashMap::new()),
             bossbars: Mutex::new(std::collections::HashMap::new()),
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),

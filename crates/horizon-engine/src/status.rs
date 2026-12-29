@@ -247,13 +247,22 @@ fn listen_accept_loop(
                 if let Err(error) = handle(stream, registries, play_server, motd, online) {
                     // Cliente fechando a conexão (ping, scan, sair do jogo)
                     // não é erro do servidor; não poluir o log com isso.
-                    if !matches!(
+                    // PLAY errors arrive stringified (kind lost), so
+                    // also match the disconnect wording: a duplicate
+                    // login kicking the old session surfaces as a
+                    // broken pipe on its bootstrap send, which is a
+                    // normal disconnect, not a server error.
+                    let text = error.to_string();
+                    let normal_disconnect = matches!(
                         error.kind(),
                         io::ErrorKind::UnexpectedEof
                             | io::ErrorKind::ConnectionReset
                             | io::ErrorKind::BrokenPipe
                             | io::ErrorKind::ConnectionAborted
-                    ) {
+                    ) || text.contains("Broken pipe")
+                        || text.contains("Connection reset")
+                        || text.contains("Connection closed");
+                    if !normal_disconnect {
                         eprintln!("Horizon protocol connection: {error}");
                     }
                 }

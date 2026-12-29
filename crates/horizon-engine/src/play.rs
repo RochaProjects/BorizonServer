@@ -7538,7 +7538,7 @@ impl PlayServer {
                         .unwrap_or(0.2)
                         / 4.0;
                     return Some(crate::mob_entity::MobSteer {
-                        velocity: [angle.sin() * speed, angle.cos() * speed],
+                        velocity: [-angle.sin() * speed, angle.cos() * speed],
                         vertical_velocity: if definition.flies
                             || (mob.in_water && crate::mob_entity::is_aquatic(&mob.kind))
                         {
@@ -14422,6 +14422,9 @@ struct PlayerSession {
     crossbow_charge: Option<CrossbowCharge>,
     blocking_since: Option<u64>,
     fall_flying: bool,
+    /// Client-reported flight (ServerboundPlayerAbilities), only
+    /// honored when the game mode may fly (creative/spectator).
+    flying: bool,
     health: f32,
     health_state: Option<crate::survival::PlayerHealth>,
     last_player_attacker: Option<(String, u64)>,
@@ -14860,6 +14863,7 @@ impl PlayerSession {
             crossbow_charge: None,
             blocking_since: None,
             fall_flying: false,
+            flying: false,
             health: 20.0,
             health_state: None,
             last_player_attacker: None,
@@ -20173,6 +20177,36 @@ fn sulfur_cube_archetypes(loot: &horizon_world::loot::LootData, item: &str) -> V
 /// without spawn data. Kinds with no mob definition yet are skipped
 /// and the remaining weights renormalize. Pack size rolls inside the
 /// entry's datapack count range (fallback: 1-4).
+/// Vanilla `Slime.checkSlimeSpawnRules` (main `spawn_rules.rs`):
+/// surface only in `allows_surface_slime_spawns` biomes (swamp,
+/// mangrove swamp) at y 51..=69 with the moon-brightness chance,
+/// otherwise only slime chunks below y 40 (1-in-10 roll). Without
+/// this gate the datapack biome lists put slimes on every surface.
+fn slime_spawn_allowed(
+    world: &PreparedPlayWorld,
+    dimension: Option<&horizon_world::world_runtime::WorldDimension<'_>>,
+    pos: BlockPos,
+    biome: &str,
+    random: &mut LegacyRandom,
+) -> bool {
+    use horizon_core::random::RandomSource as _;
+    let (x, y, z) = (pos.x, pos.y, pos.z);
+    if matches!(biome, "minecraft:swamp" | "minecraft:mangrove_swamp") && y > 50 && y < 70 {
+        const MOON_BRIGHTNESS: [f64; 8] = [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75];
+        let day_time = dimension.map_or(0, |dimension| dimension.day_time());
+        let phase = day_time.div_euclid(24000).rem_euclid(8) as usize;
+        if random.next_double() < 0.5 * MOON_BRIGHTNESS[phase] {
+            return true;
+        }
+    }
+    let slime_chunk =
+        horizon_core::random::slime_chunk_random(x >> 4, z >> 4, world.world_seed, 987_234_911)
+            .next_int_bound(10)
+            .unwrap_or(1)
+            == 0;
+    random.next_int_bound(10).unwrap_or(1) == 0 && slime_chunk && y < 40
+}
+
 fn pick_natural_spawn(
     world: &PreparedPlayWorld,
     dimension: Option<&horizon_world::world_runtime::WorldDimension<'_>>,
@@ -20202,10 +20236,24 @@ fn pick_natural_spawn(
         }
     }
     match world.resources.biome_spawn_list(biome, category) {
-        Some(list) => pick_from_entries(list, random),
+        Some(list) => {
+            let filtered: Vec<crate::resources::BiomeSpawn> = list
+                .iter()
+                .filter(|entry| {
+                    entry.kind != "minecraft:slime"
+                        || slime_spawn_allowed(world, dimension, pos, biome, random)
+                })
+                .cloned()
+                .collect();
+            pick_from_entries(&filtered, random)
+        }
         None => {
             let entries: Vec<crate::resources::BiomeSpawn> = fallback
                 .iter()
+                .filter(|(kind, _)| {
+                    *kind != "minecraft:slime"
+                        || slime_spawn_allowed(world, dimension, pos, biome, random)
+                })
                 .map(|(kind, weight)| crate::resources::BiomeSpawn {
                     kind: (*kind).to_owned(),
                     weight: *weight,
@@ -20346,6 +20394,9 @@ fn apply_pending_player_attacks(
         match action {
             PendingPlayerAction::Gamemode(mode) => {
                 player.game_mode = mode;
+                if !matches!(mode, 1 | 3) {
+                    player.flying = false;
+                }
                 writer
                     .send(
                         &play::Clientbound::GameEvent(play::GameEvent {
@@ -20355,6 +20406,7 @@ fn apply_pending_player_attacks(
                         .encode(),
                     )
                     .map_err(|error| format!("send gamemode change: {error}"))?;
+                send_player_abilities(writer, mode, player.flying)?;
             }
             PendingPlayerAction::Teleport(position) => {
                 player.send_correction(writer, position)?;
@@ -26421,6 +26473,9 @@ fn handle_chat_command(
                     match (args.get(2).copied(), world) {
                         (None, _) => {
                             player.game_mode = mode;
+                            if !matches!(mode, 1 | 3) {
+                                player.flying = false;
+                            }
                             writer
                                 .send(
                                     &play::Clientbound::GameEvent(play::GameEvent {
@@ -26432,6 +26487,7 @@ fn handle_chat_command(
                                 .map_err(|error| {
                                     format!("send gamemode change: {error}")
                                 })?;
+                            send_player_abilities(writer, mode, player.flying)?;
                             format!("Set own game mode to {name} Mode")
                         }
                         (Some(selector), Some(world)) => {
@@ -26444,6 +26500,9 @@ fn handle_chat_command(
                                 for target in &targets {
                                     if target.entity_id == player.entity_id {
                                         player.game_mode = mode;
+                                        if !matches!(mode, 1 | 3) {
+                                            player.flying = false;
+                                        }
                                         writer
                                             .send(
                                                 &play::Clientbound::GameEvent(
@@ -26457,6 +26516,7 @@ fn handle_chat_command(
                                             .map_err(|error| {
                                                 format!("send gamemode change: {error}")
                                             })?;
+                                        send_player_abilities(writer, mode, player.flying)?;
                                     } else {
                                         world.player_broadcast.queue_action(
                                             target.entity_id,
@@ -27507,6 +27567,19 @@ fn process_play_packet(
         play::Serverbound::MovePlayerStatus(packet) => {
             update_player_movement(writer, player, None, None, packet.flags, world)?;
         }
+        play::Serverbound::PlayerAbilities(packet) => {
+            // Vanilla handlePlayerAbilities: only the flying bit is
+            // client-controlled, and only when the game mode may fly;
+            // otherwise the server re-syncs its own abilities. Never
+            // a disconnect (creative double-jump sends this).
+            let wants_flying = packet.flags & 0b0010 != 0;
+            if matches!(player.game_mode, 1 | 3) {
+                player.flying = wants_flying || player.game_mode == 3;
+            } else if wants_flying {
+                player.flying = false;
+                send_player_abilities(writer, player.game_mode, false)?;
+            }
+        }
         play::Serverbound::ClientInformation(_) => {}
         play::Serverbound::ChunkBatchReceived(batch) => {
             player.unacknowledged_batches = player.unacknowledged_batches.saturating_sub(1);
@@ -27531,6 +27604,30 @@ fn process_play_packet(
         }
     }
     Ok(())
+}
+
+/// Vanilla `Player.onUpdateAbilities`: sync the ability flags for the
+/// current game mode (invulnerable/flying/may-fly/instant-build bits).
+fn send_player_abilities(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    game_mode: i32,
+    flying: bool,
+) -> Result<(), String> {
+    let flags = match game_mode {
+        1 => 0b1101 | if flying { 0b0010 } else { 0 },
+        3 => 0b0111,
+        _ => 0,
+    };
+    writer
+        .send(
+            &play::Clientbound::PlayerAbilities(play::PlayerAbilities {
+                flags,
+                flying_speed: 0.05,
+                walking_speed: 0.1,
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("send player abilities: {error}"))
 }
 
 fn refresh_player_crafting_result(player: &mut PlayerSession, world: Option<&PreparedPlayWorld>) {

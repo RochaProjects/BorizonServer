@@ -11677,12 +11677,33 @@ impl PlayServer {
                             ) {
                                 continue;
                             }
-                            world.mob_entities.spawn(
+                            let spawned_id = world.mob_entities.spawn(
                                 definition,
                                 offset,
                                 (random.next_double() * 360.0) as f32,
                                 max_health,
                             )?;
+                            // Fox.Variant.byBiome: the
+                            // #minecraft:spawns_snow_foxes biome tag
+                            // (checked against the datapack bundle)
+                            // yields the snow variant.
+                            if definition.kind == "minecraft:fox"
+                                && matches!(
+                                    biome.as_str(),
+                                    "minecraft:snowy_plains"
+                                        | "minecraft:ice_spikes"
+                                        | "minecraft:frozen_ocean"
+                                        | "minecraft:snowy_taiga"
+                                        | "minecraft:frozen_river"
+                                        | "minecraft:snowy_beach"
+                                        | "minecraft:frozen_peaks"
+                                        | "minecraft:jagged_peaks"
+                                        | "minecraft:snowy_slopes"
+                                        | "minecraft:grove"
+                                )
+                            {
+                                world.mob_entities.set_fox_variant(spawned_id, 1);
+                            }
                             if let Some(cost) = world.resources.spawn_cost(&biome, definition.kind)
                             {
                                 added_charges.push((

@@ -7676,6 +7676,15 @@ impl PlayServer {
                             let horizontal = (dx * dx + dz * dz).sqrt();
                             if horizontal < 1.5 {
                                 if world.item_entities.remove(item.id) {
+                                    if let Some(nearest) = nearest_target(mob.position, 32.0) {
+                                        world.player_broadcast.queue_trigger(
+                                            nearest.entity_id,
+                                            "minecraft:thrown_item_picked_up_by_entity",
+                                            Some("minecraft:piglin".to_owned()),
+                                            Some("minecraft:gold_ingot".to_owned()),
+                                            false,
+                                        );
+                                    }
                                     world.mob_entities.set_drink(mob.id, 9, mob.age_ticks + 120);
                                     let _ = world.publish_named_sound(
                                         mob.position,
@@ -16400,6 +16409,27 @@ fn player_condition_matches(
     context: &AdvancementEventContext<'_>,
     loot: &horizon_world::loot::LootData,
 ) -> bool {
+    // Loot-condition wrappers: inverted / any_of / all_of terms.
+    match value["type"].as_str() {
+        Some("minecraft:inverted") => {
+            return !player_condition_matches(&value["term"], context, loot);
+        }
+        Some("minecraft:any_of") => {
+            return value["terms"].as_array().is_some_and(|terms| {
+                terms
+                    .iter()
+                    .any(|term| player_condition_matches(term, context, loot))
+            });
+        }
+        Some("minecraft:all_of") => {
+            return value["terms"].as_array().is_some_and(|terms| {
+                terms
+                    .iter()
+                    .all(|term| player_condition_matches(term, context, loot))
+            });
+        }
+        _ => {}
+    }
     let Some(predicate) = value["predicate"].as_object() else {
         return false;
     };

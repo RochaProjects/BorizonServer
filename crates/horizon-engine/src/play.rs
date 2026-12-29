@@ -21606,6 +21606,23 @@ fn command_tree() -> play::Commands {
                     nodes.push(biome_arg);
                     nodes[biome_pos as usize].children.push(biome);
                 }
+                if modifier == "positioned" {
+                    let over = nodes.len() as i32;
+                    nodes.push(command_node(1, "over", None, None));
+                    nodes[modifier_node as usize].children.push(over);
+                    for heightmap in [
+                        "world_surface",
+                        "motion_blocking",
+                        "motion_blocking_no_leaves",
+                        "ocean_floor",
+                    ] {
+                        let node = nodes.len() as i32;
+                        let mut heightmap_node = command_node(1, heightmap, None, None);
+                        heightmap_node.redirect = Some(literal);
+                        nodes.push(heightmap_node);
+                        nodes[over as usize].children.push(node);
+                    }
+                }
             }
             // anchored eyes|feet, facing <pos> and facing entity
             // <targets> eyes|feet, each chaining back.
@@ -21781,6 +21798,41 @@ fn handle_chat_command(
                 let mut i = 0;
                 while i < modifiers.len() {
                     match modifiers[i] {
+                        "positioned"
+                            if modifiers.get(i + 1) == Some(&"over") && i + 2 < modifiers.len() =>
+                        {
+                            // Heightmap approximation: highest
+                            // full-collision block in the column,
+                            // execution position just above it.
+                            if let Some(world) = world {
+                                let runtime = world
+                                    .runtime
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                if let Some(dimension) = runtime.dimension("minecraft:overworld") {
+                                    let resident = dimension.resident();
+                                    let level = resident.level();
+                                    let x = position[0].floor() as i32;
+                                    let z = position[2].floor() as i32;
+                                    for y in (level.min_y()..level.max_y()).rev() {
+                                        let pos = BlockPos::new(x, y, z);
+                                        if level.is_loaded(pos)
+                                            && world
+                                                .resources
+                                                .behaviours
+                                                .facts(level.block_state(pos))
+                                                .flags
+                                                & state_flags::FULL_COLLISION
+                                                != 0
+                                        {
+                                            position[1] = f64::from(y + 1);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            i += 3;
+                        }
                         "positioned" if i + 3 < modifiers.len() => {
                             for axis in 0..3 {
                                 if let Some(value) =

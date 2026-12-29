@@ -39,6 +39,8 @@ pub(crate) struct ProjectileEntity {
     pub(crate) loyalty: i32,
     /// Channeling trident: lightning on hit during thunder.
     pub(crate) channeling: bool,
+    /// Fired from a crossbow (KilledByArrowTrigger).
+    pub(crate) from_crossbow: bool,
     pub(crate) return_stack: Option<Stack>,
     /// `ThrownTrident.dealtDamage`: hit an entity, or stuck past 4 ticks.
     pub(crate) dealt_damage: bool,
@@ -138,6 +140,7 @@ impl ProjectileEntityStore {
                 },
                 loyalty: 0,
                 channeling: false,
+                from_crossbow: false,
                 return_stack: None,
                 dealt_damage: false,
                 in_ground_time: 0,
@@ -165,6 +168,13 @@ impl ProjectileEntityStore {
 
     /// Attach the thrown trident's stack and Loyalty level so it can be
     /// picked up stuck or fly back to its owner.
+    pub(crate) fn mark_from_crossbow(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(projectile) = store.projectiles.get_mut(&id) {
+            projectile.from_crossbow = true;
+        }
+    }
+
     pub(crate) fn attach_trident(&self, id: i32, loyalty: i32, channeling: bool, stack: Stack) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(projectile) = store.projectiles.get_mut(&id) {

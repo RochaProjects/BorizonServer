@@ -9822,6 +9822,15 @@ impl PlayServer {
                             None,
                             false,
                         );
+                        if projectile.from_crossbow {
+                            world.player_broadcast.queue_trigger(
+                                projectile.owner_id,
+                                "minecraft:killed_by_arrow",
+                                Some(mob.kind.clone()),
+                                Some("minecraft:crossbow".to_owned()),
+                                false,
+                            );
+                        }
                         deferred_mob_loot.push((
                             mob.kind.clone(),
                             outcome.position,
@@ -14909,6 +14918,10 @@ struct PlayerSession {
     wind_launch_tick: Option<u64>,
     /// Recent spear kills (tick, kind) for SpearMobsTrigger.
     spear_recent_kills: Vec<(u64, String)>,
+    /// Unique kinds killed by crossbow (arbalistic) and phantom
+    /// crossbow kills (two birds), session-scoped approximations.
+    crossbow_kill_kinds: Vec<String>,
+    crossbow_phantom_kills: u32,
     last_teleport_id: i32,
     awaiting_teleport: Option<(i32, [f64; 3])>,
     loaded: bool,
@@ -15357,6 +15370,8 @@ impl PlayerSession {
             levitation_start_y: None,
             wind_launch_tick: None,
             spear_recent_kills: Vec::new(),
+            crossbow_kill_kinds: Vec::new(),
+            crossbow_phantom_kills: 0,
             last_teleport_id: teleport_id,
             awaiting_teleport: Some((teleport_id, spawn)),
             loaded: false,
@@ -16771,6 +16786,18 @@ fn drain_advancement_triggers(
             player.levitation_start_y = None;
         }
     }
+    for (trigger, kind, _, _) in &events {
+        if *trigger == "minecraft:killed_by_arrow"
+            && let Some(kind) = kind
+        {
+            if !player.crossbow_kill_kinds.contains(kind) {
+                player.crossbow_kill_kinds.push(kind.clone());
+            }
+            if kind == "minecraft:phantom" {
+                player.crossbow_phantom_kills += 1;
+            }
+        }
+    }
     let loot = &world.resources.loot;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -17070,6 +17097,21 @@ fn drain_advancement_triggers(
                         >= criterion["conditions"]["count"]
                             .as_i64()
                             .unwrap_or(i64::MAX)
+                }
+                // KilledByArrowTrigger: unique types (arbalistic) or
+                // two phantom victims (two birds, approximated over
+                // the session instead of one arrow).
+                "minecraft:killed_by_arrow" => {
+                    let conditions = &criterion["conditions"];
+                    if let Some(unique) = conditions["unique_entity_types"].as_i64() {
+                        player.crossbow_kill_kinds.len() as i64 >= unique
+                    } else if conditions["victims"].as_array().is_some_and(|victims| {
+                        victims.len() == 2
+                    }) {
+                        player.crossbow_phantom_kills >= 2
+                    } else {
+                        false
+                    }
                 }
                 "minecraft:avoid_vibration" => sculk_listener_near,
                 // TickTrigger fires every tick (recipe root).
@@ -29425,7 +29467,7 @@ fn shoot_charged_crossbow(
         let yaw = f64::from(player.yaw).to_radians() + angle.to_radians();
         let pitch = f64::from(player.pitch).to_radians();
         let rocket = world.resources.item_ids.name(ammo.item) == Some("minecraft:firework_rocket");
-        world.projectile_entities.spawn(
+        let projectile_id = world.projectile_entities.spawn(
             if rocket {
                 "minecraft:firework_rocket"
             } else {
@@ -29445,6 +29487,7 @@ fn shoot_charged_crossbow(
             player.entity_id,
             None,
         )?;
+        world.projectile_entities.mark_from_crossbow(projectile_id);
         world.publish_named_sound(player.position, "minecraft:item.crossbow.shoot", 1.0, 1.0)?;
     }
     player.pending_advancement_triggers.push((

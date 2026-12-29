@@ -21308,6 +21308,37 @@ fn command_tree() -> play::Commands {
                 nodes.push(targets_node);
                 nodes[modifier_node as usize].children.push(targets);
             }
+            // positioned <pos> / rotated <rotation> / if|unless
+            // block <pos> <block>, each redirecting back to chain.
+            for (modifier, args) in [
+                ("positioned", vec![("pos", 10)]),
+                ("rotated", vec![("rotation", 29)]),
+                ("if", vec![("pos", 8), ("block", 12)]),
+                ("unless", vec![("pos", 8), ("block", 12)]),
+            ] {
+                let modifier_node = nodes.len() as i32;
+                nodes.push(command_node(1, modifier, None, None));
+                nodes[literal as usize].children.push(modifier_node);
+                let mut parent = modifier_node;
+                if modifier == "if" || modifier == "unless" {
+                    let block_node = nodes.len() as i32;
+                    nodes.push(command_node(1, "block", None, None));
+                    nodes[parent as usize].children.push(block_node);
+                    parent = block_node;
+                }
+                for (arg_name, parser) in args {
+                    let index = nodes.len() as i32;
+                    let mut node = command_node(2, arg_name, Some((parser, Vec::new())), None);
+                    if arg_name == "pos" && (modifier == "if" || modifier == "unless") {
+                        // pos is not the last argument here.
+                    } else {
+                        node.redirect = Some(literal);
+                    }
+                    nodes.push(node);
+                    nodes[parent as usize].children.push(index);
+                    parent = index;
+                }
+            }
         } else if COMMAND_NO_ARGS.contains(name) {
             // Executable literal only.
         } else if let Some((_, chain)) = COMMAND_TYPED_ARGS.iter().find(|(cmd, _)| cmd == name) {
@@ -21408,9 +21439,10 @@ fn handle_chat_command(
     player: &mut PlayerSession,
     world: Option<&PreparedPlayWorld>,
 ) -> Result<(), String> {
-    // /execute [as|at <selector>] run <command>: context modifiers
-    // other than self are not modelled yet; the inner command runs
-    // with the caller's identity and permission.
+    // /execute modifiers run <command>: as/at keep the caller's
+    // identity (not modelled), positioned/rotated swap the execution
+    // position/rotation for the inner command, if/unless block gate
+    // it on the block at a position.
     {
         let trimmed = command.trim_start_matches('/');
         let mut parts = trimmed.splitn(2, char::is_whitespace);
@@ -21418,9 +21450,104 @@ fn handle_chat_command(
             && let Some(rest) = parts.next()
             && let Some(index) = rest.split_whitespace().position(|word| word == "run")
         {
-            let inner: Vec<&str> = rest.split_whitespace().skip(index + 1).collect();
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            let inner: Vec<&str> = words.iter().skip(index + 1).copied().collect();
             if !inner.is_empty() {
-                return handle_chat_command(writer, &inner.join(" "), player, world);
+                let modifiers = &words[..index];
+                let mut position = player.position;
+                let mut yaw = player.yaw;
+                let mut pitch = player.pitch;
+                let mut allowed = true;
+                let parse_coord = |word: &str, origin: f64| -> Option<f64> {
+                    if let Some(rest) = word.strip_prefix('~') {
+                        if rest.is_empty() {
+                            Some(origin)
+                        } else {
+                            rest.parse::<f64>().ok().map(|delta| origin + delta)
+                        }
+                    } else {
+                        word.parse().ok()
+                    }
+                };
+                let mut i = 0;
+                while i < modifiers.len() {
+                    match modifiers[i] {
+                        "positioned" if i + 3 < modifiers.len() => {
+                            for axis in 0..3 {
+                                if let Some(value) =
+                                    parse_coord(modifiers[i + 1 + axis], position[axis])
+                                {
+                                    position[axis] = value;
+                                }
+                            }
+                            i += 4;
+                        }
+                        "rotated" if i + 2 < modifiers.len() => {
+                            if let Ok(value) = modifiers[i + 1].parse::<f32>() {
+                                yaw = value;
+                            }
+                            if let Ok(value) = modifiers[i + 2].parse::<f32>() {
+                                pitch = value;
+                            }
+                            i += 3;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"block")
+                                && i + 5 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let mut at = [0i32; 3];
+                            for axis in 0..3 {
+                                at[axis] = parse_coord(modifiers[i + 2 + axis], position[axis])
+                                    .map(|value| value.floor() as i32)
+                                    .unwrap_or(0);
+                            }
+                            let want = modifiers[i + 5];
+                            let want = if want.contains(':') {
+                                want.to_owned()
+                            } else {
+                                format!("minecraft:{want}")
+                            };
+                            let matches_block = world.is_some_and(|world| {
+                                let runtime = world
+                                    .runtime
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                runtime
+                                    .dimension("minecraft:overworld")
+                                    .is_some_and(|dimension| {
+                                        let state = dimension
+                                            .resident()
+                                            .level()
+                                            .block_state(BlockPos::new(at[0], at[1], at[2]));
+                                        world
+                                            .resources
+                                            .registry
+                                            .state(state)
+                                            .is_some_and(|block| block.name == want)
+                                    })
+                            });
+                            if matches_block == negate {
+                                allowed = false;
+                            }
+                            i += 6;
+                        }
+                        "as" | "at" => i += 2,
+                        _ => i += 1,
+                    }
+                }
+                if !allowed {
+                    return Ok(());
+                }
+                let saved = (player.position, player.yaw, player.pitch);
+                player.position = position;
+                player.yaw = yaw;
+                player.pitch = pitch;
+                let result = handle_chat_command(writer, &inner.join(" "), player, world);
+                player.position = saved.0;
+                player.yaw = saved.1;
+                player.pitch = saved.2;
+                return result;
             }
         }
     }

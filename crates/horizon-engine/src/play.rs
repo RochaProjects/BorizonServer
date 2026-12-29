@@ -23723,6 +23723,25 @@ fn handle_chat_command(
                                     "{player_name} has the following entity data: [{}, {}, {}]",
                                     player.position[0], player.position[1], player.position[2]
                                 ),
+                                Some("Rotation") => format!(
+                                    "{player_name} has the following entity data: [{}f, {}f]",
+                                    player.yaw, player.pitch
+                                ),
+                                Some("OnGround") => format!(
+                                    "{player_name} has the following entity data: {}b",
+                                    i32::from(player.on_ground)
+                                ),
+                                Some("Air") => format!(
+                                    "{player_name} has the following entity data: {}s",
+                                    player.air
+                                ),
+                                Some("Fire") => format!(
+                                    "{player_name} has the following entity data: {}s",
+                                    player.fire_ticks
+                                ),
+                                Some("id") => format!(
+                                    "{player_name} has the following entity data: \"minecraft:player\""
+                                ),
                                 _ => format!(
                                     "{player_name} has the following entity data: {{Health: {}f, Pos: [{}, {}, {}]}}",
                                     player.health,
@@ -23746,6 +23765,31 @@ fn handle_chat_command(
                                     Some("Pos") => format!(
                                         "{} has the following entity data: [{}, {}, {}]",
                                         mob.kind, mob.position[0], mob.position[1], mob.position[2]
+                                    ),
+                                    Some("Rotation") => format!(
+                                        "{} has the following entity data: [{}f, {}f]",
+                                        mob.kind, mob.yaw, mob.pitch
+                                    ),
+                                    Some("Motion") => format!(
+                                        "{} has the following entity data: [{}, {}, {}]",
+                                        mob.kind, mob.velocity[0], mob.velocity[1], mob.velocity[2]
+                                    ),
+                                    Some("OnGround") => format!(
+                                        "{} has the following entity data: {}b",
+                                        mob.kind,
+                                        i32::from(mob.on_ground)
+                                    ),
+                                    Some("Air") => format!(
+                                        "{} has the following entity data: {}s",
+                                        mob.kind, mob.air
+                                    ),
+                                    Some("Fire") => format!(
+                                        "{} has the following entity data: {}s",
+                                        mob.kind, mob.fire_ticks
+                                    ),
+                                    Some("id") => format!(
+                                        "{} has the following entity data: \"{}\"",
+                                        mob.kind, mob.kind
                                     ),
                                     _ => format!(
                                         "{} has the following entity data: {{Health: {}f, Pos: [{}, {}, {}]}}",

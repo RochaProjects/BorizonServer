@@ -32374,6 +32374,116 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after hive harvest: {error}"))?;
         return Ok(());
     }
+    // BrushItem on suspicious sand/gravel: archaeology. Vanilla
+    // brushes over ~10 uses; here one use completes it (declared):
+    // the block entity's loot table generates one item, the block
+    // turns back into sand/gravel and the brush takes damage.
+    if held_item.as_deref() == Some("minecraft:brush")
+        && let Some(state) = block_state_at(world, &runtime, pos)
+        && matches!(
+            state.name.as_str(),
+            "minecraft:suspicious_sand" | "minecraft:suspicious_gravel"
+        )
+    {
+        use horizon_world::nbt::{JavaString, Tag};
+        let (table, seed) = {
+            let dimension = runtime
+                .dimension("minecraft:overworld")
+                .expect("the PLAY Overworld is registered");
+            let entity = hive_block_entity(dimension, pos);
+            let table = entity.as_ref().and_then(|entity| {
+                match entity.get(&JavaString::from("LootTable")) {
+                    Some(Tag::String(table)) => Some(table.to_string_lossy()),
+                    _ => None,
+                }
+            });
+            let seed = entity
+                .as_ref()
+                .and_then(
+                    |entity| match entity.get(&JavaString::from("LootTableSeed")) {
+                        Some(Tag::Long(seed)) => Some(*seed),
+                        _ => None,
+                    },
+                )
+                .unwrap_or(0);
+            (table, seed)
+        };
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        if let Some(table) = &table {
+            let biome = {
+                let dimension = runtime.dimension("minecraft:overworld");
+                biome_name_at(dimension, pos)
+            };
+            let filled = world
+                .resources
+                .loot
+                .fill(table, seed, 1, Some(biome.as_str()));
+            for drop in filled.into_iter().flatten() {
+                if let Ok(stack) = block_loot_stack(&drop, world, at) {
+                    let _ = world.item_entities.spawn(stack, at, [0.0, 0.2, 0.0]);
+                }
+            }
+            player.pending_advancement_triggers.push((
+                "minecraft:player_generates_container_loot",
+                Some(table.clone()),
+                None,
+                false,
+            ));
+        }
+        let replacement = horizon_world::chunk::BlockState {
+            name: if state.name == "minecraft:suspicious_sand" {
+                "minecraft:sand".to_owned()
+            } else {
+                "minecraft:gravel".to_owned()
+            },
+            properties: Default::default(),
+        };
+        if let Some(state_id) = world.resources.registry.id(&replacement) {
+            runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the PLAY Overworld is registered")
+                .resident_mut()
+                .set_block(&world.resources.behaviours, pos, state_id, 3);
+        }
+        world.publish_named_sound(
+            at,
+            if state.name == "minecraft:suspicious_sand" {
+                "minecraft:item.brush.brushing.sand.complete"
+            } else {
+                "minecraft:item.brush.brushing.gravel.complete"
+            },
+            1.0,
+            1.0,
+        )?;
+        if player.game_mode != 1 && action.hand == 0 {
+            let mut random = world
+                .loot_random
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            player.inventory.damage_hotbar_tool_with_unbreaking(
+                player.selected_slot,
+                1,
+                world.resources.loot.max_damage("minecraft:brush"),
+                world.resources.unbreaking_enchantment_id,
+                &mut *random,
+            );
+        }
+        let changes = runtime.take_block_changes();
+        let events = runtime.take_level_events();
+        drop(runtime);
+        world.publish_block_changes(changes)?;
+        world.publish_level_events(events)?;
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after brushing: {error}"))?;
+        return Ok(());
+    }
     // WeatheringCopperGolemStatueBlock.useItemOn: an axe scrapes a
     // weathered statue one oxidation stage; on the unoxidized statue
     // it turns back into a copper golem at the block's feet, facing

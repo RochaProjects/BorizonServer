@@ -2283,6 +2283,9 @@ struct PlayerBroadcast {
     pending_attacks: Mutex<HashMap<i32, VecDeque<PendingPlayerAttack>>>,
     /// Private messages (`/msg`) delivered by the target's session.
     pending_messages: Mutex<HashMap<i32, VecDeque<String>>>,
+    /// Component system messages (death messages) delivered by the
+    /// target's session, as vanilla `broadcastSystemMessage` does.
+    pending_components: Mutex<HashMap<i32, VecDeque<horizon_world::nbt::Tag>>>,
     /// Kick reasons delivered by the target's own session thread.
     pending_kicks: Mutex<HashMap<i32, String>>,
     /// Aura effects (elder curse, warden darkness) applied by the
@@ -2319,6 +2322,8 @@ enum PendingPlayerAction {
     GiveStack(Stack),
     ClearInventory(Option<String>, i32),
     Experience(i32, bool, bool),
+    /// Vanilla game event for this player (immediate_respawn change).
+    GameEvent(u8, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -2461,6 +2466,35 @@ impl PlayerBroadcast {
         }
     }
 
+    fn queue_component(&self, entity_id: i32, message: horizon_world::nbt::Tag) -> bool {
+        if !self
+            .players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&entity_id)
+        {
+            return false;
+        }
+        let mut pending = self
+            .pending_components
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let messages = pending.entry(entity_id).or_default();
+        if messages.len() < 64 {
+            messages.push_back(message);
+            true
+        } else {
+            false
+        }
+    }
+    fn take_components(&self, entity_id: i32) -> Vec<horizon_world::nbt::Tag> {
+        self.pending_components
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&entity_id)
+            .map(VecDeque::into)
+            .unwrap_or_default()
+    }
     fn take_messages(&self, entity_id: i32) -> Vec<String> {
         self.pending_messages
             .lock()
@@ -12935,6 +12969,12 @@ impl PreparedPlayWorld {
             .border()
             .clone();
         let [border_center_x, border_center_z] = border.center();
+        let immediate_respawn = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .game_rules()
+            .bool("immediate_respawn");
         let packets = [
             play::Clientbound::Login(play::Login {
                 player_id,
@@ -12948,7 +12988,7 @@ impl PreparedPlayWorld {
                 chunk_radius: view_distance,
                 simulation_distance: self.simulation_distance,
                 reduced_debug_info: false,
-                show_death_screen: true,
+                show_death_screen: !immediate_respawn,
                 limited_crafting: false,
                 spawn: play::SpawnInfo {
                     dimension_type: self.dimension_type,
@@ -14603,6 +14643,8 @@ struct PlayerSession {
     health_state: Option<crate::survival::PlayerHealth>,
     last_player_attacker: Option<(String, u64)>,
     death_announced: bool,
+    /// Last death block position (vanilla LastDeathLocation, runtime).
+    last_death_pos: Option<[i32; 3]>,
     food: horizon_world::food::FoodData,
     item_use: Option<FoodUseState>,
     active_effects: HashMap<i32, ActiveStatusEffect>,
@@ -15042,6 +15084,7 @@ impl PlayerSession {
             health_state: None,
             last_player_attacker: None,
             death_announced: false,
+            last_death_pos: None,
             food: horizon_world::food::FoodData::default(),
             item_use: None,
             active_effects: HashMap::new(),
@@ -15606,6 +15649,19 @@ fn run_play_session(
                             .encode(),
                         )
                         .map_err(|error| format!("deliver private message: {error}"))?;
+                }
+            }
+            if let Some(world) = world {
+                for content in world.player_broadcast.take_components(player.entity_id) {
+                    writer
+                        .send(
+                            &play::Clientbound::SystemChat(play::SystemChat {
+                                content,
+                                overlay: false,
+                            })
+                            .encode(),
+                        )
+                        .map_err(|error| format!("deliver system message: {error}"))?;
                 }
             }
             if let Some(world) = world
@@ -16698,12 +16754,17 @@ fn advance_player_survival(
         .is_some_and(crate::survival::PlayerHealth::is_dead)
         && !player.death_announced
     {
-        let keep_inventory = world
-            .runtime
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .game_rules()
-            .bool("keep_inventory");
+        let (keep_inventory, show_death_messages) = {
+            let runtime = world
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let rules = runtime.game_rules();
+            (
+                rules.bool("keep_inventory"),
+                rules.bool("show_death_messages"),
+            )
+        };
         if !keep_inventory && player.game_mode != 3 {
             let reward = crate::experience::death_reward(player.experience_level, false);
             let mut drops = player.inventory.take_death_drops();
@@ -16754,17 +16815,70 @@ fn advance_player_survival(
             close_crafting_table_menu(writer, player, Some(world), true)?;
         }
         use horizon_world::nbt::{JavaString, Tag};
-        let death_message_key = player
+        let mut death_message_key = player
             .health_state
             .as_ref()
             .expect("dead state has a health owner")
             .death_message()
             .to_owned();
+        // Vanilla CombatTracker/DamageSource: the causing entity is the
+        // second argument; a killer from the last 100 ticks turns the
+        // key into its `.player` variant when the blow itself had none.
         let mut death_message_arguments = vec![Tag::String(JavaString::from(player.name.as_str()))];
-        if death_message_key == "death.attack.player"
-            && let Some((attacker, tick)) = &player.last_player_attacker
+        let mob_attacker = world
+            .player_broadcast
+            .hurt_by(player.entity_id)
+            .and_then(|(attacker, _)| world.mob_entities.get(attacker));
+        if let Some(mob) = mob_attacker.filter(|_| death_message_key != "death.attack.player") {
+            let name = mob
+                .custom_name
+                .clone()
+                .map(|name| {
+                    Tag::Compound(
+                        [(
+                            JavaString::from("text"),
+                            Tag::String(JavaString::from(name.as_str())),
+                        )]
+                        .into_iter()
+                        .collect(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    let kind = mob.kind.strip_prefix("minecraft:").unwrap_or(&mob.kind);
+                    Tag::Compound(
+                        [(
+                            JavaString::from("translate"),
+                            Tag::String(JavaString::from(
+                                format!("entity.minecraft.{kind}").as_str(),
+                            )),
+                        )]
+                        .into_iter()
+                        .collect(),
+                    )
+                });
+            // Direct-killer templates name the mob; other deaths use
+            // the `.player` escape variant (CombatTracker).
+            if !matches!(
+                death_message_key.as_str(),
+                "death.attack.mob"
+                    | "death.attack.arrow"
+                    | "death.attack.trident"
+                    | "death.attack.fireball"
+                    | "death.attack.witherSkull"
+                    | "death.attack.thrown"
+                    | "death.attack.indirectMagic"
+                    | "death.attack.sting"
+                    | "death.attack.sonic_boom"
+            ) {
+                death_message_key = format!("{death_message_key}.player");
+            }
+            death_message_arguments.push(name);
+        } else if let Some((attacker, tick)) = &player.last_player_attacker
             && player.server_tick.saturating_sub(*tick) <= 100
         {
+            if death_message_key != "death.attack.player" {
+                death_message_key = format!("{death_message_key}.player");
+            }
             death_message_arguments.push(Tag::String(JavaString::from(attacker.as_str())));
         }
         let message = Tag::Compound(
@@ -16778,15 +16892,39 @@ fn advance_player_survival(
             .into_iter()
             .collect(),
         );
+        // ServerPlayer.die: with show_death_messages the message is
+        // broadcast to everyone (and logged); without it the death
+        // screen gets an empty message and nobody is told.
+        let screen_message = if show_death_messages {
+            crate::status::vanilla_info(format!(
+                "System chat: {} died ({})",
+                player.name, death_message_key
+            ));
+            for other in world.player_broadcast.all() {
+                if other.entity_id != player.entity_id {
+                    world
+                        .player_broadcast
+                        .queue_component(other.entity_id, message.clone());
+                }
+            }
+            message
+        } else {
+            Tag::String(JavaString::from(""))
+        };
         writer
             .send(
                 &play::Clientbound::PlayerCombatKill(play::PlayerCombatKill {
                     id: player.entity_id,
-                    message,
+                    message: screen_message,
                 })
                 .encode(),
             )
             .map_err(|error| format!("send player death notification: {error}"))?;
+        player.last_death_pos = Some([
+            player.position[0].floor() as i32,
+            player.position[1].floor() as i32,
+            player.position[2].floor() as i32,
+        ]);
         player.death_announced = true;
     }
 
@@ -20655,6 +20793,11 @@ fn apply_pending_player_attacks(
                         .encode(),
                     )
                     .map_err(|error| format!("sync experience after /xp: {error}"))?;
+            }
+            PendingPlayerAction::GameEvent(event, param) => {
+                writer
+                    .send(&play::Clientbound::GameEvent(play::GameEvent { event, param }).encode())
+                    .map_err(|error| format!("send game event: {error}"))?;
             }
             PendingPlayerAction::ClearEffects(effect_id) => {
                 let removed: Vec<i32> = match effect_id {
@@ -26740,6 +26883,19 @@ fn handle_chat_command(
                             .unwrap_or_else(|error| error.into_inner());
                         if runtime.game_rules_mut().set_string(rule, value) {
                             let current = runtime.game_rules().get(rule);
+                            let immediate = (*rule == "immediate_respawn")
+                                .then(|| runtime.game_rules().bool("immediate_respawn"));
+                            drop(runtime);
+                            // MinecraftServer.onGameRuleChanged: every
+                            // player is told when immediate_respawn flips.
+                            if let Some(on) = immediate {
+                                for other in world.player_broadcast.all() {
+                                    world.player_broadcast.queue_action(
+                                        other.entity_id,
+                                        PendingPlayerAction::GameEvent(11, if on { 1.0 } else { 0.0 }),
+                                    );
+                                }
+                            }
                             format!("Gamerule {rule} is now set to: {}", current.unwrap())
                         } else {
                             "Unknown or incomplete command: /gamerule".to_string()
@@ -30295,7 +30451,7 @@ fn process_use_item_on(
                     pos: [bed_pos.x, bed_pos.y, bed_pos.z],
                     yaw: player.yaw,
                     pitch: 0.0,
-                    forced: true,
+                    forced: false,
                 });
                 // Sleep only at night (vanilla canSleep window); the
                 // shared tick skips to morning once everyone sleeps.
@@ -41885,11 +42041,17 @@ fn forced_respawn_block_is_allowed(state_name: &str, flags: u32) -> bool {
     flags & state_flags::LIQUID == 0 && (flags & state_flags::SOLID == 0 || exception)
 }
 
+/// A non-forced respawn point (bed) is only valid while its bed is
+/// still there; a forced point (`/spawnpoint`) stands on its own.
+fn respawn_point_block_valid(forced: bool, state_name: &str) -> bool {
+    forced || state_name.ends_with("_bed")
+}
+
 fn resolve_forced_respawn_point(
     world: &PreparedPlayWorld,
     point: &crate::player_data::RespawnPoint,
 ) -> Result<Option<([f64; 3], f32, f32)>, String> {
-    if !point.forced || point.dimension != "minecraft:overworld" {
+    if point.dimension != "minecraft:overworld" {
         return Ok(None);
     }
     let [x, y, z] = point.pos;
@@ -41953,8 +42115,12 @@ fn resolve_forced_respawn_point(
             .state(state)
             .map(|state| state.name.as_ref())
             .unwrap_or("");
-        // Beds and anchors require their dedicated safe-position/charge
-        // resolver; do not treat them as generic forced blocks.
+        // A non-forced point is a bed/anchor point: if the bed is gone
+        // (or an anchor sits in the Overworld, where anchors do not
+        // work) the point is invalid, never a generic spawn there.
+        if !respawn_point_block_valid(point.forced, state_name) {
+            return Ok(None);
+        }
         let flags = world.resources.behaviours.facts(state).flags;
         if !forced_respawn_block_is_allowed(state_name, flags) {
             return Ok(None);
@@ -41993,7 +42159,7 @@ fn respawn_player(
     if let Some(point) = player
         .respawn_point
         .as_ref()
-        .filter(|point| point.forced && point.dimension == "minecraft:overworld")
+        .filter(|point| point.dimension == "minecraft:overworld")
     {
         let candidate = [
             f64::from(point.pos[0]) + 0.5,
@@ -42014,6 +42180,24 @@ fn respawn_player(
             spawn_pitch = pitch;
             initial_chunks = candidate_chunks;
         } else {
+            // Vanilla: missing/obstructed bed (or anchor) is told to
+            // the player and the point is forgotten.
+            if !point.forced {
+                writer
+                    .send(
+                        &play::Clientbound::SystemChat(play::SystemChat {
+                            content: horizon_world::nbt::Tag::compound([(
+                                "translate",
+                                horizon_world::nbt::Tag::String(
+                                    "block.minecraft.bed.not_valid".into(),
+                                ),
+                            )]),
+                            overlay: false,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send bed not valid: {error}"))?;
+            }
             player.respawn_point = None;
             world.set_player_chunk(player.entity_id, default_center)?;
             let mut chunks = Vec::new();
@@ -42052,6 +42236,7 @@ fn respawn_player(
     player.food = horizon_world::food::FoodData::default();
     player.last_player_attacker = None;
     player.death_announced = false;
+    player.flying = player.game_mode == 3;
     player.position = spawn;
     player.chunk_center = center;
     player.yaw = spawn_yaw;
@@ -42091,7 +42276,10 @@ fn respawn_player(
                     previous_game_type: None,
                     debug: false,
                     flat: false,
-                    last_death: None,
+                    last_death: player.last_death_pos.map(|pos| play::GlobalPos {
+                        dimension: dimension.clone(),
+                        pos,
+                    }),
                     portal_cooldown: 0,
                     sea_level: 63,
                 },
@@ -42100,16 +42288,9 @@ fn respawn_player(
             .encode(),
         )
         .map_err(|error| format!("send player respawn: {error}"))?;
-    writer
-        .send(
-            &play::Clientbound::PlayerAbilities(play::PlayerAbilities {
-                flags: if player.game_mode == 3 { 0b0111 } else { 0 },
-                flying_speed: 0.05,
-                walking_speed: 0.1,
-            })
-            .encode(),
-        )
-        .map_err(|error| format!("sync respawned player abilities: {error}"))?;
+    // Same flags as login/gamemode change: creative keeps may-fly
+    // and instant-build after respawn, spectator keeps flying.
+    send_player_abilities(writer, player.game_mode, player.flying)?;
     send_player_use_flags(writer, player.entity_id, None)?;
     send_player_frozen_ticks(writer, player.entity_id, 0)?;
     writer
@@ -43165,6 +43346,14 @@ mod tests {
             assert!(forced_respawn_block_is_allowed(name, state_flags::SOLID));
         }
         assert!(!forced_respawn_block_is_allowed("minecraft:oak_bed", 0));
+        // Bed point dies with the bed; forced point does not.
+        assert!(respawn_point_block_valid(false, "minecraft:red_bed"));
+        assert!(!respawn_point_block_valid(false, "minecraft:air"));
+        assert!(!respawn_point_block_valid(
+            false,
+            "minecraft:respawn_anchor"
+        ));
+        assert!(respawn_point_block_valid(true, "minecraft:air"));
         assert!(!forced_respawn_block_is_allowed(
             "minecraft:respawn_anchor",
             0

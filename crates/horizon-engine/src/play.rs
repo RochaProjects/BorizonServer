@@ -3069,6 +3069,45 @@ impl PlayServer {
                         }
                     }
                 }
+                if mob.kind == "minecraft:turtle"
+                    && mob.laying_egg
+                    && mob.age_ticks >= mob.lay_since + 200
+                {
+                    // TurtleLayEggGoal after 200 ticks digging: place
+                    // 1-4 eggs above the sand, sound, love cooldown.
+                    let feet = BlockPos::new(
+                        mob.position[0].floor() as i32,
+                        mob.position[1].floor() as i32,
+                        mob.position[2].floor() as i32,
+                    );
+                    let eggs = (mob.uuid % 4) as i32 + 1;
+                    let state = world
+                        .resources
+                        .registry
+                        .default_state("minecraft:turtle_egg")
+                        .and_then(|id| world.resources.registry.state(id).cloned())
+                        .and_then(|mut state| {
+                            state.properties.insert("eggs".into(), eggs.to_string());
+                            world.resources.registry.resolve(&state).ok()
+                        });
+                    if let Some(state) = state {
+                        runtime
+                            .dimension_mut("minecraft:overworld")
+                            .expect("the PLAY Overworld is registered")
+                            .resident_mut()
+                            .set_block(&world.resources.behaviours, feet, state, 3);
+                        changes_made = true;
+                    }
+                    let _ = world.publish_named_sound(
+                        mob.position,
+                        "minecraft:entity.turtle.lay_egg",
+                        0.3,
+                        1.0,
+                    );
+                    world
+                        .mob_entities
+                        .set_turtle(mob.id, mob.home_pos, false, false, 0);
+                }
                 if mob.kind == "minecraft:silverfish" {
                     let griefing = runtime.game_rules().bool("mob_griefing");
                     let name_at = |runtime: &LocalWorldRuntime<'static>, pos: BlockPos| -> String {
@@ -5823,6 +5862,112 @@ impl PlayServer {
                             });
                         }
                     }
+                    // Turtle goals: go home with an egg, dig and lay
+                    // it on sand near home, otherwise head for water
+                    // when on land.
+                    if mob.kind == "minecraft:turtle" {
+                        let feet = [
+                            mob.position[0].floor() as i32,
+                            mob.position[1].floor() as i32,
+                            mob.position[2].floor() as i32,
+                        ];
+                        let home = mob.home_pos.unwrap_or(feet);
+                        if mob.home_pos.is_none() {
+                            world.mob_entities.set_turtle(
+                                mob.id,
+                                Some(home),
+                                mob.has_egg,
+                                mob.laying_egg,
+                                mob.lay_since,
+                            );
+                        }
+                        let home_distance = ((f64::from(home[0]) + 0.5 - mob.position[0]).powi(2)
+                            + (f64::from(home[2]) + 0.5 - mob.position[2]).powi(2))
+                        .sqrt();
+                        let name_at = |pos: BlockPos| -> String {
+                            if resident.level().is_loaded(pos) {
+                                world
+                                    .resources
+                                    .registry
+                                    .state(resident.level().block_state(pos))
+                                    .map(|state| state.name.to_string())
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            }
+                        };
+                        let below = name_at(BlockPos::new(feet[0], feet[1] - 1, feet[2]));
+                        let on_sand =
+                            world
+                                .resources
+                                .loot
+                                .in_tag("block", "minecraft:sand", &below);
+                        if mob.has_egg && home_distance < 9.0 && on_sand && !mob.in_water {
+                            if !mob.laying_egg {
+                                world.mob_entities.set_turtle(
+                                    mob.id,
+                                    Some(home),
+                                    true,
+                                    true,
+                                    mob.age_ticks,
+                                );
+                            }
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw: mob.yaw,
+                            });
+                        }
+                        if mob.has_egg && home_distance >= 7.0 {
+                            let dx = f64::from(home[0]) + 0.5 - mob.position[0];
+                            let dz = f64::from(home[2]) + 0.5 - mob.position[2];
+                            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * 0.12, dz / horizontal * 0.12],
+                                vertical_velocity: mob.in_water.then_some(0.02),
+                                jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
+                        if !mob.in_water && !mob.has_egg && mob.age_ticks % 20 == 0 {
+                            // GoToWater: nearest water within 12 blocks
+                            // sideways (goal searches 24).
+                            let mut best: Option<(i32, [f64; 3])> = None;
+                            for dx in -12..=12 {
+                                for dz in -12..=12 {
+                                    for dy in -2..=1 {
+                                        let pos =
+                                            BlockPos::new(feet[0] + dx, feet[1] + dy, feet[2] + dz);
+                                        if name_at(pos) == "minecraft:water" {
+                                            let d = dx * dx + dz * dz;
+                                            if best.is_none_or(|(bd, _)| d < bd) {
+                                                best = Some((
+                                                    d,
+                                                    [
+                                                        f64::from(pos.x) + 0.5,
+                                                        f64::from(pos.y),
+                                                        f64::from(pos.z) + 0.5,
+                                                    ],
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((_, target)) = best {
+                                let dx = target[0] - mob.position[0];
+                                let dz = target[2] - mob.position[2];
+                                let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [dx / horizontal * 0.12, dz / horizontal * 0.12],
+                                    vertical_velocity: None,
+                                    jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
+                        }
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
                     // phase runs vanilla's look goals: LookAtPlayer
@@ -7941,6 +8086,14 @@ impl PlayServer {
                     }
                     world.mob_entities.clear_love(first.id);
                     world.mob_entities.clear_love(partner.id);
+                    if first.kind == "minecraft:turtle" {
+                        // TurtleBreedGoal: the mother carries an egg
+                        // home instead of a baby appearing.
+                        world
+                            .mob_entities
+                            .set_turtle(first.id, first.home_pos, true, false, 0);
+                        continue;
+                    }
                     let position = [
                         (first.position[0] + partner.position[0]) / 2.0,
                         first.position[1],
@@ -34747,6 +34900,23 @@ fn send_mob_metadata(
                 tick
             }),
         ));
+    }
+    if mob.kind == "minecraft:turtle" {
+        // Turtle.HAS_EGG (18) and LAYING_EGG (19).
+        if previous.map_or(mob.has_egg, |prev| prev.has_egg != mob.has_egg) {
+            values.push((
+                18,
+                entity_data::serializer::BOOLEAN,
+                EntityDataValue::Bool(mob.has_egg),
+            ));
+        }
+        if previous.map_or(mob.laying_egg, |prev| prev.laying_egg != mob.laying_egg) {
+            values.push((
+                19,
+                entity_data::serializer::BOOLEAN,
+                EntityDataValue::Bool(mob.laying_egg),
+            ));
+        }
     }
     if mob.kind == "minecraft:bee" {
         // Bee.DATA_FLAGS_ID (18): stung 4, nectar 8.

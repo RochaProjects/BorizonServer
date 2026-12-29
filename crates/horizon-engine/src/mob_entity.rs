@@ -1867,6 +1867,12 @@ pub(crate) struct MobEntity {
     /// Camel sitting pose and the age it last changed. Runtime only.
     pub(crate) camel_sitting: bool,
     pub(crate) pose_change_age: u64,
+    /// Turtle home beach, carried egg, digging to lay it and when
+    /// digging started. Runtime only.
+    pub(crate) home_pos: Option<[i32; 3]>,
+    pub(crate) has_egg: bool,
+    pub(crate) laying_egg: bool,
+    pub(crate) lay_since: u64,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2293,6 +2299,10 @@ impl MobEntityStore {
                 ram_target: [0.0; 3],
                 camel_sitting: false,
                 pose_change_age: 0,
+                home_pos: None,
+                has_egg: false,
+                laying_egg: false,
+                lay_since: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2430,6 +2440,10 @@ impl MobEntityStore {
                 ram_target: [0.0; 3],
                 camel_sitting: false,
                 pose_change_age: 0,
+                home_pos: None,
+                has_egg: false,
+                laying_egg: false,
+                lay_since: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -3166,6 +3180,23 @@ impl MobEntityStore {
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.camel_sitting = sitting;
             mob.pose_change_age = age;
+        }
+    }
+
+    pub(crate) fn set_turtle(
+        &self,
+        id: i32,
+        home_pos: Option<[i32; 3]>,
+        has_egg: bool,
+        laying_egg: bool,
+        lay_since: u64,
+    ) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.home_pos = home_pos;
+            mob.has_egg = has_egg;
+            mob.laying_egg = laying_egg;
+            mob.lay_since = lay_since;
         }
     }
 

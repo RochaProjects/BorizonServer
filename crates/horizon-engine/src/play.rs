@@ -3323,6 +3323,59 @@ impl PlayServer {
                         }
                     }
                 }
+                if mob.kind == "minecraft:bee" && mob.bee_nectar {
+                    // Deposit nectar at the hive: honey_level +1
+                    // (max 5), nectar cleared.
+                    if let Some(hive) = mob.flower_target {
+                        let distance = ((f64::from(hive[0]) + 0.5 - mob.position[0]).powi(2)
+                            + (f64::from(hive[1]) + 0.5 - mob.position[1]).powi(2)
+                            + (f64::from(hive[2]) + 0.5 - mob.position[2]).powi(2))
+                        .sqrt();
+                        if distance < 2.0 {
+                            let pos = BlockPos::new(hive[0], hive[1], hive[2]);
+                            let resident = runtime
+                                .dimension("minecraft:overworld")
+                                .expect("the PLAY Overworld is registered")
+                                .resident();
+                            if resident.level().is_loaded(pos)
+                                && let Some(mut state) = world
+                                    .resources
+                                    .registry
+                                    .state(resident.level().block_state(pos))
+                                    .cloned()
+                                && matches!(
+                                    state.name.as_ref(),
+                                    "minecraft:beehive" | "minecraft:bee_nest"
+                                )
+                            {
+                                let level: i32 = state
+                                    .properties
+                                    .get("honey_level")
+                                    .and_then(|value| value.parse().ok())
+                                    .unwrap_or(0);
+                                state
+                                    .properties
+                                    .insert("honey_level".into(), (level + 1).min(5).to_string());
+                                if let Ok(state_id) = world.resources.registry.resolve(&state) {
+                                    runtime
+                                        .dimension_mut("minecraft:overworld")
+                                        .expect("the PLAY Overworld is registered")
+                                        .resident_mut()
+                                        .set_block(&world.resources.behaviours, pos, state_id, 3);
+                                    changes_made = true;
+                                }
+                            }
+                            world.mob_entities.set_bee_state(
+                                mob.id,
+                                false,
+                                mob.bee_stung,
+                                0,
+                                None,
+                                0,
+                            );
+                        }
+                    }
+                }
                 if mob.kind == "minecraft:bee" && mob.bee_nectar && mob.bee_crops < 10 {
                     // BeeGrowCropGoal (7): 1-in-30 ticks, grow a
                     // bee_growables crop 1-2 blocks below by one age
@@ -5443,6 +5496,74 @@ impl PlayServer {
                             world
                                 .mob_entities
                                 .set_cat_pose(mob.id, false, false, false, None, 0);
+                        }
+                    }
+                    // BeeGoToHiveGoal: a bee with nectar flies to a
+                    // beehive/bee nest within 16 blocks; the shared
+                    // tick deposits the honey on arrival.
+                    if mob.kind == "minecraft:bee" && !mob.aggro && mob.bee_nectar {
+                        let feet = BlockPos::new(
+                            mob.position[0].floor() as i32,
+                            mob.position[1].floor() as i32,
+                            mob.position[2].floor() as i32,
+                        );
+                        let mut hive = mob.flower_target;
+                        if hive.is_none() && mob.age_ticks % 20 == 0 {
+                            let mut best: Option<([i32; 3], i32)> = None;
+                            for dx in -16..=16 {
+                                for dz in -16..=16 {
+                                    for dy in -4..=4 {
+                                        let pos =
+                                            BlockPos::new(feet.x + dx, feet.y + dy, feet.z + dz);
+                                        if !resident.level().is_loaded(pos) {
+                                            continue;
+                                        }
+                                        let name = world
+                                            .resources
+                                            .registry
+                                            .state(resident.level().block_state(pos))
+                                            .map(|state| state.name.to_string())
+                                            .unwrap_or_default();
+                                        if matches!(
+                                            name.as_str(),
+                                            "minecraft:beehive" | "minecraft:bee_nest"
+                                        ) {
+                                            let d = dx * dx + dz * dz;
+                                            if best.is_none_or(|(_, bd)| d < bd) {
+                                                best = Some(([pos.x, pos.y, pos.z], d));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            hive = best.map(|(pos, _)| pos);
+                            if hive.is_some() {
+                                world.mob_entities.set_bee_state(
+                                    mob.id,
+                                    true,
+                                    mob.bee_stung,
+                                    mob.bee_crops,
+                                    hive,
+                                    mob.pollinate_since,
+                                );
+                            }
+                        }
+                        if let Some(hive) = hive {
+                            let dx = f64::from(hive[0]) + 0.5 - mob.position[0];
+                            let dy = f64::from(hive[1]) + 0.5 - mob.position[1];
+                            let dz = f64::from(hive[2]) + 0.5 - mob.position[2];
+                            let horizontal = (dx * dx + dz * dz).sqrt();
+                            if horizontal > 1.5 || dy.abs() > 1.5 {
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [
+                                        dx / horizontal.max(0.001) * 0.25,
+                                        dz / horizontal.max(0.001) * 0.25,
+                                    ],
+                                    vertical_velocity: Some(dy.clamp(-0.2, 0.2)),
+                                    jump_velocity: None,
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
                         }
                     }
                     // BeePollinateGoal (4): a calm bee without nectar

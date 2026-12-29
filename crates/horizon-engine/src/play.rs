@@ -2956,33 +2956,88 @@ impl PlayServer {
                         }
                     }
                 }
-                if mob.kind == "minecraft:sheep" && mob.sheared && mob.age_ticks % 200 == 0 {
-                    // Grazing: sheared sheep eats grass, regrows wool,
-                    // grass block becomes dirt.
-                    let below = BlockPos::new(feet.x, feet.y - 1, feet.z);
-                    let resident = runtime
-                        .dimension("minecraft:overworld")
-                        .expect("the PLAY Overworld is registered")
-                        .resident();
-                    if resident.level().is_loaded(below) {
-                        let state = resident.level().block_state(below);
-                        let name = world
-                            .resources
-                            .registry
-                            .state(state)
-                            .map(|state| state.name.as_ref())
-                            .unwrap_or("");
-                        if name == "minecraft:grass_block"
-                            && let Some(dirt) =
-                                world.resources.registry.default_state("minecraft:dirt")
-                        {
-                            runtime
-                                .dimension_mut("minecraft:overworld")
+                if mob.kind == "minecraft:sheep" {
+                    // EatBlockGoal: chance 1/1000 per tick (1/50 as a
+                    // baby) to start eating short/tall grass at the
+                    // feet or the grass block below; 40 ticks head
+                    // down (entity event 10), the world change and
+                    // Sheep.ate land 4 ticks before the end. Block
+                    // changes sit behind mobGriefing; ate runs either
+                    // way (wool regrows, baby ages up 60s).
+                    let edible = |name: &str| {
+                        matches!(name, "minecraft:short_grass" | "minecraft:tall_grass")
+                    };
+                    let block_name =
+                        |runtime: &LocalWorldRuntime<'static>, pos: BlockPos| -> String {
+                            let resident = runtime
+                                .dimension("minecraft:overworld")
                                 .expect("the PLAY Overworld is registered")
-                                .resident_mut()
-                                .set_block(&world.resources.behaviours, below, dirt, 3);
-                            world.mob_entities.set_wool_color(mob.id, mob.wool_color);
-                            changes_made = true;
+                                .resident();
+                            if resident.level().is_loaded(pos) {
+                                world
+                                    .resources
+                                    .registry
+                                    .state(resident.level().block_state(pos))
+                                    .map(|state| state.name.to_string())
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            }
+                        };
+                    if mob.eat_until > mob.age_ticks {
+                        if mob.age_ticks + 4 == mob.eat_until {
+                            let here = block_name(&*runtime, feet);
+                            let below = BlockPos::new(feet.x, feet.y - 1, feet.z);
+                            let griefing = runtime.game_rules().bool("mob_griefing");
+                            let ate = if edible(&here) {
+                                if griefing
+                                    && let Some(air) =
+                                        world.resources.registry.default_state("minecraft:air")
+                                {
+                                    runtime
+                                        .dimension_mut("minecraft:overworld")
+                                        .expect("the PLAY Overworld is registered")
+                                        .resident_mut()
+                                        .set_block(&world.resources.behaviours, feet, air, 3);
+                                    changes_made = true;
+                                }
+                                true
+                            } else if block_name(&*runtime, below) == "minecraft:grass_block" {
+                                if griefing
+                                    && let Some(dirt) =
+                                        world.resources.registry.default_state("minecraft:dirt")
+                                {
+                                    runtime
+                                        .dimension_mut("minecraft:overworld")
+                                        .expect("the PLAY Overworld is registered")
+                                        .resident_mut()
+                                        .set_block(&world.resources.behaviours, below, dirt, 3);
+                                    changes_made = true;
+                                }
+                                true
+                            } else {
+                                false
+                            };
+                            if ate {
+                                world.mob_entities.set_wool_color(mob.id, mob.wool_color);
+                                if mob.baby {
+                                    world.mob_entities.age_up(mob.id, 60);
+                                }
+                            }
+                        }
+                    } else {
+                        let chance: u64 = if mob.baby { 50 } else { 1000 };
+                        // Deterministic per-mob roll (uuid + age tick),
+                        // the same stand-in the ambient sounds use.
+                        let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                            ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                        if roll % chance == 0
+                            && (edible(&block_name(&*runtime, feet))
+                                || block_name(&*runtime, BlockPos::new(feet.x, feet.y - 1, feet.z))
+                                    == "minecraft:grass_block")
+                        {
+                            world.mob_entities.set_eat_until(mob.id, mob.age_ticks + 40);
+                            let _ = world.publish_entity_status(mob.id, mob.position, 10);
                         }
                     }
                 }
@@ -4418,6 +4473,16 @@ impl PlayServer {
                                 yaw: (-dx).atan2(dz).to_degrees() as f32,
                             });
                         }
+                    }
+                    // EatBlockGoal (sheep, priority 5): stand still
+                    // with the head down while the goal window runs.
+                    if mob.kind == "minecraft:sheep" && mob.age_ticks < mob.eat_until {
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            vertical_velocity: None,
+                            jump_velocity: None,
+                            yaw: mob.yaw,
+                        });
                     }
                     // AvoidEntityGoal, below panic/tempt in vanilla
                     // priority. Steering follows the retreat path's
@@ -7570,7 +7635,6 @@ impl PlayServer {
                 )?;
             }
         }
-        world.mob_entities.regrow_wool();
         world.mob_entities.expire_lifetimes();
         // Ambient mob sounds, roughly vanilla cadence.
         for mob in world.mob_entities.all() {

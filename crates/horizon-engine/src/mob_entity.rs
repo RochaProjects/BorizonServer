@@ -1809,11 +1809,12 @@ pub(crate) struct MobEntity {
     /// Remaining air ticks before drowning damage (vanilla 300).
     pub(crate) air: i32,
     pub(crate) fall_distance: f64,
-    /// Sheep sheared of its wool; regrows after `wool_regrow_at` age tick
-    /// (vanilla regrows by eating grass; the timer is this slice's stand-in
-    /// so shearing cannot be farmed without pause).
+    /// Sheep sheared of its wool; regrows only by eating grass
+    /// (`EatBlockGoal` -> `Sheep.ate`), as vanilla.
     pub(crate) sheared: bool,
-    pub(crate) wool_regrow_at: u64,
+    /// Age tick until which a sheep's `EatBlockGoal` runs (40 ticks,
+    /// head down via entity event 10); 0 = not eating. Runtime only.
+    pub(crate) eat_until: u64,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2210,7 +2211,7 @@ impl MobEntityStore {
                 hurt_by: None,
                 defending: false,
                 defend_hurt_seq: 0,
-                wool_regrow_at: 0,
+                eat_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2318,7 +2319,7 @@ impl MobEntityStore {
                 hurt_by: None,
                 defending: false,
                 defend_hurt_seq: 0,
-                wool_regrow_at: 0,
+                eat_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2575,7 +2576,6 @@ impl MobEntityStore {
         match store.mobs.get_mut(&id) {
             Some(mob) if !mob.sheared && mob.health > 0.0 => {
                 mob.sheared = true;
-                mob.wool_regrow_at = mob.age_ticks + 6_000;
                 true
             }
             _ => false,
@@ -2928,16 +2928,24 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.sheared = sheared;
-            mob.wool_regrow_at = mob.age_ticks + 6_000;
         }
     }
 
-    /// Regrow wool whose timer elapsed; called from the shared tick.
-    pub(crate) fn regrow_wool(&self) {
+    /// Start/stop a sheep's `EatBlockGoal` window.
+    pub(crate) fn set_eat_until(&self, id: i32, until: u64) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
-        for mob in store.mobs.values_mut() {
-            if mob.sheared && mob.age_ticks >= mob.wool_regrow_at {
-                mob.sheared = false;
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.eat_until = until;
+        }
+    }
+
+    /// `AgeableMob.ageUp(seconds)`: advance a baby toward adulthood
+    /// (growth itself lands in the shared tick at 24_000 age ticks).
+    pub(crate) fn age_up(&self, id: i32, seconds: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            if mob.baby {
+                mob.age_ticks = mob.age_ticks.saturating_add(seconds * 20);
             }
         }
     }
@@ -3567,8 +3575,12 @@ mod tests {
         assert!(store.try_shear(id));
         assert!(!store.try_shear(id));
         assert!(store.get(id).unwrap().sheared);
-        store.regrow_wool();
-        assert!(store.get(id).unwrap().sheared, "timer not elapsed yet");
+        // No timer: wool returns only when the sheep eats
+        // (EatBlockGoal -> set_wool_color via Sheep.ate).
+        assert!(store.get(id).unwrap().sheared, "still sheared");
+        store.set_wool_color(id, 0);
+        assert!(!store.get(id).unwrap().sheared, "ate and regrew");
+        assert!(store.try_shear(id));
     }
 
     #[test]

@@ -1063,7 +1063,7 @@ mod tests {
             air: 300,
             fall_distance: 0.0,
             sheared: false,
-            wool_regrow_at: 0,
+            eat_until: 0,
             beam_target: 0,
             beam_charge: 0,
             spell_id: 0,

@@ -21316,15 +21316,22 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
             )],
         )],
     ),
-    // /data get entity <target> [path] (minecraft:nbt_path = 23)
+    // /data get entity <target> [path] | get block <pos> [path]
+    // (minecraft:nbt_path = 23, block_pos = 8)
     (
         "data",
         &[CmdLit(
             "get",
-            &[CmdLit(
-                "entity",
-                &[CmdArg("target", 6, &[1], &[CmdArg("path", 23, &[], &[])])],
-            )],
+            &[
+                CmdLit(
+                    "entity",
+                    &[CmdArg("target", 6, &[1], &[CmdArg("path", 23, &[], &[])])],
+                ),
+                CmdLit(
+                    "block",
+                    &[CmdArg("pos", 8, &[], &[CmdArg("path", 23, &[], &[])])],
+                ),
+            ],
         )],
     ),
     // /item replace entity <target> <slot> with <item> [count]
@@ -23753,6 +23760,57 @@ fn handle_chat_command(
                             }
                         } else {
                             "No entity was found".to_string()
+                        }
+                    }
+                    (Some("get"), Some("block"), Some(_), Some(world)) => {
+                        let coords: Option<[i32; 3]> = (0..3)
+                            .map(|axis| {
+                                let word = args.get(3 + axis)?;
+                                if let Some(rest) = word.strip_prefix('~') {
+                                    let origin = player.position[axis].floor() as i32;
+                                    if rest.is_empty() {
+                                        Some(origin)
+                                    } else {
+                                        rest.parse::<i32>().ok().map(|delta| origin + delta)
+                                    }
+                                } else {
+                                    word.parse().ok()
+                                }
+                            })
+                            .collect::<Option<Vec<_>>>()
+                            .map(|values| [values[0], values[1], values[2]]);
+                        match coords {
+                            Some(at) => {
+                                let pos = BlockPos::new(at[0], at[1], at[2]);
+                                let runtime = world
+                                    .runtime
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let block_entity = runtime
+                                    .dimension("minecraft:overworld")
+                                    .and_then(|dimension| hive_block_entity(dimension, pos));
+                                match block_entity {
+                                    Some(fields) => {
+                                        let path = args.get(6).copied();
+                                        match path.and_then(|path| {
+                                            fields
+                                                .get(&horizon_world::nbt::JavaString::from(path))
+                                        }) {
+                                            Some(value) => format!(
+                                                "Block at {at:?} has the following block data: {value:?}"
+                                            ),
+                                            None if path.is_some() => {
+                                                "Found no elements matching the path".to_string()
+                                            }
+                                            None => format!(
+                                                "Block at {at:?} has the following block data: {fields:?}"
+                                            ),
+                                        }
+                                    }
+                                    None => "The target block is not a block entity".to_string(),
+                                }
+                            }
+                            None => "Unknown or incomplete command: /data".to_string(),
                         }
                     }
                     _ => "Unknown or incomplete command: /data".to_string(),

@@ -21853,6 +21853,25 @@ fn command_tree() -> play::Commands {
                 nodes.push(anchor_node);
                 nodes[facing_targets as usize].children.push(node);
             }
+            let store = nodes.len() as i32;
+            nodes.push(command_node(1, "store", None, None));
+            nodes[literal as usize].children.push(store);
+            for kind in ["result", "success"] {
+                let kind_node = nodes.len() as i32;
+                nodes.push(command_node(1, kind, None, None));
+                nodes[store as usize].children.push(kind_node);
+                let score_node = nodes.len() as i32;
+                nodes.push(command_node(1, "score", None, None));
+                nodes[kind_node as usize].children.push(score_node);
+                let target = nodes.len() as i32;
+                nodes.push(command_node(2, "targets", Some((31, vec![0])), None));
+                nodes[score_node as usize].children.push(target);
+                let objective = nodes.len() as i32;
+                let mut objective_node = command_node(2, "objective", Some((24, Vec::new())), None);
+                objective_node.redirect = Some(literal);
+                nodes.push(objective_node);
+                nodes[target as usize].children.push(objective);
+            }
         } else if COMMAND_NO_ARGS.contains(name) {
             // Executable literal only.
         } else if let Some((_, chain)) = COMMAND_TYPED_ARGS.iter().find(|(cmd, _)| cmd == name) {
@@ -21972,6 +21991,7 @@ fn handle_chat_command(
                 let mut yaw = player.yaw;
                 let mut pitch = player.pitch;
                 let mut allowed = true;
+                let mut stores: Vec<(String, String)> = Vec::new();
                 let parse_coord = |word: &str, origin: f64| -> Option<f64> {
                     if let Some(rest) = word.strip_prefix('~') {
                         if rest.is_empty() {
@@ -22243,6 +22263,10 @@ fn handle_chat_command(
                             }
                             i += 6;
                         }
+                        "store" if i + 4 < modifiers.len() && modifiers[i + 2] == "score" => {
+                            stores.push((modifiers[i + 3].to_owned(), modifiers[i + 4].to_owned()));
+                            i += 5;
+                        }
                         "align" if i + 1 < modifiers.len() => {
                             for (axis, letter) in [(0, 'x'), (1, 'y'), (2, 'z')] {
                                 if modifiers[i + 1].contains(letter) {
@@ -22305,7 +22329,25 @@ fn handle_chat_command(
                         _ => i += 1,
                     }
                 }
+                let caller_name = player.name.clone();
+                let apply_stores = |value: i32| {
+                    if let Some(world) = world {
+                        let mut scores = world
+                            .scoreboard_scores
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        for (target, objective) in &stores {
+                            let owner = if target == "@s" {
+                                caller_name.clone()
+                            } else {
+                                target.clone()
+                            };
+                            scores.insert((owner, objective.clone()), value);
+                        }
+                    }
+                };
                 if !allowed {
+                    apply_stores(0);
                     return Ok(());
                 }
                 let saved = (player.position, player.yaw, player.pitch);
@@ -22313,6 +22355,10 @@ fn handle_chat_command(
                 player.yaw = yaw;
                 player.pitch = pitch;
                 let result = handle_chat_command(writer, &inner.join(" "), player, world);
+                // Result value is not captured from the inner
+                // command yet; success and result both store 1 on a
+                // completed run, 0 when a condition gated it.
+                apply_stores(i32::from(result.is_ok()));
                 player.position = saved.0;
                 player.yaw = saved.1;
                 player.pitch = saved.2;
@@ -43132,7 +43178,8 @@ mod tests {
                 "unless",
                 "anchored",
                 "align",
-                "facing"
+                "facing",
+                "store"
             ]
         );
         let run = &tree.nodes[execute.children[0] as usize];

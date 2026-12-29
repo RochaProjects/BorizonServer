@@ -22166,6 +22166,30 @@ struct Selector {
     center: [Option<f64>; 3],
     scores: Vec<(String, Option<i32>, Option<i32>)>,
     volume: [Option<f64>; 3],
+    level_min: Option<i32>,
+    level_max: Option<i32>,
+    x_rotation: (Option<f32>, Option<f32>),
+    y_rotation: (Option<f32>, Option<f32>),
+}
+
+fn parse_float_range(value: &str) -> Option<(Option<f32>, Option<f32>)> {
+    if let Some((min, max)) = value.split_once("..") {
+        Some((
+            if min.is_empty() {
+                None
+            } else {
+                Some(min.parse().ok()?)
+            },
+            if max.is_empty() {
+                None
+            } else {
+                Some(max.parse().ok()?)
+            },
+        ))
+    } else {
+        let exact: f32 = value.parse().ok()?;
+        Some((Some(exact), Some(exact)))
+    }
 }
 
 fn parse_selector(arg: &str) -> Option<Selector> {
@@ -22196,6 +22220,10 @@ fn parse_selector(arg: &str) -> Option<Selector> {
         center: [None; 3],
         scores: Vec::new(),
         volume: [None; 3],
+        level_min: None,
+        level_max: None,
+        x_rotation: (None, None),
+        y_rotation: (None, None),
     };
     if tail.is_empty() {
         return Some(selector);
@@ -22309,6 +22337,26 @@ fn parse_selector(arg: &str) -> Option<Selector> {
             "dx" => selector.volume[0] = value.parse().ok(),
             "dy" => selector.volume[1] = value.parse().ok(),
             "dz" => selector.volume[2] = value.parse().ok(),
+            "level" => {
+                if let Some((min, max)) = value.split_once("..") {
+                    if !min.is_empty() {
+                        selector.level_min = Some(min.parse().ok()?);
+                    }
+                    if !max.is_empty() {
+                        selector.level_max = Some(max.parse().ok()?);
+                    }
+                } else {
+                    let exact: i32 = value.parse().ok()?;
+                    selector.level_min = Some(exact);
+                    selector.level_max = Some(exact);
+                }
+            }
+            "x_rotation" => {
+                selector.x_rotation = parse_float_range(value)?;
+            }
+            "y_rotation" => {
+                selector.y_rotation = parse_float_range(value)?;
+            }
             _ => return None,
         }
     }
@@ -22405,6 +22453,36 @@ fn resolve_player_selector(
                 .sqrt();
             selector.distance_min.is_none_or(|min| distance >= min)
                 && selector.distance_max.is_none_or(|max| distance <= max)
+        });
+    }
+    if selector.level_min.is_some() || selector.level_max.is_some() {
+        candidates.retain(|candidate| {
+            selector
+                .level_min
+                .is_none_or(|min| candidate.experience_level >= min)
+                && selector
+                    .level_max
+                    .is_none_or(|max| candidate.experience_level <= max)
+        });
+    }
+    if selector.x_rotation.0.is_some() || selector.x_rotation.1.is_some() {
+        candidates.retain(|candidate| {
+            selector
+                .x_rotation
+                .0
+                .is_none_or(|min| candidate.pitch >= min)
+                && selector
+                    .x_rotation
+                    .1
+                    .is_none_or(|max| candidate.pitch <= max)
+        });
+    }
+    if selector.y_rotation.0.is_some() || selector.y_rotation.1.is_some() {
+        candidates.retain(|candidate| {
+            // Yaw normalized to -180..180 like vanilla rotation.
+            let yaw = ((candidate.yaw + 180.0).rem_euclid(360.0)) - 180.0;
+            selector.y_rotation.0.is_none_or(|min| yaw >= min)
+                && selector.y_rotation.1.is_none_or(|max| yaw <= max)
         });
     }
     if selector.volume.iter().any(Option::is_some) {

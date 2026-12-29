@@ -1157,6 +1157,7 @@ mod tests {
             hurt_by: None,
             defending: false,
             defend_hurt_seq: 0,
+            patrol_leader: false,
         };
         let saved = encode_mob(&mob, Some(&raw), &nbt);
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

@@ -15,6 +15,7 @@ mod play_chunk;
 mod play_collision;
 mod player_data;
 mod projectile_entity;
+mod raid;
 pub mod registry_sync;
 mod resources;
 mod status;

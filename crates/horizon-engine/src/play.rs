@@ -169,6 +169,32 @@ pub(crate) struct PreparedPlayWorld {
     /// Dolphin treasure searches running off the tick thread:
     /// (dolphins searching, finished (dolphin, treasure) results).
     dolphin_treasure: Arc<Mutex<(HashSet<i32>, Vec<(i32, Option<[i32; 3]>)>)>>,
+    /// Active raids (runtime only; `raids.dat` persistence is a later
+    /// slice) and Hero of the Village awards waiting for their player
+    /// session, plus each player's raid-omen position.
+    raids: Mutex<Vec<RaidState>>,
+    pending_hero: Mutex<Vec<(u128, i32)>>,
+    omen_positions: Mutex<HashMap<u128, [i32; 3]>>,
+}
+
+/// One running raid (`Raid`): waves spawn on the pre-raid countdown
+/// while no member is alive; victory after the last (or bonus) wave
+/// plus the post-raid delay, then the celebration bar.
+struct RaidState {
+    center: [f64; 3],
+    omen_level: i32,
+    groups_spawned: i32,
+    num_groups: i32,
+    cooldown: i32,
+    post_ticks: i32,
+    ticks_active: i64,
+    members: Vec<i32>,
+    heroes: Vec<u128>,
+    total_health: f32,
+    /// 0 ongoing, 1 victory, 2 defeat/stopped.
+    status: u8,
+    celebration: i32,
+    bar_id: String,
 }
 
 /// Custom boss bar (`/bossbar`); shown to every session while visible
@@ -9885,12 +9911,17 @@ impl PlayServer {
                         player.position[1],
                         player.position[2] + f64::from(index),
                     ];
-                    let _ = world.mob_entities.spawn(
+                    if let Ok(id) = world.mob_entities.spawn(
                         definition,
                         position,
                         player.yaw,
                         definition.max_health,
-                    );
+                    ) && index == 0
+                    {
+                        // PatrolSpawner: the first pillager leads,
+                        // wearing the ominous banner (captain).
+                        world.mob_entities.set_patrol_leader(id);
+                    }
                 }
             }
         }
@@ -11829,6 +11860,7 @@ impl PlayServer {
                 &chest_items,
             )?;
         }
+        tick_raids(world)?;
         save_result?;
         Ok(())
     }
@@ -12152,6 +12184,9 @@ impl PreparedPlayWorld {
             explorer_offers: Mutex::new(HashMap::new()),
             explorer_referenced: Mutex::new(HashSet::new()),
             dolphin_treasure: Arc::new(Mutex::new((HashSet::new(), Vec::new()))),
+            raids: Mutex::new(Vec::new()),
+            pending_hero: Mutex::new(Vec::new()),
+            omen_positions: Mutex::new(HashMap::new()),
         };
         prepared.prepare_spawn_chunks(spawn_center)?;
         Ok(prepared)
@@ -17747,6 +17782,292 @@ fn item_stack_by_name(world: &PreparedPlayWorld, item: &str, count: i32) -> Opti
 /// the kind's experience reward as orbs when a player landed the killing
 /// blow (vanilla drops no XP otherwise) and worn equipment
 /// (`dropEquipment`: saddle/chest/BODY armor, also under `mob_drops`).
+/// Create or extend the raid near `at` (`Raids.createOrExtendRaid`):
+/// absorb the omen into a raid within 96 blocks, else start one
+/// centred on the village (villagers within 64 stand in for the
+/// occupied POIs here). Returns false when raids may not start.
+fn create_or_extend_raid(
+    world: &PreparedPlayWorld,
+    at: [f64; 3],
+    amplifier: i32,
+    hero: u128,
+) -> bool {
+    if world.difficulty() == 0 {
+        return false;
+    }
+    let raids_rule = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .game_rules()
+        .bool("raids");
+    if !raids_rule {
+        return false;
+    }
+    let villagers: Vec<[f64; 3]> = world
+        .mob_entities
+        .all()
+        .into_iter()
+        .filter(|mob| mob.kind == "minecraft:villager")
+        .map(|mob| mob.position)
+        .filter(|pos| {
+            (0..3)
+                .map(|axis| (pos[axis] - at[axis]).powi(2))
+                .sum::<f64>()
+                <= 4096.0
+        })
+        .collect();
+    if villagers.is_empty() {
+        return false;
+    }
+    let center = [
+        villagers.iter().map(|pos| pos[0]).sum::<f64>() / villagers.len() as f64,
+        villagers.iter().map(|pos| pos[1]).sum::<f64>() / villagers.len() as f64,
+        villagers.iter().map(|pos| pos[2]).sum::<f64>() / villagers.len() as f64,
+    ];
+    let mut raids = world
+        .raids
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(raid) = raids.iter_mut().find(|raid| {
+        raid.status == 0
+            && (0..3)
+                .map(|axis| (raid.center[axis] - at[axis]).powi(2))
+                .sum::<f64>()
+                <= crate::raid::VALID_RADIUS_SQR
+    }) {
+        raid.omen_level = (raid.omen_level + amplifier + 1).clamp(0, crate::raid::MAX_OMEN_LEVEL);
+        if !raid.heroes.contains(&hero) {
+            raid.heroes.push(hero);
+        }
+        return true;
+    }
+    let bar_id = format!("raid-{}-{}", center[0] as i32, center[2] as i32);
+    world
+        .bossbars
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(
+            bar_id.clone(),
+            BossBarState {
+                uuid: (center[0] as i64 as u128) << 64
+                    | (center[2] as i64 as u64 as u128)
+                    | 0x52414944,
+                title: "Raid".to_owned(),
+                value: 0,
+                max: 100,
+                color: 0,
+                overlay: 0,
+                visible: true,
+                players: None,
+            },
+        );
+    raids.push(RaidState {
+        center,
+        omen_level: (amplifier + 1).clamp(0, crate::raid::MAX_OMEN_LEVEL),
+        groups_spawned: 0,
+        num_groups: crate::raid::num_groups(world.difficulty()),
+        cooldown: crate::raid::PRE_RAID_TICKS,
+        post_ticks: 0,
+        ticks_active: 0,
+        members: Vec::new(),
+        heroes: vec![hero],
+        total_health: 0.0,
+        status: 0,
+        celebration: 0,
+        bar_id,
+    });
+    true
+}
+
+/// Tick every raid: countdown, wave spawns on a ring around the
+/// centre, boss-bar progress from living member health, victory and
+/// the celebration bar. Members that died or despawned simply stop
+/// resolving; raiders far outside are dropped from the raid.
+fn tick_raids(world: &PreparedPlayWorld) -> Result<(), String> {
+    let difficulty = world.difficulty();
+    let mobs = world.mob_entities.all();
+    let mut raids = world
+        .raids
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut finished_bars = Vec::new();
+    for raid in raids.iter_mut() {
+        if raid.status != 0 {
+            raid.celebration += 1;
+            if raid.celebration >= crate::raid::CELEBRATION_TICKS {
+                finished_bars.push(raid.bar_id.clone());
+            }
+            continue;
+        }
+        if difficulty == 0 {
+            raid.status = 2;
+            finished_bars.push(raid.bar_id.clone());
+            continue;
+        }
+        raid.ticks_active += 1;
+        if raid.ticks_active >= crate::raid::TIMEOUT_TICKS {
+            raid.status = 2;
+            finished_bars.push(raid.bar_id.clone());
+            continue;
+        }
+        // Living members; drop the gone and the far-away.
+        raid.members.retain(|id| {
+            mobs.iter().any(|mob| {
+                mob.id == *id
+                    && (0..3)
+                        .map(|axis| (mob.position[axis] - raid.center[axis]).powi(2))
+                        .sum::<f64>()
+                        < 12544.0
+            })
+        });
+        let alive_health: f32 = raid
+            .members
+            .iter()
+            .filter_map(|id| mobs.iter().find(|mob| mob.id == *id))
+            .map(|mob| mob.health.max(0.0))
+            .sum();
+        let has_bonus = raid.omen_level > 1;
+        let has_more = if has_bonus {
+            raid.groups_spawned <= raid.num_groups
+        } else {
+            raid.groups_spawned < raid.num_groups
+        };
+        if raid.members.is_empty() && has_more {
+            if raid.cooldown > 0 {
+                raid.cooldown -= 1;
+                let progress =
+                    ((crate::raid::PRE_RAID_TICKS - raid.cooldown) as f32 / 300.0).clamp(0.0, 1.0);
+                set_raid_bar(world, raid, "Raid", progress);
+            } else {
+                spawn_raid_wave(world, raid, difficulty)?;
+                raid.cooldown = crate::raid::PRE_RAID_TICKS;
+            }
+        } else if raid.members.is_empty() && !has_more && raid.groups_spawned > 0 {
+            raid.post_ticks += 1;
+            if raid.post_ticks > crate::raid::POST_RAID_LIMIT {
+                raid.status = 1;
+                set_raid_bar(world, raid, "Raid Victory", 0.0);
+                let amplifier = raid.omen_level - 1;
+                let mut pending = world
+                    .pending_hero
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                for hero in &raid.heroes {
+                    pending.push((*hero, amplifier));
+                }
+            }
+        } else {
+            let progress = if raid.total_health > 0.0 {
+                (alive_health / raid.total_health).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let title = if raid.members.len() <= 2 {
+                format!("Raiders Remaining: {}", raid.members.len())
+            } else {
+                "Raid".to_owned()
+            };
+            set_raid_bar(world, raid, &title, progress);
+        }
+    }
+    raids.retain(|raid| !finished_bars.contains(&raid.bar_id));
+    drop(raids);
+    if !finished_bars.is_empty() {
+        let mut bars = world
+            .bossbars
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for bar_id in finished_bars {
+            bars.remove(&bar_id);
+        }
+    }
+    Ok(())
+}
+
+fn set_raid_bar(world: &PreparedPlayWorld, raid: &RaidState, title: &str, progress: f32) {
+    if let Some(bar) = world
+        .bossbars
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get_mut(&raid.bar_id)
+    {
+        bar.title = title.to_owned();
+        bar.value = (progress.clamp(0.0, 1.0) * 100.0) as i32;
+        bar.max = 100;
+        bar.visible = true;
+    }
+}
+
+/// `Raid.spawnGroup`: compose the wave and spawn it on a ring around
+/// the centre (the reference's closing-ring search simplified to a
+/// fixed ring at centre height), leader wearing the banner, ravager
+/// riders mounted, horn at the centre.
+fn spawn_raid_wave(
+    world: &PreparedPlayWorld,
+    raid: &mut RaidState,
+    difficulty: i32,
+) -> Result<(), String> {
+    let wave = raid.groups_spawned + 1;
+    let bonus = raid.groups_spawned == raid.num_groups && raid.omen_level > 1;
+    let spawns = {
+        let mut random = world
+            .loot_random
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::raid::compose_wave(&mut random, wave, difficulty, raid.num_groups, bonus)
+    };
+    raid.total_health = 0.0;
+    let angle = {
+        let mut random = world
+            .loot_random
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        random.next_double() * std::f64::consts::TAU
+    };
+    let base = [
+        raid.center[0] + angle.cos() * 32.0,
+        raid.center[1],
+        raid.center[2] + angle.sin() * 32.0,
+    ];
+    for (index, spawn) in spawns.iter().enumerate() {
+        let Some(definition) = crate::mob_entity::definition(spawn.kind.entity()) else {
+            continue;
+        };
+        let position = [
+            base[0] + (index % 4) as f64 * 1.5,
+            base[1],
+            base[2] + (index / 4) as f64 * 1.5,
+        ];
+        if let Ok(id) = world
+            .mob_entities
+            .spawn(definition, position, 0.0, definition.max_health)
+        {
+            world.mob_entities.set_persistent(id);
+            if spawn.leader {
+                world.mob_entities.set_patrol_leader(id);
+            }
+            raid.members.push(id);
+            raid.total_health += definition.max_health;
+            if let Some(rider) = spawn.rider
+                && let Some(rider_def) = crate::mob_entity::definition(rider.entity())
+                && let Ok(rider_id) =
+                    world
+                        .mob_entities
+                        .spawn(rider_def, position, 0.0, rider_def.max_health)
+            {
+                world.mob_entities.set_persistent(rider_id);
+                world.mob_entities.add_passenger(id, rider_id);
+                raid.members.push(rider_id);
+                raid.total_health += rider_def.max_health;
+            }
+        }
+    }
+    raid.groups_spawned += 1;
+    world.publish_named_sound(raid.center, "minecraft:event.raid.horn", 64.0, 1.0)?;
+    Ok(())
+}
+
 fn spawn_mob_death_loot(
     world: &PreparedPlayWorld,
     kind: &str,
@@ -17800,8 +18121,17 @@ fn spawn_mob_death_loot(
         .bool("mob_drops");
     if mob_drops && let Some((namespace, name)) = kind.split_once(':') {
         let table = format!("{namespace}:entities/{name}");
+        let mut this = horizon_world::loot::LootEntity::new(kind);
+        // RaiderPredicate: a captain is the leader whose banner is in
+        // its equipment drops; the pillager table then rolls the
+        // ominous bottle.
+        this.captain = Some(
+            equipment
+                .iter()
+                .any(|item| item == "minecraft:white_banner"),
+        );
         let params = horizon_world::loot::EntityLootParams {
-            this: horizon_world::loot::LootEntity::new(kind),
+            this,
             damage: killed_by_player.then(|| horizon_world::loot::LootDamage {
                 kind: "minecraft:player_attack".into(),
                 source: Some(horizon_world::loot::LootEntity::new("minecraft:player")),
@@ -25735,6 +26065,11 @@ fn finish_food_use(
         return Ok(());
     }
     let held_count = held.count;
+    let ominous_amplifier =
+        match held.component(horizon_protocol::item::component::OMINOUS_BOTTLE_AMPLIFIER) {
+            Some(ItemComponent::Int(value)) => *value,
+            _ => 0,
+        };
     player.pending_advancement_triggers.push((
         "minecraft:consume_item",
         None,
@@ -25761,6 +26096,34 @@ fn finish_food_use(
         }
     }
     apply_consume_effects(writer, player, world, &food.effects)?;
+    if world.resources.item_ids.name(item_id) == Some("minecraft:ominous_bottle") {
+        // OminousBottleAmplifier.onConsume: Bad Omen for 100 minutes
+        // at the bottle's amplifier (hidden), dispose sound.
+        let amplifier = ominous_amplifier;
+        if let Some(id) = world.resources.mob_effect_ids.id("minecraft:bad_omen") {
+            add_status_effect(
+                writer,
+                player,
+                world,
+                &crate::resources::StatusEffectSpec {
+                    id,
+                    name: "minecraft:bad_omen".to_owned(),
+                    duration: 120_000,
+                    amplifier,
+                    ambient: false,
+                    show_particles: false,
+                    show_icon: true,
+                    hidden: None,
+                },
+            )?;
+        }
+        world.publish_named_sound(
+            player.position,
+            "minecraft:item.ominous_bottle.dispose",
+            1.0,
+            1.0,
+        )?;
+    }
     if player.game_mode != 1 {
         player.inventory.consume_hand(hand, player.selected_slot);
         if let Some((remainder_id, remainder_count)) = food.remainder {
@@ -26485,6 +26848,115 @@ fn advance_status_effects(
     let magic_protection = player_damage_protection(player, &world.resources, "minecraft:magic");
     let wither_protection = player_damage_protection(player, &world.resources, "minecraft:wither");
     let resistance_amplifier = player_effect_amplifier(player, "minecraft:resistance");
+    // Hero of the Village awards from a won raid land here, on the
+    // hero's own session.
+    let hero_awards: Vec<i32> = {
+        let mut pending = world
+            .pending_hero
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mine: Vec<i32> = pending
+            .iter()
+            .filter(|(uuid, _)| *uuid == player.uuid)
+            .map(|(_, amplifier)| *amplifier)
+            .collect();
+        pending.retain(|(uuid, _)| *uuid != player.uuid);
+        mine
+    };
+    for amplifier in hero_awards {
+        if let Some(id) = world
+            .resources
+            .mob_effect_ids
+            .id("minecraft:hero_of_the_village")
+        {
+            add_status_effect(
+                writer,
+                player,
+                world,
+                &crate::resources::StatusEffectSpec {
+                    id,
+                    name: "minecraft:hero_of_the_village".to_owned(),
+                    duration: crate::raid::HERO_DURATION,
+                    amplifier,
+                    ambient: false,
+                    show_particles: true,
+                    show_icon: true,
+                    hidden: None,
+                },
+            )?;
+        }
+    }
+    // Bad Omen inside a village becomes Raid Omen (600 ticks); Raid
+    // Omen's expiry starts or extends the raid where it began.
+    // Village here: a villager within 64 (POI sections not modeled).
+    if player.game_mode != 3 && world.difficulty() != 0 {
+        let bad_omen = player
+            .active_effects
+            .values()
+            .find(|effect| effect.name == "minecraft:bad_omen")
+            .map(|effect| (effect.id, effect.amplifier));
+        if let Some((bad_id, amplifier)) = bad_omen {
+            let near_village = world.mob_entities.all().iter().any(|mob| {
+                mob.kind == "minecraft:villager"
+                    && (0..3)
+                        .map(|axis| (mob.position[axis] - player.position[axis]).powi(2))
+                        .sum::<f64>()
+                        <= 4096.0
+            });
+            let raid_full = world
+                .raids
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .any(|raid| {
+                    raid.status == 0
+                        && raid.omen_level >= crate::raid::MAX_OMEN_LEVEL
+                        && (0..3)
+                            .map(|axis| (raid.center[axis] - player.position[axis]).powi(2))
+                            .sum::<f64>()
+                            <= crate::raid::VALID_RADIUS_SQR
+                });
+            if near_village && !raid_full {
+                world
+                    .omen_positions
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(
+                        player.uuid,
+                        [
+                            player.position[0].floor() as i32,
+                            player.position[1].floor() as i32,
+                            player.position[2].floor() as i32,
+                        ],
+                    );
+                player.active_effects.remove(&bad_id);
+                remove_status_effect(writer, player.entity_id, bad_id)?;
+                if let Some(id) = world.resources.mob_effect_ids.id("minecraft:raid_omen") {
+                    add_status_effect(
+                        writer,
+                        player,
+                        world,
+                        &crate::resources::StatusEffectSpec {
+                            id,
+                            name: "minecraft:raid_omen".to_owned(),
+                            duration: 600,
+                            amplifier,
+                            ambient: false,
+                            show_particles: true,
+                            show_icon: true,
+                            hidden: None,
+                        },
+                    )?;
+                }
+                world.publish_named_sound(
+                    player.position,
+                    "minecraft:event.mob_effect.raid_omen",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        }
+    }
     let mut expired = Vec::new();
     for (&id, effect) in &mut player.active_effects {
         let duration = effect.duration;
@@ -26572,8 +27044,31 @@ fn advance_status_effects(
         }
     }
     for id in expired {
+        let was_raid_omen = player
+            .active_effects
+            .get(&id)
+            .is_some_and(|effect| effect.name == "minecraft:raid_omen");
+        let amplifier = player
+            .active_effects
+            .get(&id)
+            .map(|effect| effect.amplifier)
+            .unwrap_or(0);
         player.active_effects.remove(&id);
         remove_status_effect(writer, player.entity_id, id)?;
+        if was_raid_omen
+            && let Some(at) = world
+                .omen_positions
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&player.uuid)
+        {
+            create_or_extend_raid(
+                world,
+                [f64::from(at[0]), f64::from(at[1]), f64::from(at[2])],
+                amplifier,
+                player.uuid,
+            );
+        }
     }
     Ok(())
 }
@@ -36712,6 +37207,13 @@ fn sync_mob_entities(
         {
             slots.push((5, Some(stack)));
         }
+        if mob.patrol_leader
+            && let Some(stack) = item_stack_by_name(world, "minecraft:white_banner", 1)
+        {
+            // EquipmentSlot.HEAD ordinal: the ominous banner (plain
+            // white here; raid patterns not modeled).
+            slots.push((5, Some(stack)));
+        }
         if mob.saddled
             && let Some(stack) = item_stack_by_name(world, "minecraft:saddle", 1)
         {
@@ -42656,6 +43158,9 @@ mod tests {
             explorer_offers: Mutex::new(HashMap::new()),
             explorer_referenced: Mutex::new(HashSet::new()),
             dolphin_treasure: Arc::new(Mutex::new((HashSet::new(), Vec::new()))),
+            raids: Mutex::new(Vec::new()),
+            pending_hero: Mutex::new(Vec::new()),
+            omen_positions: Mutex::new(HashMap::new()),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

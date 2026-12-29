@@ -2025,6 +2025,9 @@ pub(crate) struct MobEntity {
     /// Hurt sequence the fox last defended (`DefendTrustedTargetGoal`
     /// `timestamp`): the same hurt never re-triggers the goal.
     pub(crate) defend_hurt_seq: u64,
+    /// `PatrollingMonster.patrolLeader`: a raider captain wearing the
+    /// ominous banner on its head (patrol leader or raid wave leader).
+    pub(crate) patrol_leader: bool,
 }
 
 /// `Fox.addTrustedEntity`: the first free slot, and once both are
@@ -2066,6 +2069,11 @@ impl MobEntity {
         }
         if let Some(body) = &self.body_armor {
             drops.push(body.clone());
+        }
+        if self.patrol_leader {
+            // Head drop chance 2.0: the ominous banner always drops
+            // (plain white banner here; patterns not modeled).
+            drops.push("minecraft:white_banner".to_owned());
         }
         drops
     }
@@ -2328,6 +2336,7 @@ impl MobEntityStore {
                 hurt_by: None,
                 defending: false,
                 defend_hurt_seq: 0,
+                patrol_leader: false,
                 eat_until: 0,
                 interested: false,
                 wake_at: 0,
@@ -2488,6 +2497,7 @@ impl MobEntityStore {
                 hurt_by: None,
                 defending: false,
                 defend_hurt_seq: 0,
+                patrol_leader: false,
                 eat_until: 0,
                 interested: false,
                 wake_at: 0,
@@ -2637,6 +2647,14 @@ impl MobEntityStore {
             store.mobs.remove(&id);
         }
         Some(outcome)
+    }
+
+    pub(crate) fn set_patrol_leader(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.patrol_leader = true;
+            mob.persistent = true;
+        }
     }
 
     pub(crate) fn set_persistent(&self, id: i32) {

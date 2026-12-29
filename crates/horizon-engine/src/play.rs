@@ -32663,6 +32663,33 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // DaylightDetectorBlock.useItemOn: toggle inverted mode.
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && state.name == "minecraft:daylight_detector"
+    {
+        let inverted = state
+            .properties
+            .get("inverted")
+            .is_some_and(|value| value == "true");
+        let mut next = state.clone();
+        next.properties.insert(
+            "inverted".into(),
+            if inverted { "false" } else { "true" }.into(),
+        );
+        if let Ok(state_id) = world.resources.registry.resolve(&next) {
+            runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the PLAY Overworld is registered")
+                .resident_mut()
+                .set_block(&world.resources.behaviours, pos, state_id, 3);
+        }
+        let changes = runtime.take_block_changes();
+        let events = runtime.take_level_events();
+        drop(runtime);
+        world.publish_block_changes(changes)?;
+        world.publish_level_events(events)?;
+        return Ok(());
+    }
     // NoteBlock.useItemOn: cycle the note and play it; the
     // instrument comes from the block below (common mapping).
     if let Some(state) = block_state_at(world, &runtime, pos)

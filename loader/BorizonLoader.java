@@ -40,20 +40,24 @@ public final class BorizonLoader {
 
     final Path root = Path.of("").toAbsolutePath();
     final Path cache = root.resolve(".borizon");
-    final HttpClient http = httpClient();
+    // Direto primeiro; proxy do ambiente (https_proxy) como fallback.
+    final List<HttpClient> httpClients = httpClients();
 
-    /** HttpClient honrando https_proxy/http_proxy do ambiente, se houver. */
-    static HttpClient httpClient() {
-        HttpClient.Builder builder = HttpClient.newBuilder()
+    static List<HttpClient> httpClients() {
+        List<HttpClient> clients = new ArrayList<>();
+        clients.add(HttpClient.newBuilder()
                 .followRedirects(HttpClient.Redirect.ALWAYS)
-                .connectTimeout(Duration.ofSeconds(30));
+                .connectTimeout(Duration.ofSeconds(30)).build());
         String proxy = env("https_proxy", env("HTTPS_PROXY",
                 env("http_proxy", env("HTTP_PROXY", ""))));
         if (!proxy.isBlank()) {
             try {
                 URI uri = URI.create(proxy.contains("://") ? proxy : "http://" + proxy);
                 int port = uri.getPort() > 0 ? uri.getPort() : 3128;
-                builder.proxy(ProxySelector.of(new InetSocketAddress(uri.getHost(), port)));
+                HttpClient.Builder builder = HttpClient.newBuilder()
+                        .followRedirects(HttpClient.Redirect.ALWAYS)
+                        .connectTimeout(Duration.ofSeconds(30))
+                        .proxy(ProxySelector.of(new InetSocketAddress(uri.getHost(), port)));
                 if (uri.getUserInfo() != null) {
                     String[] cred = uri.getUserInfo().split(":", 2);
                     Authenticator.setDefault(new Authenticator() {
@@ -66,11 +70,25 @@ public final class BorizonLoader {
                         }
                     });
                 }
+                clients.add(builder.build());
             } catch (Exception ignored) {
-                // proxy malformado: segue direto, erro de rede aparece claro
+                // proxy malformado: só o direto, erro de rede aparece claro
             }
         }
-        return builder.build();
+        return clients;
+    }
+
+    <T> HttpResponse<T> send(HttpRequest req, HttpResponse.BodyHandler<T> handler)
+            throws Exception {
+        Exception last = null;
+        for (HttpClient client : httpClients) {
+            try {
+                return client.send(req, handler);
+            } catch (IOException e) {
+                last = e;
+            }
+        }
+        throw last;
     }
 
     String version = env("BORIZON_VERSION", "latest");
@@ -82,6 +100,8 @@ public final class BorizonLoader {
     List<String> serverArgs = new ArrayList<>();
 
     public static void main(String[] args) {
+        // IPv6 quebrado em algumas redes trava o download; IPv4 resolve.
+        System.setProperty("java.net.preferIPv4Stack", "true");
         int code;
         try {
             code = new BorizonLoader().run(args);
@@ -734,7 +754,7 @@ public final class BorizonLoader {
                 .header("User-Agent", "BorizonLoader")
                 .header("Accept", "application/vnd.github+json")
                 .timeout(Duration.ofMinutes(2)).GET().build();
-        HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> res = send(req, HttpResponse.BodyHandlers.ofString());
         if (res.statusCode() != 200)
             throw new IOException("HTTP " + res.statusCode() + " em " + url);
         return res.body();
@@ -748,7 +768,7 @@ public final class BorizonLoader {
         HttpRequest req = HttpRequest.newBuilder(URI.create(url))
                 .header("User-Agent", "BorizonLoader")
                 .timeout(Duration.ofMinutes(15)).GET().build();
-        HttpResponse<Path> res = http.send(req, HttpResponse.BodyHandlers.ofFile(out));
+        HttpResponse<Path> res = send(req, HttpResponse.BodyHandlers.ofFile(out));
         if (res.statusCode() != 200)
             throw new IOException("HTTP " + res.statusCode() + " baixando " + url);
     }

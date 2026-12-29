@@ -32593,6 +32593,93 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // FlowerPotBlock.useItemOn: planting a flower/sapling turns
+    // the pot into its potted variant; clicking a potted plant
+    // with an empty hand takes the plant back.
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && (state.name == "minecraft:flower_pot" || state.name.starts_with("minecraft:potted_"))
+    {
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        if state.name == "minecraft:flower_pot" {
+            if let Some(held) = held_item.as_deref() {
+                let short = held.trim_start_matches("minecraft:");
+                let potted = format!("minecraft:potted_{short}");
+                let mut next = state.clone();
+                next.name = potted;
+                next.properties = Default::default();
+                if world.resources.registry.resolve(&next).is_ok()
+                    && let Ok(state_id) = world.resources.registry.resolve(&next)
+                {
+                    runtime
+                        .dimension_mut("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered")
+                        .resident_mut()
+                        .set_block(&world.resources.behaviours, pos, state_id, 3);
+                    if player.game_mode != 1 {
+                        player
+                            .inventory
+                            .consume_hand(action.hand, player.selected_slot);
+                    }
+                    world.publish_named_sound(at, "minecraft:block.flower_pot.place", 1.0, 1.0)?;
+                    let changes = runtime.take_block_changes();
+                    let events = runtime.take_level_events();
+                    drop(runtime);
+                    world.publish_block_changes(changes)?;
+                    world.publish_level_events(events)?;
+                    writer
+                        .send(
+                            &play::Clientbound::ContainerSetContent(
+                                player.inventory.content_packet(),
+                            )
+                            .encode(),
+                        )
+                        .map_err(|error| format!("sync inventory after potting: {error}"))?;
+                    return Ok(());
+                }
+            }
+        } else if held_item.is_none() {
+            let plant = state
+                .name
+                .trim_start_matches("minecraft:potted_")
+                .to_owned();
+            let mut next = state.clone();
+            next.name = "minecraft:flower_pot".to_owned();
+            next.properties = Default::default();
+            if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+                if let Some(stack) = item_stack_by_name(world, &format!("minecraft:{plant}"), 1) {
+                    let max_stack = world
+                        .resources
+                        .loot
+                        .max_stack(&format!("minecraft:{plant}"))
+                        .max(1);
+                    if player.inventory.add_stack(&stack, max_stack) == 0 {
+                        let _ = world.item_entities.spawn(stack, at, [0.0, 0.2, 0.0]);
+                    }
+                }
+                let changes = runtime.take_block_changes();
+                let events = runtime.take_level_events();
+                drop(runtime);
+                world.publish_block_changes(changes)?;
+                world.publish_level_events(events)?;
+                writer
+                    .send(
+                        &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                            .encode(),
+                    )
+                    .map_err(|error| format!("sync inventory after unpotting: {error}"))?;
+                return Ok(());
+            }
+        }
+    }
     // JukeboxBlock.useItemOn: a music disc goes in and plays;
     // clicking a loaded jukebox ejects the disc.
     if let Some(state) = block_state_at(world, &runtime, pos)

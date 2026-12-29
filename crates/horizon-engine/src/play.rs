@@ -9718,6 +9718,43 @@ impl PlayServer {
                 }
             }
         }
+        // Wandering trader drinks invisibility at night and milk
+        // in the morning (tracked with the drink timer; the
+        // invisibility flag rides shared-flags via drink_kind 8).
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:wandering_trader" || mob.age_ticks % 100 != 0 {
+                continue;
+            }
+            let runtime = world
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let day_time = runtime
+                .dimension("minecraft:overworld")
+                .map_or(0, |dimension| dimension.day_time())
+                .rem_euclid(24_000);
+            drop(runtime);
+            let night = !(1_000..11_000).contains(&day_time);
+            if night && mob.drink_kind != 8 {
+                world
+                    .mob_entities
+                    .set_drink(mob.id, 8, mob.age_ticks + 12_000);
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.wandering_trader.drink_potion",
+                    1.0,
+                    1.0,
+                )?;
+            } else if !night && mob.drink_kind == 8 {
+                world.mob_entities.set_drink(mob.id, 0, 0);
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.wandering_trader.drink_milk",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        }
         // Witch drinking potions: healing when hurt, fire
         // resistance while burning, water breathing in water;
         // 32-tick drink, then the effect lands.
@@ -35669,12 +35706,21 @@ fn send_mob_metadata(
     mob: &MobEntity,
 ) -> Result<(), String> {
     let mut values = Vec::new();
-    let on_fire = mob.fire_ticks > 0;
-    if previous.map_or(on_fire, |prev| (prev.fire_ticks > 0) != on_fire) {
+    let shared_flags = |m: &MobEntity| {
+        i8::from(m.fire_ticks > 0)
+            | if m.kind == "minecraft:wandering_trader" && m.drink_kind == 8 {
+                0x20
+            } else {
+                0
+            }
+    };
+    if previous.map_or(shared_flags(mob) != 0, |prev| {
+        shared_flags(prev) != shared_flags(mob)
+    }) {
         values.push((
             0,
             entity_data::serializer::BYTE,
-            EntityDataValue::Byte(i8::from(on_fire)),
+            EntityDataValue::Byte(shared_flags(mob)),
         ));
     }
     if mob.kind == "minecraft:creeper" {

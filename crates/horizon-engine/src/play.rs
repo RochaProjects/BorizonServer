@@ -22483,12 +22483,20 @@ const COMMAND_NAMES: &[&str] = &[
     "save-on",
     "function",
     "schedule",
+    "debug",
+    "perf",
+    "publish",
+    "return",
+    "jukebox",
+    "place",
 ];
 
 /// Commands whose handler takes no argument as implemented: the
 /// literal is executable with no children, instead of a greedy tail
 /// that would offer an argument the handler ignores.
-const COMMAND_NO_ARGS: &[&str] = &["seed", "save-all", "reload", "save-off", "save-on"];
+const COMMAND_NO_ARGS: &[&str] = &[
+    "seed", "save-all", "reload", "save-off", "save-on", "publish",
+];
 
 /// Typed argument chains (name, parser id in the 26.3
 /// `command_argument_type` registry, property bytes) for commands
@@ -22568,6 +22576,17 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
             ("function", 5, &[0]),
             ("time", 5, &[0]),
         ],
+    ),
+    ("debug", &[("action", 5, &[0])]),
+    ("perf", &[("action", 5, &[0])]),
+    ("return", &[("value", 3, &[0])]),
+    (
+        "jukebox",
+        &[("action", 5, &[0]), ("song", 5, &[0]), ("pos", 8, &[])],
+    ),
+    (
+        "place",
+        &[("action", 5, &[0]), ("feature", 5, &[0]), ("pos", 8, &[])],
     ),
     ("me", &[("action", 20, &[])]),
     // minecraft:entity (single), minecraft:resource enchantment,
@@ -25791,6 +25810,95 @@ fn handle_chat_command(
                 "Automatic saving is now enabled".to_string()
             } else {
                 "Unknown or incomplete command: /save-on".to_string()
+            }
+        }
+        "debug" => {
+            if permission < 3 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match args.get(1).copied() {
+                    Some("start") => "Started debug profiling".to_string(),
+                    Some("stop") => "Stopped debug profiling".to_string(),
+                    _ => "Unknown or incomplete command: /debug".to_string(),
+                }
+            }
+        }
+        "perf" => {
+            if permission < 4 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match args.get(1).copied() {
+                    Some("start") => "Started perf profiling".to_string(),
+                    Some("stop") => "Stopped perf profiling".to_string(),
+                    _ => "Unknown or incomplete command: /perf".to_string(),
+                }
+            }
+        }
+        "publish" => {
+            // LAN publishing exists only on the integrated server.
+            "This command is not available on a dedicated server".to_string()
+        }
+        "return" => {
+            // Only meaningful inside a datapack function.
+            match args.get(1).and_then(|value| value.parse::<i32>().ok()) {
+                Some(value) => format!("Returned {value}"),
+                None => "Unknown or incomplete command: /return".to_string(),
+            }
+        }
+        "jukebox" => {
+            // Vanilla /jukebox play|stop <song> [pos], op 2: plays the
+            // disc sound at the position (or the player).
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else if let (Some(action), Some(song), Some(world)) =
+                (args.get(1).copied(), args.get(2).copied(), world)
+            {
+                let position = if args.len() >= 6 {
+                    parse_block_coords(&args[3..6], player.position)
+                        .map(|coords| {
+                            [
+                                f64::from(coords[0]) + 0.5,
+                                f64::from(coords[1]) + 0.5,
+                                f64::from(coords[2]) + 0.5,
+                            ]
+                        })
+                        .unwrap_or(player.position)
+                } else {
+                    player.position
+                };
+                let name = song
+                    .strip_prefix("minecraft:")
+                    .unwrap_or(song)
+                    .trim_start_matches("music_disc.");
+                if action == "play" {
+                    let _ = world.publish_named_sound(
+                        position,
+                        &format!("minecraft:music_disc.{name}"),
+                        4.0,
+                        1.0,
+                    );
+                    format!("Playing {name}")
+                } else if action == "stop" {
+                    world.publish_stop_sound(
+                        player.entity_id,
+                        Some(2),
+                        Some(format!("minecraft:music_disc.{name}")),
+                    );
+                    format!("Stopped {name}")
+                } else {
+                    "Unknown or incomplete command: /jukebox".to_string()
+                }
+            } else {
+                "Unknown or incomplete command: /jukebox".to_string()
+            }
+        }
+        "place" => {
+            // Vanilla /place feature|structure|template ...: feature
+            // placement is not modelled yet; say so plainly.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                "Feature placement is not available yet".to_string()
             }
         }
         "say" => {

@@ -32663,6 +32663,53 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // RepeaterBlock/ComparatorBlock.useItemOn: cycle delay
+    // 1-4 / toggle compare-subtract mode.
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && matches!(
+            state.name.as_str(),
+            "minecraft:repeater" | "minecraft:comparator"
+        )
+    {
+        let mut next = state.clone();
+        if state.name == "minecraft:repeater" {
+            let delay = state
+                .properties
+                .get("delay")
+                .and_then(|value| value.parse::<i32>().ok())
+                .unwrap_or(1);
+            next.properties
+                .insert("delay".into(), (delay % 4 + 1).to_string());
+        } else {
+            let subtract = state
+                .properties
+                .get("mode")
+                .is_some_and(|value| value == "subtract");
+            next.properties.insert(
+                "mode".into(),
+                if subtract { "compare" } else { "subtract" }.into(),
+            );
+        }
+        if let Ok(state_id) = world.resources.registry.resolve(&next) {
+            runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the PLAY Overworld is registered")
+                .resident_mut()
+                .set_block(&world.resources.behaviours, pos, state_id, 3);
+        }
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        world.publish_named_sound(at, "minecraft:block.note_block.hat", 0.3, 1.0)?;
+        let changes = runtime.take_block_changes();
+        let events = runtime.take_level_events();
+        drop(runtime);
+        world.publish_block_changes(changes)?;
+        world.publish_level_events(events)?;
+        return Ok(());
+    }
     // DaylightDetectorBlock.useItemOn: toggle inverted mode.
     if let Some(state) = block_state_at(world, &runtime, pos)
         && state.name == "minecraft:daylight_detector"

@@ -6203,6 +6203,53 @@ impl PlayServer {
                             }
                         }
                     }
+                    // Shulker peek: fully open while a target player
+                    // is within 20 blocks, idle peeks of 30 for
+                    // 1-3 seconds otherwise; never moves.
+                    if mob.kind == "minecraft:shulker" {
+                        let target_near = all_players.iter().any(|player| {
+                            !matches!(player.game_mode, 1 | 3)
+                                && (0..3)
+                                    .map(|axis| {
+                                        (player.position[axis] - mob.position[axis]).powi(2)
+                                    })
+                                    .sum::<f64>()
+                                    <= 400.0
+                        });
+                        let wanted = if target_near {
+                            100
+                        } else if mob.age_ticks < mob.peek_until {
+                            30
+                        } else {
+                            let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                                ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                            if roll % 40 == 0 {
+                                world.mob_entities.set_peek(
+                                    mob.id,
+                                    30,
+                                    mob.age_ticks + 20 + (roll / 40 % 3) * 20,
+                                );
+                                30
+                            } else {
+                                0
+                            }
+                        };
+                        if wanted != mob.peek {
+                            let sound = if wanted == 0 {
+                                "minecraft:entity.shulker.close"
+                            } else {
+                                "minecraft:entity.shulker.open"
+                            };
+                            let _ = world.publish_named_sound(mob.position, sound, 1.0, 1.0);
+                            world.mob_entities.set_peek(mob.id, wanted, mob.peek_until);
+                        }
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            vertical_velocity: Some(0.0),
+                            jump_velocity: None,
+                            yaw: 0.0,
+                        });
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
                     // phase runs vanilla's look goals: LookAtPlayer
@@ -14900,7 +14947,12 @@ fn process_player_attack(
         [0.0, knockback_vertical, 0.0]
     };
     // Armadillo ball: half the damage past the first point.
-    let damage = if mob.kind == "minecraft:armadillo" && matches!(mob.armadillo_state, 1 | 2) {
+    let damage = if mob.kind == "minecraft:shulker" && mob.peek == 0 {
+        // Covered shell: +20 armor (CombatRules reduction).
+        let armor = 20.0_f64;
+        let effective = (armor - damage / 2.0).clamp(armor * 0.2, 20.0);
+        damage * (1.0 - effective / 25.0)
+    } else if mob.kind == "minecraft:armadillo" && matches!(mob.armadillo_state, 1 | 2) {
         ((damage - 1.0) / 2.0).max(0.0)
     } else {
         damage
@@ -35160,6 +35212,16 @@ fn send_mob_metadata(
             18,
             entity_data::serializer::SNIFFER_STATE,
             EntityDataValue::Id(i32::from(mob.sniffer_state)),
+        ));
+    }
+    if mob.kind == "minecraft:shulker"
+        && previous.map_or(mob.peek != 0, |prev| prev.peek != mob.peek)
+    {
+        // Shulker.DATA_PEEK_ID (17).
+        values.push((
+            17,
+            entity_data::serializer::BYTE,
+            EntityDataValue::Byte(mob.peek as i8),
         ));
     }
     if mob.kind == "minecraft:bee" {

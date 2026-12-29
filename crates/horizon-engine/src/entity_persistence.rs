@@ -1103,6 +1103,8 @@ mod tests {
             sniff_cooldown_until: 0,
             held_item: None,
             held_count: 0,
+            peek: 0,
+            peek_until: 0,
             beam_target: 0,
             beam_charge: 0,
             spell_id: 0,

@@ -1883,6 +1883,9 @@ pub(crate) struct MobEntity {
     /// Allay held item name and count (1 is the template it keeps).
     pub(crate) held_item: Option<String>,
     pub(crate) held_count: i32,
+    /// Shulker raw peek amount 0/30/100 and idle peek end tick.
+    pub(crate) peek: u8,
+    pub(crate) peek_until: u64,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2319,6 +2322,8 @@ impl MobEntityStore {
                 sniff_cooldown_until: 0,
                 held_item: None,
                 held_count: 0,
+                peek: 0,
+                peek_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2466,6 +2471,8 @@ impl MobEntityStore {
                 sniff_cooldown_until: 0,
                 held_item: None,
                 held_count: 0,
+                peek: 0,
+                peek_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -3244,6 +3251,14 @@ impl MobEntityStore {
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.held_item = item;
             mob.held_count = count;
+        }
+    }
+
+    pub(crate) fn set_peek(&self, id: i32, peek: u8, until: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.peek = peek;
+            mob.peek_until = until;
         }
     }
 

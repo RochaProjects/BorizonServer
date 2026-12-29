@@ -32721,6 +32721,79 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // Sign dye/glow: dye sets the front text color, glow ink sac
+    // makes it glow, ink sac removes the glow.
+    if let Some(held) = held_item.as_deref()
+        && (held.ends_with("_dye")
+            || held == "minecraft:glow_ink_sac"
+            || held == "minecraft:ink_sac")
+        && let Some(state) = block_state_at(world, &runtime, pos)
+        && (state.name.ends_with("_sign") || state.name.ends_with("_hanging_sign"))
+    {
+        use horizon_world::nbt::{Compound, JavaString, Tag};
+        let dimension = runtime
+            .dimension_mut("minecraft:overworld")
+            .expect("the PLAY Overworld is registered");
+        let mut block_entity = hive_block_entity(dimension, pos).unwrap_or_else(|| {
+            let mut fields = Compound::new();
+            fields.insert(
+                JavaString::from("id"),
+                Tag::String(JavaString::from(state.name.as_str())),
+            );
+            fields.insert(JavaString::from("x"), Tag::Int(pos.x));
+            fields.insert(JavaString::from("y"), Tag::Int(pos.y));
+            fields.insert(JavaString::from("z"), Tag::Int(pos.z));
+            fields
+        });
+        let mut front = match block_entity.remove(&JavaString::from("front_text")) {
+            Some(Tag::Compound(front)) => front,
+            _ => Compound::new(),
+        };
+        if let Some(color) = held
+            .strip_prefix("minecraft:")
+            .and_then(|name| name.strip_suffix("_dye"))
+        {
+            front.insert(
+                JavaString::from("color"),
+                Tag::String(JavaString::from(color)),
+            );
+        } else if held == "minecraft:glow_ink_sac" {
+            front.insert(JavaString::from("has_glowing_text"), Tag::Byte(1));
+        } else {
+            front.insert(JavaString::from("has_glowing_text"), Tag::Byte(0));
+        }
+        block_entity.insert(JavaString::from("front_text"), Tag::Compound(front));
+        let _ = dimension.update_block_entities(pos.chunk(), [(pos, Some(block_entity))]);
+        if player.game_mode != 1 {
+            player
+                .inventory
+                .consume_hand(action.hand, player.selected_slot);
+        }
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        world.publish_named_sound(
+            at,
+            if held == "minecraft:glow_ink_sac" {
+                "minecraft:item.glow_ink_sac.use"
+            } else if held == "minecraft:ink_sac" {
+                "minecraft:item.ink_sac.use"
+            } else {
+                "minecraft:item.dye.use"
+            },
+            1.0,
+            1.0,
+        )?;
+        drop(runtime);
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after sign dye: {error}"))?;
+        return Ok(());
+    }
     // BoneMealItem.useOn: crops advance 2-5 ages, saplings grow
     // a stage (then a small tree), grass block spreads plants.
     if held_item.as_deref() == Some("minecraft:bone_meal")

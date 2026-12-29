@@ -14907,6 +14907,8 @@ struct PlayerSession {
     levitation_start_y: Option<f64>,
     /// Tick of the last wind-charge launch (FallAfterExplosion).
     wind_launch_tick: Option<u64>,
+    /// Recent spear kills (tick, kind) for SpearMobsTrigger.
+    spear_recent_kills: Vec<(u64, String)>,
     last_teleport_id: i32,
     awaiting_teleport: Option<(i32, [f64; 3])>,
     loaded: bool,
@@ -15354,6 +15356,7 @@ impl PlayerSession {
             fall_distance: 0.0,
             levitation_start_y: None,
             wind_launch_tick: None,
+            spear_recent_kills: Vec::new(),
             last_teleport_id: teleport_id,
             awaiting_teleport: Some((teleport_id, spawn)),
             loaded: false,
@@ -17062,6 +17065,12 @@ fn drain_advancement_triggers(
                             player.server_tick.saturating_sub(tick) <= 200
                         })
                 }
+                "minecraft:spear_mobs" => {
+                    player.spear_recent_kills.len() as i64
+                        >= criterion["conditions"]["count"]
+                            .as_i64()
+                            .unwrap_or(i64::MAX)
+                }
                 "minecraft:avoid_vibration" => sculk_listener_near,
                 // TickTrigger fires every tick (recipe root).
                 "minecraft:tick" => location_due,
@@ -18014,6 +18023,20 @@ fn process_player_attack(
             None,
             false,
         ));
+        // SpearMobsTrigger approximation: spear kills in a short
+        // window (vanilla counts mobs hit in one charge attack).
+        let held_spear = attacker
+            .inventory
+            .hotbar(attacker.selected_slot)
+            .and_then(|stack| world.resources.item_ids.name(stack.item))
+            .is_some_and(|name| name.ends_with("_spear"));
+        if held_spear {
+            let now = attacker.server_tick;
+            attacker
+                .spear_recent_kills
+                .retain(|(tick, _)| now.saturating_sub(*tick) <= 100);
+            attacker.spear_recent_kills.push((now, mob.kind.clone()));
+        }
         // KillMobNearSculkCatalystTrigger: catalyst within 8 blocks
         // of the death.
         let center = BlockPos::new(

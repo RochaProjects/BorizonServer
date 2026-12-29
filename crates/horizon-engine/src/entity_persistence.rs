@@ -748,6 +748,11 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
         // over the preserved compound.
         put(
             &mut tag,
+            "Type",
+            Tag::String(if mob.fox_variant == 1 { "snow" } else { "red" }.into()),
+        );
+        put(
+            &mut tag,
             "Trusted",
             Tag::List(mob.trusted.into_iter().flatten().map(uuid_tag).collect()),
         );
@@ -1163,6 +1168,10 @@ mod tests {
             golem_visited: Vec::new(),
             golem_cooldown_until: 0,
             golem_interact_ticks: 0,
+            fox_variant: match tag.get("Type") {
+                Some(Tag::String(kind)) if kind.to_string().ok().as_deref() == Some("snow") => 1,
+                _ => 0,
+            },
         };
         let saved = encode_mob(&mob, Some(&raw), &nbt);
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

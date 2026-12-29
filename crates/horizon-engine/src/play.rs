@@ -4523,8 +4523,13 @@ impl PlayServer {
                     .iter()
                     .filter(|prey| prey.id != predator.id && prey.health > 0.0)
                     .filter_map(|prey| {
-                        let (priority, interval) =
-                            prey_goal(&predator.kind, &prey.kind, prey.baby, prey.in_water, false)?;
+                        let (priority, interval) = prey_goal(
+                            &predator.kind,
+                            &prey.kind,
+                            prey.baby,
+                            prey.in_water,
+                            predator.fox_variant != 0,
+                        )?;
                         // Priority 7 is the wolf skeleton goal.
                         if skeleton_only && priority != 7 {
                             return None;
@@ -8029,7 +8034,14 @@ impl PlayServer {
             else {
                 continue;
             };
-            if prey_goal(&predator.kind, &prey.kind, prey.baby, prey.in_water, false).is_none()
+            if prey_goal(
+                &predator.kind,
+                &prey.kind,
+                prey.baby,
+                prey.in_water,
+                predator.fox_variant != 0,
+            )
+            .is_none()
                 && !predator.defending
             {
                 continue;
@@ -38396,6 +38408,16 @@ fn send_mob_metadata(
         }
     }
     if mob.kind == "minecraft:fox" {
+        // Fox.DATA_TYPE_ID (18): 0 red, 1 snow.
+        if previous.map_or(mob.fox_variant != 0, |prev| {
+            prev.fox_variant != mob.fox_variant
+        }) {
+            values.push((
+                18,
+                entity_data::serializer::INT,
+                EntityDataValue::Int(i32::from(mob.fox_variant)),
+            ));
+        }
         // Fox.DATA_FLAGS_ID (19): sleeping 32, defending 128.
         let flags =
             |m: &MobEntity| (if m.sleeping { 32 } else { 0 }) | (if m.defending { 128 } else { 0 });

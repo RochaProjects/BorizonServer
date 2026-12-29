@@ -2036,6 +2036,8 @@ pub(crate) struct MobEntity {
     pub(crate) golem_visited: Vec<[i32; 3]>,
     pub(crate) golem_cooldown_until: u64,
     pub(crate) golem_interact_ticks: i32,
+    /// Fox variant (`Fox.Type`): 0 red, 1 snow.
+    pub(crate) fox_variant: u8,
 }
 
 /// `Fox.addTrustedEntity`: the first free slot, and once both are
@@ -2350,6 +2352,7 @@ impl MobEntityStore {
                 golem_visited: Vec::new(),
                 golem_cooldown_until: 0,
                 golem_interact_ticks: 0,
+                fox_variant: 0,
                 eat_until: 0,
                 interested: false,
                 wake_at: 0,
@@ -2516,6 +2519,7 @@ impl MobEntityStore {
                 golem_visited: Vec::new(),
                 golem_cooldown_until: 0,
                 golem_interact_ticks: 0,
+                fox_variant: 0,
                 eat_until: 0,
                 interested: false,
                 wake_at: 0,

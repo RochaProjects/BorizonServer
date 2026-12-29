@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Compila o BorizonLoader.jar (Java puro, sem dependências).
 set -euo pipefail
-cd "$(dirname "$0")"
 out="${1:-BorizonLoader.jar}"
+case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
+mkdir -p "$(dirname "$out")"
+cd "$(dirname "$0")"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 javac -d "$tmp" BorizonLoader.java

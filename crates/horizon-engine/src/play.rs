@@ -9803,6 +9803,31 @@ impl PlayServer {
                 world.mob_entities.heal(mob.id, 1.0);
             }
         }
+        // Foxes screech at night occasionally.
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:fox" || mob.sleeping || mob.age_ticks % 600 != 0 {
+                continue;
+            }
+            let runtime = world
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let day_time = runtime
+                .dimension("minecraft:overworld")
+                .map_or(0, |dimension| dimension.day_time())
+                .rem_euclid(24_000);
+            drop(runtime);
+            if (13_000..23_000).contains(&day_time)
+                && (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15) % 3 == 0
+            {
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.fox.screech",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        }
         // Cats hiss at creepers and phantoms nearby.
         for mob in world.mob_entities.all() {
             if mob.kind != "minecraft:cat" || mob.age_ticks % 100 != 0 {

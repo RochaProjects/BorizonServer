@@ -9502,6 +9502,12 @@ impl PlayServer {
                 world.mob_entities.heal(mob.id, 1.0);
             }
         }
+        // Tadpoles grow into frogs after 20 minutes.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:tadpole" && mob.age_ticks >= 24_000 {
+                convert_mob(world, &mob, "minecraft:frog");
+            }
+        }
         // Parrot imitation: a parrot near a hostile mob imitates
         // its sound now and then.
         for mob in world.mob_entities.all() {

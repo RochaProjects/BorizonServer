@@ -16623,6 +16623,34 @@ fn drain_advancement_triggers(
                     location_due
                         && advancement_conditions_match(&criterion["conditions"], &context, loot)
                 }
+                // SlideDownBlockTrigger: airborne beside a honey
+                // block (falling along it), checked each second.
+                "minecraft:slide_down_block" => {
+                    location_due && !player.on_ground && player.fall_distance > 0.0 && {
+                        let pos = BlockPos::new(
+                            player.position[0].floor() as i32,
+                            player.position[1].floor() as i32,
+                            player.position[2].floor() as i32,
+                        );
+                        [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dz)| {
+                            [0, 1].iter().any(|dy| {
+                                block_name_at(
+                                    world,
+                                    BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz),
+                                )
+                                .as_deref()
+                                .is_some_and(|block| {
+                                    holder_set_matches(
+                                        &criterion["conditions"]["blocks"],
+                                        "block",
+                                        block,
+                                        loot,
+                                    )
+                                })
+                            })
+                        })
+                    }
+                }
                 // TickTrigger fires every tick (recipe root).
                 "minecraft:tick" => location_due,
                 // EffectsChangedTrigger: every listed effect active
@@ -17574,6 +17602,33 @@ fn process_player_attack(
             None,
             false,
         ));
+        // KillMobNearSculkCatalystTrigger: catalyst within 8 blocks
+        // of the death.
+        let center = BlockPos::new(
+            outcome.position[0].floor() as i32,
+            outcome.position[1].floor() as i32,
+            outcome.position[2].floor() as i32,
+        );
+        let near_catalyst = (-8..=8).any(|dx| {
+            (-8..=8).any(|dy| {
+                (-8..=8).any(|dz| {
+                    block_name_at(
+                        world,
+                        BlockPos::new(center.x + dx, center.y + dy, center.z + dz),
+                    )
+                    .as_deref()
+                        == Some("minecraft:sculk_catalyst")
+                })
+            })
+        });
+        if near_catalyst {
+            attacker.pending_advancement_triggers.push((
+                "minecraft:kill_mob_near_sculk_catalyst",
+                Some(mob.kind.clone()),
+                None,
+                false,
+            ));
+        }
         spawn_mob_death_loot(
             world,
             &mob.kind,

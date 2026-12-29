@@ -4832,6 +4832,44 @@ impl PlayServer {
                         yaw: mob.yaw,
                     });
                 }
+                // Creaking only moves while nobody is looking at it.
+                if mob.kind == "minecraft:creaking" {
+                    let watched = all_players.iter().any(|player| {
+                        if player.game_mode == 3 {
+                            return false;
+                        }
+                        let eye = [
+                            player.position[0],
+                            player.position[1] + 1.62,
+                            player.position[2],
+                        ];
+                        let diff = [
+                            mob.position[0] - eye[0],
+                            mob.position[1] + 1.5 - eye[1],
+                            mob.position[2] - eye[2],
+                        ];
+                        let distance = (diff[0].powi(2) + diff[1].powi(2) + diff[2].powi(2)).sqrt();
+                        if distance > 32.0 || distance < 0.001 {
+                            return false;
+                        }
+                        let yaw = f64::from(player.yaw).to_radians();
+                        let pitch = f64::from(player.pitch).to_radians();
+                        let view = [
+                            -yaw.sin() * pitch.cos(),
+                            -pitch.sin(),
+                            yaw.cos() * pitch.cos(),
+                        ];
+                        (view[0] * diff[0] + view[1] * diff[1] + view[2] * diff[2]) / distance > 0.5
+                    });
+                    if watched {
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            vertical_velocity: None,
+                            jump_velocity: None,
+                            yaw: mob.yaw,
+                        });
+                    }
+                }
                 let piglin_calm = (mob.kind == "minecraft:piglin"
                     && !mob.aggro
                     && nearest_target(mob.position, 16.0)

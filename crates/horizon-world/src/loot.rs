@@ -3519,6 +3519,35 @@ mod native_kinds_tests {
     }
 
     #[test]
+    fn fishing_treasure_requires_open_water() {
+        // Vanilla fishing table shape: treasure entry gated by the
+        // hook's in_open_water, fish ungated.
+        let data = table(
+            "fishing_open_water",
+            r#"{"pools":[{"rolls":1,"entries":[
+                {"type":"minecraft:item","name":"minecraft:name_tag","weight":1,
+                 "condition":{"type":"minecraft:entity_properties","entity":"this",
+                  "predicate":{"minecraft:type_specific/fishing_hook":{"in_open_water":true}}}},
+                {"type":"minecraft:item","name":"minecraft:cod","weight":1}]}]}"#,
+        );
+        for seed in 0..40 {
+            let mut random = LegacyRandom::new(seed);
+            let items = data.roll("minecraft:test", &mut random, 0.0, None, Some(false));
+            assert!(
+                items.iter().all(|stack| stack.item == "minecraft:cod"),
+                "closed water rolled treasure at seed {seed}: {items:?}"
+            );
+        }
+        let mut saw_treasure = false;
+        let mut random = LegacyRandom::new(7);
+        for _ in 0..40 {
+            let items = data.roll("minecraft:test", &mut random, 0.0, None, Some(true));
+            saw_treasure |= items.iter().any(|stack| stack.item == "minecraft:name_tag");
+        }
+        assert!(saw_treasure, "open water never rolled treasure");
+    }
+
+    #[test]
     fn an_unknown_minecraft_function_is_skipped() {
         let data = table(
             "vanilla",

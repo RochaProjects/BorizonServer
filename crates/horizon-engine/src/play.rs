@@ -9694,6 +9694,37 @@ impl PlayServer {
                 );
             }
         }
+        // Witches heal hurt raiders nearby with a splash potion.
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:witch" || mob.age_ticks % 100 != 0 {
+                continue;
+            }
+            let patient = world.mob_entities.all().into_iter().find(|other| {
+                other.id != mob.id
+                    && matches!(
+                        other.kind.as_str(),
+                        "minecraft:pillager"
+                            | "minecraft:vindicator"
+                            | "minecraft:evoker"
+                            | "minecraft:ravager"
+                            | "minecraft:illusioner"
+                    )
+                    && other.health < other.max_health * 0.5
+                    && (0..3)
+                        .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>()
+                        <= 64.0
+            });
+            if let Some(patient) = patient {
+                world.mob_entities.heal(patient.id, 4.0);
+                world.publish_named_sound(
+                    patient.position,
+                    "minecraft:entity.witch.throw",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        }
         // Piglin barter loot after examining the gold.
         for mob in world.mob_entities.all() {
             if mob.kind == "minecraft:piglin"

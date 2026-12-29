@@ -32663,6 +32663,77 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // NoteBlock.useItemOn: cycle the note and play it; the
+    // instrument comes from the block below (common mapping).
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && state.name == "minecraft:note_block"
+    {
+        let note = state
+            .properties
+            .get("note")
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or(0);
+        let next_note = (note + 1) % 25;
+        let below = BlockPos::new(pos.x, pos.y - 1, pos.z);
+        let instrument = {
+            let dimension = runtime.dimension("minecraft:overworld");
+            let below_name = dimension
+                .map(|dimension| dimension.resident().level().block_state(below))
+                .and_then(|state| world.resources.registry.state(state))
+                .map(|block| block.name.clone())
+                .unwrap_or_default();
+            match below_name.as_str() {
+                name if name.contains("sand") || name.contains("gravel") => "snare",
+                name if name.contains("glass") => "hat",
+                name if name.contains("stone")
+                    || name.contains("deepslate")
+                    || name.contains("brick")
+                    || name.contains("cobble") =>
+                {
+                    "basedrum"
+                }
+                name if name.contains("gold_block") => "bell",
+                name if name.contains("clay") => "flute",
+                name if name.contains("packed_ice") => "chime",
+                name if name.contains("bone_block") => "xylophone",
+                name if name.contains("iron_block") => "iron_xylophone",
+                name if name.contains("soul_sand") => "cow_bell",
+                name if name.contains("pumpkin") => "didgeridoo",
+                name if name.contains("emerald_block") => "bit",
+                name if name.contains("hay_block") => "banjo",
+                name if name.contains("glowstone") => "pling",
+                name if name.contains("wool") => "guitar",
+                _ => "harp",
+            }
+        };
+        let mut next = state.clone();
+        next.properties.insert("note".into(), next_note.to_string());
+        if let Ok(state_id) = world.resources.registry.resolve(&next) {
+            runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the PLAY Overworld is registered")
+                .resident_mut()
+                .set_block(&world.resources.behaviours, pos, state_id, 3);
+        }
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        let pitch = 2.0f32.powf((next_note as f32 - 12.0) / 12.0);
+        world.publish_named_sound(
+            at,
+            &format!("minecraft:block.note_block.{instrument}"),
+            3.0,
+            pitch,
+        )?;
+        let changes = runtime.take_block_changes();
+        let events = runtime.take_level_events();
+        drop(runtime);
+        world.publish_block_changes(changes)?;
+        world.publish_level_events(events)?;
+        return Ok(());
+    }
     // CompassItem.useOn lodestone: bind the compass to this
     // lodestone (lodestone_tracker component with target pos).
     if held_item.as_deref() == Some("minecraft:compass")

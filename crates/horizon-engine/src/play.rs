@@ -16516,6 +16516,8 @@ struct AdvancementEventContext<'a> {
     stepping_on: Option<&'a str>,
     /// Whether the event entity is a baby (`minecraft:flags.is_baby`).
     entity_baby: bool,
+    /// A fishing hook's `in_open_water` (None: not a fishing event).
+    fishing_open_water: Option<bool>,
 }
 
 /// Structure ids containing `pos`, the vanilla way: the player
@@ -16795,6 +16797,16 @@ fn advancement_conditions_match(
                             flag == "is_baby" && value.as_bool() == Some(context.entity_baby)
                         })
                     }),
+                    // FishingHook predicate: `in_open_water` is the
+                    // hook's calculated open-water state.
+                    "minecraft:type_specific/fishing_hook" => {
+                        want.as_object().is_some_and(|hook| {
+                            hook.iter().all(|(flag, value)| {
+                                flag == "in_open_water"
+                                    && value.as_bool() == context.fishing_open_water
+                            })
+                        })
+                    }
                     _ => false,
                 })
             }
@@ -16807,6 +16819,17 @@ fn advancement_conditions_match(
                         && context
                             .item
                             .is_some_and(|item| holder_set_matches(want, "item", item, loot))
+                })
+            }
+            // FishingRodHookedTrigger rod predicate: the rod that
+            // caught is a fishing rod (enchantments not matched yet).
+            "rod" => {
+                let Some(predicate) = value.as_object() else {
+                    return false;
+                };
+                predicate.iter().all(|(name, want)| {
+                    name == "items"
+                        && holder_set_matches(want, "item", "minecraft:fishing_rod", loot)
                 })
             }
             "block" => {
@@ -17085,6 +17108,7 @@ fn drain_advancement_triggers(
                 equipment: &equipment,
                 stepping_on: stepping_on.as_deref(),
                 entity_baby: false,
+                fishing_open_water: None,
             };
             let matched = match trigger {
                 "minecraft:recipe_crafted" => crafted.iter().any(|(recipe_id, ingredients)| {
@@ -17420,6 +17444,27 @@ fn drain_advancement_triggers(
                                 loot,
                             )
                         })
+                }
+                // FishingRodHookedTrigger: kind carries
+                // `open_water=true|false` from the reel.
+                "minecraft:fishing_rod_hooked" => {
+                    events.iter().any(|(event_trigger, kind, item, _)| {
+                        *event_trigger == trigger
+                            && advancement_conditions_match(
+                                &criterion["conditions"],
+                                &AdvancementEventContext {
+                                    entity_kind: Some("minecraft:fishing_bobber"),
+                                    item: item.as_deref(),
+                                    fishing_open_water: kind.as_deref().and_then(|encoded| {
+                                        encoded
+                                            .strip_prefix("open_water=")
+                                            .and_then(|value| value.parse::<bool>().ok())
+                                    }),
+                                    ..context
+                                },
+                                loot,
+                            )
+                    })
                 }
                 _ => events.iter().any(|(event_trigger, kind, item, baby)| {
                     *event_trigger == trigger
@@ -21044,6 +21089,88 @@ fn leap_goal(kind: &str) -> Option<f64> {
 /// (`distanceToSqr` in 4..=16), on the ground, and a 1-in-5 roll
 /// (`nextInt(reducedTickDelay(5)) == 0`); the roll is the caller's
 /// deterministic hash.
+/// `FishingHook.getOpenWaterTypeForBlock`: 0 above water (air or lily
+/// pad), 1 inside water (source water, or waterlogged, with no solid
+/// collision), 2 invalid. Approximation declared: the main reads fluid
+/// facts; here name/properties/flags carry the same distinction, and a
+/// waterlogged block counts only when it has no full/solid collision.
+fn open_water_type(name: &str, level: Option<&str>, waterlogged: bool, flags: u32) -> u8 {
+    if flags & state_flags::AIR != 0 || name == "minecraft:lily_pad" {
+        return 0;
+    }
+    let source_water =
+        (name == "minecraft:water" && level.is_none_or(|level| level == "0")) || waterlogged;
+    if source_water && flags & state_flags::FULL_COLLISION == 0 && flags & state_flags::SOLID == 0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// `FishingHook.calculateOpenWater` over the 5x4x5 area around the
+/// hook (dy -1..=2): each horizontal layer must be uniformly one type,
+/// water below air, nothing invalid.
+fn calculate_open_water(mut type_at: impl FnMut(i32, i32, i32) -> u8) -> bool {
+    let mut previous = 2u8;
+    for dy in -1..=2 {
+        let mut layer: Option<u8> = None;
+        for dx in -2..=2 {
+            for dz in -2..=2 {
+                let t = type_at(dx, dy, dz);
+                layer = Some(match layer {
+                    None => t,
+                    Some(l) if l == t => l,
+                    Some(_) => 2,
+                });
+            }
+        }
+        let layer = layer.unwrap_or(2);
+        match layer {
+            0 if previous == 2 => return false,
+            1 if previous == 0 => return false,
+            2 => return false,
+            _ => {}
+        }
+        previous = layer;
+    }
+    true
+}
+
+/// Open water at a bobber position, reading the resident Overworld
+/// under one runtime lock (unloaded cells count invalid).
+fn fishing_open_water(world: &PreparedPlayWorld, position: [f64; 3]) -> bool {
+    let center = BlockPos::new(
+        position[0].floor() as i32,
+        position[1].floor() as i32,
+        position[2].floor() as i32,
+    );
+    let runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(dimension) = runtime.dimension("minecraft:overworld") else {
+        return false;
+    };
+    let level = dimension.resident().level();
+    calculate_open_water(|dx, dy, dz| {
+        let pos = BlockPos::new(center.x + dx, center.y + dy, center.z + dz);
+        if !level.is_loaded(pos) {
+            return 2;
+        }
+        let state_id = level.block_state(pos);
+        let Some(state) = world.resources.registry.state(state_id) else {
+            return 2;
+        };
+        let flags = world.resources.behaviours.facts(state_id).flags;
+        open_water_type(
+            &state.name,
+            state.properties.get("level").map(String::as_str),
+            state.properties.get("waterlogged").map(String::as_str) == Some("true"),
+            flags,
+        )
+    })
+}
+
 fn leap_triggers(distance_squared: f64, on_ground: bool, roll: u64) -> bool {
     on_ground && (4.0..=16.0).contains(&distance_squared) && roll % 5 == 0
 }
@@ -31011,7 +31138,8 @@ fn start_food_use(
     // Fishing rod: cast a bobber, use again to reel. Vanilla bite
     // timing (FishingHook): timeUntilLured nextInt 100..=600 ticks,
     // then timeUntilHooked nextInt 20..=80; reeling inside that
-    // window catches. Open-water check still pending.
+    // window catches, rolling the fishing loot table with the
+    // hook's calculated open-water state.
     if world.resources.item_ids.name(stack.item) == Some("minecraft:fishing_rod") {
         if let Some(bobber_id) = player.fishing_bobber.take() {
             let bite = player.fishing_bite.take();
@@ -31026,36 +31154,41 @@ fn start_food_use(
                     bobber.age_ticks >= start && bobber.age_ticks <= end
                 })
             {
-                let roll = {
+                // Vanilla reel: roll minecraft:gameplay/fishing with
+                // the hook's open-water state (treasure needs open
+                // water). Luck of the Sea luck is not parsed yet.
+                let open_water = fishing_open_water(world, bobber.position);
+                let drops = {
                     let mut random = world
                         .loot_random
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    random.next_double()
-                };
-                let loot = match roll {
-                    r if r < 0.51 => "minecraft:cod",
-                    r if r < 0.72 => "minecraft:salmon",
-                    r if r < 0.74 => "minecraft:tropical_fish",
-                    r if r < 0.85 => "minecraft:pufferfish",
-                    r if r < 0.90 => "minecraft:nautilus_shell",
-                    r if r < 0.93 => "minecraft:name_tag",
-                    r if r < 0.96 => "minecraft:saddle",
-                    _ => "minecraft:leather_boots",
+                    world.resources.loot.roll(
+                        "minecraft:gameplay/fishing",
+                        &mut *random,
+                        0.0,
+                        None,
+                        Some(open_water),
+                    )
                 };
                 player.pending_advancement_triggers.push((
                     "minecraft:fishing_rod_hooked",
-                    None,
-                    Some(loot.to_owned()),
+                    Some(format!("open_water={open_water}")),
+                    drops.first().map(|drop| drop.item.clone()),
                     false,
                 ));
-                if let Some(stack) = item_stack_by_name(world, loot, 1) {
-                    let toward = [
-                        (player.position[0] - bobber.position[0]) * 0.1,
-                        0.3,
-                        (player.position[2] - bobber.position[2]) * 0.1,
-                    ];
-                    world.item_entities.spawn(stack, bobber.position, toward)?;
+                for drop in &drops {
+                    if drop.count <= 0 {
+                        continue;
+                    }
+                    if let Ok(stack) = block_loot_stack(drop, world, bobber.position) {
+                        let toward = [
+                            (player.position[0] - bobber.position[0]) * 0.1,
+                            0.3,
+                            (player.position[2] - bobber.position[2]) * 0.1,
+                        ];
+                        world.item_entities.spawn(stack, bobber.position, toward)?;
+                    }
                 }
                 let mut random = world
                     .loot_random
@@ -48624,6 +48757,7 @@ mod tests {
             equipment: &[],
             stepping_on: None,
             entity_baby: false,
+            fishing_open_water: None,
         }
     }
 
@@ -49561,6 +49695,67 @@ mod tests {
         assert!(!leap_triggers(3.9, true, 10));
         assert!(!leap_triggers(16.1, true, 10));
         assert!(!leap_triggers(9.0, false, 10));
+    }
+
+    #[test]
+    fn fishing_open_water_matches_vanilla_layers() {
+        // Water layers below (dy -1, 0), air above (dy 1, 2): open.
+        assert!(calculate_open_water(|_, dy, _| if dy <= 0 { 1 } else { 0 }));
+        // One invalid cell anywhere closes it (mixed layer -> 2).
+        assert!(!calculate_open_water(|dx, dy, dz| {
+            if dx == 2 && dy == 0 && dz == -2 {
+                2
+            } else if dy <= 0 {
+                1
+            } else {
+                0
+            }
+        }));
+        // Air directly under the hook layer sequence starting at dy -1
+        // with no water below the air is not open water.
+        assert!(!calculate_open_water(|_, _, _| 0));
+        // Water above air is invalid ordering.
+        assert!(!calculate_open_water(|_, dy, _| if dy <= 0 {
+            0
+        } else {
+            1
+        }));
+        // Type classification: source water inside, flowing invalid,
+        // air/lily pad above, solid waterlogged invalid.
+        assert_eq!(open_water_type("minecraft:water", Some("0"), false, 0), 1);
+        assert_eq!(open_water_type("minecraft:water", Some("3"), false, 0), 2);
+        assert_eq!(
+            open_water_type("minecraft:air", None, false, state_flags::AIR),
+            0
+        );
+        assert_eq!(open_water_type("minecraft:lily_pad", None, false, 0), 0);
+        assert_eq!(
+            open_water_type(
+                "minecraft:oak_slab",
+                None,
+                true,
+                state_flags::FULL_COLLISION
+            ),
+            2
+        );
+        assert_eq!(open_water_type("minecraft:seagrass", None, true, 0), 1);
+        // Trigger conditions: rod + in_open_water + caught item.
+        let loot = advancement_test_loot();
+        let conditions = serde_json::json!({
+            "rod": {"items": "minecraft:fishing_rod"},
+            "entity": {"predicate": {"minecraft:type_specific/fishing_hook": {"in_open_water": true}}},
+            "item": {"items": "minecraft:cod"}
+        });
+        let mut context = advancement_context(
+            Some("minecraft:fishing_bobber"),
+            Some("minecraft:cod"),
+            [0.0, 64.0, 0.0],
+            None,
+        );
+        context.fishing_open_water = Some(true);
+        assert!(advancement_conditions_match(&conditions, &context, &loot));
+        context.fishing_open_water = Some(false);
+        assert!(!advancement_conditions_match(&conditions, &context, &loot));
     }
 
     #[test]

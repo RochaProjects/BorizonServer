@@ -3413,6 +3413,24 @@ impl PlayServer {
                         }
                     }
                 }
+                if matches!(
+                    mob.kind.as_str(),
+                    "minecraft:camel" | "minecraft:camel_husk"
+                ) && mob.dash_cooldown_until != 0
+                    && mob.age_ticks == mob.dash_cooldown_until
+                {
+                    // Camel dash cooldown finished: dash_ready.
+                    let _ = world.publish_named_sound(
+                        mob.position,
+                        if mob.kind == "minecraft:camel_husk" {
+                            "minecraft:entity.camel_husk.dash_ready"
+                        } else {
+                            "minecraft:entity.camel.dash_ready"
+                        },
+                        1.0,
+                        1.0,
+                    );
+                }
                 if mob.kind == "minecraft:bee" {
                     world.mob_entities.age_bee_without_nectar(mob.id);
                     // BeeEnterHiveGoal (1): a bee that wants in
@@ -6516,6 +6534,46 @@ impl PlayServer {
                             }
                         }
                     }
+                    // AbstractHorse RandomStandGoal (9): after the
+                    // 400-tick stand interval, a rising chance to
+                    // rear for 20 ticks (standCounter), immobile
+                    // while rearing unridden, ambient sound.
+                    if matches!(
+                        mob.kind.as_str(),
+                        "minecraft:horse"
+                            | "minecraft:donkey"
+                            | "minecraft:mule"
+                            | "minecraft:skeleton_horse"
+                            | "minecraft:zombie_horse"
+                    ) {
+                        if mob.age_ticks < mob.stand_until {
+                            if mob.passengers.is_empty() {
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [0.0, 0.0],
+                                    vertical_velocity: None,
+                                    jump_velocity: None,
+                                    yaw: mob.yaw,
+                                });
+                            }
+                        } else if mob.passengers.is_empty() {
+                            let next = mob.stand_next + 1;
+                            let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                                ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                            if next > 0 && (roll % 1000) < next as u64 {
+                                if roll / 1000 % 10 == 0 {
+                                    world
+                                        .mob_entities
+                                        .set_stand(mob.id, mob.age_ticks + 20, -400);
+                                    let _ =
+                                        world.publish_mob_sound(&mob.kind, mob.position, "ambient");
+                                } else {
+                                    world.mob_entities.set_stand(mob.id, mob.stand_until, -400);
+                                }
+                            } else {
+                                world.mob_entities.set_stand(mob.id, mob.stand_until, next);
+                            }
+                        }
+                    }
                     // Camel RandomSitting: after 400 ticks in a pose,
                     // 1/4 per tick to sit or stand; water stands it
                     // up at once; sitting camels refuse to move.
@@ -6523,6 +6581,14 @@ impl PlayServer {
                         mob.kind.as_str(),
                         "minecraft:camel" | "minecraft:camel_husk"
                     ) {
+                        // Camel.tick: dash flag clears once the
+                        // cooldown drops under 50 and it lands.
+                        if mob.dashing
+                            && mob.age_ticks + 50 >= mob.dash_cooldown_until
+                            && (mob.on_ground || mob.in_water)
+                        {
+                            world.mob_entities.set_dashing(mob.id, false);
+                        }
                         if mob.camel_sitting && mob.in_water {
                             world
                                 .mob_entities
@@ -23968,20 +24034,69 @@ fn process_play_packet(
                         && let Some(mob) = world.mob_entities.get(vehicle)
                         && mob.passengers.first() == Some(&player.entity_id)
                     {
-                        let jump_strength = world
-                            .resources
-                            .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
-                            .unwrap_or(0.5);
-                        if world
-                            .mob_entities
-                            .mount_jump(vehicle, packet.data, jump_strength)
-                        {
-                            world.publish_named_sound(
-                                mob.position,
-                                "minecraft:entity.horse.jump",
-                                0.4,
-                                1.0,
-                            )?;
+                        // PlayerJumpPendingScale: full bar at 90+,
+                        // else 0.4 + 0.4 * data / 90.
+                        let amount = if packet.data >= 90 {
+                            1.0
+                        } else {
+                            0.4 + 0.4 * f64::from(packet.data.max(0)) / 90.0
+                        };
+                        if matches!(
+                            mob.kind.as_str(),
+                            "minecraft:camel" | "minecraft:camel_husk"
+                        ) {
+                            // Camel.executeRidersJump: dash, not jump.
+                            let speed = world
+                                .resources
+                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                                .unwrap_or(0.09);
+                            if world.mob_entities.camel_dash(vehicle, amount, speed) {
+                                world.publish_named_sound(
+                                    mob.position,
+                                    if mob.kind == "minecraft:camel_husk" {
+                                        "minecraft:entity.camel_husk.dash"
+                                    } else {
+                                        "minecraft:entity.camel.dash"
+                                    },
+                                    1.0,
+                                    1.0,
+                                )?;
+                            }
+                        } else {
+                            let jump_strength = world
+                                .resources
+                                .entity_attribute_default(&mob.kind, "minecraft:jump_strength")
+                                .unwrap_or(0.5);
+                            if world
+                                .mob_entities
+                                .mount_jump(vehicle, packet.data, jump_strength)
+                            {
+                                // AbstractHorse.onPlayerJump: rear.
+                                if matches!(
+                                    mob.kind.as_str(),
+                                    "minecraft:horse"
+                                        | "minecraft:donkey"
+                                        | "minecraft:mule"
+                                        | "minecraft:skeleton_horse"
+                                        | "minecraft:zombie_horse"
+                                ) {
+                                    world.mob_entities.set_stand(
+                                        vehicle,
+                                        mob.age_ticks + 20,
+                                        mob.stand_next,
+                                    );
+                                }
+                                world.publish_named_sound(
+                                    mob.position,
+                                    match mob.kind.as_str() {
+                                        "minecraft:donkey" => "minecraft:entity.donkey.jump",
+                                        "minecraft:mule" => "minecraft:entity.mule.jump",
+                                        _ => "minecraft:entity.horse.jump",
+                                    },
+                                    0.4,
+                                    1.0,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -37216,6 +37331,18 @@ fn send_mob_metadata(
             }),
         ));
     }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:camel" | "minecraft:camel_husk"
+    ) && previous.map_or(mob.dashing, |prev| prev.dashing != mob.dashing)
+    {
+        // Camel.DASH (19).
+        values.push((
+            19,
+            entity_data::serializer::BOOLEAN,
+            EntityDataValue::Bool(mob.dashing),
+        ));
+    }
     if mob.kind == "minecraft:turtle" {
         // Turtle.HAS_EGG (18) and LAYING_EGG (19).
         if previous.map_or(mob.has_egg, |prev| prev.has_egg != mob.has_egg) {
@@ -37382,9 +37509,13 @@ fn send_mob_metadata(
             | "minecraft:skeleton_horse"
             | "minecraft:zombie_horse"
             | "minecraft:camel"
+            | "minecraft:camel_husk"
     ) {
-        // AbstractHorse.DATA_ID_FLAGS: tame bit 2.
-        let flags = |m: &MobEntity| if m.owner.is_some() { 2 } else { 0 };
+        // AbstractHorse.DATA_ID_FLAGS (18): tame 2, standing 32.
+        let flags = |m: &MobEntity| {
+            (if m.owner.is_some() { 2 } else { 0 })
+                | if m.age_ticks < m.stand_until { 32 } else { 0 }
+        };
         if previous.map_or(flags(mob) != 0, |prev| flags(prev) != flags(mob)) {
             values.push((
                 18,

@@ -1872,6 +1872,13 @@ pub(crate) struct MobEntity {
     pub(crate) ram_target: [f64; 3],
     /// Camel sitting pose and the age it last changed. Runtime only.
     pub(crate) camel_sitting: bool,
+    /// Horse rear (`standCounter` as an end age tick) and the
+    /// RandomStandGoal counter; camel dash flag and cooldown end.
+    /// Runtime only.
+    pub(crate) stand_until: u64,
+    pub(crate) stand_next: i32,
+    pub(crate) dashing: bool,
+    pub(crate) dash_cooldown_until: u64,
     pub(crate) pose_change_age: u64,
     /// Turtle home beach, carried egg, digging to lay it and when
     /// digging started. Runtime only.
@@ -2329,6 +2336,10 @@ impl MobEntityStore {
                 ram_cooldown_until: 0,
                 ram_target: [0.0; 3],
                 camel_sitting: false,
+                stand_until: 0,
+                stand_next: -400,
+                dashing: false,
+                dash_cooldown_until: 0,
                 pose_change_age: 0,
                 home_pos: None,
                 got_fish: false,
@@ -2485,6 +2496,10 @@ impl MobEntityStore {
                 ram_cooldown_until: 0,
                 ram_target: [0.0; 3],
                 camel_sitting: false,
+                stand_until: 0,
+                stand_next: -400,
+                dashing: false,
+                dash_cooldown_until: 0,
                 pose_change_age: 0,
                 home_pos: None,
                 got_fish: false,
@@ -3293,6 +3308,46 @@ impl MobEntityStore {
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.camel_sitting = sitting;
             mob.pose_change_age = age;
+        }
+    }
+
+    pub(crate) fn set_stand(&self, id: i32, stand_until: u64, stand_next: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.stand_until = stand_until;
+            mob.stand_next = stand_next;
+        }
+    }
+
+    pub(crate) fn set_dashing(&self, id: i32, dashing: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.dashing = dashing;
+        }
+    }
+
+    /// `Camel.executeRidersJump`: dash along the look with the
+    /// jump-bar scale, 55-tick cooldown. False while cooling down,
+    /// sitting or airborne (the jump stays pending then).
+    pub(crate) fn camel_dash(&self, id: i32, amount: f64, movement_speed: f64) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        match store.mobs.get_mut(&id) {
+            Some(mob)
+                if mob.on_ground
+                    && !mob.camel_sitting
+                    && mob.age_ticks >= mob.dash_cooldown_until
+                    && !mob.passengers.is_empty() =>
+            {
+                let yaw = f64::from(mob.yaw).to_radians();
+                mob.velocity[0] += -yaw.sin() * 22.2222 * amount * movement_speed;
+                mob.velocity[2] += yaw.cos() * 22.2222 * amount * movement_speed;
+                mob.velocity[1] += 1.4285 * amount * 0.42;
+                mob.dashing = true;
+                mob.dash_cooldown_until = mob.age_ticks + 55;
+                mob.on_ground = false;
+                true
+            }
+            _ => false,
         }
     }
 

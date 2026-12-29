@@ -9753,6 +9753,68 @@ impl PlayServer {
                 world.mob_entities.heal(mob.id, 1.0);
             }
         }
+        // Frogs lay frogspawn on water next to lily pads or
+        // mangrove roots.
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:frog"
+                || mob.baby
+                || mob.age_ticks % 600 != 0
+                || mob.age_ticks == 0
+            {
+                continue;
+            }
+            let feet = BlockPos::new(
+                mob.position[0].floor() as i32,
+                mob.position[1].floor() as i32,
+                mob.position[2].floor() as i32,
+            );
+            let mut runtime = world
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut laid = false;
+            if let Some(dimension) = runtime.dimension_mut("minecraft:overworld") {
+                let resident = dimension.resident_mut();
+                'scan: for dx in -2..=2 {
+                    for dz in -2..=2 {
+                        let pos = BlockPos::new(feet.x + dx, feet.y, feet.z + dz);
+                        if !resident.level().is_loaded(pos) {
+                            continue;
+                        }
+                        let below = BlockPos::new(pos.x, pos.y - 1, pos.z);
+                        let name = |p: BlockPos| {
+                            world
+                                .resources
+                                .registry
+                                .state(resident.level().block_state(p))
+                                .map(|state| state.name.clone())
+                        };
+                        if name(below).as_deref() == Some("minecraft:water")
+                            && name(pos).as_deref() == Some("minecraft:air")
+                        {
+                            if let Some(state) = world
+                                .resources
+                                .registry
+                                .default_state("minecraft:frogspawn")
+                            {
+                                resident.set_block(&world.resources.behaviours, pos, state, 3);
+                                laid = true;
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+            }
+            drop(runtime);
+            if laid {
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.frog.lay_spawn",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        }
         // Wandering traders despawn after 40 minutes.
         for mob in world.mob_entities.all() {
             if mob.kind == "minecraft:wandering_trader"

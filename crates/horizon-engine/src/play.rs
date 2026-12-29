@@ -16999,6 +16999,24 @@ fn process_mob_interact(
                 random.next_double()
             };
             if roll >= 1.0 / 3.0 {
+                // Bucked off: makeMad rears with the angry sound
+                // (skeleton horse silent).
+                if mob.age_ticks >= mob.stand_until {
+                    world
+                        .mob_entities
+                        .set_stand(target_id, mob.age_ticks + 20, mob.stand_next);
+                    let angry = match mob.kind.as_str() {
+                        "minecraft:donkey" => Some("minecraft:entity.donkey.angry"),
+                        "minecraft:mule" => Some("minecraft:entity.mule.angry"),
+                        "minecraft:zombie_horse" => Some("minecraft:entity.zombie_horse.angry"),
+                        "minecraft:skeleton_horse" => None,
+                        _ if mob.baby => Some("minecraft:entity.baby_horse.angry"),
+                        _ => Some("minecraft:entity.horse.angry"),
+                    };
+                    if let Some(sound) = angry {
+                        world.publish_named_sound(mob.position, sound, 1.0, 1.0)?;
+                    }
+                }
                 world.publish_entity_status(target_id, mob.position, 6)?;
                 return Ok(());
             }

@@ -2653,6 +2653,19 @@ impl MobEntityStore {
         };
         mob.health = (mob.health - applied).max(0.0);
         mob.frightened_until = mob.age_ticks + 100;
+        // AbstractHorse.hurtServer: one hit in three rears
+        // (standIfPossible, 20 ticks); llamas/camels never rear.
+        if matches!(
+            mob.kind.as_str(),
+            "minecraft:horse"
+                | "minecraft:donkey"
+                | "minecraft:mule"
+                | "minecraft:skeleton_horse"
+                | "minecraft:zombie_horse"
+        ) && (mob.uuid as u64 ^ mob.age_ticks.wrapping_mul(0x9e3779b97f4a7c15)) % 3 == 0
+        {
+            mob.stand_until = mob.age_ticks + 20;
+        }
         for axis in 0..3 {
             mob.velocity[axis] += knockback[axis];
         }

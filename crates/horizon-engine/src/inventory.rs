@@ -1804,6 +1804,19 @@ impl PlayerInventory {
         true
     }
 
+    pub(crate) fn replace_hand(&mut self, hand: i32, selected: i16, stack: Stack) -> bool {
+        let slot = match hand {
+            0 => match usize::try_from(selected) {
+                Ok(slot) if slot < 9 => slot + 36,
+                _ => return false,
+            },
+            1 => 45,
+            _ => return false,
+        };
+        self.slots[slot] = Some(stack).filter(|stack| stack.count > 0);
+        true
+    }
+
     pub(crate) fn set_hand_if_empty(&mut self, hand: i32, selected: i16, stack: Stack) -> bool {
         let slot = match hand {
             0 => match usize::try_from(selected) {

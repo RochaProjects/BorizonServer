@@ -32646,6 +32646,59 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // CompassItem.useOn lodestone: bind the compass to this
+    // lodestone (lodestone_tracker component with target pos).
+    if held_item.as_deref() == Some("minecraft:compass")
+        && let Some(state) = block_state_at(world, &runtime, pos)
+        && state.name == "minecraft:lodestone"
+    {
+        use horizon_world::nbt::{Compound, JavaString, Tag};
+        if let Some(held) = player
+            .inventory
+            .hand(action.hand, player.selected_slot)
+            .cloned()
+            && let Ok(saved) = world.resources.saved_item_nbt.write(&held)
+            && let Tag::Compound(mut fields) = saved
+        {
+            let mut components = match fields.remove(&JavaString::from("components")) {
+                Some(Tag::Compound(components)) => components,
+                _ => Compound::new(),
+            };
+            components.insert(
+                JavaString::from("minecraft:lodestone_tracker"),
+                Tag::compound([(
+                    "target",
+                    Tag::compound([
+                        ("pos", Tag::IntArray(vec![pos.x, pos.y, pos.z])),
+                        (
+                            "dimension",
+                            Tag::String(JavaString::from("minecraft:overworld")),
+                        ),
+                    ]),
+                )]),
+            );
+            fields.insert(JavaString::from("components"), Tag::Compound(components));
+            if let Ok(bound) = world.resources.saved_item_nbt.read(&Tag::Compound(fields)) {
+                player
+                    .inventory
+                    .replace_hand(action.hand, player.selected_slot, bound);
+            }
+            let at = [
+                f64::from(pos.x) + 0.5,
+                f64::from(pos.y) + 0.5,
+                f64::from(pos.z) + 0.5,
+            ];
+            world.publish_named_sound(at, "minecraft:item.lodestone_compass.lock", 1.0, 1.0)?;
+            drop(runtime);
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| format!("sync inventory after lodestone bind: {error}"))?;
+            return Ok(());
+        }
+    }
     // RespawnAnchorBlock.useItemOn: glowstone charges (max 4);
     // using a charged anchor outside the Nether explodes it
     // (only the Overworld is modelled, so it always explodes).

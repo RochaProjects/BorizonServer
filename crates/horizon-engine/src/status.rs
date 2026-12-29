@@ -27,6 +27,38 @@ use std::{
 
 const VERSION_NAME: &str = "26.3";
 
+/// Local wall-clock `HH:MM:SS`, like vanilla/Paper log timestamps.
+fn log_clock() -> String {
+    #[cfg(unix)]
+    unsafe {
+        let mut now: libc::time_t = 0;
+        libc::time(&mut now);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&now, &mut tm).is_null() {
+            return format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!(
+        "{:02}:{:02}:{:02}",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60
+    )
+}
+
+/// Vanilla/Paper-format info line: `[HH:MM:SS INFO]: message`.
+/// Hosts and hibernation wrappers (Pterodactyl eggs, msh) detect the
+/// server as online by this exact prefix, notably on the `Done ...`
+/// line; a bare `Done` or `[ServerMain/INFO]:` prefix is not
+/// recognized and the panel keeps reporting the server as sleeping.
+pub(crate) fn vanilla_info(message: impl std::fmt::Display) {
+    println!("[{} INFO]: {message}", log_clock());
+}
+
 /// Process start, set at engine entry so the vanilla `Done (Xs)!`
 /// line reports real boot time (world build included).
 pub(crate) static PROCESS_START: std::sync::OnceLock<std::time::Instant> =
@@ -122,7 +154,7 @@ fn listen_inner(
     let started = *PROCESS_START.get_or_init(std::time::Instant::now);
     // Vanilla-format boot lines: panels/hosts (Pterodactyl eggs, msh
     // wrappers) recognize these to flip status to online.
-    println!("[ServerMain/INFO]: Starting minecraft server version {VERSION_NAME}");
+    vanilla_info(format!("Starting minecraft server version {VERSION_NAME}"));
     let shutdown = Arc::new(AtomicBool::new(false));
 
     // Console stdin (panel/Pterodactyl): `stop` plus server commands.
@@ -134,14 +166,14 @@ fn listen_inner(
         .as_ref()
         .map(|server| server.start_world_tick_loop())
         .transpose()?;
-    println!(
-        "[ServerMain/INFO]: Starting Minecraft server on {}",
+    vanilla_info(format!(
+        "Starting Minecraft server on {}",
         listener.local_addr()?
-    );
-    println!(
+    ));
+    vanilla_info(format!(
         "Done ({:.3}s)! For help, type \"help\"",
         started.elapsed().as_secs_f64()
-    );
+    ));
     println!(
         "BorizonServer pronto, escutando na porta {} — pode entrar.",
         listener.local_addr()?.port()
@@ -336,7 +368,7 @@ fn start_console_reader(
                     continue;
                 }
                 if line == "stop" {
-                    println!("[ServerMain/INFO]: Stopping the server");
+                    vanilla_info("Stopping the server");
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
                     return;
                 }
@@ -501,6 +533,23 @@ mod tests {
         },
     };
     use horizon_world::nbt::Tag;
+
+    #[test]
+    fn vanilla_log_prefix_matches_paper_pattern() {
+        // Paper 26.3: `[19:55:06 INFO]: Done (36.395s)! For help, type "help"`
+        // Hosts/msh flip to online on this pattern; bare Done does not.
+        let clock = log_clock();
+        let line = format!("[{clock} INFO]: Done (1.234s)! For help, type \"help\"");
+        let bytes = line.as_bytes();
+        assert_eq!(bytes[0], b'[');
+        assert!(bytes[1..3].iter().all(u8::is_ascii_digit));
+        assert_eq!(bytes[3], b':');
+        assert!(bytes[4..6].iter().all(u8::is_ascii_digit));
+        assert_eq!(bytes[6], b':');
+        assert!(bytes[7..9].iter().all(u8::is_ascii_digit));
+        assert!(line[9..].starts_with(" INFO]: Done ("));
+        assert!(line.ends_with("s)! For help, type \"help\""));
+    }
 
     #[test]
     fn status_packet_uses_the_pinned_26_3_protocol() {

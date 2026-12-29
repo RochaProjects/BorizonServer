@@ -2619,12 +2619,16 @@ impl PlayerBroadcast {
 pub(crate) struct PlayServer {
     world: Arc<PreparedPlayWorld>,
     entity_ids: EntityIdAllocator,
-    players: Mutex<PlayerRegistry>,
+    players: Arc<Mutex<PlayerRegistry>>,
     shutdown: Arc<AtomicBool>,
 }
 
 struct PlayerRegistry {
     by_uuid: HashMap<u128, i32>,
+    /// Sessions that finished bootstrap and joined PLAY. STATUS
+    /// counts only these: a login still preparing chunks (or one
+    /// that timed out mid-bootstrap) is not a player online.
+    live: HashSet<i32>,
     max_players: usize,
 }
 
@@ -2632,6 +2636,7 @@ impl Default for PlayerRegistry {
     fn default() -> Self {
         Self {
             by_uuid: HashMap::new(),
+            live: HashSet::new(),
             max_players: 20,
         }
     }
@@ -2675,10 +2680,10 @@ impl PlayServer {
         Self {
             world,
             entity_ids,
-            players: Mutex::new(PlayerRegistry {
+            players: Arc::new(Mutex::new(PlayerRegistry {
                 max_players,
                 ..PlayerRegistry::default()
-            }),
+            })),
             shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -12418,14 +12423,30 @@ impl PlayServer {
             uuid,
             entity_id: player_id,
         };
-        self.world
-            .initialize(configured, player_id, Arc::clone(&self.shutdown))
+        let players = Arc::clone(&self.players);
+        self.world.initialize(
+            configured,
+            player_id,
+            Arc::clone(&self.shutdown),
+            &move || {
+                players
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_live(uuid, player_id);
+            },
+        )
     }
 }
 
 impl PlayerRegistry {
     fn online(&self) -> usize {
-        self.by_uuid.len()
+        self.live.len()
+    }
+
+    fn mark_live(&mut self, uuid: u128, entity_id: i32) {
+        if self.by_uuid.get(&uuid) == Some(&entity_id) {
+            self.live.insert(entity_id);
+        }
     }
 
     /// Register a login, returning the new entity id and the id of
@@ -12440,6 +12461,9 @@ impl PlayerRegistry {
         }
         let id = entity_ids.allocate()?;
         let replaced = self.by_uuid.insert(uuid, id);
+        if let Some(old) = replaced {
+            self.live.remove(&old);
+        }
         Ok((id, replaced))
     }
 }
@@ -12470,6 +12494,7 @@ impl Drop for PlayerPermit<'_> {
         // have replaced it, and the old session ending must not
         // unregister the new one.
         let mut registry = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        registry.live.remove(&self.entity_id);
         if registry.by_uuid.get(&self.uuid) == Some(&self.entity_id) {
             registry.by_uuid.remove(&self.uuid);
         }
@@ -12741,6 +12766,7 @@ impl PreparedPlayWorld {
         mut configured: ConfiguredConnection,
         player_id: i32,
         shutdown: Arc<AtomicBool>,
+        on_joined: &dyn Fn(),
     ) -> Result<(), String> {
         // Ban enforcement: banned-players.json beside the world directory,
         // matched by UUID or name (offline mode).
@@ -12889,32 +12915,6 @@ impl PreparedPlayWorld {
             release_on_drop: true,
         };
         self.set_player_chunk(player_id, player_chunk)?;
-        let initial_chunks = self.prepare_player_chunks(player_chunk, Some(&shutdown))?;
-        for position in region_positions(player_chunk) {
-            self.ensure_entity_chunk_loaded(position)?;
-        }
-        let player_chunk_loaded = || {
-            self.runtime
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .dimension("minecraft:overworld")
-                .expect("the Play Overworld is registered")
-                .resident()
-                .level()
-                .is_loaded(player_block)
-        };
-        // A rejoin racing the previous session's cleanup can observe
-        // the spawn chunk parked/unloaded even though the packet cache
-        // already had it; reconcile again until the ticket lands
-        // instead of dropping the login into the terrain screen.
-        let load_deadline = Instant::now() + Duration::from_secs(30);
-        while !player_chunk_loaded() {
-            if Instant::now() >= load_deadline {
-                return Err("player ticket did not load the saved PLAY position".into());
-            }
-            self.reconcile_player_chunks()?;
-            thread::sleep(Duration::from_millis(50));
-        }
         // The client sends its terminal CONFIGURATION acknowledgement before
         // installing its PLAY encoder. The reference server hands the session
         // to its game tick before sending the join sequence; mirror that tick
@@ -13021,17 +13021,43 @@ impl PreparedPlayWorld {
                 .send(&packet.encode())
                 .map_err(|error| format!("send PLAY bootstrap packet: {error}"))?;
         }
-        for packet in &initial_chunks {
-            configured
-                .connection
-                .send(packet)
-                .map_err(|error| format!("send spawn chunk: {error}"))?;
+        let initial_chunk_count =
+            self.prepare_player_chunks(player_chunk, Some(&shutdown), &mut |packet| {
+                configured
+                    .connection
+                    .send(packet)
+                    .map_err(|error| format!("send spawn chunk: {error}"))
+            })?;
+        for position in region_positions(player_chunk) {
+            self.ensure_entity_chunk_loaded(position)?;
+        }
+        let player_chunk_loaded = || {
+            self.runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .dimension("minecraft:overworld")
+                .expect("the Play Overworld is registered")
+                .resident()
+                .level()
+                .is_loaded(player_block)
+        };
+        // A rejoin racing the previous session's cleanup can observe
+        // the spawn chunk parked/unloaded even though the packet cache
+        // already had it; reconcile again until the ticket lands
+        // instead of dropping the login into the terrain screen.
+        let load_deadline = Instant::now() + Duration::from_secs(30);
+        while !player_chunk_loaded() {
+            if Instant::now() >= load_deadline {
+                return Err("player ticket did not load the saved PLAY position".into());
+            }
+            self.reconcile_player_chunks()?;
+            thread::sleep(Duration::from_millis(50));
         }
         configured
             .connection
             .send(
                 &play::Clientbound::ChunkBatchFinished(play::ChunkBatchFinished {
-                    size: initial_chunks.len() as i32,
+                    size: initial_chunk_count as i32,
                 })
                 .encode(),
             )
@@ -13132,10 +13158,8 @@ impl PreparedPlayWorld {
             "Horizon: entered initial PLAY for {} at ({:.1}, {:.1}, {:.1}); gameplay simulation is incomplete",
             configured.profile.name, player_position[0], player_position[1], player_position[2]
         );
-        println!(
-            "[Server thread/INFO]: {} joined the game",
-            configured.profile.name
-        );
+        on_joined();
+        crate::status::vanilla_info(format!("{} joined the game", configured.profile.name));
         // Publish this player into the shared broadcast store so other sessions
         // can replicate them immediately on their next tick.
         self.player_broadcast.publish(BroadcastedPlayer {
@@ -13192,7 +13216,7 @@ impl PreparedPlayWorld {
             view_distance,
             player_chunk,
         );
-        println!("[Server thread/INFO]: {left_name} left the game");
+        crate::status::vanilla_info(format!("{left_name} left the game"));
         let cleanup = self.finish_player_session(player_id);
         match (result, cleanup) {
             (Err(error), _) => Err(error),
@@ -13224,36 +13248,47 @@ impl PreparedPlayWorld {
         first_error.map_or(Ok(()), Err)
     }
 
+    /// Prepare the initial 3x3, handing each chunk packet to `send`
+    /// as soon as it is ready. Waiting silently for all nine before
+    /// sending anything trips the client's ~30s login/read timeout
+    /// on slow hosts (chunk generation there can take longer), and
+    /// the player sees "timed out" while the server is still fine.
     fn prepare_player_chunks(
         &self,
         center: ChunkPos,
         shutdown: Option<&AtomicBool>,
-    ) -> Result<Vec<Vec<u8>>, String> {
+        send: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<usize, String> {
         let expected = region_positions(center);
+        let mut sent: HashSet<ChunkPos> = HashSet::new();
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Err("server is shutting down".into());
             }
             self.poll_chunk_generation()?;
-            let cache = self
-                .chunk_packet_cache
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if expected.iter().all(|position| cache.contains_key(position)) {
-                let packets = expected
+            let ready: Vec<(ChunkPos, Vec<u8>)> = {
+                let cache = self
+                    .chunk_packet_cache
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                expected
                     .iter()
-                    .map(|position| {
+                    .filter(|position| !sent.contains(position))
+                    .filter_map(|position| {
                         cache
                             .get(position)
-                            .expect("all initial player chunks were prepared")
-                            .clone()
+                            .map(|packet| (*position, packet.clone()))
                     })
-                    .collect();
-                drop(cache);
-                return Ok(packets);
+                    .collect()
+            };
+            for (position, packet) in ready {
+                send(&packet)?;
+                sent.insert(position);
             }
-            drop(cache);
+            if sent.len() == expected.len() {
+                return Ok(sent.len());
+            }
             if Instant::now() >= deadline {
                 return Err(format!(
                     "timed out preparing initial player chunks around ({},{})",
@@ -41967,7 +42002,11 @@ fn respawn_player(
         ];
         let candidate_center = chunk_center(candidate);
         world.set_player_chunk(player.entity_id, candidate_center)?;
-        let candidate_chunks = world.prepare_player_chunks(candidate_center, None)?;
+        let mut candidate_chunks = Vec::new();
+        world.prepare_player_chunks(candidate_center, None, &mut |packet| {
+            candidate_chunks.push(packet.to_vec());
+            Ok(())
+        })?;
         if let Some((position, yaw, pitch)) = resolve_forced_respawn_point(world, point)? {
             spawn = position;
             center = candidate_center;
@@ -41977,11 +42016,21 @@ fn respawn_player(
         } else {
             player.respawn_point = None;
             world.set_player_chunk(player.entity_id, default_center)?;
-            initial_chunks = world.prepare_player_chunks(default_center, None)?;
+            let mut chunks = Vec::new();
+            world.prepare_player_chunks(default_center, None, &mut |packet| {
+                chunks.push(packet.to_vec());
+                Ok(())
+            })?;
+            initial_chunks = chunks;
         }
     } else {
         world.set_player_chunk(player.entity_id, default_center)?;
-        initial_chunks = world.prepare_player_chunks(default_center, None)?;
+        let mut chunks = Vec::new();
+        world.prepare_player_chunks(default_center, None, &mut |packet| {
+            chunks.push(packet.to_vec());
+            Ok(())
+        })?;
+        initial_chunks = chunks;
     }
     for position in region_positions(center) {
         world.ensure_entity_chunk_loaded(position)?;
@@ -44903,8 +44952,8 @@ mod tests {
     fn duplicate_login_replaces_old_session_registration() {
         let ids = EntityIdAllocator::default();
         let mut registry = PlayerRegistry {
-            by_uuid: HashMap::new(),
             max_players: 1,
+            ..PlayerRegistry::default()
         };
         let (first, replaced) = registry.register(7, &ids).expect("first login");
         assert_eq!(replaced, None);
@@ -44914,6 +44963,9 @@ mod tests {
         let (second, replaced) = registry.register(7, &ids).expect("duplicate login");
         assert_eq!(replaced, Some(first));
         assert_ne!(second, first);
+        // Registered but still bootstrapping: not counted online.
+        assert_eq!(registry.online(), 0);
+        registry.mark_live(7, second);
         assert_eq!(registry.online(), 1);
         // The old permit dropping must not unregister the new login.
         let players = Mutex::new(registry);
@@ -47691,6 +47743,9 @@ mod tests {
             uuid: 11,
             entity_id: first_id,
         };
+        // Bootstrapping, not joined yet: not counted online.
+        assert_eq!(players.lock().unwrap().online(), 0);
+        players.lock().unwrap().mark_live(11, first_id);
         assert_eq!(players.lock().unwrap().online(), 1);
         // Duplicate login replaces the old registration (vanilla
         // disconnects the old session) instead of erroring.
@@ -47703,7 +47758,9 @@ mod tests {
         // The replaced session's permit must not unregister the
         // relogin (or the second player).
         drop(permit);
-        assert_eq!(players.lock().unwrap().online(), 2);
+        // Replaced live session no longer counts; relogin/second
+        // player have not joined yet.
+        assert_eq!(players.lock().unwrap().online(), 0);
         assert_eq!(players.lock().unwrap().by_uuid.get(&11), Some(&relogin_id));
     }
 
@@ -47712,7 +47769,8 @@ mod tests {
         let mut players = PlayerRegistry::default();
         let entity_ids = EntityIdAllocator::default();
         for uuid in 0..20 {
-            players.register(uuid, &entity_ids).unwrap();
+            let (id, _) = players.register(uuid, &entity_ids).unwrap();
+            players.mark_live(uuid, id);
         }
         assert_eq!(players.online(), 20);
         assert_eq!(

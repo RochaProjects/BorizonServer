@@ -17,7 +17,7 @@ Na primeira vez ele:
 
 1. baixa o binário do BorizonServer e as ferramentas de exportação do
    release público (`RochaProjects/BorizonServer`), conferindo sha256;
-2. baixa o **server jar oficial 26.3 da Mojang** e gera os resources em `.borizon/resources/` (cache)
+2. baixa o **server jar oficial 26.3 da Mojang** e gera os resources em `cache/` na raiz
    localmente com os exportadores do repo — dado Mojang não é
    redistribuído no release;
 3. cria `eula.txt` e `server.properties` se faltarem

@@ -248,18 +248,27 @@ public final class BorizonLoader {
 
     // ---------- resources (gerados localmente do jar oficial) ----------
 
+    /** Resources gerados ficam em cache/ na raiz, no lugar da antiga
+     * pasta resources/ (sem symlink/atalho). */
     Path resourcesDir() {
-        return cache.resolve("resources");
+        return root.resolve("cache");
     }
 
     void ensureResources(Properties state, Path binary) throws Exception {
         Path resources = resourcesDir();
-        // Migração: resources antigos na raiz viram cache, sem regerar.
+        // Migração sem regerar: resources/ antigo ou .borizon/resources
+        // viram cache/ na raiz; symlink resources/ é removido, não seguido.
         Path legacy = root.resolve("resources");
-        if (!Files.exists(resources) && Files.isDirectory(legacy)) {
-            Files.createDirectories(cache);
-            Files.move(legacy, resources);
-            log("resources movidos da raiz para .borizon/resources (cache).");
+        if (Files.isSymbolicLink(legacy)) Files.delete(legacy);
+        if (!Files.exists(resources)) {
+            Path oldCache = cache.resolve("resources");
+            if (Files.isDirectory(oldCache)) {
+                Files.move(oldCache, resources);
+                log("resources movidos de .borizon/resources para cache/.");
+            } else if (Files.isDirectory(legacy)) {
+                Files.move(legacy, resources);
+                log("resources movidos para cache/.");
+            }
         }
         String key = mcVersion + "+" + state.getProperty("toolsSha", "");
         // Resources já gerados para esta versão do Minecraft servem mesmo
@@ -276,7 +285,6 @@ public final class BorizonLoader {
                 saveState(state);
             }
             log("resources " + mcVersion + " já gerados.");
-            linkLegacyResources(resources);
             return;
         }
         Path tools = toolsDir(state).resolve("server-data");
@@ -322,21 +330,8 @@ public final class BorizonLoader {
             state.setProperty("resourcesKey", key);
             saveState(state);
             log("resources gerados e validados.");
-            linkLegacyResources(resources);
         } finally {
             deleteTree(work);
-        }
-    }
-
-    /** Engine antigo procura ./resources; symlink mantém compatível
-     * enquanto o novo usa BORIZON_RESOURCES. Raiz fica limpa. */
-    void linkLegacyResources(Path resources) {
-        try {
-            Path legacy = root.resolve("resources");
-            if (!Files.exists(legacy) && Files.isDirectory(resources))
-                Files.createSymbolicLink(legacy, Path.of(".borizon", "resources"));
-        } catch (Exception ignored) {
-            // sem symlink (ex.: FS sem suporte): engine novo usa a env
         }
     }
 

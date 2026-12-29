@@ -5359,6 +5359,77 @@ impl PlayServer {
                             });
                         }
                     }
+                    // Panda rest goals: lazy adults lie on their back
+                    // (1/400), cubs sneeze (weak 1/500, else 1/6000),
+                    // playful/baby roll (1/60 / 1/500). Sit-to-eat
+                    // needs the held-bamboo system, not modeled.
+                    if mob.kind == "minecraft:panda" {
+                        let variant = crate::mob_entity::panda_variant(
+                            mob.panda_main_gene,
+                            mob.panda_hidden_gene,
+                        );
+                        if mob.panda_flags != 0 {
+                            if mob.age_ticks < mob.panda_rest_until
+                                && !mob.aggro
+                                && mob.age_ticks >= mob.frightened_until
+                            {
+                                let rolling = mob.panda_flags & 4 != 0;
+                                let yaw_rad = f64::from(mob.yaw).to_radians();
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: if rolling {
+                                        [-yaw_rad.sin() * 0.15, yaw_rad.cos() * 0.15]
+                                    } else {
+                                        [0.0, 0.0]
+                                    },
+                                    vertical_velocity: None,
+                                    jump_velocity: None,
+                                    yaw: mob.yaw,
+                                });
+                            }
+                            world
+                                .mob_entities
+                                .set_panda_rest(mob.id, 0, 0, mob.age_ticks + 200);
+                        } else if !mob.aggro
+                            && mob.on_ground
+                            && mob.age_ticks >= mob.frightened_until
+                            && mob.age_ticks >= mob.panda_cooldown_until
+                        {
+                            let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                                ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                            let start =
+                                if mob.baby && roll % if variant == 5 { 500 } else { 6000 } == 0 {
+                                    let _ = world.publish_named_sound(
+                                        mob.position,
+                                        "minecraft:entity.panda.sneeze",
+                                        1.0,
+                                        1.0,
+                                    );
+                                    Some((2u8, 20u64))
+                                } else if !mob.baby && variant == 1 && roll % 400 == 0 {
+                                    Some((16u8, 200 + roll / 400 % 400))
+                                } else if (variant == 3 && roll % 60 == 0)
+                                    || (mob.baby && roll % 500 == 1)
+                                {
+                                    Some((4u8, 20u64))
+                                } else {
+                                    None
+                                };
+                            if let Some((flags, duration)) = start {
+                                world.mob_entities.set_panda_rest(
+                                    mob.id,
+                                    flags,
+                                    mob.age_ticks + duration,
+                                    0,
+                                );
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [0.0, 0.0],
+                                    vertical_velocity: None,
+                                    jump_velocity: None,
+                                    yaw: mob.yaw,
+                                });
+                            }
+                        }
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
                     // phase runs vanilla's look goals: LookAtPlayer
@@ -34153,6 +34224,18 @@ fn send_mob_metadata(
             22,
             entity_data::serializer::BYTE,
             EntityDataValue::Byte(mob.panda_hidden_gene as i8),
+        ));
+    }
+    if mob.kind == "minecraft:panda"
+        && previous.map_or(mob.panda_flags != 0, |prev| {
+            prev.panda_flags != mob.panda_flags
+        })
+    {
+        // Panda DATA_ID_FLAGS (23): sneeze/roll/sit/on-back.
+        values.push((
+            23,
+            entity_data::serializer::BYTE,
+            EntityDataValue::Byte(mob.panda_flags as i8),
         ));
     }
     if matches!(

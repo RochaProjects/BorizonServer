@@ -1843,6 +1843,11 @@ pub(crate) struct MobEntity {
     pub(crate) bee_crops: u8,
     pub(crate) flower_target: Option<[i32; 3]>,
     pub(crate) pollinate_since: u64,
+    /// Panda DATA_ID_FLAGS (sneeze 2, roll 4, sit 8, on-back 16)
+    /// with rest/cooldown end age ticks. Runtime only.
+    pub(crate) panda_flags: u8,
+    pub(crate) panda_rest_until: u64,
+    pub(crate) panda_cooldown_until: u64,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2254,6 +2259,9 @@ impl MobEntityStore {
                 bee_crops: 0,
                 flower_target: None,
                 pollinate_since: 0,
+                panda_flags: 0,
+                panda_rest_until: 0,
+                panda_cooldown_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2376,6 +2384,9 @@ impl MobEntityStore {
                 bee_crops: 0,
                 flower_target: None,
                 pollinate_since: 0,
+                panda_flags: 0,
+                panda_rest_until: 0,
+                panda_cooldown_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -3054,6 +3065,15 @@ impl MobEntityStore {
             mob.bee_crops = crops;
             mob.flower_target = flower;
             mob.pollinate_since = pollinate_since;
+        }
+    }
+
+    pub(crate) fn set_panda_rest(&self, id: i32, flags: u8, rest_until: u64, cooldown: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.panda_flags = flags;
+            mob.panda_rest_until = rest_until;
+            mob.panda_cooldown_until = cooldown;
         }
     }
 

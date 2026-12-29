@@ -20914,6 +20914,7 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
         &[
             ("entity", 46, b"\x15minecraft:entity_type"),
             ("pos", 10, &[]),
+            ("nbt", 21, &[]),
         ],
     ),
     // minecraft:block_pos, minecraft:block_state.
@@ -22556,9 +22557,17 @@ fn handle_chat_command(
                     format!("minecraft:{kind}")
                 }
             });
+            let nbt = if args.get(2).is_some_and(|arg| arg.starts_with('{')) {
+                Some(args[2..].join(" "))
+            } else if args.len() > 5 {
+                Some(args[5..].join(" "))
+            } else {
+                None
+            };
             let position = match args.len() {
                 2 => Some(player.position),
-                5 => {
+                len if len >= 3 && args[2].starts_with('{') => Some(player.position),
+                len if len >= 5 => {
                     let origin = player.position;
                     let parsed: Option<Vec<f64>> = args[2..5]
                         .iter()
@@ -22597,7 +22606,49 @@ fn handle_chat_command(
                                 player.yaw + 180.0,
                                 max_health,
                             ) {
-                                Ok(_) => {
+                                Ok(id) => {
+                                    if let Some(nbt) = &nbt {
+                                        // Simple summon NBT fields:
+                                        // Health, CustomName and
+                                        // PersistenceRequired.
+                                        if let Some(value) = nbt
+                                            .split("Health:")
+                                            .nth(1)
+                                            .and_then(|rest| {
+                                                rest.trim_start()
+                                                    .split(|c: char| {
+                                                        !(c.is_ascii_digit()
+                                                            || c == '.'
+                                                            || c == '-')
+                                                    })
+                                                    .next()
+                                            })
+                                            .and_then(|value| value.parse::<f32>().ok())
+                                            && value > 0.0
+                                            && value < max_health
+                                        {
+                                            world.mob_entities.hurt(
+                                                id,
+                                                max_health - value,
+                                                [0.0; 3],
+                                            );
+                                        }
+                                        if nbt.contains("PersistenceRequired:1")
+                                            || nbt.contains("PersistenceRequired:true")
+                                        {
+                                            world.mob_entities.set_persistent(id);
+                                        }
+                                        if let Some(name) = nbt
+                                            .split("\"text\"")
+                                            .nth(1)
+                                            .and_then(|rest| rest.split('"').nth(1))
+                                            .filter(|name| !name.is_empty())
+                                        {
+                                            world
+                                                .mob_entities
+                                                .set_custom_name(id, name.to_owned());
+                                        }
+                                    }
                                     world
                                         .entity_chunks_to_save
                                         .lock()

@@ -21793,6 +21793,23 @@ fn command_tree() -> play::Commands {
                     biome_arg.redirect = Some(literal);
                     nodes.push(biome_arg);
                     nodes[biome_pos as usize].children.push(biome);
+                    let blocks_node = nodes.len() as i32;
+                    nodes.push(command_node(1, "blocks", None, None));
+                    nodes[modifier_node as usize].children.push(blocks_node);
+                    let mut parent = blocks_node;
+                    for arg_name in ["start", "end", "destination"] {
+                        let arg = nodes.len() as i32;
+                        nodes.push(command_node(2, arg_name, Some((8, Vec::new())), None));
+                        nodes[parent as usize].children.push(arg);
+                        parent = arg;
+                    }
+                    for mode in ["all", "masked"] {
+                        let node = nodes.len() as i32;
+                        let mut mode_node = command_node(1, mode, None, None);
+                        mode_node.redirect = Some(literal);
+                        nodes.push(mode_node);
+                        nodes[parent as usize].children.push(node);
+                    }
                 }
                 if modifier == "positioned" || modifier == "rotated" {
                     let as_node = nodes.len() as i32;
@@ -22293,6 +22310,87 @@ fn handle_chat_command(
                         "store" if i + 4 < modifiers.len() && modifiers[i + 2] == "score" => {
                             stores.push((modifiers[i + 3].to_owned(), modifiers[i + 4].to_owned()));
                             i += 5;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"blocks")
+                                && i + 11 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let mut coords = [[0i32; 3]; 3];
+                            for part in 0..3 {
+                                for axis in 0..3 {
+                                    coords[part][axis] = parse_coord(
+                                        modifiers[i + 2 + part * 3 + axis],
+                                        position[axis],
+                                    )
+                                    .map(|value| value.floor() as i32)
+                                    .unwrap_or(0);
+                                }
+                            }
+                            let masked = modifiers[i + 11] == "masked";
+                            let matches_blocks = world.is_some_and(|world| {
+                                let runtime = world
+                                    .runtime
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let Some(dimension) = runtime.dimension("minecraft:overworld")
+                                else {
+                                    return false;
+                                };
+                                let resident = dimension.resident();
+                                let name_at = |at: [i32; 3]| {
+                                    let pos = BlockPos::new(at[0], at[1], at[2]);
+                                    if resident.level().is_loaded(pos) {
+                                        world
+                                            .resources
+                                            .registry
+                                            .state(resident.level().block_state(pos))
+                                            .map(|state| state.name.clone())
+                                    } else {
+                                        None
+                                    }
+                                };
+                                let low = [
+                                    coords[0][0].min(coords[1][0]),
+                                    coords[0][1].min(coords[1][1]),
+                                    coords[0][2].min(coords[1][2]),
+                                ];
+                                let high = [
+                                    coords[0][0].max(coords[1][0]),
+                                    coords[0][1].max(coords[1][1]),
+                                    coords[0][2].max(coords[1][2]),
+                                ];
+                                let volume = (0..3)
+                                    .map(|axis| i64::from(high[axis] - low[axis] + 1))
+                                    .product::<i64>();
+                                if volume > 32_768 {
+                                    return false;
+                                }
+                                for x in low[0]..=high[0] {
+                                    for y in low[1]..=high[1] {
+                                        for z in low[2]..=high[2] {
+                                            let source = name_at([x, y, z]);
+                                            if masked && source.as_deref() == Some("minecraft:air")
+                                            {
+                                                continue;
+                                            }
+                                            let destination = name_at([
+                                                coords[2][0] + x - low[0],
+                                                coords[2][1] + y - low[1],
+                                                coords[2][2] + z - low[2],
+                                            ]);
+                                            if source != destination {
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                }
+                                true
+                            });
+                            if matches_blocks == negate {
+                                allowed = false;
+                            }
+                            i += 12;
                         }
                         "align" if i + 1 < modifiers.len() => {
                             for (axis, letter) in [(0, 'x'), (1, 'y'), (2, 'z')] {

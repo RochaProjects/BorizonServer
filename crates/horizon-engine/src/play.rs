@@ -7238,6 +7238,20 @@ impl PlayServer {
             if damage <= 0.0 {
                 continue;
             }
+            if matches!(mob.kind.as_str(), "minecraft:cat" | "minecraft:wolf")
+                && mob.owner.is_some()
+                && previous.map_or(mob.wool_color != 0, |prev| {
+                    prev.wool_color != mob.wool_color || prev.owner != mob.owner
+                })
+            {
+                // Collar colour: wolf index 21, cat index 23.
+                let index = if mob.kind == "minecraft:wolf" { 21 } else { 23 };
+                values.push((
+                    index,
+                    entity_data::serializer::INT,
+                    EntityDataValue::Int(i32::from(mob.wool_color)),
+                ));
+            }
             if mob.kind == "minecraft:bee" {
                 // A stung bee loses its stinger and dies within a minute.
                 world.mob_entities.set_lifetime(mob.id, 1200);
@@ -16414,7 +16428,9 @@ fn process_mob_interact(
             world.mob_entities.ignite_creeper(target_id);
             world.publish_named_sound(mob.position, "minecraft:entity.creeper.primed", 1.0, 1.0)?;
         }
-        ("minecraft:sheep", dye) if dye.ends_with("_dye") => {
+        ("minecraft:sheep" | "minecraft:cat" | "minecraft:wolf", dye)
+            if dye.ends_with("_dye") && (mob.kind == "minecraft:sheep" || mob.owner.is_some()) =>
+        {
             let color = match dye {
                 "minecraft:white_dye" => 0,
                 "minecraft:orange_dye" => 1,

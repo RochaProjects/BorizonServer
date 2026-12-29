@@ -2324,6 +2324,8 @@ enum PendingPlayerAction {
     Experience(i32, bool, bool),
     /// Vanilla game event for this player (immediate_respawn change).
     GameEvent(u8, f32),
+    /// A wind-charge explosion launched this player.
+    WindLaunch,
 }
 
 #[derive(Clone, Debug)]
@@ -14862,6 +14864,8 @@ struct PlayerSession {
     fall_distance: f64,
     /// Y where the current levitation started (LevitationTrigger).
     levitation_start_y: Option<f64>,
+    /// Tick of the last wind-charge launch (FallAfterExplosion).
+    wind_launch_tick: Option<u64>,
     last_teleport_id: i32,
     awaiting_teleport: Option<(i32, [f64; 3])>,
     loaded: bool,
@@ -15308,6 +15312,7 @@ impl PlayerSession {
             above_ground_ticks: 0,
             fall_distance: 0.0,
             levitation_start_y: None,
+            wind_launch_tick: None,
             last_teleport_id: teleport_id,
             awaiting_teleport: Some((teleport_id, spawn)),
             loaded: false,
@@ -16979,6 +16984,20 @@ fn drain_advancement_triggers(
                                         loot,
                                     )
                                 })
+                        })
+                }
+                // FallAfterExplosionTrigger: falling 7+ after a
+                // wind-charge launch (cause approximated by the
+                // launch marker within the last 10 seconds).
+                "minecraft:fall_after_explosion" => {
+                    location_due
+                        && !player.on_ground
+                        && player.fall_distance
+                            >= criterion["conditions"]["distance"]["y"]["min"]
+                                .as_f64()
+                                .unwrap_or(f64::MAX)
+                        && player.wind_launch_tick.is_some_and(|tick| {
+                            player.server_tick.saturating_sub(tick) <= 200
                         })
                 }
                 "minecraft:avoid_vibration" => sculk_listener_near,
@@ -21720,6 +21739,9 @@ fn apply_pending_player_attacks(
                 writer
                     .send(&play::Clientbound::GameEvent(play::GameEvent { event, param }).encode())
                     .map_err(|error| format!("send game event: {error}"))?;
+            }
+            PendingPlayerAction::WindLaunch => {
+                player.wind_launch_tick = Some(player.server_tick);
             }
             PendingPlayerAction::ClearEffects(effect_id) => {
                 let removed: Vec<i32> = match effect_id {
@@ -41263,6 +41285,11 @@ fn explode_at(
             .sqrt();
         let exposure = explosion_exposure(position, player.position, 0.6, 1.8, is_solid);
         let damage = explosion_damage(radius, distance, exposure);
+        if wind && distance <= radius * 2.0 + 1.0 {
+            world
+                .player_broadcast
+                .queue_action(player.entity_id, PendingPlayerAction::WindLaunch);
+        }
         if damage > 0.0 {
             let dx = player.position[0] - position[0];
             let dz = player.position[2] - position[2];

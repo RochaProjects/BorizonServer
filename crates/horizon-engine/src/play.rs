@@ -15522,6 +15522,9 @@ fn serve_until_disconnect_with_player_data(
         .map(|effect| (effect.id, effect))
         .collect();
     player.health = health;
+    // Rejoining dead must not re-drop loot or re-broadcast the
+    // death message; the death already happened last session.
+    player.death_announced = health <= 0.0;
     player.fire_ticks = fire_ticks;
     player.air = air;
     player.frozen_ticks = frozen_ticks.clamp(0, 140);
@@ -29649,10 +29652,17 @@ fn hurt_player_environmentally(
     damage_name: &str,
     amount: f32,
 ) -> Result<(), String> {
-    if matches!(player.game_mode, 1 | 3) {
+    let damage_types = &world.resources.damage_sources;
+    // Player.isInvulnerableTo: creative/spectator ignore everything
+    // except bypasses_invulnerability (out_of_world, generic_kill),
+    // so /kill still kills a creative player.
+    if matches!(player.game_mode, 1 | 3)
+        && !damage_types
+            .id(damage_name)
+            .is_some_and(|id| damage_types.in_tag(id, "minecraft:bypasses_invulnerability"))
+    {
         return Ok(());
     }
-    let damage_types = &world.resources.damage_sources;
     if player_effect_amplifier(player, "minecraft:fire_resistance").is_some()
         && damage_types
             .id(damage_name)
@@ -29688,7 +29698,12 @@ fn hurt_player_environmentally(
     }
     // Totem of undying: lethal damage with a totem in either hand
     // consumes it, leaves 1 health and grants the vanilla effects.
-    if player.health <= 0.0 && damage_name != "minecraft:out_of_world" {
+    if player.health <= 0.0
+        && !matches!(
+            damage_name,
+            "minecraft:out_of_world" | "minecraft:generic_kill"
+        )
+    {
         let totem_id = world.resources.item_ids.id("minecraft:totem_of_undying");
         let in_hand = totem_id.is_some_and(|id| {
             player

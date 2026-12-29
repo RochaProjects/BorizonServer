@@ -8921,6 +8921,16 @@ impl PlayServer {
             }
             for mob in world.mob_entities.all() {
                 if mob.baby
+                    && !matches!(
+                        mob.kind.as_str(),
+                        "minecraft:zombie"
+                            | "minecraft:husk"
+                            | "minecraft:drowned"
+                            | "minecraft:zombie_villager"
+                            | "minecraft:piglin"
+                            | "minecraft:hoglin"
+                            | "minecraft:zoglin"
+                    )
                     && mob.age_ticks >= 24_000
                     && let Some(definition) = crate::mob_entity::definition(&mob.kind)
                 {

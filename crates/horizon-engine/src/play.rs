@@ -18295,6 +18295,41 @@ fn process_mob_interact(
             };
             world.publish_named_sound(mob.position, sound, 1.0, 1.0)?;
         }
+        // Wolf armor on a tamed wolf (body slot); shears take it
+        // off again, dropped (PlayerShearedEquipmentTrigger).
+        ("minecraft:wolf", "minecraft:wolf_armor")
+            if mob.owner.is_some() && !mob.baby && mob.body_armor.is_none() =>
+        {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world
+                .mob_entities
+                .set_body_armor(target_id, Some("minecraft:wolf_armor".to_owned()));
+            world.publish_named_sound(mob.position, "minecraft:entity.wolf.armor", 1.0, 1.0)?;
+        }
+        ("minecraft:wolf", "minecraft:shears") if mob.body_armor.is_some() => {
+            let armor = mob.body_armor.clone().unwrap_or_default();
+            world.mob_entities.set_body_armor(target_id, None);
+            if let Some(stack) = item_stack_by_name(world, &armor, 1) {
+                let _ = world
+                    .item_entities
+                    .spawn(stack, mob.position, [0.0, 0.2, 0.0]);
+            }
+            player.pending_advancement_triggers.push((
+                "minecraft:player_sheared_equipment",
+                Some("minecraft:wolf".to_owned()),
+                Some(armor),
+                false,
+            ));
+            world.publish_named_sound(
+                mob.position,
+                "minecraft:item.armor.unequip_wolf",
+                1.0,
+                1.0,
+            )?;
+        }
         // HappyGhast.mobInteract: a harness on a bare adult,
         // shears take it off again (dropped).
         ("minecraft:happy_ghast", item)

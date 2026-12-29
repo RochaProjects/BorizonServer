@@ -6111,6 +6111,98 @@ impl PlayServer {
                             });
                         }
                     }
+                    // Allay collecting: seek matching dropped items
+                    // within 32 blocks, pick them up, deliver the
+                    // excess to the liked player.
+                    if mob.kind == "minecraft:allay"
+                        && let Some(held) = mob.held_item.clone()
+                    {
+                        let owner = mob.owner.as_ref().and_then(|name| {
+                            all_players.iter().find(|player| &player.name == name)
+                        });
+                        if mob.held_count > 1
+                            && let Some(owner) = owner
+                        {
+                            let distance = (0..3)
+                                .map(|axis| (owner.position[axis] - mob.position[axis]).powi(2))
+                                .sum::<f64>()
+                                .sqrt();
+                            if distance < 3.0 {
+                                if let Some(stack) =
+                                    item_stack_by_name(world, &held, mob.held_count - 1)
+                                {
+                                    let _ = world.item_entities.spawn(
+                                        stack,
+                                        owner.position,
+                                        [0.0, 0.2, 0.0],
+                                    );
+                                }
+                                let _ = world.publish_named_sound(
+                                    mob.position,
+                                    "minecraft:entity.allay.item_thrown",
+                                    1.0,
+                                    1.0,
+                                );
+                                world
+                                    .mob_entities
+                                    .set_held_item(mob.id, Some(held.clone()), 1);
+                            }
+                        }
+                        let target = world
+                            .item_entities
+                            .all()
+                            .into_iter()
+                            .filter(|item| {
+                                world.resources.item_ids.name(item.stack.item)
+                                    == Some(held.as_str())
+                            })
+                            .min_by(|a, b| {
+                                let da = (0..3)
+                                    .map(|axis| (a.position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                let db = (0..3)
+                                    .map(|axis| (b.position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .filter(|item| {
+                                (0..3)
+                                    .map(|axis| (item.position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>()
+                                    <= 1024.0
+                            });
+                        if let Some(item) = target {
+                            let dx = item.position[0] - mob.position[0];
+                            let dy = item.position[1] - mob.position[1];
+                            let dz = item.position[2] - mob.position[2];
+                            let horizontal = (dx * dx + dz * dz).sqrt();
+                            if horizontal < 1.5 && dy.abs() < 2.0 {
+                                if world.item_entities.remove(item.id) {
+                                    world.mob_entities.set_held_item(
+                                        mob.id,
+                                        Some(held.clone()),
+                                        mob.held_count + item.stack.count,
+                                    );
+                                    let _ = world.publish_named_sound(
+                                        mob.position,
+                                        "minecraft:entity.allay.item_picked_up",
+                                        1.0,
+                                        1.0,
+                                    );
+                                }
+                            } else {
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [
+                                        dx / horizontal.max(0.001) * 0.25,
+                                        dz / horizontal.max(0.001) * 0.25,
+                                    ],
+                                    vertical_velocity: Some(dy.clamp(-0.2, 0.2)),
+                                    jump_velocity: None,
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
+                        }
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
                     // phase runs vanilla's look goals: LookAtPlayer
@@ -15385,6 +15477,22 @@ fn process_mob_interact(
     {
         return open_merchant_menu(writer, player, world, &mob);
     }
+    if held.is_none() && mob.kind == "minecraft:allay" && mob.held_item.is_some() {
+        // Empty-hand right-click takes the held item back.
+        if let Some(stack) = item_stack_by_name(
+            world,
+            mob.held_item.as_deref().unwrap_or_default(),
+            mob.held_count.max(1),
+        ) {
+            let _ = world.item_entities.spawn(
+                stack,
+                [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
+                [0.0, 0.2, 0.0],
+            );
+        }
+        world.mob_entities.set_held_item(target_id, None, 0);
+        return Ok(());
+    }
     let Some(held) = held else {
         return Ok(());
     };
@@ -15719,19 +15827,23 @@ fn process_mob_interact(
             world.mob_entities.heal(target_id, 10.0);
             world.publish_entity_status(target_id, mob.position, 7)?;
         }
-        ("minecraft:allay", "minecraft:amethyst_shard") if mob.owner.is_none() => {
+        ("minecraft:allay", item) if mob.held_item.is_none() => {
+            // Giving an allay an item makes it collect matching
+            // dropped items for the giver (liked player).
             if !creative {
                 player.inventory.consume_hand(hand, player.selected_slot);
                 sync_inventory = true;
             }
+            world
+                .mob_entities
+                .set_held_item(target_id, Some(item.to_owned()), 1);
             world.mob_entities.set_owner(target_id, player.name.clone());
-            world.publish_entity_status(target_id, mob.position, 7)?;
-            player.pending_advancement_triggers.push((
-                "minecraft:tame_animal",
-                Some(mob.kind.clone()),
-                None,
-                false,
-            ));
+            world.publish_named_sound(
+                mob.position,
+                "minecraft:entity.allay.item_given",
+                1.0,
+                1.0,
+            )?;
         }
         ("minecraft:wolf", "minecraft:bone")
         | ("minecraft:cat", "minecraft:cod" | "minecraft:salmon")

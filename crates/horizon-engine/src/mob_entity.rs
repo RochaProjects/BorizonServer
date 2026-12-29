@@ -1880,6 +1880,9 @@ pub(crate) struct MobEntity {
     pub(crate) sniffer_since: u64,
     pub(crate) dig_target: Option<[i32; 3]>,
     pub(crate) sniff_cooldown_until: u64,
+    /// Allay held item name and count (1 is the template it keeps).
+    pub(crate) held_item: Option<String>,
+    pub(crate) held_count: i32,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2314,6 +2317,8 @@ impl MobEntityStore {
                 sniffer_since: 0,
                 dig_target: None,
                 sniff_cooldown_until: 0,
+                held_item: None,
+                held_count: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2459,6 +2464,8 @@ impl MobEntityStore {
                 sniffer_since: 0,
                 dig_target: None,
                 sniff_cooldown_until: 0,
+                held_item: None,
+                held_count: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -3229,6 +3236,14 @@ impl MobEntityStore {
             mob.sniffer_since = since;
             mob.dig_target = dig_target;
             mob.sniff_cooldown_until = cooldown_until;
+        }
+    }
+
+    pub(crate) fn set_held_item(&self, id: i32, item: Option<String>, count: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.held_item = item;
+            mob.held_count = count;
         }
     }
 

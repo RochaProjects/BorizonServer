@@ -492,7 +492,6 @@ impl ItemEntityStore {
         picked
     }
 
-    #[cfg(test)]
     pub(crate) fn remove(&self, id: i32) -> bool {
         self.store
             .lock()

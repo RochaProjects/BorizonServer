@@ -16623,6 +16623,24 @@ fn drain_advancement_triggers(
                     location_due
                         && advancement_conditions_match(&criterion["conditions"], &context, loot)
                 }
+                // TickTrigger fires every tick (recipe root).
+                "minecraft:tick" => location_due,
+                // EffectsChangedTrigger: every listed effect active
+                // (the axolotl-source variant does not grant yet).
+                "minecraft:effects_changed" => {
+                    location_due
+                        && criterion["conditions"]["effects"]
+                            .as_object()
+                            .is_some_and(|effects| {
+                                !effects.is_empty()
+                                    && effects.keys().all(|effect| {
+                                        player
+                                            .active_effects
+                                            .values()
+                                            .any(|active| &active.name == effect)
+                                    })
+                            })
+                }
                 // ConstructBeaconTrigger: level range condition,
                 // carried in the event kind slot.
                 "minecraft:construct_beacon" => events.iter().any(|(event_trigger, kind, _, _)| {

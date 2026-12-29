@@ -21171,6 +21171,16 @@ fn fishing_open_water(world: &PreparedPlayWorld, position: [f64; 3]) -> bool {
     })
 }
 
+/// Enchantment level on a held stack by name (0 when absent).
+fn stack_enchantment_by_name(world: &PreparedPlayWorld, stack: &Stack, name: &str) -> i32 {
+    let id = world
+        .resources
+        .builtin_registries
+        .get("minecraft:enchantment")
+        .and_then(|registry| registry.id(name));
+    PlayerInventory::stack_enchantment_level(stack, id)
+}
+
 fn leap_triggers(distance_squared: f64, on_ground: bool, roll: u64) -> bool {
     on_ground && (4.0..=16.0).contains(&distance_squared) && roll % 5 == 0
 }
@@ -31156,7 +31166,8 @@ fn start_food_use(
             {
                 // Vanilla reel: roll minecraft:gameplay/fishing with
                 // the hook's open-water state (treasure needs open
-                // water). Luck of the Sea luck is not parsed yet.
+                // water), with the rod's Luck of the Sea as luck
+                // (owner luck attribute/effects not added yet).
                 let open_water = fishing_open_water(world, bobber.position);
                 let drops = {
                     let mut random = world
@@ -31166,7 +31177,8 @@ fn start_food_use(
                     world.resources.loot.roll(
                         "minecraft:gameplay/fishing",
                         &mut *random,
-                        0.0,
+                        stack_enchantment_by_name(world, &stack, "minecraft:luck_of_the_sea")
+                            as f32,
                         None,
                         Some(open_water),
                     )
@@ -31231,7 +31243,11 @@ fn start_food_use(
                     .loot_random
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                let lured = 100 + (random.next_double() * 501.0) as u64;
+                // Lure: -5s per level off the lured wait (main:
+                // lure = level * 5 * 20 ticks), floored at 0.
+                let lure = stack_enchantment_by_name(world, &stack, "minecraft:lure") * 100;
+                let lured =
+                    (100 + (random.next_double() * 501.0) as i64 - i64::from(lure)).max(0) as u64;
                 let hooked = 20 + (random.next_double() * 61.0) as u64;
                 (lured, lured + hooked)
             });

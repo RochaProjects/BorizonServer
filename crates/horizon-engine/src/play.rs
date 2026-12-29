@@ -7417,6 +7417,42 @@ impl PlayServer {
                                     Some(held.clone()),
                                     false,
                                 );
+                                // AllayDropItemOnBlockTrigger
+                                // approximation: cake delivered with
+                                // a note block near the allay (liked
+                                // noteblock is not tracked).
+                                if held == "minecraft:cake" {
+                                    let center = BlockPos::new(
+                                        mob.position[0].floor() as i32,
+                                        mob.position[1].floor() as i32,
+                                        mob.position[2].floor() as i32,
+                                    );
+                                    let near_note = (-16..=16).any(|dx| {
+                                        (-4..=4).any(|dy| {
+                                            (-16..=16).any(|dz| {
+                                                block_name_at(
+                                                    world,
+                                                    BlockPos::new(
+                                                        center.x + dx,
+                                                        center.y + dy,
+                                                        center.z + dz,
+                                                    ),
+                                                )
+                                                .as_deref()
+                                                    == Some("minecraft:note_block")
+                                            })
+                                        })
+                                    });
+                                    if near_note {
+                                        world.player_broadcast.queue_trigger(
+                                            owner.entity_id,
+                                            "minecraft:allay_drop_item_on_block",
+                                            Some("minecraft:note_block".to_owned()),
+                                            Some(held.clone()),
+                                            false,
+                                        );
+                                    }
+                                }
                                 world
                                     .mob_entities
                                     .set_held_item(mob.id, Some(held.clone()), 1);
@@ -16946,7 +16982,7 @@ fn drain_advancement_triggers(
                 // ItemUsedOnBlockTrigger: all_of location terms
                 // (block holder set + state, match_tool items;
                 // biome/smokey predicates approximated away).
-                "minecraft:item_used_on_block" => {
+                "minecraft:item_used_on_block" | "minecraft:allay_drop_item_on_block" => {
                     events.iter().any(|(event_trigger, kind, item, _)| {
                         *event_trigger == trigger
                             && kind.as_deref().is_some_and(|encoded| {

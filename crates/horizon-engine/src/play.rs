@@ -21171,6 +21171,36 @@ fn fishing_open_water(world: &PreparedPlayWorld, position: [f64; 3]) -> bool {
     })
 }
 
+/// `FishingHook.retrieve` rod cost: 1 catching, 2 on ground, 3/5
+/// hooking an item/entity (not modelled). Main hand only for now.
+fn damage_fishing_rod(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+    hand: i32,
+    amount: i32,
+) -> Result<(), String> {
+    if player.game_mode == 1 || hand != 0 || amount <= 0 {
+        return Ok(());
+    }
+    {
+        let mut random = world
+            .loot_random
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        player.inventory.damage_hotbar_tool_with_unbreaking(
+            player.selected_slot,
+            amount,
+            world.resources.loot.max_damage("minecraft:fishing_rod"),
+            world.resources.unbreaking_enchantment_id,
+            &mut *random,
+        );
+    }
+    writer
+        .send(&play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode())
+        .map_err(|error| format!("sync inventory after fishing rod damage: {error}"))
+}
+
 /// Enchantment level on a held stack by name (0 when absent).
 fn stack_enchantment_by_name(world: &PreparedPlayWorld, stack: &Stack, name: &str) -> i32 {
     let id = world
@@ -31159,6 +31189,7 @@ fn start_food_use(
                 .into_iter()
                 .find(|projectile| projectile.id == bobber_id);
             world.projectile_entities.remove(bobber_id);
+            let bobber_in_ground = bobber.as_ref().is_some_and(|bobber| bobber.in_ground);
             if let Some(bobber) = bobber
                 && bite.is_some_and(|(start, end)| {
                     bobber.age_ticks >= start && bobber.age_ticks <= end
@@ -31216,33 +31247,10 @@ fn start_food_use(
                     0.5,
                     1.0,
                 )?;
-                // FishingHook.retrieve: catching costs the rod 1
-                // durability (main hand; offhand rod not damaged yet,
-                // ground/entity retrieve costs not modelled).
-                if player.game_mode != 1 && packet.hand == 0 {
-                    let mut random = world
-                        .loot_random
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    player.inventory.damage_hotbar_tool_with_unbreaking(
-                        player.selected_slot,
-                        1,
-                        world.resources.loot.max_damage("minecraft:fishing_rod"),
-                        world.resources.unbreaking_enchantment_id,
-                        &mut *random,
-                    );
-                    drop(random);
-                    writer
-                        .send(
-                            &play::Clientbound::ContainerSetContent(
-                                player.inventory.content_packet(),
-                            )
-                            .encode(),
-                        )
-                        .map_err(|error| {
-                            format!("sync inventory after fishing rod damage: {error}")
-                        })?;
-                }
+                damage_fishing_rod(writer, player, world, packet.hand, 1)?;
+            } else if bobber_in_ground {
+                // Retrieve with the hook on the ground costs 2.
+                damage_fishing_rod(writer, player, world, packet.hand, 2)?;
             }
         } else {
             let yaw = f64::from(player.yaw).to_radians();

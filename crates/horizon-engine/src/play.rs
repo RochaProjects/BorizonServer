@@ -32593,6 +32593,77 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // JukeboxBlock.useItemOn: a music disc goes in and plays;
+    // clicking a loaded jukebox ejects the disc.
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && state.name == "minecraft:jukebox"
+    {
+        use horizon_world::nbt::{Compound, JavaString, Tag};
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        let dimension = runtime
+            .dimension_mut("minecraft:overworld")
+            .expect("the PLAY Overworld is registered");
+        let mut block_entity = hive_block_entity(dimension, pos).unwrap_or_else(|| {
+            let mut fields = Compound::new();
+            fields.insert(
+                JavaString::from("id"),
+                Tag::String(JavaString::from("minecraft:jukebox")),
+            );
+            fields.insert(JavaString::from("x"), Tag::Int(pos.x));
+            fields.insert(JavaString::from("y"), Tag::Int(pos.y));
+            fields.insert(JavaString::from("z"), Tag::Int(pos.z));
+            fields
+        });
+        let stored = block_entity
+            .get(&JavaString::from("RecordItem"))
+            .and_then(|item| world.resources.saved_item_nbt.read(item).ok());
+        let is_disc = held_item
+            .as_deref()
+            .is_some_and(|item| item.contains("music_disc"));
+        if stored.is_none() && is_disc {
+            if let Some(held) = player
+                .inventory
+                .hand(action.hand, player.selected_slot)
+                .cloned()
+            {
+                let mut one = held;
+                one.count = 1;
+                if let Ok(saved) = world.resources.saved_item_nbt.write(&one) {
+                    block_entity.insert(JavaString::from("RecordItem"), saved);
+                    let _ =
+                        dimension.update_block_entities(pos.chunk(), [(pos, Some(block_entity))]);
+                }
+                if player.game_mode != 1 {
+                    player
+                        .inventory
+                        .consume_hand(action.hand, player.selected_slot);
+                }
+                let disc = held_item
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim_start_matches("minecraft:music_disc_");
+                world.publish_named_sound(at, &format!("minecraft:music_disc.{disc}"), 4.0, 1.0)?;
+                drop(runtime);
+                writer
+                    .send(
+                        &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                            .encode(),
+                    )
+                    .map_err(|error| format!("sync inventory after jukebox insert: {error}"))?;
+                return Ok(());
+            }
+        } else if let Some(disc) = stored {
+            block_entity.remove(&JavaString::from("RecordItem"));
+            let _ = dimension.update_block_entities(pos.chunk(), [(pos, Some(block_entity))]);
+            let _ = world.item_entities.spawn(disc, at, [0.0, 0.2, 0.0]);
+            world.publish_named_sound(at, "minecraft:block.jukebox.stop", 1.0, 1.0)?;
+            return Ok(());
+        }
+    }
     // Cauldron interactions: water bucket fills, empty bucket
     // scoops a full water cauldron, glass bottle fills from water,
     // water bottle pours one level. Lava/powder snow buckets fill

@@ -21172,7 +21172,7 @@ fn fishing_open_water(world: &PreparedPlayWorld, position: [f64; 3]) -> bool {
 }
 
 /// `FishingHook.retrieve` rod cost: 1 catching, 2 on ground, 3/5
-/// hooking an item/entity (not modelled). Main hand only for now.
+/// hooking an item/entity (not modelled).
 fn damage_fishing_rod(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -21180,7 +21180,7 @@ fn damage_fishing_rod(
     hand: i32,
     amount: i32,
 ) -> Result<(), String> {
-    if player.game_mode == 1 || hand != 0 || amount <= 0 {
+    if player.game_mode == 1 || amount <= 0 {
         return Ok(());
     }
     {
@@ -21188,7 +21188,8 @@ fn damage_fishing_rod(
             .loot_random
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        player.inventory.damage_hotbar_tool_with_unbreaking(
+        player.inventory.damage_hand_tool_with_unbreaking(
+            hand,
             player.selected_slot,
             amount,
             world.resources.loot.max_damage("minecraft:fishing_rod"),

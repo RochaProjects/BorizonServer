@@ -1904,10 +1904,57 @@ impl PlayerInventory {
         let Ok(selected) = usize::try_from(selected) else {
             return false;
         };
-        if selected >= 9 || base_damage <= 0 {
+        if selected >= 9 {
             return false;
         }
-        let slot = 36 + selected;
+        self.damage_slot_tool_with_unbreaking(
+            36 + selected,
+            base_damage,
+            default_max_damage,
+            unbreaking_id,
+            random,
+        )
+    }
+
+    /// Same `hurtAndBreak` for either hand (0 main hotbar slot,
+    /// 1 offhand slot 45).
+    pub(crate) fn damage_hand_tool_with_unbreaking(
+        &mut self,
+        hand: i32,
+        selected: i16,
+        base_damage: i32,
+        default_max_damage: i32,
+        unbreaking_id: Option<i32>,
+        random: &mut impl RandomSource,
+    ) -> bool {
+        let slot = match hand {
+            0 => match usize::try_from(selected) {
+                Ok(selected) if selected < 9 => 36 + selected,
+                _ => return false,
+            },
+            1 => 45,
+            _ => return false,
+        };
+        self.damage_slot_tool_with_unbreaking(
+            slot,
+            base_damage,
+            default_max_damage,
+            unbreaking_id,
+            random,
+        )
+    }
+
+    fn damage_slot_tool_with_unbreaking(
+        &mut self,
+        slot: usize,
+        base_damage: i32,
+        default_max_damage: i32,
+        unbreaking_id: Option<i32>,
+        random: &mut impl RandomSource,
+    ) -> bool {
+        if base_damage <= 0 || slot >= self.slots.len() {
+            return false;
+        }
         let Some(stack) = self.slots[slot].as_mut() else {
             return false;
         };

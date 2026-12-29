@@ -10391,6 +10391,72 @@ impl PlayServer {
                 }
             }
         }
+        // GiveGiftToHero: villagers near a Hero of the Village
+        // player throw a gift from their profession table now and
+        // then (simplified cadence).
+        if runtime.game_time().rem_euclid(600) == 0 {
+            let heroes: Vec<[f64; 3]> = world
+                .player_broadcast
+                .all()
+                .into_iter()
+                .filter(|player| {
+                    player
+                        .effects
+                        .iter()
+                        .any(|effect| effect.name == "minecraft:hero_of_the_village")
+                })
+                .map(|player| player.position)
+                .collect();
+            if !heroes.is_empty() {
+                for mob in world.mob_entities.all() {
+                    if mob.kind != "minecraft:villager" {
+                        continue;
+                    }
+                    let near = heroes.iter().any(|pos| {
+                        (0..3)
+                            .map(|axis| (pos[axis] - mob.position[axis]).powi(2))
+                            .sum::<f64>()
+                            <= 256.0
+                    });
+                    if !near || (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15) % 3 != 0 {
+                        continue;
+                    }
+                    let profession = if mob.baby {
+                        "baby".to_owned()
+                    } else {
+                        match mob.villager_profession.as_deref() {
+                            None | Some("minecraft:none") | Some("minecraft:nitwit") => {
+                                "unemployed".to_owned()
+                            }
+                            Some(name) => name.trim_start_matches("minecraft:").to_owned(),
+                        }
+                    };
+                    let table = format!("minecraft:gameplay/hero_of_the_village/{profession}_gift");
+                    let drops = {
+                        let mut random = world
+                            .loot_random
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        world
+                            .resources
+                            .loot
+                            .roll(&table, &mut *random, 0.0, None, None)
+                    };
+                    for drop in drops {
+                        if drop.count <= 0 {
+                            continue;
+                        }
+                        if let Ok(stack) = block_loot_stack(&drop, world, mob.position) {
+                            let _ = world.item_entities.spawn(
+                                stack,
+                                [mob.position[0], mob.position[1] + 1.0, mob.position[2]],
+                                [0.0, 0.3, 0.0],
+                            );
+                        }
+                    }
+                }
+            }
+        }
         for mob in world.mob_entities.all() {
             if mob.kind == "minecraft:axolotl"
                 && mob.in_water

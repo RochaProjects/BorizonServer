@@ -16733,6 +16733,15 @@ fn process_mob_interact(
                 1.0,
             )?;
         }
+        ("minecraft:parrot", "minecraft:cookie") => {
+            // Cookies are poisonous to parrots.
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world.publish_entity_status(target_id, mob.position, 3)?;
+            world.mob_entities.remove(target_id);
+        }
         ("minecraft:armadillo", "minecraft:brush") if !mob.baby => {
             // Brushing an armadillo drops a scute (not while rolled
             // up), with a short cooldown.

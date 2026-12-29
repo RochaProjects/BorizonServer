@@ -35543,6 +35543,25 @@ fn sync_mob_entities(
                     )
                     .map_err(|error| format!("send mob body armor: {error}"))?;
             }
+            if mob.kind == "minecraft:allay"
+                && (previous.held_item != mob.held_item || previous.held_count != mob.held_count)
+            {
+                // Vanilla allay shows its held stack in the main hand
+                // (EquipmentSlot.MAINHAND ordinal 0); empty clears it.
+                let stack = mob
+                    .held_item
+                    .as_deref()
+                    .and_then(|item| item_stack_by_name(world, item, mob.held_count.max(1)));
+                writer
+                    .send(
+                        &play::Clientbound::SetEquipment(play::SetEquipment {
+                            id: mob.id,
+                            slots: vec![(0, stack)],
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send allay held item: {error}"))?;
+            }
             if previous.sulfur_content != mob.sulfur_content {
                 let stack = mob
                     .sulfur_content
@@ -35611,7 +35630,12 @@ fn sync_mob_entities(
             _ => None,
         };
         let mut slots: Vec<(u8, Option<horizon_protocol::item::Stack>)> = Vec::new();
-        if let Some(item) = mainhand
+        if mob.kind == "minecraft:allay"
+            && let Some(item) = mob.held_item.as_deref()
+            && let Some(stack) = item_stack_by_name(world, item, mob.held_count.max(1))
+        {
+            slots.push((0, Some(stack)));
+        } else if let Some(item) = mainhand
             && let Some(stack) = item_stack_by_name(world, item, 1)
         {
             slots.push((0, Some(stack)));

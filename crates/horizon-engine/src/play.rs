@@ -32721,6 +32721,189 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // BoneMealItem.useOn: crops advance 2-5 ages, saplings grow
+    // a stage (then a small tree), grass block spreads plants.
+    if held_item.as_deref() == Some("minecraft:bone_meal")
+        && let Some(state) = block_state_at(world, &runtime, pos)
+    {
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        let mut applied = false;
+        if let Some(age) = state
+            .properties
+            .get("age")
+            .and_then(|value| value.parse::<i32>().ok())
+            && matches!(
+                state.name.as_str(),
+                "minecraft:wheat"
+                    | "minecraft:carrots"
+                    | "minecraft:potatoes"
+                    | "minecraft:beetroots"
+                    | "minecraft:nether_wart"
+                    | "minecraft:cocoa"
+                    | "minecraft:sweet_berry_bush"
+            )
+        {
+            let max_age = match state.name.as_str() {
+                "minecraft:beetroots" | "minecraft:nether_wart" | "minecraft:cocoa" => 3,
+                _ => 7,
+            };
+            if age < max_age {
+                let mut next = state.clone();
+                next.properties
+                    .insert("age".into(), (age + 3).min(max_age).to_string());
+                if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                    runtime
+                        .dimension_mut("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered")
+                        .resident_mut()
+                        .set_block(&world.resources.behaviours, pos, state_id, 3);
+                    applied = true;
+                }
+            }
+        } else if state.name.ends_with("_sapling") {
+            let stage = state
+                .properties
+                .get("stage")
+                .and_then(|value| value.parse::<i32>().ok())
+                .unwrap_or(0);
+            if stage == 0 {
+                let mut next = state.clone();
+                next.properties.insert("stage".into(), "1".into());
+                if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                    runtime
+                        .dimension_mut("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered")
+                        .resident_mut()
+                        .set_block(&world.resources.behaviours, pos, state_id, 3);
+                    applied = true;
+                }
+            } else {
+                // Small tree: trunk of the sapling's log + leaf blob.
+                let wood = state
+                    .name
+                    .trim_start_matches("minecraft:")
+                    .trim_end_matches("_sapling")
+                    .to_owned();
+                let log = format!("minecraft:{wood}_log");
+                let leaves = format!("minecraft:{wood}_leaves");
+                let dimension = runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered");
+                let mut place =
+                    |dimension: &mut horizon_world::world_runtime::WorldDimension<'_>,
+                     at: BlockPos,
+                     name: &str| {
+                        let block = horizon_world::chunk::BlockState {
+                            name: name.to_owned(),
+                            properties: Default::default(),
+                        };
+                        if let Some(state_id) = world.resources.registry.id(&block) {
+                            dimension.resident_mut().set_block(
+                                &world.resources.behaviours,
+                                at,
+                                state_id,
+                                3,
+                            );
+                        }
+                    };
+                for dy in 0..4 {
+                    place(dimension, BlockPos::new(pos.x, pos.y + dy, pos.z), &log);
+                }
+                for dy in 2..5 {
+                    let radius: i32 = if dy == 4 { 1 } else { 2 };
+                    for dx in -radius..=radius {
+                        for dz in -radius..=radius {
+                            if dx == 0 && dz == 0 && dy < 4 {
+                                continue;
+                            }
+                            if dx.abs() == radius && dz.abs() == radius && dy != 3 {
+                                continue;
+                            }
+                            place(
+                                dimension,
+                                BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz),
+                                &leaves,
+                            );
+                        }
+                    }
+                }
+                applied = true;
+            }
+        } else if state.name == "minecraft:grass_block" {
+            // Spread short grass/flowers on top of nearby grass.
+            let dimension = runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the PLAY Overworld is registered");
+            for dx in -2..=2 {
+                for dz in -2..=2 {
+                    let ground = BlockPos::new(pos.x + dx, pos.y, pos.z + dz);
+                    let above = BlockPos::new(pos.x + dx, pos.y + 1, pos.z + dz);
+                    let ground_name = world
+                        .resources
+                        .registry
+                        .state(dimension.resident().level().block_state(ground))
+                        .map(|block| block.name.clone());
+                    let above_name = world
+                        .resources
+                        .registry
+                        .state(dimension.resident().level().block_state(above))
+                        .map(|block| block.name.clone());
+                    if ground_name.as_deref() == Some("minecraft:grass_block")
+                        && above_name.as_deref() == Some("minecraft:air")
+                        && (dx * 7 + dz * 13).rem_euclid(3) == 0
+                    {
+                        let plant = horizon_world::chunk::BlockState {
+                            name: if (dx + dz).rem_euclid(5) == 0 {
+                                "minecraft:dandelion".to_owned()
+                            } else {
+                                "minecraft:short_grass".to_owned()
+                            },
+                            properties: Default::default(),
+                        };
+                        if let Some(state_id) = world.resources.registry.id(&plant) {
+                            dimension.resident_mut().set_block(
+                                &world.resources.behaviours,
+                                above,
+                                state_id,
+                                3,
+                            );
+                            applied = true;
+                        }
+                    }
+                }
+            }
+        }
+        if applied {
+            if player.game_mode != 1 {
+                player
+                    .inventory
+                    .consume_hand(action.hand, player.selected_slot);
+            }
+            world.publish_particle(
+                "minecraft:happy_villager".to_owned(),
+                at,
+                [0.5, 0.5, 0.5],
+                0.0,
+                15,
+            );
+            let changes = runtime.take_block_changes();
+            let events = runtime.take_level_events();
+            drop(runtime);
+            world.publish_block_changes(changes)?;
+            world.publish_level_events(events)?;
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| format!("sync inventory after bone meal: {error}"))?;
+            return Ok(());
+        }
+    }
     // PumpkinBlock.useItemOn with shears: carve it, dropping
     // 4 pumpkin seeds, facing the player.
     if held_item.as_deref() == Some("minecraft:shears")

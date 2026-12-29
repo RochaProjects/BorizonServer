@@ -21669,6 +21669,8 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
                     &[CmdArg("tool", 14, &[], &[])],
                 )],
             ),
+            CmdLit("fish", &[CmdArg("targetPos", 10, &[], &[])]),
+            CmdLit("kill", &[CmdArg("target", 6, &[1], &[])]),
         ],
     ),
     // /playsound <sound> [source [targets [pos [volume [pitch
@@ -24705,6 +24707,35 @@ fn handle_chat_command(
                             _ => None,
                         }
                     }
+                    Some("fish") => Some((
+                        4,
+                        player.position,
+                        "minecraft:gameplay/fishing".to_owned(),
+                    )),
+                    Some("kill") => args.get(2).and_then(|target| {
+                        parse_selector(target).and_then(|selector| {
+                            world
+                                .mob_entities
+                                .all()
+                                .into_iter()
+                                .find(|mob| {
+                                    selector
+                                        .type_filter
+                                        .as_deref()
+                                        .is_none_or(|kind| kind == mob.kind)
+                                })
+                                .map(|mob| {
+                                    (
+                                        5,
+                                        mob.position,
+                                        format!(
+                                            "minecraft:entities/{}",
+                                            mob.kind.trim_start_matches("minecraft:")
+                                        ),
+                                    )
+                                })
+                        })
+                    }),
                     Some("mine") => {
                         let origin = player.position;
                         let coords: Option<Vec<f64>> = args
@@ -24888,6 +24919,8 @@ fn handle_chat_command(
                                 match mode {
                                     2 => "Inserted",
                                     3 => "Mined",
+                                    4 => "Fished",
+                                    5 => "Killed for",
                                     _ => "Spawned",
                                 }
                             )

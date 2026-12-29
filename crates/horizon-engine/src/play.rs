@@ -43120,10 +43120,24 @@ mod tests {
             .iter()
             .map(|child| tree.nodes[*child as usize].name.as_str())
             .collect();
-        assert_eq!(modifiers, ["run", "as", "at"]);
+        assert_eq!(
+            modifiers,
+            [
+                "run",
+                "as",
+                "at",
+                "positioned",
+                "rotated",
+                "if",
+                "unless",
+                "anchored",
+                "align",
+                "facing"
+            ]
+        );
         let run = &tree.nodes[execute.children[0] as usize];
         assert_eq!(run.redirect, Some(0));
-        for modifier in &execute.children[1..] {
+        for modifier in &execute.children[1..3] {
             let modifier = &tree.nodes[*modifier as usize];
             let targets = &tree.nodes[modifier.children[0] as usize];
             assert_eq!(targets.parser, Some((6, vec![0])));

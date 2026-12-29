@@ -21577,6 +21577,7 @@ fn command_tree() -> play::Commands {
                     for (branch, arg_name, parser, properties) in [
                         ("loaded", "pos", 8, Vec::new()),
                         ("entity", "targets", 6, vec![0]),
+                        ("dimension", "dimension", 36, Vec::new()),
                     ] {
                         let branch_node = nodes.len() as i32;
                         nodes.push(command_node(1, branch, None, None));
@@ -21937,6 +21938,19 @@ fn handle_chat_command(
                                 }
                             };
                             if exists == negate {
+                                allowed = false;
+                            }
+                            i += 3;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"dimension")
+                                && i + 2 < modifiers.len() =>
+                        {
+                            // Only the Overworld is modelled as an
+                            // execution dimension so far.
+                            let negate = modifiers[i] == "unless";
+                            let matches_dimension = modifiers[i + 2] == "minecraft:overworld";
+                            if matches_dimension == negate {
                                 allowed = false;
                             }
                             i += 3;

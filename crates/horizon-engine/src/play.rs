@@ -32721,6 +32721,78 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // SweetBerryBushBlock / CaveVines harvest: age 2-3 bush drops
+    // 1-2 berries (2-3 at age 3) and resets to age 1; cave vines
+    // with berries drop one glow berry and lose the berries.
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && (state.name == "minecraft:sweet_berry_bush"
+            || state.name == "minecraft:cave_vines"
+            || state.name == "minecraft:cave_vines_plant")
+    {
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        if state.name == "minecraft:sweet_berry_bush" {
+            let age = state
+                .properties
+                .get("age")
+                .and_then(|value| value.parse::<i32>().ok())
+                .unwrap_or(0);
+            if age >= 2 {
+                let count = if age >= 3 { 3 } else { 2 };
+                if let Some(stack) = item_stack_by_name(world, "minecraft:sweet_berries", count) {
+                    let _ = world.item_entities.spawn(stack, at, [0.0, 0.2, 0.0]);
+                }
+                let mut next = state.clone();
+                next.properties.insert("age".into(), "1".into());
+                if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                    runtime
+                        .dimension_mut("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered")
+                        .resident_mut()
+                        .set_block(&world.resources.behaviours, pos, state_id, 3);
+                }
+                world.publish_named_sound(
+                    at,
+                    "minecraft:block.sweet_berry_bush.pick_berries",
+                    1.0,
+                    1.0,
+                )?;
+                let changes = runtime.take_block_changes();
+                let events = runtime.take_level_events();
+                drop(runtime);
+                world.publish_block_changes(changes)?;
+                world.publish_level_events(events)?;
+                return Ok(());
+            }
+        } else if state
+            .properties
+            .get("berries")
+            .is_some_and(|value| value == "true")
+        {
+            if let Some(stack) = item_stack_by_name(world, "minecraft:glow_berries", 1) {
+                let _ = world.item_entities.spawn(stack, at, [0.0, 0.2, 0.0]);
+            }
+            let mut next = state.clone();
+            next.properties.insert("berries".into(), "false".into());
+            if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+            }
+            world.publish_named_sound(at, "minecraft:block.cave_vines.pick_berries", 1.0, 1.0)?;
+            let changes = runtime.take_block_changes();
+            let events = runtime.take_level_events();
+            drop(runtime);
+            world.publish_block_changes(changes)?;
+            world.publish_level_events(events)?;
+            return Ok(());
+        }
+    }
     // TntBlock.useItemOn: flint and steel / fire charge primes
     // the TNT (80-tick fuse, explosion radius 4).
     if matches!(

@@ -28201,6 +28201,106 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after hive harvest: {error}"))?;
         return Ok(());
     }
+    // WeatheringCopperGolemStatueBlock.useItemOn: an axe scrapes a
+    // weathered statue one oxidation stage; on the unoxidized statue
+    // it turns back into a copper golem at the block's feet, facing
+    // as the statue does (waterlogged statues leave water behind).
+    if held_item
+        .as_deref()
+        .is_some_and(|item| item.ends_with("_axe"))
+        && let Some(state) = block_state_at(world, &runtime, pos)
+        && matches!(
+            state.name.as_str(),
+            "minecraft:copper_golem_statue"
+                | "minecraft:exposed_copper_golem_statue"
+                | "minecraft:weathered_copper_golem_statue"
+                | "minecraft:oxidized_copper_golem_statue"
+        )
+    {
+        let axe = held_item.clone().unwrap_or_default();
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y),
+            f64::from(pos.z) + 0.5,
+        ];
+        if state.name == "minecraft:copper_golem_statue" {
+            let yaw = match state.properties.get("facing").map(String::as_str) {
+                Some("west") => 90.0,
+                Some("north") => 180.0,
+                Some("east") => 270.0,
+                _ => 0.0,
+            };
+            let waterlogged = state
+                .properties
+                .get("waterlogged")
+                .is_some_and(|value| value == "true");
+            if let Some(definition) = crate::mob_entity::definition("minecraft:copper_golem") {
+                let id = world
+                    .mob_entities
+                    .spawn(definition, at, yaw, definition.max_health)?;
+                world.mob_entities.set_persistent(id);
+            }
+            let replacement = horizon_world::chunk::BlockState {
+                name: if waterlogged {
+                    "minecraft:water".to_owned()
+                } else {
+                    "minecraft:air".to_owned()
+                },
+                properties: Default::default(),
+            };
+            if let Some(state_id) = world.resources.registry.id(&replacement) {
+                runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+            }
+            world.publish_named_sound(at, "minecraft:entity.copper_golem.spawn", 1.0, 1.0)?;
+        } else {
+            let mut scraped = state.clone();
+            scraped.name = match state.name.as_str() {
+                "minecraft:oxidized_copper_golem_statue" => {
+                    "minecraft:weathered_copper_golem_statue".to_owned()
+                }
+                "minecraft:weathered_copper_golem_statue" => {
+                    "minecraft:exposed_copper_golem_statue".to_owned()
+                }
+                _ => "minecraft:copper_golem_statue".to_owned(),
+            };
+            if let Some(state_id) = world.resources.registry.id(&scraped) {
+                runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+            }
+            world.publish_named_sound(at, "minecraft:item.axe.scrape", 1.0, 1.0)?;
+        }
+        if player.game_mode != 1 && action.hand == 0 {
+            let mut random = world
+                .loot_random
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            player.inventory.damage_hotbar_tool_with_unbreaking(
+                player.selected_slot,
+                1,
+                world.resources.loot.max_damage(&axe),
+                world.resources.unbreaking_enchantment_id,
+                &mut *random,
+            );
+        }
+        let changes = runtime.take_block_changes();
+        let events = runtime.take_level_events();
+        drop(runtime);
+        world.publish_block_changes(changes)?;
+        world.publish_level_events(events)?;
+        writer
+            .send(
+                &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
+            )
+            .map_err(|error| format!("sync inventory after statue use: {error}"))?;
+        return Ok(());
+    }
     let dimension = runtime
         .dimension_mut("minecraft:overworld")
         .expect("the Play Overworld is registered");

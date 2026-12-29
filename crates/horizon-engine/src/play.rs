@@ -4324,11 +4324,11 @@ impl PlayServer {
             .map(|mob| (mob.kind.clone(), mob.position))
             .collect();
         // Prey positions for hunting steering, by entity ID.
-        let prey_positions: Vec<(i32, String, [f64; 3])> = world
+        let prey_positions: Vec<(i32, String, [f64; 3], bool)> = world
             .mob_entities
             .all()
             .iter()
-            .map(|mob| (mob.id, mob.kind.clone(), mob.position))
+            .map(|mob| (mob.id, mob.kind.clone(), mob.position, mob.owner.is_some()))
             .collect();
         // Every mob with its hostility, for passive AvoidEntityGoal
         // threats (a rabbit flees wolves and monsters, creeper included,
@@ -4531,6 +4531,51 @@ impl PlayServer {
                         world
                             .mob_entities
                             .set_interested(mob.id, beg_target.is_some());
+                    }
+                    // Fox.SleepGoal (priority 7): nap by day in shelter
+                    // (no sky light at the head) with nothing alertable
+                    // within 12 blocks; waking is immediate when that
+                    // stops holding. Countdown after waking is not
+                    // modeled.
+                    let fox_can_sleep = mob.kind == "minecraft:fox"
+                        && day_time < 12_000
+                        && !mob.defending
+                        && mob.prey_target.is_none()
+                        && mob.age_ticks >= mob.frightened_until
+                        && sky_light_at_pos(BlockPos::new(
+                            mob.position[0].floor() as i32,
+                            (mob.position[1] + mob.height).floor() as i32,
+                            mob.position[2].floor() as i32,
+                        )) < 15
+                        && !prey_positions.iter().any(|(id, kind, position, tamed)| {
+                            *id != mob.id
+                                && kind != "minecraft:fox"
+                                && (position[1] - mob.position[1]).abs() <= 6.0
+                                && (0..3)
+                                    .map(|axis| (position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>()
+                                    <= 144.0
+                                && !(matches!(
+                                    kind.as_str(),
+                                    "minecraft:wolf"
+                                        | "minecraft:cat"
+                                        | "minecraft:parrot"
+                                        | "minecraft:nautilus"
+                                ) && *tamed)
+                        })
+                        && !all_players.iter().any(|player| {
+                            !matches!(player.game_mode, 1 | 3)
+                                && player.pose != PlayerPose::Crouching
+                                && (player.position[1] - mob.position[1]).abs() <= 6.0
+                                && (0..3)
+                                    .map(|axis| {
+                                        (player.position[axis] - mob.position[axis]).powi(2)
+                                    })
+                                    .sum::<f64>()
+                                    <= 144.0
+                        });
+                    if mob.kind == "minecraft:fox" && mob.sleeping && !fox_can_sleep {
+                        world.mob_entities.set_sleeping(mob.id, false);
                     }
                     // Villager panic: flee the nearest sensed hostile
                     // (per-species acceptable distance from
@@ -4799,8 +4844,8 @@ impl PlayServer {
                     if let Some((_, prey_kind, prey_position)) = mob.prey_target.and_then(|id| {
                         prey_positions
                             .iter()
-                            .find(|(prey_id, _, _)| *prey_id == id)
-                            .map(|(_, kind, position)| (id, kind.clone(), *position))
+                            .find(|(prey_id, _, _, _)| *prey_id == id)
+                            .map(|(_, kind, position, _)| (id, kind.clone(), *position))
                     }) {
                         let dx = prey_position[0] - mob.position[0];
                         let dz = prey_position[2] - mob.position[2];
@@ -4914,6 +4959,17 @@ impl PlayServer {
                             vertical_velocity: None,
                             jump_velocity: None,
                             yaw: (-dx).atan2(dz).to_degrees() as f32,
+                        });
+                    }
+                    if fox_can_sleep {
+                        if !mob.sleeping {
+                            world.mob_entities.set_sleeping(mob.id, true);
+                        }
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            vertical_velocity: None,
+                            jump_velocity: None,
+                            yaw: mob.yaw,
                         });
                     }
                     // Passive wander: a deterministic heading per mob per
@@ -33733,6 +33789,18 @@ fn send_mob_metadata(
             entity_data::serializer::INT,
             EntityDataValue::Int(i32::from(mob.llama_variant)),
         ));
+    }
+    if mob.kind == "minecraft:fox" {
+        // Fox.DATA_FLAGS_ID (19): sleeping 32, defending 128.
+        let flags =
+            |m: &MobEntity| (if m.sleeping { 32 } else { 0 }) | (if m.defending { 128 } else { 0 });
+        if previous.map_or(flags(mob) != 0, |prev| flags(prev) != flags(mob)) {
+            values.push((
+                19,
+                entity_data::serializer::BYTE,
+                EntityDataValue::Byte(flags(mob) as i8),
+            ));
+        }
     }
     if matches!(mob.kind.as_str(), "minecraft:wolf" | "minecraft:cat") {
         // TamableAnimal.DATA_FLAGS_ID: sitting 0x01, tamed 0x04.

@@ -1821,6 +1821,8 @@ pub(crate) struct MobEntity {
     /// Silverfish wake-up countdown end (`SilverfishWakeUpFriendsGoal`
     /// fires 20 ticks after a hit); 0 = not counting. Runtime only.
     pub(crate) wake_at: u64,
+    /// Fox `SLEEPING` flag (`Fox.SleepGoal` daytime nap in shelter).
+    pub(crate) sleeping: bool,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2220,6 +2222,7 @@ impl MobEntityStore {
                 eat_until: 0,
                 interested: false,
                 wake_at: 0,
+                sleeping: false,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2330,6 +2333,7 @@ impl MobEntityStore {
                 eat_until: 0,
                 interested: false,
                 wake_at: 0,
+                sleeping: false,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2955,6 +2959,13 @@ impl MobEntityStore {
             if wake_at == 0 || mob.wake_at == 0 {
                 mob.wake_at = wake_at;
             }
+        }
+    }
+
+    pub(crate) fn set_sleeping(&self, id: i32, sleeping: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.sleeping = sleeping;
         }
     }
 

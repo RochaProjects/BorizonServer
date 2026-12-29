@@ -10469,17 +10469,68 @@ impl PlayServer {
                 world.publish_named_sound(mob.position, "minecraft:entity.cat.hiss", 1.0, 1.0)?;
             }
         }
-        // Copper golems oxidize over time; fully oxidized they
-        // become statues.
+        // Copper golems oxidize over time unless waxed; fully
+        // oxidized they become a statue block (random pose, facing
+        // from yaw), dropping what they carry.
         for mob in world.mob_entities.all() {
             if mob.kind == "minecraft:copper_golem"
+                && !mob.golem_waxed
                 && mob.wool_color < 3
                 && mob.age_ticks > 0
                 && mob.age_ticks % 50_000 == 0
             {
-                world
-                    .mob_entities
-                    .set_wool_color(mob.id, mob.wool_color + 1);
+                let stage = mob.wool_color + 1;
+                world.mob_entities.set_wool_color(mob.id, stage);
+                if stage >= 3 {
+                    let feet = BlockPos::new(
+                        mob.position[0].floor() as i32,
+                        mob.position[1].floor() as i32,
+                        mob.position[2].floor() as i32,
+                    );
+                    let facing = ["south", "west", "north", "east"]
+                        [((f64::from(mob.yaw) / 90.0 + 0.5).floor() as i32 & 3) as usize];
+                    let pose = ["standing", "sitting", "running", "star"]
+                        [((mob.uuid as u64) % 4) as usize];
+                    let state = horizon_world::chunk::BlockState {
+                        name: "minecraft:oxidized_copper_golem_statue".to_owned(),
+                        properties: [
+                            ("facing".to_owned(), facing.to_owned()),
+                            ("copper_golem_pose".to_owned(), pose.to_owned()),
+                            ("waterlogged".to_owned(), "false".to_owned()),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    };
+                    if let Some(state_id) = world.resources.registry.id(&state) {
+                        let mut runtime = world
+                            .runtime
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if let Some(dimension) = runtime.dimension_mut("minecraft:overworld") {
+                            dimension.resident_mut().set_block(
+                                &world.resources.behaviours,
+                                feet,
+                                state_id,
+                                3,
+                            );
+                        }
+                        drop(runtime);
+                        if let Some(held) = &mob.golem_held {
+                            let _ = world.item_entities.spawn(
+                                held.clone(),
+                                mob.position,
+                                [0.0, 0.2, 0.0],
+                            );
+                        }
+                        world.mob_entities.remove(mob.id);
+                        world.publish_named_sound(
+                            mob.position,
+                            "minecraft:entity.copper_golem_become_statue",
+                            1.0,
+                            1.0,
+                        )?;
+                    }
+                }
             }
         }
         tick_copper_golems(world)?;
@@ -17310,6 +17361,30 @@ fn process_mob_interact(
                 .mob_entities
                 .set_body_armor(target_id, Some(item.to_owned()));
             world.publish_named_sound(mob.position, "minecraft:entity.nautilus.armor", 1.0, 1.0)?;
+        }
+        // CopperGolem.mobInteract: honeycomb waxes, an axe scrapes
+        // wax or one oxidation stage, empty hand throws the carried
+        // stack back (handled in the empty-hand branch below via
+        // golem_held).
+        ("minecraft:copper_golem", "minecraft:honeycomb") if !mob.golem_waxed => {
+            if !creative {
+                player.inventory.consume_hand(hand, player.selected_slot);
+                sync_inventory = true;
+            }
+            world.mob_entities.set_golem_waxed(target_id, true);
+            world.publish_named_sound(mob.position, "minecraft:item.honeycomb.wax_on", 1.0, 1.0)?;
+        }
+        ("minecraft:copper_golem", item)
+            if item.ends_with("_axe") && (mob.golem_waxed || mob.wool_color > 0) =>
+        {
+            if mob.golem_waxed {
+                world.mob_entities.set_golem_waxed(target_id, false);
+            } else {
+                world
+                    .mob_entities
+                    .set_wool_color(target_id, mob.wool_color - 1);
+            }
+            world.publish_named_sound(mob.position, "minecraft:item.axe.scrape", 1.0, 1.0)?;
         }
         (kind, "minecraft:saddle") if is_mountable(kind) && !mob.saddled && !mob.baby => {
             if !creative {

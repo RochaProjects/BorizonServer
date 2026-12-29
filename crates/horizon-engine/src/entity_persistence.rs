@@ -1172,6 +1172,7 @@ mod tests {
                 Some(Tag::String(kind)) if kind.to_string().ok().as_deref() == Some("snow") => 1,
                 _ => 0,
             },
+            golem_waxed: false,
         };
         let saved = encode_mob(&mob, Some(&raw), &nbt);
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

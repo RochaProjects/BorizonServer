@@ -2038,6 +2038,8 @@ pub(crate) struct MobEntity {
     pub(crate) golem_interact_ticks: i32,
     /// Fox variant (`Fox.Type`): 0 red, 1 snow.
     pub(crate) fox_variant: u8,
+    /// Copper golem waxed (honeycomb): oxidation stops.
+    pub(crate) golem_waxed: bool,
 }
 
 /// `Fox.addTrustedEntity`: the first free slot, and once both are
@@ -2353,6 +2355,7 @@ impl MobEntityStore {
                 golem_cooldown_until: 0,
                 golem_interact_ticks: 0,
                 fox_variant: 0,
+                golem_waxed: false,
                 eat_until: 0,
                 interested: false,
                 wake_at: 0,
@@ -2520,6 +2523,7 @@ impl MobEntityStore {
                 golem_cooldown_until: 0,
                 golem_interact_ticks: 0,
                 fox_variant: 0,
+                golem_waxed: false,
                 eat_until: 0,
                 interested: false,
                 wake_at: 0,
@@ -2701,6 +2705,13 @@ impl MobEntityStore {
             mob.golem_visited = visited;
             mob.golem_cooldown_until = cooldown_until;
             mob.golem_interact_ticks = interact_ticks;
+        }
+    }
+
+    pub(crate) fn set_golem_waxed(&self, id: i32, waxed: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.golem_waxed = waxed;
         }
     }
 

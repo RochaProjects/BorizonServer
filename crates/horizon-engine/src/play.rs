@@ -8998,6 +8998,15 @@ impl PlayServer {
                         1.0,
                         1.0,
                     )?;
+                    if let Some(nearest) = nearest_target(mob.position, 32.0) {
+                        world.player_broadcast.queue_trigger(
+                            nearest.entity_id,
+                            "minecraft:cured_zombie_villager",
+                            None,
+                            None,
+                            false,
+                        );
+                    }
                 }
             }
             if mob.kind == "minecraft:enderman" && mob.in_water && mob.age_ticks % 20 == 0 {
@@ -16614,6 +16623,23 @@ fn drain_advancement_triggers(
                     location_due
                         && advancement_conditions_match(&criterion["conditions"], &context, loot)
                 }
+                // ConstructBeaconTrigger: level range condition,
+                // carried in the event kind slot.
+                "minecraft:construct_beacon" => events.iter().any(|(event_trigger, kind, _, _)| {
+                    *event_trigger == trigger
+                        && kind
+                            .as_deref()
+                            .and_then(|level| level.parse::<i64>().ok())
+                            .is_some_and(|level| {
+                                let condition = &criterion["conditions"]["level"];
+                                if let Some(exact) = condition.as_i64() {
+                                    level == exact
+                                } else {
+                                    level >= condition["min"].as_i64().unwrap_or(0)
+                                        && level <= condition["max"].as_i64().unwrap_or(i64::MAX)
+                                }
+                            })
+                }),
                 // EnterBlockTrigger: block at the player's feet
                 // (water for boats, powder snow, end gateway).
                 "minecraft:enter_block" => {
@@ -29139,6 +29165,12 @@ fn start_food_use(
                     r if r < 0.96 => "minecraft:saddle",
                     _ => "minecraft:leather_boots",
                 };
+                player.pending_advancement_triggers.push((
+                    "minecraft:fishing_rod_hooked",
+                    None,
+                    Some(loot.to_owned()),
+                    false,
+                ));
                 if let Some(stack) = item_stack_by_name(world, loot, 1) {
                     let toward = [
                         (player.position[0] - bobber.position[0]) * 0.1,
@@ -37136,6 +37168,13 @@ fn tick_beacons(world: &PreparedPlayWorld) {
             if dist > range {
                 continue;
             }
+            world.player_broadcast.queue_trigger(
+                player.entity_id,
+                "minecraft:construct_beacon",
+                Some(level.to_string()),
+                None,
+                false,
+            );
             if let Some(primary) = primary
                 && let Some(name) = world.resources.mob_effect_ids.name(primary)
             {

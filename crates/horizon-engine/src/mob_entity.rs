@@ -1888,6 +1888,10 @@ pub(crate) struct MobEntity {
     pub(crate) peek_until: u64,
     /// Warden anger 0..=150 (angry at 80). Runtime only.
     pub(crate) anger: i32,
+    /// Witch drinking: kind (1 healing, 2 fire resistance,
+    /// 3 water breathing) and finish tick. Runtime only.
+    pub(crate) drink_kind: u8,
+    pub(crate) drink_until: u64,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2327,6 +2331,8 @@ impl MobEntityStore {
                 peek: 0,
                 peek_until: 0,
                 anger: 0,
+                drink_kind: 0,
+                drink_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2477,6 +2483,8 @@ impl MobEntityStore {
                 peek: 0,
                 peek_until: 0,
                 anger: 0,
+                drink_kind: 0,
+                drink_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -3270,6 +3278,21 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.anger = anger.clamp(0, 150);
+        }
+    }
+
+    pub(crate) fn set_drink(&self, id: i32, kind: u8, until: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.drink_kind = kind;
+            mob.drink_until = until;
+        }
+    }
+
+    pub(crate) fn set_fire_ticks(&self, id: i32, ticks: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.fire_ticks = ticks;
         }
     }
 

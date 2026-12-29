@@ -9305,6 +9305,49 @@ impl PlayServer {
                 world.mob_entities.heal(mob.id, 1.0);
             }
         }
+        // Witch drinking potions: healing when hurt, fire
+        // resistance while burning, water breathing in water;
+        // 32-tick drink, then the effect lands.
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:witch" {
+                continue;
+            }
+            if mob.drink_kind != 0 {
+                if mob.age_ticks >= mob.drink_until {
+                    match mob.drink_kind {
+                        1 => {
+                            world.mob_entities.heal(mob.id, 4.0);
+                        }
+                        2 => world.mob_entities.set_fire_ticks(mob.id, 0),
+                        _ => {}
+                    }
+                    world.mob_entities.set_drink(mob.id, 0, 0);
+                }
+                continue;
+            }
+            let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+            let kind = if mob.in_water && roll % 100 < 15 {
+                3
+            } else if mob.fire_ticks > 0 && roll % 100 < 15 {
+                2
+            } else if mob.health < mob.max_health && roll % 100 < 5 {
+                1
+            } else {
+                0
+            };
+            if kind != 0 {
+                world
+                    .mob_entities
+                    .set_drink(mob.id, kind, mob.age_ticks + 32);
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.witch.drink",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        }
         // Warden anger: decays 1 per second; a non-sneaking
         // survival player within 16 blocks is sniffed out (+10
         // every 5 seconds with the sniff sound).
@@ -15110,6 +15153,24 @@ fn process_player_attack(
                     .set_playing_dead(target_id, mob.age_ticks + 200);
             }
         }
+    }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:guardian" | "minecraft:elder_guardian"
+    ) && !outcome.died
+    {
+        // Guardian spikes: 2 thorns damage to a melee attacker.
+        world.player_broadcast.queue_attack(
+            attacker.entity_id,
+            PendingPlayerAttack {
+                damage: 2.0,
+                source_yaw: mob.yaw,
+                damage_name: "minecraft:thorns".into(),
+                attacker_name: None,
+                effect: None,
+                knockback: [0.0; 3],
+            },
+        );
     }
     if mob.kind == "minecraft:warden" && !outcome.died {
         // Being hurt angers the warden (+35).

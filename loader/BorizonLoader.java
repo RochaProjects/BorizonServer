@@ -30,7 +30,10 @@ import javax.tools.*;
  *   BORIZON_GITHUB_REPO  owner/repo (padrão: RochaProjects/BorizonServer)
  *   BORIZON_ASSET_BASE   URL base alternativa dos assets (espelho/teste);
  *                        aceita https://, http:// e file://
- * Args depois de "--" vão direto para o binário do servidor.
+ * Args depois de "--" vão direto para o binário do servidor. Qualquer outro
+ * arg desconhecido (ex.: "nogui", que painéis/hosts de Minecraft acrescentam
+ * ao startup) é ignorado com aviso: o engine recusa arg desconhecido e a
+ * porta vai pelo server.properties, nunca por argv.
  */
 public final class BorizonLoader {
     static final String MC_DEFAULT = "26.3";
@@ -720,15 +723,23 @@ public final class BorizonLoader {
 
     void parseArgs(String[] args) {
         boolean passthrough = false;
-        for (String arg : args) {
+        for (int i = 0; i < args.length; i++) {
+            String arg = args[i];
             if (passthrough) { serverArgs.add(arg); continue; }
             switch (arg) {
                 case "--" -> passthrough = true;
                 case "--force-update" -> force = true;
+                // Painéis/hosts de Minecraft acrescentam "nogui" ao startup
+                // do jar; o Borizon não tem GUI, então é só ignorar.
+                case "nogui", "--nogui", "gui", "--gui" -> { }
+                case "--port" -> {
+                    if (i + 1 < args.length) port = args[++i];
+                }
                 default -> {
                     if (arg.startsWith("--version=")) version = arg.substring(10);
                     else if (arg.startsWith("--port=")) port = arg.substring(7);
-                    else serverArgs.add(arg);
+                    else log("argumento ignorado: " + arg
+                            + " (use -- antes de args do servidor)");
                 }
             }
         }

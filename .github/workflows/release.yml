@@ -85,7 +85,7 @@ jobs:
           BORIZON_ASSET_BASE="file://$GITHUB_WORKSPACE/assets/" \
           BORIZON_VERSION="${{ needs.build.outputs.tag }}" \
           SERVER_PORT=25599 \
-            java -jar BorizonLoader.jar < console > server.log 2>&1 &
+            java -jar BorizonLoader.jar nogui < console > server.log 2>&1 &
           echo $! > loader.pid
           exec 3>console
           for i in $(seq 1 90); do

@@ -9639,6 +9639,16 @@ impl PlayServer {
                 world.mob_entities.heal(mob.id, 1.0);
             }
         }
+        // Wandering traders despawn after 40 minutes.
+        for mob in world.mob_entities.all() {
+            if mob.kind == "minecraft:wandering_trader"
+                && mob.age_ticks >= 48_000
+                && !mob.persistent
+                && mob.custom_name.is_none()
+            {
+                world.mob_entities.remove(mob.id);
+            }
+        }
         // Endermites despawn after 2 minutes unless persistent.
         for mob in world.mob_entities.all() {
             if mob.kind == "minecraft:endermite"

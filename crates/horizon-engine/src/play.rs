@@ -22452,6 +22452,8 @@ const COMMAND_NAMES: &[&str] = &[
     "save-all",
     "reload",
     "setidletimeout",
+    "ban-ip",
+    "pardon-ip",
 ];
 
 /// Commands whose handler takes no argument as implemented: the
@@ -22526,6 +22528,8 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
     ),
     ("spectate", &[("target", 6, &[1])]),
     ("setidletimeout", &[("minutes", 3, &[0])]),
+    ("ban-ip", &[("target", 5, &[0]), ("reason", 20, &[])]),
+    ("pardon-ip", &[("target", 5, &[0])]),
     ("me", &[("action", 20, &[])]),
     // minecraft:entity (single), minecraft:resource enchantment,
     // brigadier:integer >= 1.
@@ -25215,23 +25219,42 @@ fn handle_chat_command(
             if permission < 3 {
                 "You do not have permission to use this command".to_string()
             } else if let Some(world) = world {
+                let ips = args.get(1).copied() == Some("ips");
                 let names = world
                     .world_root
                     .parent()
                     .map(|server_root| {
-                        let mut list =
-                            horizon_server_files::user_lists::BanList::new(
-                                server_root.join("banned-players.json"),
-                            );
-                        let _ = list.load();
-                        list.entries()
-                            .into_iter()
-                            .map(|entry| entry.user.name.clone())
-                            .collect::<Vec<_>>()
+                        if ips {
+                            let mut list =
+                                horizon_server_files::user_lists::IpBanList::new(
+                                    server_root.join("banned-ips.json"),
+                                );
+                            let _ = list.load();
+                            list.entries()
+                                .into_iter()
+                                .map(|entry| entry.user.clone())
+                                .collect::<Vec<_>>()
+                        } else {
+                            let mut list =
+                                horizon_server_files::user_lists::BanList::new(
+                                    server_root.join("banned-players.json"),
+                                );
+                            let _ = list.load();
+                            list.entries()
+                                .into_iter()
+                                .map(|entry| entry.user.name.clone())
+                                .collect::<Vec<_>>()
+                        }
                     })
                     .unwrap_or_default();
                 if names.is_empty() {
                     "There are no bans".to_string()
+                } else if ips {
+                    format!(
+                        "There are {} banned IPs: {}",
+                        names.len(),
+                        names.join(", ")
+                    )
                 } else {
                     format!(
                         "There are {} banned players: {}",
@@ -25519,6 +25542,50 @@ fn handle_chat_command(
                 format!("Set the idle timeout to {minutes} minutes")
             } else {
                 "Unknown or incomplete command: /setidletimeout".to_string()
+            }
+        }
+        "ban-ip" | "pardon-ip" => {
+            // Vanilla /ban-ip <ip> [reason], /pardon-ip <ip>, op 3;
+            // persists to banned-ips.json.
+            if permission < 3 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                match (args.get(1).copied(), world) {
+                    (Some(address), Some(world)) => {
+                        let banning = name == "ban-ip";
+                        let reason = if args.len() >= 3 {
+                            Some(args[2..].join(" "))
+                        } else {
+                            None
+                        };
+                        if let Some(server_root) = world.world_root.parent() {
+                            let mut list =
+                                horizon_server_files::user_lists::IpBanList::new(
+                                    server_root.join("banned-ips.json"),
+                                );
+                            let _ = list.load();
+                            if banning {
+                                list.add(
+                                    horizon_server_files::user_lists::BanEntry::new(
+                                        address.to_string(),
+                                        Some(player_name.to_string()),
+                                        None,
+                                        reason,
+                                    ),
+                                );
+                            } else {
+                                list.remove(&address.to_string());
+                            }
+                            let _ = list.save();
+                        }
+                        if banning {
+                            format!("Banned IP {address}")
+                        } else {
+                            format!("Pardoned IP {address}")
+                        }
+                    }
+                    _ => format!("Unknown or incomplete command: /{name}"),
+                }
             }
         }
         "say" => {

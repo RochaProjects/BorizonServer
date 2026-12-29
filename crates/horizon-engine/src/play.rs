@@ -21651,6 +21651,15 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
                     &[CmdLit("loot", &[CmdArg("lootTable", 52, &[], &[])])],
                 )],
             ),
+            CmdLit(
+                "insert",
+                &[CmdArg(
+                    "targetPos",
+                    10,
+                    &[],
+                    &[CmdLit("loot", &[CmdArg("lootTable", 52, &[], &[])])],
+                )],
+            ),
         ],
     ),
     // /playsound <sound> [source [targets [pos [volume [pitch
@@ -24626,7 +24635,7 @@ fn handle_chat_command(
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
             } else if let Some(world) = world {
-                let parsed: Option<(bool, [f64; 3], String)> = match args.get(1).copied() {
+                let parsed: Option<(u8, [f64; 3], String)> = match args.get(1).copied() {
                     Some("give")
                         if args.get(3).copied() == Some("loot")
                             && args
@@ -24638,7 +24647,7 @@ fn handle_chat_command(
                     {
                         args.get(4).map(|table| {
                             (
-                                true,
+                                0,
                                 player.position,
                                 if table.contains(':') {
                                     table.to_string()
@@ -24648,7 +24657,9 @@ fn handle_chat_command(
                             )
                         })
                     }
-                    Some("spawn") if args.get(5).copied() == Some("loot") => {
+                    Some(mode @ ("spawn" | "insert"))
+                        if args.get(5).copied() == Some("loot") =>
+                    {
                         let origin = player.position;
                         let coords: Option<Vec<f64>> = args
                             .get(2..5)
@@ -24674,7 +24685,7 @@ fn handle_chat_command(
                             .flatten();
                         match (coords, args.get(6)) {
                             (Some(coords), Some(table)) => Some((
-                                false,
+                                if mode == "insert" { 2 } else { 1 },
                                 [coords[0], coords[1], coords[2]],
                                 if table.contains(':') {
                                     table.to_string()
@@ -24688,7 +24699,7 @@ fn handle_chat_command(
                     _ => None,
                 };
                 match parsed {
-                    Some((give, position, table)) => {
+                    Some((mode, position, table)) => {
                         let drops = {
                             let mut random = world
                                 .loot_random
@@ -24705,7 +24716,59 @@ fn handle_chat_command(
                                 continue;
                             };
                             given += stack.count;
-                            if give {
+                            if mode == 2 {
+                                let pos = BlockPos::new(
+                                    position[0].floor() as i32,
+                                    position[1].floor() as i32,
+                                    position[2].floor() as i32,
+                                );
+                                if let Ok((positions, part_count)) =
+                                    chest_menu_positions(world, pos)
+                                    && let Ok(mut slots) =
+                                        load_chest_menu_slots(world, positions, part_count)
+                                {
+                                    let mut rest = stack.clone();
+                                    for slot in slots.iter_mut() {
+                                        if rest.count <= 0 {
+                                            break;
+                                        }
+                                        match slot {
+                                            None => {
+                                                *slot = Some(rest.clone());
+                                                rest.count = 0;
+                                            }
+                                            Some(there) if there.item == rest.item => {
+                                                let max = world
+                                                    .resources
+                                                    .item_ids
+                                                    .name(rest.item)
+                                                    .map(|name| {
+                                                        world.resources.loot.max_stack(name)
+                                                    })
+                                                    .unwrap_or(64);
+                                                let moved =
+                                                    (max - there.count).min(rest.count).max(0);
+                                                there.count += moved;
+                                                rest.count -= moved;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    let _ = save_chest_menu_slots(
+                                        world,
+                                        positions,
+                                        part_count,
+                                        &slots,
+                                    );
+                                    if rest.count > 0 {
+                                        let _ = world.item_entities.spawn(
+                                            rest,
+                                            position,
+                                            [0.0, 0.1, 0.0],
+                                        );
+                                    }
+                                }
+                            } else if mode == 0 {
                                 let max_stack = world
                                     .resources
                                     .item_ids
@@ -24730,7 +24793,7 @@ fn handle_chat_command(
                                 );
                             }
                         }
-                        if give {
+                        if mode == 0 {
                             writer
                                 .send(
                                     &play::Clientbound::ContainerSetContent(
@@ -24743,7 +24806,10 @@ fn handle_chat_command(
                                 })?;
                             format!("Gave {given} items from loot table [{table}] to {player_name}")
                         } else {
-                            format!("Spawned {given} items from loot table [{table}]")
+                            format!(
+                                "{} {given} items from loot table [{table}]",
+                                if mode == 2 { "Inserted" } else { "Spawned" }
+                            )
                         }
                     }
                     None => "Unknown or incomplete command: /loot".to_string(),

@@ -1158,6 +1158,11 @@ mod tests {
             defending: false,
             defend_hurt_seq: 0,
             patrol_leader: false,
+            golem_held: None,
+            golem_target: None,
+            golem_visited: Vec::new(),
+            golem_cooldown_until: 0,
+            golem_interact_ticks: 0,
         };
         let saved = encode_mob(&mob, Some(&raw), &nbt);
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));

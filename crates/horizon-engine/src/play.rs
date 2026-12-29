@@ -5269,6 +5269,27 @@ impl PlayServer {
                         yaw: mob.yaw,
                     });
                 }
+                if mob.kind == "minecraft:copper_golem"
+                    && let Some(at) = mob.golem_target
+                {
+                    let dx = f64::from(at[0]) + 0.5 - mob.position[0];
+                    let dz = f64::from(at[2]) + 0.5 - mob.position[2];
+                    let horizontal = (dx * dx + dz * dz).sqrt();
+                    if horizontal <= 1.8 {
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            vertical_velocity: None,
+                            jump_velocity: None,
+                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                        });
+                    }
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity: [dx / horizontal * 0.25, dz / horizontal * 0.25],
+                        vertical_velocity: None,
+                        jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                        yaw: (-dx).atan2(dz).to_degrees() as f32,
+                    });
+                }
                 let piglin_calm = (mob.kind == "minecraft:piglin"
                     && !mob.aggro
                     && nearest_target(mob.position, 16.0)
@@ -10391,6 +10412,7 @@ impl PlayServer {
                     .set_wool_color(mob.id, mob.wool_color + 1);
             }
         }
+        tick_copper_golems(world)?;
         // Frogs lay frogspawn on water next to lily pads or
         // mangrove roots.
         for mob in world.mob_entities.all() {
@@ -18065,6 +18087,222 @@ fn spawn_raid_wave(
     }
     raid.groups_spawned += 1;
     world.publish_named_sound(raid.center, "minecraft:event.raid.horn", 64.0, 1.0)?;
+    Ok(())
+}
+
+/// Copper golem item transport (`TransportItemsBetweenContainers`):
+/// empty-handed it seeks the nearest copper chest within 32/8 and
+/// takes up to 16 from the first non-empty slot; carrying, it seeks
+/// a chest/trapped chest that is empty or already holds the item
+/// and puts the stack down. Interaction takes 60 ticks at the chest
+/// (sounds at tick 9), visited chests are remembered (cooldown 140
+/// when none is found or more than 10 were visited).
+fn tick_copper_golems(world: &PreparedPlayWorld) -> Result<(), String> {
+    for mob in world.mob_entities.all() {
+        if mob.kind != "minecraft:copper_golem"
+            || mob.wool_color >= 3
+            || mob.leashed_to.is_some()
+            || mob.age_ticks < mob.golem_cooldown_until
+        {
+            continue;
+        }
+        let mut held = mob.golem_held.clone();
+        let mut target = mob.golem_target;
+        let mut visited = mob.golem_visited.clone();
+        let mut cooldown = mob.golem_cooldown_until;
+        let mut interact = mob.golem_interact_ticks;
+        if target.is_none() {
+            if mob.age_ticks % 20 != 0 {
+                continue;
+            }
+            // Nearest wanted chest in the 32 horizontal / 8 vertical
+            // search box, not already visited.
+            let feet = [
+                mob.position[0].floor() as i32,
+                mob.position[1].floor() as i32,
+                mob.position[2].floor() as i32,
+            ];
+            let mut best: Option<(f64, [i32; 3])> = None;
+            {
+                let runtime = world
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(dimension) = runtime.dimension("minecraft:overworld") {
+                    let resident = dimension.resident();
+                    for dx in -32..=32 {
+                        for dy in -8..=8 {
+                            for dz in -32..=32 {
+                                let pos = BlockPos::new(feet[0] + dx, feet[1] + dy, feet[2] + dz);
+                                if !resident.level().is_loaded(pos) {
+                                    continue;
+                                }
+                                let Some(state) = world
+                                    .resources
+                                    .registry
+                                    .state(resident.level().block_state(pos))
+                                else {
+                                    continue;
+                                };
+                                let wanted = if held.is_none() {
+                                    state.name.ends_with("copper_chest")
+                                } else {
+                                    matches!(
+                                        state.name.as_str(),
+                                        "minecraft:chest" | "minecraft:trapped_chest"
+                                    )
+                                };
+                                let at = [pos.x, pos.y, pos.z];
+                                if !wanted || visited.contains(&at) {
+                                    continue;
+                                }
+                                let distance = (0..3)
+                                    .map(|axis| {
+                                        (f64::from(at[axis]) + 0.5 - mob.position[axis]).powi(2)
+                                    })
+                                    .sum::<f64>();
+                                if best.is_none_or(|(known, _)| distance < known) {
+                                    best = Some((distance, at));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            match best {
+                Some((_, at)) => {
+                    visited.push(at);
+                    if visited.len() > 10 {
+                        visited.clear();
+                        cooldown = mob.age_ticks + 140;
+                    } else {
+                        target = Some(at);
+                    }
+                }
+                None => {
+                    visited.clear();
+                    cooldown = mob.age_ticks + 140;
+                }
+            }
+            world
+                .mob_entities
+                .set_golem_transport(mob.id, held, target, visited, cooldown, 0);
+            continue;
+        }
+        let at = target.unwrap();
+        let distance = (0..3)
+            .map(|axis| (f64::from(at[axis]) + 0.5 - mob.position[axis]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if distance > 2.5 {
+            if interact != 0 {
+                world
+                    .mob_entities
+                    .set_golem_transport(mob.id, held, target, visited, cooldown, 0);
+            }
+            continue;
+        }
+        interact += 1;
+        if interact == 1 {
+            world.publish_named_sound(
+                [
+                    f64::from(at[0]) + 0.5,
+                    f64::from(at[1]) + 0.5,
+                    f64::from(at[2]) + 0.5,
+                ],
+                "minecraft:block.chest.open",
+                0.5,
+                1.0,
+            )?;
+        }
+        if interact == 9 {
+            let sound = if held.is_none() {
+                "minecraft:entity.copper_golem.no_item_get"
+            } else {
+                "minecraft:entity.copper_golem.item_drop"
+            };
+            world.publish_named_sound(mob.position, sound, 1.0, 1.0)?;
+        }
+        if interact < 60 {
+            world
+                .mob_entities
+                .set_golem_transport(mob.id, held, target, visited, cooldown, interact);
+            continue;
+        }
+        // Interaction finished: take or put down, then travel again.
+        let pos = BlockPos::new(at[0], at[1], at[2]);
+        if let Ok((positions, part_count)) = chest_menu_positions(world, pos)
+            && let Ok(mut slots) = load_chest_menu_slots(world, positions, part_count)
+        {
+            if held.is_none() {
+                if let Some(slot) = slots.iter_mut().find(|slot| slot.is_some()) {
+                    let mut stack = slot.clone().unwrap();
+                    let take = stack.count.min(16);
+                    let mut got = stack.clone();
+                    got.count = take;
+                    stack.count -= take;
+                    *slot = (stack.count > 0).then_some(stack);
+                    held = Some(got);
+                    visited.clear();
+                }
+            } else {
+                let carried = held.clone().unwrap();
+                let leaving_ok = slots.iter().all(Option::is_none)
+                    || slots
+                        .iter()
+                        .flatten()
+                        .any(|stack| stack.item == carried.item);
+                if leaving_ok {
+                    let mut rest = Some(carried);
+                    for slot in slots.iter_mut() {
+                        let Some(stack) = rest.clone() else { break };
+                        match slot {
+                            None => {
+                                *slot = Some(stack);
+                                rest = None;
+                            }
+                            Some(there) if there.item == stack.item => {
+                                let max = world
+                                    .resources
+                                    .item_ids
+                                    .name(stack.item)
+                                    .map(|name| world.resources.loot.max_stack(name))
+                                    .unwrap_or(64);
+                                if there.count < max {
+                                    let room = max - there.count;
+                                    there.count += room.min(stack.count);
+                                    rest = (stack.count > room).then(|| {
+                                        let mut left = stack.clone();
+                                        left.count -= room;
+                                        left
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if rest.is_none() {
+                        visited.clear();
+                    }
+                    held = rest;
+                }
+            }
+            let _ = save_chest_menu_slots(world, positions, part_count, &slots);
+        }
+        world.publish_named_sound(
+            [
+                f64::from(at[0]) + 0.5,
+                f64::from(at[1]) + 0.5,
+                f64::from(at[2]) + 0.5,
+            ],
+            "minecraft:block.chest.close",
+            0.5,
+            1.0,
+        )?;
+        world
+            .mob_entities
+            .set_golem_transport(mob.id, held, None, visited, cooldown, 0);
+    }
     Ok(())
 }
 
@@ -37206,6 +37444,11 @@ fn sync_mob_entities(
             && let Some(stack) = item_stack_by_name(world, "minecraft:iron_helmet", 1)
         {
             slots.push((5, Some(stack)));
+        }
+        if mob.kind == "minecraft:copper_golem"
+            && let Some(stack) = &mob.golem_held
+        {
+            slots.push((0, Some(stack.clone())));
         }
         if mob.patrol_leader
             && let Some(stack) = item_stack_by_name(world, "minecraft:white_banner", 1)

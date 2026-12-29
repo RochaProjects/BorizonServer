@@ -2028,6 +2028,14 @@ pub(crate) struct MobEntity {
     /// `PatrollingMonster.patrolLeader`: a raider captain wearing the
     /// ominous banner on its head (patrol leader or raid wave leader).
     pub(crate) patrol_leader: bool,
+    /// Copper golem transport (`TransportItemsBetweenContainers`):
+    /// carried stack, target chest, visited chests, cooldown end age
+    /// tick and interaction ticks at the chest. Runtime only.
+    pub(crate) golem_held: Option<Stack>,
+    pub(crate) golem_target: Option<[i32; 3]>,
+    pub(crate) golem_visited: Vec<[i32; 3]>,
+    pub(crate) golem_cooldown_until: u64,
+    pub(crate) golem_interact_ticks: i32,
 }
 
 /// `Fox.addTrustedEntity`: the first free slot, and once both are
@@ -2337,6 +2345,11 @@ impl MobEntityStore {
                 defending: false,
                 defend_hurt_seq: 0,
                 patrol_leader: false,
+                golem_held: None,
+                golem_target: None,
+                golem_visited: Vec::new(),
+                golem_cooldown_until: 0,
+                golem_interact_ticks: 0,
                 eat_until: 0,
                 interested: false,
                 wake_at: 0,
@@ -2498,6 +2511,11 @@ impl MobEntityStore {
                 defending: false,
                 defend_hurt_seq: 0,
                 patrol_leader: false,
+                golem_held: None,
+                golem_target: None,
+                golem_visited: Vec::new(),
+                golem_cooldown_until: 0,
+                golem_interact_ticks: 0,
                 eat_until: 0,
                 interested: false,
                 wake_at: 0,
@@ -2647,6 +2665,26 @@ impl MobEntityStore {
             store.mobs.remove(&id);
         }
         Some(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_golem_transport(
+        &self,
+        id: i32,
+        held: Option<Stack>,
+        target: Option<[i32; 3]>,
+        visited: Vec<[i32; 3]>,
+        cooldown_until: u64,
+        interact_ticks: i32,
+    ) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.golem_held = held;
+            mob.golem_target = target;
+            mob.golem_visited = visited;
+            mob.golem_cooldown_until = cooldown_until;
+            mob.golem_interact_ticks = interact_ticks;
+        }
     }
 
     pub(crate) fn set_patrol_leader(&self, id: i32) {

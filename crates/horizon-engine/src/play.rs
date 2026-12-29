@@ -43841,7 +43841,10 @@ mod tests {
             .iter()
             .map(|child| tree.nodes[*child as usize].name.as_str())
             .collect();
-        assert_eq!(kinds, ["clear", "title", "subtitle", "actionbar"]);
+        assert_eq!(
+            kinds,
+            ["clear", "reset", "times", "title", "subtitle", "actionbar"]
+        );
         // No greedy string node is emitted anywhere: every
         // implemented command has a typed grammar (the greedy tail
         // only remains as the fallback for a future unlisted one).
@@ -43887,8 +43890,10 @@ mod tests {
                 .is_empty()
         );
         let loot = by_name("loot");
-        assert_eq!(child_names(loot), ["give"]);
-        assert!(tree.nodes[loot.children[0] as usize].children.is_empty());
+        assert_eq!(
+            child_names(loot),
+            ["give", "spawn", "insert", "mine", "fish", "kill"]
+        );
         // /whitelist add <game_profile>; /scoreboard objectives
         // setdisplay <scoreboard_slot> [objective].
         let whitelist = by_name("whitelist");

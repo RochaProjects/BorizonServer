@@ -16780,6 +16780,68 @@ fn drain_advancement_triggers(
                         && (feet_block.as_deref() == Some("minecraft:lava")
                             || stepping_on.as_deref() == Some("minecraft:lava"))
                 }
+                // ItemUsedOnBlockTrigger: all_of location terms
+                // (block holder set + state, match_tool items;
+                // biome/smokey predicates approximated away).
+                "minecraft:item_used_on_block" => {
+                    events.iter().any(|(event_trigger, kind, item, _)| {
+                        *event_trigger == trigger
+                            && kind.as_deref().is_some_and(|encoded| {
+                                let (block, properties) =
+                                    encoded.split_once('|').unwrap_or((encoded, ""));
+                                criterion["conditions"]["location"]["terms"]
+                                    .as_array()
+                                    .is_some_and(|terms| {
+                                        terms.iter().all(|term| {
+                                            match term["type"].as_str() {
+                                                Some("minecraft:location_check") => {
+                                                    let predicate = &term["predicate"]["block"];
+                                                    holder_set_matches(
+                                                        &predicate["blocks"],
+                                                        "block",
+                                                        block,
+                                                        loot,
+                                                    ) && predicate["state"].as_object().is_none_or(
+                                                        |state| {
+                                                            state.iter().all(|(key, value)| {
+                                                                value.as_str().is_some_and(|want| {
+                                                                    properties.split(',').any(
+                                                                        |pair| {
+                                                                            pair == format!(
+                                                                                "{key}={want}"
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                })
+                                                            })
+                                                        },
+                                                    )
+                                                }
+                                                Some("minecraft:match_tool") => {
+                                                    let predicate = &term["predicate"];
+                                                    if predicate["items"].is_null() {
+                                                        // jukebox_playable discs
+                                                        item.as_deref().is_some_and(|item| {
+                                                            item.contains("music_disc")
+                                                        })
+                                                    } else {
+                                                        item.as_deref().is_some_and(|item| {
+                                                            holder_set_matches(
+                                                                &predicate["items"],
+                                                                "item",
+                                                                item,
+                                                                loot,
+                                                            )
+                                                        })
+                                                    }
+                                                }
+                                                _ => false,
+                                            }
+                                        })
+                                    })
+                            })
+                    })
+                }
                 "minecraft:avoid_vibration" => sculk_listener_near,
                 // TickTrigger fires every tick (recipe root).
                 "minecraft:tick" => location_due,
@@ -30715,6 +30777,22 @@ fn process_use_item_on(
         .hand(action.hand, player.selected_slot)
         .and_then(|stack| world.resources.item_ids.name(stack.item))
         .map(str::to_owned);
+    // ItemUsedOnBlockTrigger: clicked block (with state properties
+    // encoded after '|') and the held item.
+    if let Some(state) = block_state_at(world, &runtime, pos) {
+        let properties = state
+            .properties
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        player.pending_advancement_triggers.push((
+            "minecraft:item_used_on_block",
+            Some(format!("{}|{}", state.name, properties)),
+            held_item.clone(),
+            false,
+        ));
+    }
     // BeehiveBlock.useItemOn: shears or a glass bottle on a full
     // hive (honey_level 5) harvest it, reset the honey and, unless
     // campfire smoke sedates it, let the occupants out angry.

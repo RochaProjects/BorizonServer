@@ -2268,6 +2268,10 @@ struct PlayerBroadcast {
     /// to (attacker entity ID, hurt sequence, when). Kept 100 ticks
     /// (5 s), as `LivingEntity.tick` keeps it.
     hurt_by: Mutex<HashMap<i32, (i32, u64, std::time::Instant)>>,
+    /// `LivingEntity.getLastHurtMob` for players: attacker entity ID
+    /// to (victim entity ID, hurt sequence, when), kept 100 ticks.
+    /// `OwnerHurtTargetGoal` reads the owner's entry.
+    last_hurt: Mutex<HashMap<i32, (i32, u64, std::time::Instant)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -2371,6 +2375,30 @@ impl PlayerBroadcast {
             }
             Some(_) => {
                 hurt_by.remove(&victim);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn record_last_hurt(&self, attacker: i32, victim: i32) {
+        self.last_hurt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                attacker,
+                (victim, next_hurt_seq(), std::time::Instant::now()),
+            );
+    }
+
+    fn last_hurt(&self, attacker: i32) -> Option<(i32, u64)> {
+        let mut last_hurt = self.last_hurt.lock().unwrap_or_else(|e| e.into_inner());
+        match last_hurt.get(&attacker) {
+            Some((victim, seq, at)) if at.elapsed() <= std::time::Duration::from_secs(5) => {
+                Some((*victim, *seq))
+            }
+            Some(_) => {
+                last_hurt.remove(&attacker);
                 None
             }
             None => None,
@@ -3662,6 +3690,82 @@ impl PlayServer {
                 }
             }
         }
+        // OwnerHurtBy/OwnerHurt (tamed wolf, target priorities 1/2):
+        // attack what hurt the owner, else what the owner attacked,
+        // through the same defend channel as the fox. Sitting wolves
+        // never acquire; the target continues while alive inside
+        // follow range. Player attackers are not modeled (mob-only
+        // hunt steering), and only melee owner hits record last_hurt.
+        {
+            let snapshot = world.mob_entities.all();
+            let players = world.player_broadcast.all();
+            for wolf in snapshot
+                .iter()
+                .filter(|mob| mob.kind == "minecraft:wolf" && mob.owner.is_some())
+            {
+                let follow_range = world
+                    .resources
+                    .entity_attribute_default(&wolf.kind, "minecraft:follow_range")
+                    .unwrap_or(16.0);
+                if wolf.defending {
+                    let keep = !wolf.sitting
+                        && wolf.prey_target.is_some_and(|id| {
+                            snapshot.iter().any(|mob| {
+                                mob.id == id
+                                    && mob.health > 0.0
+                                    && (0..3)
+                                        .map(|axis| {
+                                            (mob.position[axis] - wolf.position[axis]).powi(2)
+                                        })
+                                        .sum::<f64>()
+                                        <= follow_range * follow_range
+                            })
+                        });
+                    if keep {
+                        continue;
+                    }
+                    world.mob_entities.set_defend_target(wolf.id, None, 0);
+                }
+                if wolf.sitting {
+                    continue;
+                }
+                let Some(owner) = players.iter().find(|player| {
+                    player
+                        .name
+                        .eq_ignore_ascii_case(wolf.owner.as_deref().unwrap_or(""))
+                }) else {
+                    continue;
+                };
+                // Priority 1 (owner hurt) before 2 (owner attacked);
+                // an already-defended hurt does not block the other.
+                let hurt = [
+                    world.player_broadcast.hurt_by(owner.entity_id),
+                    world.player_broadcast.last_hurt(owner.entity_id),
+                ]
+                .into_iter()
+                .flatten()
+                .find(|(target_id, seq)| *seq != wolf.defend_hurt_seq && *target_id != wolf.id);
+                let Some((target_id, seq)) = hurt else {
+                    continue;
+                };
+                let Some(target) = snapshot
+                    .iter()
+                    .find(|mob| mob.id == target_id && mob.health > 0.0)
+                else {
+                    continue;
+                };
+                let same_owner = target.owner.is_some()
+                    && target
+                        .owner
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(owner.name.as_str()));
+                if wolf_wants_to_attack(&target.kind, target.owner.is_some(), same_owner) {
+                    world
+                        .mob_entities
+                        .set_defend_target(wolf.id, Some(target.id), seq);
+                }
+            }
+        }
         // Prey hunting acquisition (`NearestAttackableTargetGoal`):
         // a wild cat/ocelot/fox/wolf (a tamed wolf only for the
         // skeleton goal) rolls 1-in-interval per tick to
@@ -3688,7 +3792,7 @@ impl PlayServer {
                 // goal, which has no NonTame wrapper in the main.
                 // DefendTrusted (3) outranks every prey goal: a
                 // defending fox keeps its attacker.
-                if predator.kind == "minecraft:fox" && predator.defending {
+                if predator.defending {
                     continue;
                 }
                 let tamed = predator.owner.is_some();
@@ -5419,7 +5523,7 @@ impl PlayServer {
                 continue;
             };
             if prey_goal(&predator.kind, &prey.kind, prey.baby, prey.in_water, false).is_none()
-                && !(predator.kind == "minecraft:fox" && predator.defending)
+                && !predator.defending
             {
                 continue;
             }
@@ -13407,6 +13511,9 @@ fn process_player_attack(
     world
         .mob_entities
         .record_hurt_by(target_id, attacker.entity_id, next_hurt_seq());
+    world
+        .player_broadcast
+        .record_last_hurt(attacker.entity_id, target_id);
     // The mob's chunk must be rewritten even if it died before any autosave
     // tracked it, or the saved compound would resurrect it.
     world
@@ -15074,6 +15181,18 @@ const FOX_DEFEND_PRIORITY: u8 = 3;
 /// (`Mob.canAttack`). The acquisition roll (1-in-10, the
 /// `NearestAttackableTargetGoal` interval) is the caller's.
 #[allow(clippy::too_many_arguments)]
+/// `Wolf.wantsToAttack`: never creepers or ghasts, never a tame
+/// cat/parrot/horse-family mob, never a tame wolf of the same owner.
+fn wolf_wants_to_attack(target_kind: &str, target_tamed: bool, same_owner: bool) -> bool {
+    match target_kind {
+        "minecraft:creeper" | "minecraft:ghast" => false,
+        "minecraft:wolf" => !target_tamed || !same_owner,
+        "minecraft:cat" | "minecraft:parrot" | "minecraft:horse" | "minecraft:donkey"
+        | "minecraft:mule" | "minecraft:llama" => !target_tamed,
+        _ => true,
+    }
+}
+
 fn fox_can_defend(
     hurt_seq: u64,
     last_defended_seq: u64,
@@ -37028,6 +37147,19 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn wolf_wants_to_attack_matches_vanilla_exclusions() {
+        assert!(wolf_wants_to_attack("minecraft:zombie", false, false));
+        assert!(!wolf_wants_to_attack("minecraft:creeper", false, false));
+        assert!(!wolf_wants_to_attack("minecraft:ghast", false, false));
+        assert!(!wolf_wants_to_attack("minecraft:cat", true, false));
+        assert!(wolf_wants_to_attack("minecraft:cat", false, false));
+        assert!(!wolf_wants_to_attack("minecraft:wolf", true, true));
+        assert!(wolf_wants_to_attack("minecraft:wolf", true, false));
+        assert!(wolf_wants_to_attack("minecraft:wolf", false, false));
+        assert!(!wolf_wants_to_attack("minecraft:horse", true, false));
+    }
+
     fn wolf_beg_interesting_items_match_vanilla() {
         for item in [
             "minecraft:bone",

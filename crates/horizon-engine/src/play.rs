@@ -16958,6 +16958,29 @@ fn drain_advancement_triggers(
                                 })
                             })
                 }
+                // ItemDurabilityChangedTrigger approximation: riding
+                // a strider holding the warped fungus on a stick
+                // (its durability ticks down while steering).
+                "minecraft:item_durability_changed" => {
+                    location_due
+                        && player.riding.is_some_and(|vehicle| {
+                            world
+                                .mob_entities
+                                .get(vehicle)
+                                .is_some_and(|mob| mob.kind == "minecraft:strider")
+                        })
+                        && equipment.iter().any(|(slot, item)| {
+                            *slot == "mainhand"
+                                && item.as_deref().is_some_and(|item| {
+                                    holder_set_matches(
+                                        &criterion["conditions"]["item"]["items"],
+                                        "item",
+                                        item,
+                                        loot,
+                                    )
+                                })
+                        })
+                }
                 "minecraft:avoid_vibration" => sculk_listener_near,
                 // TickTrigger fires every tick (recipe root).
                 "minecraft:tick" => location_due,

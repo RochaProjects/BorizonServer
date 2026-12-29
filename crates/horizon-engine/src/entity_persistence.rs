@@ -1129,6 +1129,8 @@ mod tests {
             drink_kind: 0,
             drink_until: 0,
             speed_until: 0,
+            fire_resistance_until: 0,
+            water_breathing_until: 0,
             beam_target: 0,
             beam_charge: 0,
             spell_id: 0,

@@ -10196,7 +10196,7 @@ impl PlayServer {
                         .index(),
                     3 | 4
                 );
-            if in_lava {
+            if in_lava && mob.age_ticks >= mob.fire_resistance_until {
                 world.mob_entities.ignite(mob.id, 300);
                 if mob.age_ticks % 10 == 0
                     && let Some(outcome) = world.mob_entities.hurt(mob.id, 4.0, [0.0; 3])
@@ -10236,7 +10236,7 @@ impl PlayServer {
             } else {
                 0.0
             };
-            if fire_damage > 0.0 {
+            if fire_damage > 0.0 && mob.age_ticks >= mob.fire_resistance_until {
                 world.mob_entities.ignite(mob.id, 160);
                 if mob.age_ticks % 10 == 0
                     && let Some(outcome) = world.mob_entities.hurt(mob.id, fire_damage, [0.0; 3])
@@ -10294,8 +10294,10 @@ impl PlayServer {
                         .index(),
                     1 | 2
                 );
-            if world.mob_entities.tick_air(mob.id, head_in_water)
-                && let Some(outcome) = world.mob_entities.hurt(mob.id, 2.0, [0.0; 3])
+            if world.mob_entities.tick_air(
+                mob.id,
+                head_in_water && mob.age_ticks >= mob.water_breathing_until,
+            ) && let Some(outcome) = world.mob_entities.hurt(mob.id, 2.0, [0.0; 3])
             {
                 world.publish_entity_status(
                     mob.id,
@@ -11375,7 +11377,12 @@ impl PlayServer {
                         1 => {
                             world.mob_entities.heal(mob.id, 4.0);
                         }
-                        2 => world.mob_entities.set_fire_ticks(mob.id, 0),
+                        2 => world
+                            .mob_entities
+                            .set_fire_resistance_until(mob.id, mob.age_ticks + 3600),
+                        3 => world
+                            .mob_entities
+                            .set_water_breathing_until(mob.id, mob.age_ticks + 3600),
                         4 => world
                             .mob_entities
                             .set_speed_until(mob.id, mob.age_ticks + 3600),
@@ -11393,17 +11400,21 @@ impl PlayServer {
                     .sum::<f64>();
                 distance_squared > 121.0 && distance_squared <= 256.0
             });
-            let kind = if mob.in_water && roll % 100 < 15 {
-                3
-            } else if mob.fire_ticks > 0 && roll % 100 < 15 {
-                2
-            } else if mob.health < mob.max_health && roll % 100 < 5 {
-                1
-            } else if target_far && mob.age_ticks >= mob.speed_until && roll % 100 < 50 {
-                4
-            } else {
-                0
-            };
+            let kind =
+                if mob.in_water && mob.age_ticks >= mob.water_breathing_until && roll % 100 < 15 {
+                    3
+                } else if mob.fire_ticks > 0
+                    && mob.age_ticks >= mob.fire_resistance_until
+                    && roll % 100 < 15
+                {
+                    2
+                } else if mob.health < mob.max_health && roll % 100 < 5 {
+                    1
+                } else if target_far && mob.age_ticks >= mob.speed_until && roll % 100 < 50 {
+                    4
+                } else {
+                    0
+                };
             if kind != 0 {
                 world
                     .mob_entities

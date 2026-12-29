@@ -1934,6 +1934,8 @@ pub(crate) struct MobEntity {
     pub(crate) drink_until: u64,
     /// Witch swiftness effect end (age tick); runtime only.
     pub(crate) speed_until: u64,
+    pub(crate) fire_resistance_until: u64,
+    pub(crate) water_breathing_until: u64,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2422,6 +2424,8 @@ impl MobEntityStore {
                 drink_kind: 0,
                 drink_until: 0,
                 speed_until: 0,
+                fire_resistance_until: 0,
+                water_breathing_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2595,6 +2599,8 @@ impl MobEntityStore {
                 drink_kind: 0,
                 drink_until: 0,
                 speed_until: 0,
+                fire_resistance_until: 0,
+                water_breathing_until: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -3624,6 +3630,22 @@ impl MobEntityStore {
             .get_mut(&id)
         {
             mob.speed_until = until;
+        }
+    }
+
+    pub(crate) fn set_fire_resistance_until(&self, id: i32, until: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.fire_resistance_until = until;
+            mob.fire_ticks = 0;
+        }
+    }
+
+    pub(crate) fn set_water_breathing_until(&self, id: i32, until: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.water_breathing_until = until;
+            mob.air = 300;
         }
     }
 

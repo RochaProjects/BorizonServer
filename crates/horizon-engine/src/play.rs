@@ -4357,13 +4357,15 @@ impl PlayServer {
                         vertical_velocity: None,
                     });
                 }
-                // Tamed pet: sit still when told, else follow the owner
-                // (teleport catch-up beyond 12 blocks is a later slice).
+                // Tamed pet: sit still when told, else FollowOwnerGoal
+                // with vanilla start/stop distances (wolf 10/2, cat
+                // 10/5, parrot 5/1, allay 10/2) and teleport catch-up
+                // beyond 12 blocks; close to the owner it falls
+                // through to the passive goals instead of freezing.
                 // Mounts keep an owner too but do not follow. A tamed
-                // wolf with a skeleton target hunts instead: in the
-                // main registration MeleeAttackGoal (5) sits above
-                // FollowOwnerGoal (6), SitWhenOrderedToGoal (2) above
-                // both.
+                // wolf with a target hunts instead: MeleeAttackGoal
+                // (5) sits above FollowOwnerGoal (6), SitWhenOrdered
+                // (2) above both.
                 if let Some(owner) = &mob.owner
                     && matches!(
                         mob.kind.as_str(),
@@ -4386,7 +4388,37 @@ impl PlayServer {
                         let dx = player.position[0] - mob.position[0];
                         let dz = player.position[2] - mob.position[2];
                         let horizontal = (dx * dx + dz * dz).sqrt();
-                        if horizontal > 2.0 {
+                        let (start, stop) = match mob.kind.as_str() {
+                            "minecraft:cat" => (10.0, 5.0),
+                            "minecraft:parrot" => (5.0, 1.0),
+                            _ => (10.0, 2.0),
+                        };
+                        let following = if mob.following_owner {
+                            horizontal > stop
+                        } else {
+                            horizontal >= start
+                        };
+                        if following != mob.following_owner {
+                            world.mob_entities.set_following_owner(mob.id, following);
+                        }
+                        if following && horizontal > 12.0 {
+                            // tryTeleportToOwner: land beside the owner.
+                            world.mob_entities.teleport(
+                                mob.id,
+                                [
+                                    player.position[0] + 1.0,
+                                    player.position[1],
+                                    player.position[2] + 1.0,
+                                ],
+                            );
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                jump_velocity: None,
+                                yaw: mob.yaw,
+                                vertical_velocity: None,
+                            });
+                        }
+                        if following {
                             let speed = world
                                 .resources
                                 .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
@@ -4399,12 +4431,6 @@ impl PlayServer {
                                 vertical_velocity: mob.in_water.then_some(0.04),
                             });
                         }
-                        return Some(crate::mob_entity::MobSteer {
-                            velocity: [0.0, 0.0],
-                            jump_velocity: None,
-                            yaw: (-dx).atan2(dz).to_degrees() as f32,
-                            vertical_velocity: None,
-                        });
                     }
                 }
                 // Spiders are neutral while the sky is bright: they wander
@@ -4971,6 +4997,178 @@ impl PlayServer {
                             jump_velocity: None,
                             yaw: mob.yaw,
                         });
+                    }
+                    // Cat goals (tamed, not ordered to sit):
+                    // RelaxOnOwner (3) beside a sleeping owner,
+                    // LieOnBlock (5) on beds/furnaces, SitOnBlock (7)
+                    // on chests/lit furnaces/bed feet. Morning gift
+                    // is not modeled.
+                    if mob.kind == "minecraft:cat" && mob.owner.is_some() && !mob.sitting {
+                        let block_name = |pos: BlockPos| -> String {
+                            if resident.level().is_loaded(pos) {
+                                world
+                                    .resources
+                                    .registry
+                                    .state(resident.level().block_state(pos))
+                                    .map(|state| state.name.to_string())
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            }
+                        };
+                        let in_tag =
+                            |tag: &str, name: &str| world.resources.loot.in_tag("block", tag, name);
+                        let feet = BlockPos::new(
+                            mob.position[0].floor() as i32,
+                            mob.position[1].floor() as i32,
+                            mob.position[2].floor() as i32,
+                        );
+                        // RelaxOnOwner: owner asleep within 10 blocks
+                        // on a lie-on block.
+                        let owner = all_players.iter().find(|player| {
+                            mob.owner
+                                .as_deref()
+                                .is_some_and(|name| player.name.eq_ignore_ascii_case(name))
+                        });
+                        if let Some(owner) = owner.filter(|owner| owner.sleeping) {
+                            let dx = owner.position[0] - mob.position[0];
+                            let dz = owner.position[2] - mob.position[2];
+                            let distance_squared = dx * dx + dz * dz;
+                            let owner_block = BlockPos::new(
+                                owner.position[0].floor() as i32,
+                                owner.position[1].floor() as i32,
+                                owner.position[2].floor() as i32,
+                            );
+                            if distance_squared <= 100.0
+                                && in_tag("minecraft:cats_can_lie_on", &block_name(owner_block))
+                            {
+                                if distance_squared < 2.5 {
+                                    let since = if mob.relax_since == 0 {
+                                        mob.age_ticks
+                                    } else {
+                                        mob.relax_since
+                                    };
+                                    let lying = mob.age_ticks.saturating_sub(since) > 16;
+                                    if mob.lying != lying
+                                        || mob.relax_one == lying
+                                        || mob.relax_since != since
+                                    {
+                                        world.mob_entities.set_cat_pose(
+                                            mob.id, lying, !lying, false, None, since,
+                                        );
+                                    }
+                                    return Some(crate::mob_entity::MobSteer {
+                                        velocity: [0.0, 0.0],
+                                        vertical_velocity: None,
+                                        jump_velocity: None,
+                                        yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                    });
+                                }
+                                let horizontal = distance_squared.sqrt().max(0.001);
+                                let speed = world
+                                    .resources
+                                    .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                                    .unwrap_or(0.3)
+                                    / 1.5;
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                                    vertical_velocity: None,
+                                    jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
+                        }
+                        if mob.relax_since != 0 || mob.relax_one {
+                            world
+                                .mob_entities
+                                .set_cat_pose(mob.id, false, false, false, None, 0);
+                        }
+                        // Lie/SitOnBlock: rescan every 20 ticks, walk
+                        // to the block top, pose when standing on it.
+                        let mut target = mob.cat_block_target;
+                        if mob.age_ticks % 20 == 0 || target.is_none() {
+                            let mut best: Option<([i32; 3], bool, i32)> = None;
+                            for dy in -2..=2 {
+                                for dx in -8..=8 {
+                                    for dz in -8..=8 {
+                                        let pos =
+                                            BlockPos::new(feet.x + dx, feet.y + dy, feet.z + dz);
+                                        let name = block_name(pos);
+                                        let lie = in_tag("minecraft:cats_can_lie_on", &name);
+                                        let sit = !lie
+                                            && in_tag("minecraft:cats_can_sit_on", &name)
+                                            && (name != "minecraft:furnace"
+                                                || resident.level().is_loaded(pos)
+                                                    && world
+                                                        .resources
+                                                        .behaviours
+                                                        .facts(resident.level().block_state(pos))
+                                                        .emission
+                                                        > 0);
+                                        if !lie && !sit {
+                                            continue;
+                                        }
+                                        let above =
+                                            block_name(BlockPos::new(pos.x, pos.y + 1, pos.z));
+                                        if above != "minecraft:air" && above != "minecraft:cave_air"
+                                        {
+                                            continue;
+                                        }
+                                        let distance = dx * dx + dz * dz;
+                                        let better = best.is_none_or(|(_, best_lie, best_d)| {
+                                            (lie && !best_lie)
+                                                || (lie == best_lie && distance < best_d)
+                                        });
+                                        if better {
+                                            best = Some(([pos.x, pos.y, pos.z], lie, distance));
+                                        }
+                                    }
+                                }
+                            }
+                            target = best.map(|(pos, lie, _)| (pos, lie));
+                        }
+                        if let Some((pos, lie)) = target {
+                            let on_top = feet.x == pos[0]
+                                && feet.z == pos[2]
+                                && (feet.y == pos[1] + 1 || feet.y == pos[1]);
+                            if on_top {
+                                if mob.lying != lie || mob.pose_sitting == lie {
+                                    world
+                                        .mob_entities
+                                        .set_cat_pose(mob.id, lie, false, !lie, target, 0);
+                                }
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [0.0, 0.0],
+                                    vertical_velocity: None,
+                                    jump_velocity: None,
+                                    yaw: mob.yaw,
+                                });
+                            }
+                            if mob.lying || mob.pose_sitting || mob.cat_block_target != target {
+                                world
+                                    .mob_entities
+                                    .set_cat_pose(mob.id, false, false, false, target, 0);
+                            }
+                            let dx = f64::from(pos[0]) + 0.5 - mob.position[0];
+                            let dz = f64::from(pos[2]) + 0.5 - mob.position[2];
+                            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                            let speed = world
+                                .resources
+                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                                .unwrap_or(0.3)
+                                / 2.0;
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                                vertical_velocity: None,
+                                jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
+                        if mob.lying || mob.pose_sitting {
+                            world
+                                .mob_entities
+                                .set_cat_pose(mob.id, false, false, false, None, 0);
+                        }
                     }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
@@ -33805,7 +34003,8 @@ fn send_mob_metadata(
     if matches!(mob.kind.as_str(), "minecraft:wolf" | "minecraft:cat") {
         // TamableAnimal.DATA_FLAGS_ID: sitting 0x01, tamed 0x04.
         let flags = |m: &MobEntity| {
-            (if m.sitting { 1 } else { 0 }) | (if m.owner.is_some() { 4 } else { 0 })
+            (if m.sitting || m.pose_sitting { 1 } else { 0 })
+                | (if m.owner.is_some() { 4 } else { 0 })
         };
         if previous.map_or(flags(mob) != 0, |prev| flags(prev) != flags(mob)) {
             values.push((
@@ -33829,6 +34028,23 @@ fn send_mob_metadata(
                 // Wolf.DATA_COLLAR_COLOR (21): red (14) by default
                 // once tamed.
                 values.push((21, entity_data::serializer::INT, EntityDataValue::Int(14)));
+            }
+        }
+        if mob.kind == "minecraft:cat" {
+            // Cat IS_LYING (21) and RELAX_STATE_ONE (22).
+            if previous.map_or(mob.lying, |prev| prev.lying != mob.lying) {
+                values.push((
+                    21,
+                    entity_data::serializer::BOOLEAN,
+                    EntityDataValue::Bool(mob.lying),
+                ));
+            }
+            if previous.map_or(mob.relax_one, |prev| prev.relax_one != mob.relax_one) {
+                values.push((
+                    22,
+                    entity_data::serializer::BOOLEAN,
+                    EntityDataValue::Bool(mob.relax_one),
+                ));
             }
         }
     }

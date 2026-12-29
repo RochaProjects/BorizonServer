@@ -1823,6 +1823,18 @@ pub(crate) struct MobEntity {
     pub(crate) wake_at: u64,
     /// Fox `SLEEPING` flag (`Fox.SleepGoal` daytime nap in shelter).
     pub(crate) sleeping: bool,
+    /// `FollowOwnerGoal` running (start/stop distance hysteresis).
+    pub(crate) following_owner: bool,
+    /// Cat poses: `IS_LYING` (21), `RELAX_STATE_ONE` (22) and the
+    /// sit-on-block sitting pose (tamable flags bit, separate from
+    /// the ordered sit). Runtime only.
+    pub(crate) lying: bool,
+    pub(crate) relax_one: bool,
+    pub(crate) pose_sitting: bool,
+    /// Cat lie/sit-on-block target (block pos, true = lie) and the
+    /// age tick the relax-on-owner bed timer started.
+    pub(crate) cat_block_target: Option<([i32; 3], bool)>,
+    pub(crate) relax_since: u64,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2223,6 +2235,12 @@ impl MobEntityStore {
                 interested: false,
                 wake_at: 0,
                 sleeping: false,
+                following_owner: false,
+                lying: false,
+                relax_one: false,
+                pose_sitting: false,
+                cat_block_target: None,
+                relax_since: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2334,6 +2352,12 @@ impl MobEntityStore {
                 interested: false,
                 wake_at: 0,
                 sleeping: false,
+                following_owner: false,
+                lying: false,
+                relax_one: false,
+                pose_sitting: false,
+                cat_block_target: None,
+                relax_since: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2966,6 +2990,32 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.sleeping = sleeping;
+        }
+    }
+
+    pub(crate) fn set_following_owner(&self, id: i32, following: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.following_owner = following;
+        }
+    }
+
+    pub(crate) fn set_cat_pose(
+        &self,
+        id: i32,
+        lying: bool,
+        relax_one: bool,
+        pose_sitting: bool,
+        target: Option<([i32; 3], bool)>,
+        relax_since: u64,
+    ) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.lying = lying;
+            mob.relax_one = relax_one;
+            mob.pose_sitting = pose_sitting;
+            mob.cat_block_target = target;
+            mob.relax_since = relax_since;
         }
     }
 

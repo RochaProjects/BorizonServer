@@ -9803,6 +9803,28 @@ impl PlayServer {
                 world.mob_entities.heal(mob.id, 1.0);
             }
         }
+        // Iron golems occasionally offer a poppy to a nearby
+        // villager (sound/particle stand-in for the held flower).
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:iron_golem" || mob.age_ticks % 1200 != 0 {
+                continue;
+            }
+            let villager = world.mob_entities.all().into_iter().any(|other| {
+                other.kind == "minecraft:villager"
+                    && (0..3)
+                        .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>()
+                        <= 16.0
+            });
+            if villager {
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.iron_golem.repair",
+                    0.5,
+                    1.0,
+                )?;
+            }
+        }
         // Wet wolves shake themselves dry after leaving water.
         for mob in world.mob_entities.all() {
             if mob.kind != "minecraft:wolf" {

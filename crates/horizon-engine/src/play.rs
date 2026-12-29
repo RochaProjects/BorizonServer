@@ -21574,6 +21574,20 @@ fn command_tree() -> play::Commands {
                         nodes.push(source_objective_node);
                         nodes[source as usize].children.push(source_objective);
                     }
+                    for (branch, arg_name, parser, properties) in [
+                        ("loaded", "pos", 8, Vec::new()),
+                        ("entity", "targets", 6, vec![0]),
+                    ] {
+                        let branch_node = nodes.len() as i32;
+                        nodes.push(command_node(1, branch, None, None));
+                        nodes[modifier_node as usize].children.push(branch_node);
+                        let arg = nodes.len() as i32;
+                        let mut arg_node =
+                            command_node(2, arg_name, Some((parser, properties)), None);
+                        arg_node.redirect = Some(literal);
+                        nodes.push(arg_node);
+                        nodes[branch_node as usize].children.push(arg);
+                    }
                 }
             }
             // anchored eyes|feet, facing <pos> and facing entity
@@ -21866,6 +21880,66 @@ fn handle_chat_command(
                                 allowed = false;
                             }
                             i += consumed;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"loaded")
+                                && i + 4 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let mut at = [0i32; 3];
+                            for axis in 0..3 {
+                                at[axis] = parse_coord(modifiers[i + 2 + axis], position[axis])
+                                    .map(|value| value.floor() as i32)
+                                    .unwrap_or(0);
+                            }
+                            let loaded = world.is_some_and(|world| {
+                                let runtime = world
+                                    .runtime
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                runtime
+                                    .dimension("minecraft:overworld")
+                                    .is_some_and(|dimension| {
+                                        dimension
+                                            .resident()
+                                            .level()
+                                            .is_loaded(BlockPos::new(at[0], at[1], at[2]))
+                                    })
+                            });
+                            if loaded == negate {
+                                allowed = false;
+                            }
+                            i += 5;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"entity")
+                                && i + 2 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let selector = modifiers[i + 2];
+                            let exists = match selector {
+                                "@s" => true,
+                                "@a" | "@p" | "@r" => world
+                                    .is_some_and(|world| !world.player_broadcast.all().is_empty()),
+                                "@e" => world.is_some_and(|world| {
+                                    !world.player_broadcast.all().is_empty()
+                                        || !world.mob_entities.all().is_empty()
+                                }),
+                                name => {
+                                    name == player.name
+                                        || world.is_some_and(|world| {
+                                            world
+                                                .player_broadcast
+                                                .all()
+                                                .iter()
+                                                .any(|other| other.name == name)
+                                        })
+                                }
+                            };
+                            if exists == negate {
+                                allowed = false;
+                            }
+                            i += 3;
                         }
                         "align" if i + 1 < modifiers.len() => {
                             for (axis, letter) in [(0, 'x'), (1, 'y'), (2, 'z')] {

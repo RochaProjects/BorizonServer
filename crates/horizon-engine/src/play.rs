@@ -7408,6 +7408,13 @@ impl PlayServer {
                                     1.0,
                                     1.0,
                                 );
+                                world.player_broadcast.queue_trigger(
+                                    owner.entity_id,
+                                    "minecraft:thrown_item_picked_up_by_player",
+                                    Some("minecraft:allay".to_owned()),
+                                    Some(held.clone()),
+                                    false,
+                                );
                                 world
                                     .mob_entities
                                     .set_held_item(mob.id, Some(held.clone()), 1);
@@ -16688,6 +16695,30 @@ fn drain_advancement_triggers(
                                     .as_f64()
                                     .unwrap_or(f64::MAX)
                         })
+                }
+                // BeeNestDestroyedTrigger: block, bees inside and
+                // silk-touch tool (carried in kind/item/baby slots).
+                "minecraft:bee_nest_destroyed" => {
+                    events.iter().any(|(event_trigger, kind, item, silk)| {
+                        *event_trigger == trigger
+                            && *silk
+                            && kind.as_deref().is_some_and(|block| {
+                                holder_set_matches(
+                                    &criterion["conditions"]["blocks"],
+                                    "block",
+                                    block,
+                                    loot,
+                                )
+                            })
+                            && item
+                                .as_deref()
+                                .and_then(|bees| bees.parse::<i64>().ok())
+                                .is_some_and(|bees| {
+                                    bees >= criterion["conditions"]["num_bees_inside"]
+                                        .as_i64()
+                                        .unwrap_or(0)
+                                })
+                    })
                 }
                 // TickTrigger fires every tick (recipe root).
                 "minecraft:tick" => location_due,
@@ -39545,6 +39576,18 @@ fn destroy_player_block(
             );
             drop(runtime);
             anger_nearby_bees(world, pos);
+        }
+        if is_hive_block(&old_state.name) {
+            let bees = block_entity
+                .as_ref()
+                .map(|entity| crate::beehive::occupants(entity).len())
+                .unwrap_or(0);
+            player.pending_advancement_triggers.push((
+                "minecraft:bee_nest_destroyed",
+                Some(old_state.name.clone()),
+                Some(bees.to_string()),
+                player_has_enchantment(player, world, "minecraft:silk_touch"),
+            ));
         }
         spawn_block_experience(player, world, &old_state, pos, block_drops)?;
         let prevents_ice_melting = player_has_enchantment(player, world, "minecraft:silk_touch");

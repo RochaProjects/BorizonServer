@@ -15031,6 +15031,7 @@ struct PlayerSession {
     fall_distance: f64,
     /// Y where the current levitation started (LevitationTrigger).
     levitation_start_y: Option<f64>,
+    scheduled_functions: Vec<(u64, String)>,
     /// Tick of the last wind-charge launch (FallAfterExplosion).
     wind_launch_tick: Option<u64>,
     /// Recent spear kills (tick, kind) for SpearMobsTrigger.
@@ -15485,6 +15486,7 @@ impl PlayerSession {
             above_ground_ticks: 0,
             fall_distance: 0.0,
             levitation_start_y: None,
+            scheduled_functions: Vec::new(),
             wind_launch_tick: None,
             spear_recent_kills: Vec::new(),
             crossbow_kill_kinds: Vec::new(),
@@ -22479,6 +22481,8 @@ const COMMAND_NAMES: &[&str] = &[
     "tick",
     "save-off",
     "save-on",
+    "function",
+    "schedule",
 ];
 
 /// Commands whose handler takes no argument as implemented: the
@@ -22556,6 +22560,15 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
     ("ban-ip", &[("target", 5, &[0]), ("reason", 20, &[])]),
     ("pardon-ip", &[("target", 5, &[0])]),
     ("tick", &[("action", 5, &[0]), ("rate", 1, &[0])]),
+    ("function", &[("function", 5, &[0])]),
+    (
+        "schedule",
+        &[
+            ("action", 5, &[0]),
+            ("function", 5, &[0]),
+            ("time", 5, &[0]),
+        ],
+    ),
     ("me", &[("action", 20, &[])]),
     // minecraft:entity (single), minecraft:resource enchantment,
     // brigadier:integer >= 1.
@@ -23723,12 +23736,115 @@ fn locate_answer(kind: &str, searching: &str, found: [i32; 3], origin: [i32; 3])
     }
 }
 
+fn parse_schedule_time(value: &str) -> Option<u64> {
+    if let Some(seconds) = value.strip_suffix('s') {
+        seconds.parse::<u64>().ok().map(|seconds| seconds * 20)
+    } else if let Some(days) = value.strip_suffix('d') {
+        days.parse::<u64>().ok().map(|days| days * 24_000)
+    } else {
+        value.strip_suffix('t').unwrap_or(value).parse::<u64>().ok()
+    }
+}
+
+/// Read a datapack function file: `<world>/datapacks/*/data/<ns>/
+/// function/<path>.mcfunction` for id `ns:path`.
+fn read_datapack_function(world: &PreparedPlayWorld, id: &str) -> Option<Vec<String>> {
+    let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+    if namespace.contains(['/', '.']) || path.contains("..") {
+        return None;
+    }
+    let packs = world.world_root.join("datapacks");
+    for entry in std::fs::read_dir(packs).ok()?.flatten() {
+        let file = entry
+            .path()
+            .join("data")
+            .join(namespace)
+            .join("function")
+            .join(format!("{path}.mcfunction"));
+        if let Ok(text) = std::fs::read_to_string(file) {
+            return Some(text.lines().map(str::to_owned).collect());
+        }
+    }
+    None
+}
+
+fn send_system_chat(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    content: &str,
+) -> Result<(), String> {
+    writer
+        .send(
+            &play::Clientbound::SystemChat(play::SystemChat {
+                content: horizon_world::nbt::Tag::String(content.into()),
+                overlay: false,
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("send system chat: {error}"))
+}
+
 fn handle_chat_command(
     writer: &mut horizon_protocol::connection::ConnWriter,
     command: &str,
     player: &mut PlayerSession,
     world: Option<&PreparedPlayWorld>,
 ) -> Result<(), String> {
+    // /function <id> and /schedule function <id> <time>: datapack
+    // function files under <world>/datapacks/*/data/<ns>/function/.
+    {
+        let trimmed = command.trim_start_matches('/');
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        if words.first() == Some(&"function") && words.len() >= 2 {
+            let id = words[1];
+            match world.and_then(|world| read_datapack_function(world, id)) {
+                Some(lines) => {
+                    let mut ran = 0usize;
+                    for line in lines {
+                        let line = line.trim();
+                        if line.is_empty() || line.starts_with('#') {
+                            continue;
+                        }
+                        handle_chat_command(writer, line, player, world)?;
+                        ran += 1;
+                    }
+                    send_system_chat(writer, &format!("Ran {ran} commands from function {id}"))?;
+                }
+                None => {
+                    send_system_chat(writer, &format!("Unknown function {id}"))?;
+                }
+            }
+            return Ok(());
+        }
+        if words.first() == Some(&"schedule") {
+            if words.get(1) == Some(&"function") && words.len() >= 4 {
+                let id = words[2];
+                if let Some(ticks) = parse_schedule_time(words[3]) {
+                    if words.get(4) == Some(&"replace") {
+                        player
+                            .scheduled_functions
+                            .retain(|(_, existing)| existing != id);
+                    }
+                    player
+                        .scheduled_functions
+                        .push((player.server_tick.wrapping_add(ticks), id.to_string()));
+                    send_system_chat(writer, &format!("Scheduled function {id} in {ticks} ticks"))?;
+                } else {
+                    send_system_chat(writer, "Unknown or incomplete command: /schedule")?;
+                }
+            } else if words.get(1) == Some(&"clear") && words.len() >= 3 {
+                let id = words[2];
+                let before = player.scheduled_functions.len();
+                player
+                    .scheduled_functions
+                    .retain(|(_, existing)| existing != id);
+                let cleared = before - player.scheduled_functions.len();
+                send_system_chat(writer, &format!("Cleared {cleared} scheduled functions"))?;
+            } else {
+                send_system_chat(writer, "Unknown or incomplete command: /schedule")?;
+            }
+            return Ok(());
+        }
+    }
     // /execute modifiers run <command>: as/at keep the caller's
     // identity (not modelled), positioned/rotated swap the execution
     // position/rotation for the inner command, if/unless block gate
@@ -43942,6 +44058,22 @@ fn advance_player_mining(
     player.server_tick = player.server_tick.wrapping_add(1);
     if let Some(health) = player.health_state.as_mut() {
         health.tick_hurt_cooldown();
+    }
+    // Due /schedule functions run as this player.
+    let due: Vec<String> = {
+        let mut due = Vec::new();
+        player.scheduled_functions.retain(|(at, id)| {
+            if player.server_tick >= *at {
+                due.push(id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        due
+    };
+    for id in due {
+        handle_chat_command(writer, &format!("function {id}"), player, Some(world))?;
     }
     send_pending_block_updates(writer, player, world)?;
     Ok(())

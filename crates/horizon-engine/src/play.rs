@@ -10220,6 +10220,15 @@ impl PlayServer {
                             .map(|axis| (player.position[axis] - strike[axis]).powi(2))
                             .sum::<f64>()
                             .sqrt();
+                        if distance <= 30.0 {
+                            world.player_broadcast.queue_trigger(
+                                player.entity_id,
+                                "minecraft:lightning_strike",
+                                None,
+                                None,
+                                false,
+                            );
+                        }
                         if distance <= 3.0 {
                             world.player_broadcast.queue_attack(
                                 player.entity_id,

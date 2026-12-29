@@ -21313,7 +21313,16 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
                 "attribute",
                 46,
                 b"\x13minecraft:attribute",
-                &[CmdLit("get", &[CmdArg("scale", 2, &[0], &[])])],
+                &[
+                    CmdLit("get", &[CmdArg("scale", 2, &[0], &[])]),
+                    CmdLit(
+                        "base",
+                        &[
+                            CmdLit("get", &[CmdArg("scale", 2, &[0], &[])]),
+                            CmdLit("set", &[CmdArg("value", 2, &[0], &[])]),
+                        ],
+                    ),
+                ],
             )],
         )],
     ),
@@ -23756,6 +23765,52 @@ fn handle_chat_command(
                                 format!("Base value of attribute {attribute} for {kind} is {value}")
                             }
                             None => "No entity was found or unknown attribute".to_string(),
+                        }
+                    }
+                    (Some(target), Some(attribute), Some("base"), Some(world)) => {
+                        let attribute = if attribute.contains(':') {
+                            attribute.to_string()
+                        } else {
+                            format!("minecraft:{attribute}")
+                        };
+                        let mob = parse_selector(target).and_then(|selector| {
+                            world.mob_entities.all().into_iter().find(|mob| {
+                                selector
+                                    .type_filter
+                                    .as_deref()
+                                    .is_none_or(|kind| kind == mob.kind)
+                            })
+                        });
+                        match (args.get(4).copied(), mob) {
+                            (Some("get"), Some(mob))
+                                if attribute == "minecraft:max_health" =>
+                            {
+                                format!(
+                                    "Base value of attribute {attribute} for {} is {}",
+                                    mob.kind, mob.max_health
+                                )
+                            }
+                            (Some("set"), Some(mob))
+                                if attribute == "minecraft:max_health" =>
+                            {
+                                match args
+                                    .get(5)
+                                    .and_then(|value| value.parse::<f32>().ok())
+                                    .filter(|value| value.is_finite() && *value > 0.0)
+                                {
+                                    Some(value) => {
+                                        world.mob_entities.set_max_health(mob.id, value);
+                                        format!(
+                                            "Set base value of attribute {attribute} for {} to {value}",
+                                            mob.kind
+                                        )
+                                    }
+                                    None => {
+                                        "Unknown or incomplete command: /attribute".to_string()
+                                    }
+                                }
+                            }
+                            _ => "No entity was found or unknown attribute".to_string(),
                         }
                     }
                     _ => "Unknown or incomplete command: /attribute".to_string(),

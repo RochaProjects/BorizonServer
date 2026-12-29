@@ -22164,6 +22164,7 @@ struct Selector {
     tag_filter: Option<String>,
     tag_negated: bool,
     center: [Option<f64>; 3],
+    scores: Vec<(String, Option<i32>, Option<i32>)>,
 }
 
 fn parse_selector(arg: &str) -> Option<Selector> {
@@ -22192,15 +22193,52 @@ fn parse_selector(arg: &str) -> Option<Selector> {
         tag_filter: None,
         tag_negated: false,
         center: [None; 3],
+        scores: Vec::new(),
     };
     if tail.is_empty() {
         return Some(selector);
     }
-    let inner = tail.strip_prefix('[')?.strip_suffix(']')?;
+    let inner_owned;
+    let inner = {
+        let raw = tail.strip_prefix('[')?.strip_suffix(']')?;
+        if let Some(start) = raw.find("scores={") {
+            let rest = &raw[start + "scores={".len()..];
+            let end = rest.find('}')?;
+            let scores_text = &rest[..end];
+            for entry in scores_text.split(',') {
+                if entry.is_empty() {
+                    continue;
+                }
+                let (objective, range) = entry.split_once('=')?;
+                let (min, max) = if let Some((min, max)) = range.split_once("..") {
+                    (
+                        if min.is_empty() {
+                            None
+                        } else {
+                            Some(min.parse::<i32>().ok()?)
+                        },
+                        if max.is_empty() {
+                            None
+                        } else {
+                            Some(max.parse::<i32>().ok()?)
+                        },
+                    )
+                } else {
+                    let exact = range.parse::<i32>().ok()?;
+                    (Some(exact), Some(exact))
+                };
+                selector.scores.push((objective.to_string(), min, max));
+            }
+            inner_owned = format!("{}{}", &raw[..start], &rest[end + 1..]);
+            inner_owned.trim_matches(',').to_string()
+        } else {
+            raw.to_string()
+        }
+    };
     if inner.is_empty() {
         return Some(selector);
     }
-    for pair in inner.split(',') {
+    for pair in inner.split(',').filter(|pair| !pair.is_empty()) {
         let (key, value) = pair.split_once('=')?;
         match key {
             "type" => {
@@ -22333,6 +22371,21 @@ fn resolve_player_selector(
             .map(|state| state.members.clone())
             .unwrap_or_default();
         candidates.retain(|candidate| members.contains(&candidate.name));
+    }
+    if !selector.scores.is_empty() {
+        let scores = world
+            .scoreboard_scores
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        candidates.retain(|candidate| {
+            selector.scores.iter().all(|(objective, min, max)| {
+                let Some(value) = scores.get(&(candidate.name.clone(), objective.clone())) else {
+                    return false;
+                };
+                min.is_none_or(|min| *value >= min) && max.is_none_or(|max| *value <= max)
+            })
+        });
     }
     let center = [
         selector.center[0].unwrap_or(player.position[0]),

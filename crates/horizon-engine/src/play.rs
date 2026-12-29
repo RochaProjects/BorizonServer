@@ -16495,6 +16495,67 @@ fn process_mob_interact(
             world.mob_entities.heal(target_id, 10.0);
             world.publish_entity_status(target_id, mob.position, 7)?;
         }
+        ("minecraft:allay", "minecraft:amethyst_shard") if mob.age_ticks >= mob.drink_until => {
+            // Allay duplication: an amethyst shard while a jukebox
+            // is nearby (dancing) splits it, 5-minute cooldown.
+            let near_jukebox = {
+                let feet = BlockPos::new(
+                    mob.position[0].floor() as i32,
+                    mob.position[1].floor() as i32,
+                    mob.position[2].floor() as i32,
+                );
+                let runtime = world
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let resident = runtime
+                    .dimension("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident();
+                let mut found = false;
+                'scan: for dx in -10..=10 {
+                    for dz in -10..=10 {
+                        for dy in -3..=3 {
+                            let pos = BlockPos::new(feet.x + dx, feet.y + dy, feet.z + dz);
+                            if resident.level().is_loaded(pos)
+                                && world
+                                    .resources
+                                    .registry
+                                    .state(resident.level().block_state(pos))
+                                    .is_some_and(|state| state.name.as_str() == "minecraft:jukebox")
+                            {
+                                found = true;
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+                found
+            };
+            if near_jukebox {
+                if !creative {
+                    player.inventory.consume_hand(hand, player.selected_slot);
+                    sync_inventory = true;
+                }
+                if let Some(definition) = crate::mob_entity::definition("minecraft:allay") {
+                    let _ = world.mob_entities.spawn(
+                        definition,
+                        mob.position,
+                        mob.yaw,
+                        definition.max_health,
+                    );
+                }
+                world
+                    .mob_entities
+                    .set_drink(target_id, 0, mob.age_ticks + 6_000);
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.allay.ambient_with_item",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        }
         ("minecraft:allay", item) if mob.held_item.is_none() => {
             // Giving an allay an item makes it collect matching
             // dropped items for the giver (liked player).

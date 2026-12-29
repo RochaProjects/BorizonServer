@@ -11355,6 +11355,14 @@ impl PlayServer {
                                         .flags
                                         & state_flags::COLLISION_EMPTY
                                         != 0
+                                    && !spawn_cell_dangerous(
+                                        world
+                                            .resources
+                                            .registry
+                                            .state(level.block_state(pos))
+                                            .map(|block| block.name.as_str())
+                                            .unwrap_or(""),
+                                    )
                             },
                             |pos| {
                                 brightness_at(
@@ -11434,6 +11442,19 @@ impl PlayServer {
                                     ("minecraft:slime", 5),
                                 ]
                             };
+                        let ctx = spawn_ctx(
+                            runtime.dimension("minecraft:overworld"),
+                            BlockPos::new(x, ground_y + 1, z),
+                            day_time,
+                            |at: BlockPos| {
+                                world
+                                    .resources
+                                    .registry
+                                    .state(level.block_state(at))
+                                    .map(|block| block.name.clone())
+                                    .unwrap_or_default()
+                            },
+                        );
                         let Some((definition, pack)) = pick_natural_spawn(
                             world,
                             runtime.dimension("minecraft:overworld"),
@@ -11441,6 +11462,7 @@ impl PlayServer {
                             &biome,
                             "monster",
                             pool,
+                            &ctx,
                             &mut random,
                         ) else {
                             continue;
@@ -11458,6 +11480,41 @@ impl PlayServer {
                                 position[1],
                                 position[2] + f64::from(member as i32 / 2) * 1.5,
                             ];
+                            // Pack members get the same ground/cell check as the
+                            // leader instead of spawning in walls or water.
+                            let cell = BlockPos::new(
+                                offset[0].floor() as i32,
+                                offset[1].floor() as i32,
+                                offset[2].floor() as i32,
+                            );
+                            let cell_ok = |at: BlockPos, solid: bool| {
+                                level.is_loaded(at) && {
+                                    let flags = world
+                                        .resources
+                                        .behaviours
+                                        .facts(level.block_state(at))
+                                        .flags;
+                                    if solid {
+                                        flags & state_flags::FULL_COLLISION != 0
+                                    } else {
+                                        flags & state_flags::COLLISION_EMPTY != 0
+                                            && !spawn_cell_dangerous(
+                                                world
+                                                    .resources
+                                                    .registry
+                                                    .state(level.block_state(at))
+                                                    .map(|block| block.name.as_str())
+                                                    .unwrap_or(""),
+                                            )
+                                    }
+                                }
+                            };
+                            if !cell_ok(BlockPos::new(cell.x, cell.y - 1, cell.z), true)
+                                || !cell_ok(cell, false)
+                                || !cell_ok(BlockPos::new(cell.x, cell.y + 1, cell.z), false)
+                            {
+                                continue;
+                            }
                             if !natural_spawn_cost_allows(
                                 world,
                                 &biome,
@@ -11717,6 +11774,14 @@ impl PlayServer {
                                         .flags
                                         & state_flags::COLLISION_EMPTY
                                         != 0
+                                    && !spawn_cell_dangerous(
+                                        world
+                                            .resources
+                                            .registry
+                                            .state(level.block_state(pos))
+                                            .map(|block| block.name.as_str())
+                                            .unwrap_or(""),
+                                    )
                             },
                             |pos| {
                                 brightness_at(
@@ -11790,6 +11855,19 @@ impl PlayServer {
                                     ("minecraft:llama", 2),
                                 ]
                             };
+                        let ctx = spawn_ctx(
+                            runtime.dimension("minecraft:overworld"),
+                            BlockPos::new(x, ground_y + 1, z),
+                            day_time,
+                            |at: BlockPos| {
+                                world
+                                    .resources
+                                    .registry
+                                    .state(level.block_state(at))
+                                    .map(|block| block.name.clone())
+                                    .unwrap_or_default()
+                            },
+                        );
                         let Some((definition, pack)) = pick_natural_spawn(
                             world,
                             runtime.dimension("minecraft:overworld"),
@@ -11797,6 +11875,7 @@ impl PlayServer {
                             &biome,
                             "creature",
                             pool,
+                            &ctx,
                             &mut random,
                         ) else {
                             continue;
@@ -11814,6 +11893,41 @@ impl PlayServer {
                                 f64::from(ground_y + 1),
                                 f64::from(z) + 0.5 + f64::from(member as i32 / 2) * 1.5,
                             ];
+                            // Pack members get the same ground/cell check as the
+                            // leader instead of spawning in walls or water.
+                            let cell = BlockPos::new(
+                                offset[0].floor() as i32,
+                                offset[1].floor() as i32,
+                                offset[2].floor() as i32,
+                            );
+                            let cell_ok = |at: BlockPos, solid: bool| {
+                                level.is_loaded(at) && {
+                                    let flags = world
+                                        .resources
+                                        .behaviours
+                                        .facts(level.block_state(at))
+                                        .flags;
+                                    if solid {
+                                        flags & state_flags::FULL_COLLISION != 0
+                                    } else {
+                                        flags & state_flags::COLLISION_EMPTY != 0
+                                            && !spawn_cell_dangerous(
+                                                world
+                                                    .resources
+                                                    .registry
+                                                    .state(level.block_state(at))
+                                                    .map(|block| block.name.as_str())
+                                                    .unwrap_or(""),
+                                            )
+                                    }
+                                }
+                            };
+                            if !cell_ok(BlockPos::new(cell.x, cell.y - 1, cell.z), true)
+                                || !cell_ok(cell, false)
+                                || !cell_ok(BlockPos::new(cell.x, cell.y + 1, cell.z), false)
+                            {
+                                continue;
+                            }
                             if !natural_spawn_cost_allows(
                                 world,
                                 &biome,
@@ -11897,6 +12011,10 @@ impl PlayServer {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 for (category, cap, water) in [
+                    // Monster-in-water: drowned (and monument
+                    // guardians via override) spawn in water cells;
+                    // land monsters are filtered by their rules.
+                    ("monster", 70, true),
                     ("ambient", 15, false),
                     ("water_creature", 5, true),
                     ("water_ambient", 20, true),
@@ -11962,6 +12080,19 @@ impl PlayServer {
                                 runtime.dimension("minecraft:overworld"),
                                 BlockPos::new(x, y, z),
                             );
+                            let ctx = spawn_ctx(
+                                runtime.dimension("minecraft:overworld"),
+                                BlockPos::new(x, y, z),
+                                day_time,
+                                |at: BlockPos| {
+                                    world
+                                        .resources
+                                        .registry
+                                        .state(level.block_state(at))
+                                        .map(|block| block.name.clone())
+                                        .unwrap_or_default()
+                                },
+                            );
                             let Some((definition, pack)) = pick_natural_spawn(
                                 world,
                                 runtime.dimension("minecraft:overworld"),
@@ -11969,6 +12100,7 @@ impl PlayServer {
                                 &biome,
                                 category,
                                 &[],
+                                &ctx,
                                 &mut random,
                             ) else {
                                 continue;
@@ -11986,6 +12118,28 @@ impl PlayServer {
                                     f64::from(y),
                                     f64::from(z) + 0.5 + f64::from(member as i32 / 2) * 1.5,
                                 ];
+                                // Pack members get the same cell check as the leader:
+                                // water categories stay in water, ambient stays in air.
+                                let cell = BlockPos::new(
+                                    offset[0].floor() as i32,
+                                    offset[1].floor() as i32,
+                                    offset[2].floor() as i32,
+                                );
+                                let cell_name = world
+                                    .resources
+                                    .registry
+                                    .state(level.block_state(cell))
+                                    .map(|block| block.name.as_str())
+                                    .unwrap_or("");
+                                if !level.is_loaded(cell)
+                                    || if water {
+                                        cell_name != "minecraft:water"
+                                    } else {
+                                        !matches!(cell_name, "minecraft:air" | "minecraft:cave_air")
+                                    }
+                                {
+                                    continue;
+                                }
                                 if !natural_spawn_cost_allows(
                                     world,
                                     &biome,
@@ -20519,6 +20673,200 @@ fn slime_spawn_allowed(
     random.next_int_bound(10).unwrap_or(1) == 0 && slime_chunk && y < 40
 }
 
+/// Spawn-rule context at a candidate cell (main `spawn_rules.rs`
+/// `check_spawn_rules` inputs): block names below/at/above, saved
+/// light, and sky visibility approximated by full sky light.
+struct SpawnCtx {
+    y: i32,
+    below: String,
+    feet: String,
+    above: String,
+    sky_light: i32,
+    block_light: i32,
+    brightness: i32,
+}
+
+impl SpawnCtx {
+    fn bright(&self) -> bool {
+        // Animal.isBrightEnoughToSpawn: raw brightness > 8.
+        self.sky_light.max(self.block_light) > 8
+    }
+    fn dark(&self) -> bool {
+        // Monster.isDarkEnoughToSpawn, deterministic form: no block
+        // light at all (overworld monster_spawn_block_light_limit 0)
+        // and darkened brightness within the 0..=7 spawn level.
+        self.block_light == 0 && self.brightness <= 7
+    }
+    fn can_see_sky(&self) -> bool {
+        self.sky_light >= 15
+    }
+    fn in_water(&self) -> bool {
+        self.feet == "minecraft:water"
+    }
+}
+
+/// Per-species natural-spawn rules from the main reference
+/// (`mobs/spawn_rules.rs`), Overworld kinds. The biome list alone
+/// is not enough: drowned need water, husks/strays need sky,
+/// animals need their spawnable-on block, water animals need
+/// their depth band, bats need a spawnable block below, and so on.
+/// `tag` resolves datapack block tags. Kinds without a registered
+/// rule in the reference pass (bee, allay, ...).
+fn spawn_rules_allow(
+    kind: &str,
+    ctx: &SpawnCtx,
+    biome: &str,
+    tag: impl Fn(&str, &str) -> bool,
+    random: &mut LegacyRandom,
+) -> bool {
+    use horizon_core::random::RandomSource as _;
+    let on = |name: &str| tag(name, &ctx.below);
+    let animal = |name: &str| on(name) && ctx.bright();
+    let surface_water = (50..=63).contains(&ctx.y)
+        && ctx.below == "minecraft:water"
+        && ctx.above == "minecraft:water";
+    match kind {
+        "minecraft:slime" => true, // gated by slime_spawn_allowed
+        "minecraft:drowned" => {
+            ctx.in_water()
+                && ctx.below == "minecraft:water"
+                && ctx.dark()
+                && (if biome.contains("river") {
+                    random.next_int_bound(15).unwrap_or(1) == 0
+                } else {
+                    ctx.y < 58 && random.next_int_bound(40).unwrap_or(1) == 0
+                })
+        }
+        "minecraft:guardian" | "minecraft:elder_guardian" => {
+            ctx.in_water()
+                && ctx.below == "minecraft:water"
+                && (random.next_int_bound(20).unwrap_or(1) == 0 || !ctx.can_see_sky())
+        }
+        "minecraft:cod"
+        | "minecraft:pufferfish"
+        | "minecraft:salmon"
+        | "minecraft:dolphin"
+        | "minecraft:squid" => surface_water,
+        "minecraft:tropical_fish" => {
+            ctx.below == "minecraft:water"
+                && ctx.above == "minecraft:water"
+                && (matches!(biome, "minecraft:lush_caves" | "minecraft:mangrove_swamp")
+                    || surface_water)
+        }
+        "minecraft:glow_squid" => {
+            ctx.y <= 30 && ctx.sky_light.max(ctx.block_light) == 0 && ctx.in_water()
+        }
+        "minecraft:axolotl" => on("minecraft:axolotls_spawnable_on"),
+        "minecraft:nautilus" | "minecraft:zombie_nautilus" => {
+            (38..=58).contains(&ctx.y)
+                && ctx.below == "minecraft:water"
+                && ctx.above == "minecraft:water"
+        }
+        "minecraft:bat" => {
+            !ctx.can_see_sky() && ctx.brightness <= 4 && on("minecraft:bats_spawnable_on")
+        }
+        "minecraft:husk" | "minecraft:camel_husk" | "minecraft:parched" => {
+            ctx.dark() && ctx.can_see_sky()
+        }
+        "minecraft:stray" => ctx.dark() && ctx.can_see_sky(),
+        "minecraft:pillager" => ctx.block_light <= 8,
+        "minecraft:ocelot" => random.next_int_bound(3).unwrap_or(0) != 0,
+        "minecraft:turtle" => ctx.y < 67 && on("minecraft:sand") && ctx.bright(),
+        "minecraft:armadillo" => animal("minecraft:armadillo_spawnable_on"),
+        "minecraft:camel" => animal("minecraft:camels_spawnable_on"),
+        "minecraft:frog" => animal("minecraft:frogs_spawnable_on"),
+        "minecraft:goat" => animal("minecraft:goats_spawnable_on"),
+        "minecraft:mooshroom" => animal("minecraft:mooshrooms_spawnable_on"),
+        "minecraft:parrot" => animal("minecraft:parrots_spawnable_on"),
+        "minecraft:rabbit" => animal("minecraft:rabbits_spawnable_on"),
+        "minecraft:wolf" => animal("minecraft:wolves_spawnable_on"),
+        "minecraft:fox" => animal("minecraft:foxes_spawnable_on"),
+        "minecraft:polar_bear" => {
+            animal("minecraft:animals_spawnable_on")
+                || animal("minecraft:polar_bears_spawnable_on_alternate")
+        }
+        "minecraft:chicken"
+        | "minecraft:cow"
+        | "minecraft:donkey"
+        | "minecraft:horse"
+        | "minecraft:llama"
+        | "minecraft:mule"
+        | "minecraft:pig"
+        | "minecraft:sheep"
+        | "minecraft:cat"
+        | "minecraft:panda"
+        | "minecraft:trader_llama"
+        | "minecraft:happy_ghast" => animal("minecraft:animals_spawnable_on"),
+        // Monster.checkMonsterSpawnRules family.
+        "minecraft:bogged"
+        | "minecraft:cave_spider"
+        | "minecraft:creeper"
+        | "minecraft:enderman"
+        | "minecraft:skeleton"
+        | "minecraft:spider"
+        | "minecraft:witch"
+        | "minecraft:wither_skeleton"
+        | "minecraft:creaking"
+        | "minecraft:zombie"
+        | "minecraft:zombie_villager"
+        | "minecraft:evoker"
+        | "minecraft:illusioner"
+        | "minecraft:ravager"
+        | "minecraft:vex"
+        | "minecraft:vindicator"
+        | "minecraft:warden" => {
+            // On-ground placement: never in water or over fluid/air.
+            ctx.dark()
+                && !ctx.in_water()
+                && !matches!(
+                    ctx.below.as_str(),
+                    "minecraft:water" | "minecraft:lava" | "minecraft:air" | "minecraft:cave_air"
+                )
+        }
+        _ => true,
+    }
+}
+
+/// Dangerous feet/head cells no land mob spawns in
+/// (`isValidEmptySpawnBlock`): liquids, fire and hurting plants.
+fn spawn_cell_dangerous(name: &str) -> bool {
+    matches!(
+        name,
+        "minecraft:water"
+            | "minecraft:lava"
+            | "minecraft:fire"
+            | "minecraft:soul_fire"
+            | "minecraft:cactus"
+            | "minecraft:powder_snow"
+            | "minecraft:sweet_berry_bush"
+            | "minecraft:wither_rose"
+            | "minecraft:magma_block"
+            | "minecraft:campfire"
+            | "minecraft:soul_campfire"
+            | "minecraft:lava_cauldron"
+    )
+}
+
+fn spawn_ctx(
+    dimension: Option<&horizon_world::world_runtime::WorldDimension<'_>>,
+    pos: BlockPos,
+    day_time: i64,
+    name_at: impl Fn(BlockPos) -> String,
+) -> SpawnCtx {
+    let (sky_light, block_light) = dimension
+        .and_then(|dimension| dimension.retained_chunk_data(pos.chunk()))
+        .map_or((15, 0), |chunk| chunk.light_at(pos));
+    SpawnCtx {
+        y: pos.y,
+        below: name_at(BlockPos::new(pos.x, pos.y - 1, pos.z)),
+        feet: name_at(pos),
+        above: name_at(BlockPos::new(pos.x, pos.y + 1, pos.z)),
+        sky_light,
+        block_light,
+        brightness: (sky_light - sky_darken(day_time)).max(block_light),
+    }
+}
+
 fn pick_natural_spawn(
     world: &PreparedPlayWorld,
     dimension: Option<&horizon_world::world_runtime::WorldDimension<'_>>,
@@ -20526,8 +20874,18 @@ fn pick_natural_spawn(
     biome: &str,
     category: &str,
     fallback: &[(&str, u32)],
+    ctx: &SpawnCtx,
     random: &mut LegacyRandom,
 ) -> Option<(crate::mob_entity::MobDefinition, usize)> {
+    let rules_allow = |kind: &str, random: &mut LegacyRandom| {
+        spawn_rules_allow(
+            kind,
+            ctx,
+            biome,
+            |tag, name| world.resources.loot.in_tag("block", tag, name),
+            random,
+        )
+    };
     // Structure spawn overrides replace the biome list inside the
     // structure (vanilla `NaturalSpawner.mobsAt`): monument guardians,
     // outpost pillagers, swamp-hut witch/cat, and empty lists in
@@ -20543,7 +20901,13 @@ fn pick_natural_spawn(
                     in_piece
                 }
             {
-                return pick_from_entries(&spawn_override.spawns, random);
+                let filtered: Vec<crate::resources::BiomeSpawn> = spawn_override
+                    .spawns
+                    .iter()
+                    .filter(|entry| rules_allow(&entry.kind, random))
+                    .cloned()
+                    .collect();
+                return pick_from_entries(&filtered, random);
             }
         }
     }
@@ -20552,8 +20916,9 @@ fn pick_natural_spawn(
             let filtered: Vec<crate::resources::BiomeSpawn> = list
                 .iter()
                 .filter(|entry| {
-                    entry.kind != "minecraft:slime"
-                        || slime_spawn_allowed(world, dimension, pos, biome, random)
+                    (entry.kind != "minecraft:slime"
+                        || slime_spawn_allowed(world, dimension, pos, biome, random))
+                        && rules_allow(&entry.kind, random)
                 })
                 .cloned()
                 .collect();
@@ -20563,8 +20928,9 @@ fn pick_natural_spawn(
             let entries: Vec<crate::resources::BiomeSpawn> = fallback
                 .iter()
                 .filter(|(kind, _)| {
-                    *kind != "minecraft:slime"
-                        || slime_spawn_allowed(world, dimension, pos, biome, random)
+                    (*kind != "minecraft:slime"
+                        || slime_spawn_allowed(world, dimension, pos, biome, random))
+                        && rules_allow(kind, random)
                 })
                 .map(|(kind, weight)| crate::resources::BiomeSpawn {
                     kind: (*kind).to_owned(),
@@ -43325,6 +43691,212 @@ mod tests {
         assert!(levels.entity_ticking(0, 0));
         assert!(levels.entity_ticking(2, 0));
         assert!(!levels.entity_ticking(3, 0));
+    }
+
+    #[test]
+    fn natural_spawn_rules_match_main_reference() {
+        let ctx =
+            |below: &str, feet: &str, above: &str, sky: i32, block: i32, bright: i32| SpawnCtx {
+                y: 64,
+                below: below.into(),
+                feet: feet.into(),
+                above: above.into(),
+                sky_light: sky,
+                block_light: block,
+                brightness: bright,
+            };
+        let tag = |name: &str, below: &str| match name {
+            "minecraft:animals_spawnable_on" => below == "minecraft:grass_block",
+            "minecraft:rabbits_spawnable_on" => {
+                matches!(below, "minecraft:grass_block" | "minecraft:sand")
+            }
+            "minecraft:bats_spawnable_on" => below == "minecraft:stone",
+            "minecraft:axolotls_spawnable_on" => below == "minecraft:clay",
+            "minecraft:sand" => below == "minecraft:sand",
+            _ => false,
+        };
+        let mut random = LegacyRandom::new(42);
+        let dark_cave = ctx("minecraft:stone", "minecraft:air", "minecraft:air", 0, 0, 0);
+        // Torch light blocks monsters (block-light limit 0).
+        let torch = ctx("minecraft:stone", "minecraft:air", "minecraft:air", 0, 7, 7);
+        assert!(spawn_rules_allow(
+            "minecraft:zombie",
+            &dark_cave,
+            "minecraft:plains",
+            tag,
+            &mut random
+        ));
+        assert!(!spawn_rules_allow(
+            "minecraft:zombie",
+            &torch,
+            "minecraft:plains",
+            tag,
+            &mut random
+        ));
+        // Drowned never on dry land; husk/stray need sky.
+        assert!(!spawn_rules_allow(
+            "minecraft:drowned",
+            &dark_cave,
+            "minecraft:ocean",
+            tag,
+            &mut random
+        ));
+        assert!(!spawn_rules_allow(
+            "minecraft:husk",
+            &dark_cave,
+            "minecraft:desert",
+            tag,
+            &mut random
+        ));
+        let night_sky = ctx("minecraft:sand", "minecraft:air", "minecraft:air", 15, 0, 4);
+        assert!(spawn_rules_allow(
+            "minecraft:husk",
+            &night_sky,
+            "minecraft:desert",
+            tag,
+            &mut random
+        ));
+        // Animals need their spawnable-on block in bright light.
+        let grass = ctx(
+            "minecraft:grass_block",
+            "minecraft:air",
+            "minecraft:air",
+            15,
+            0,
+            15,
+        );
+        let stone = ctx(
+            "minecraft:stone",
+            "minecraft:air",
+            "minecraft:air",
+            15,
+            0,
+            15,
+        );
+        assert!(spawn_rules_allow(
+            "minecraft:cow",
+            &grass,
+            "minecraft:plains",
+            tag,
+            &mut random
+        ));
+        assert!(!spawn_rules_allow(
+            "minecraft:cow",
+            &stone,
+            "minecraft:plains",
+            tag,
+            &mut random
+        ));
+        assert!(spawn_rules_allow(
+            "minecraft:rabbit",
+            &ctx(
+                "minecraft:sand",
+                "minecraft:air",
+                "minecraft:air",
+                15,
+                0,
+                15
+            ),
+            "minecraft:desert",
+            tag,
+            &mut random
+        ));
+        // Water depth bands: cod at the surface, glow squid deep+dark.
+        let mut cod = ctx(
+            "minecraft:water",
+            "minecraft:water",
+            "minecraft:water",
+            15,
+            0,
+            15,
+        );
+        cod.y = 60;
+        assert!(spawn_rules_allow(
+            "minecraft:cod",
+            &cod,
+            "minecraft:ocean",
+            tag,
+            &mut random
+        ));
+        cod.y = 20;
+        assert!(!spawn_rules_allow(
+            "minecraft:cod",
+            &cod,
+            "minecraft:ocean",
+            tag,
+            &mut random
+        ));
+        let mut glow = ctx(
+            "minecraft:water",
+            "minecraft:water",
+            "minecraft:water",
+            0,
+            0,
+            0,
+        );
+        glow.y = 25;
+        assert!(spawn_rules_allow(
+            "minecraft:glow_squid",
+            &glow,
+            "minecraft:ocean",
+            tag,
+            &mut random
+        ));
+        glow.y = 60;
+        assert!(!spawn_rules_allow(
+            "minecraft:glow_squid",
+            &glow,
+            "minecraft:ocean",
+            tag,
+            &mut random
+        ));
+        // Bat needs spawnable block below in the dark; axolotl clay.
+        assert!(spawn_rules_allow(
+            "minecraft:bat",
+            &dark_cave,
+            "minecraft:plains",
+            tag,
+            &mut random
+        ));
+        assert!(!spawn_rules_allow(
+            "minecraft:bat",
+            &grass,
+            "minecraft:plains",
+            tag,
+            &mut random
+        ));
+        assert!(spawn_rules_allow(
+            "minecraft:axolotl",
+            &ctx(
+                "minecraft:clay",
+                "minecraft:water",
+                "minecraft:water",
+                0,
+                0,
+                0
+            ),
+            "minecraft:lush_caves",
+            tag,
+            &mut random
+        ));
+        // Dangerous cells.
+        assert!(!spawn_rules_allow(
+            "minecraft:zombie",
+            &ctx(
+                "minecraft:water",
+                "minecraft:water",
+                "minecraft:water",
+                0,
+                0,
+                0
+            ),
+            "minecraft:ocean",
+            tag,
+            &mut random
+        ));
+        assert!(spawn_cell_dangerous("minecraft:water"));
+        assert!(spawn_cell_dangerous("minecraft:lava"));
+        assert!(!spawn_cell_dangerous("minecraft:air"));
     }
 
     #[test]

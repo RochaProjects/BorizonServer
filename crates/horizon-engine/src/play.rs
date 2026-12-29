@@ -2821,6 +2821,55 @@ impl PlayServer {
                 }
             }
         }
+        // Cat morning gift: a tamed cat that was lying on its
+        // sleeping owner may drop a gift when the owner wakes in
+        // the morning window (70% chance, day tick 23667..362).
+        {
+            let day_time = runtime
+                .dimension("minecraft:overworld")
+                .map_or(0, |dimension| dimension.day_time());
+            let daytime = day_time.rem_euclid(24_000);
+            if !(362..23_667).contains(&daytime) {
+                let players = world.player_broadcast.all();
+                for mob in world.mob_entities.all() {
+                    if mob.kind != "minecraft:cat" || !mob.lying {
+                        continue;
+                    }
+                    let owner_awake = mob.owner.as_ref().is_some_and(|name| {
+                        players
+                            .iter()
+                            .any(|player| &player.name == name && !player.sleeping)
+                    });
+                    if !owner_awake {
+                        continue;
+                    }
+                    let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                        ^ (day_time as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+                    world
+                        .mob_entities
+                        .set_cat_pose(mob.id, false, false, false, None, 0);
+                    if roll % 10 < 7 {
+                        // gameplay/cat_morning_gift weighted items.
+                        let gift = match roll / 10 % 16 {
+                            0..=2 => "minecraft:rabbit_foot",
+                            3..=5 => "minecraft:rabbit_hide",
+                            6..=8 => "minecraft:string",
+                            9..=11 => "minecraft:rotten_flesh",
+                            12..=13 => "minecraft:feather",
+                            14 => "minecraft:chicken",
+                            _ => "minecraft:phantom_membrane",
+                        };
+                        if let Some(stack) = item_stack_by_name(world, gift, 1) {
+                            let _ = world.item_entities.spawn(
+                                stack,
+                                [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
+                                [0.0, 0.2, 0.0],
+                            );
+                        }
+                    }
+                }
+            }
+        }
         // Item-frame comparator signals (`ItemFrame.getAnalogOutput`):
         // sync the frame store into the resident level before the
         // redstone tick and wake comparators whose frame changed

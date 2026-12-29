@@ -32646,6 +32646,93 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // RespawnAnchorBlock.useItemOn: glowstone charges (max 4);
+    // using a charged anchor outside the Nether explodes it
+    // (only the Overworld is modelled, so it always explodes).
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && state.name == "minecraft:respawn_anchor"
+    {
+        let charges = state
+            .properties
+            .get("charges")
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or(0);
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        if held_item.as_deref() == Some("minecraft:glowstone") && charges < 4 {
+            let mut next = state.clone();
+            next.properties
+                .insert("charges".into(), (charges + 1).to_string());
+            if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+            }
+            if player.game_mode != 1 {
+                player
+                    .inventory
+                    .consume_hand(action.hand, player.selected_slot);
+            }
+            world.publish_named_sound(at, "minecraft:block.respawn_anchor.charge", 1.0, 1.0)?;
+            let changes = runtime.take_block_changes();
+            let events = runtime.take_level_events();
+            drop(runtime);
+            world.publish_block_changes(changes)?;
+            world.publish_level_events(events)?;
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| format!("sync inventory after anchor charge: {error}"))?;
+            return Ok(());
+        }
+        if charges > 0 && held_item.as_deref() != Some("minecraft:glowstone") {
+            // Explosion power 5, fire, like vanilla's anchor blast;
+            // block destruction is not modelled here.
+            let mut next = state.clone();
+            next.name = "minecraft:air".to_owned();
+            next.properties = Default::default();
+            if let Some(state_id) = world.resources.registry.id(&next) {
+                runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+            }
+            let changes = runtime.take_block_changes();
+            let events = runtime.take_level_events();
+            drop(runtime);
+            world.publish_block_changes(changes)?;
+            world.publish_level_events(events)?;
+            world.publish_named_sound(at, "minecraft:entity.generic.explode", 4.0, 0.7)?;
+            world.publish_explosion(at, 5.0, 0, false)?;
+            let distance = (0..3)
+                .map(|axis| (player.position[axis] - at[axis]).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let damage = explosion_damage(5.0, distance, 1.0);
+            if damage > 0.0 && player.game_mode == 0 {
+                world.player_broadcast.queue_attack(
+                    player.entity_id,
+                    PendingPlayerAttack {
+                        damage,
+                        source_yaw: player.yaw,
+                        damage_name: "minecraft:explosion".into(),
+                        attacker_name: None,
+                        effect: None,
+                        knockback: [0.0, 0.4, 0.0],
+                    },
+                );
+            }
+            return Ok(());
+        }
+    }
     // CampfireBlock.useItemOn: raw food on a lit campfire cooks
     // for 600 ticks (4 slots), then pops out cooked.
     if let Some(state) = block_state_at(world, &runtime, pos)

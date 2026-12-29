@@ -5430,6 +5430,89 @@ impl PlayServer {
                             }
                         }
                     }
+                    // DolphinSwimWithPlayerGoal (2) and DolphinJumpGoal
+                    // (5, interval 10): swim to a swimming player
+                    // within 10 blocks, leap when the water ahead is
+                    // clear at offsets 0,1,4,5,6,7 with air above.
+                    if mob.kind == "minecraft:dolphin" && mob.in_water {
+                        if let Some(player) = all_players.iter().find(|player| {
+                            player.pose == PlayerPose::Swimming
+                                && (0..3)
+                                    .map(|axis| {
+                                        (player.position[axis] - mob.position[axis]).powi(2)
+                                    })
+                                    .sum::<f64>()
+                                    <= 100.0
+                        }) {
+                            let dx = player.position[0] - mob.position[0];
+                            let dy = player.position[1] - mob.position[1];
+                            let dz = player.position[2] - mob.position[2];
+                            let distance_squared = dx * dx + dy * dy + dz * dz;
+                            if distance_squared < 6.25 {
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [0.0, 0.0],
+                                    vertical_velocity: Some(0.0),
+                                    jump_velocity: None,
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
+                            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * 0.4, dz / horizontal * 0.4],
+                                vertical_velocity: Some(dy.clamp(-0.15, 0.15)),
+                                jump_velocity: None,
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
+                        let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                            ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                        if roll % 10 == 0 {
+                            let step = match ((mob.yaw / 90.0 + 0.5).floor() as i32) & 3 {
+                                0 => [0, 1],
+                                1 => [-1, 0],
+                                2 => [0, -1],
+                                _ => [1, 0],
+                            };
+                            let feet = BlockPos::new(
+                                mob.position[0].floor() as i32,
+                                mob.position[1].floor() as i32,
+                                mob.position[2].floor() as i32,
+                            );
+                            let name_at = |pos: BlockPos| -> String {
+                                if resident.level().is_loaded(pos) {
+                                    world
+                                        .resources
+                                        .registry
+                                        .state(resident.level().block_state(pos))
+                                        .map(|state| state.name.to_string())
+                                        .unwrap_or_default()
+                                } else {
+                                    String::new()
+                                }
+                            };
+                            let clear = [0, 1, 4, 5, 6, 7].into_iter().all(|i| {
+                                let x = feet.x + step[0] * i;
+                                let z = feet.z + step[1] * i;
+                                name_at(BlockPos::new(x, feet.y, z)) == "minecraft:water"
+                                    && name_at(BlockPos::new(x, feet.y + 1, z)) == "minecraft:air"
+                                    && name_at(BlockPos::new(x, feet.y + 2, z)) == "minecraft:air"
+                            });
+                            if clear {
+                                let _ = world.publish_named_sound(
+                                    mob.position,
+                                    "minecraft:entity.dolphin.jump",
+                                    1.0,
+                                    1.0,
+                                );
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [f64::from(step[0]) * 0.6, f64::from(step[1]) * 0.6],
+                                    vertical_velocity: Some(0.7),
+                                    jump_velocity: None,
+                                    yaw: mob.yaw,
+                                });
+                            }
+                        }
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
                     // phase runs vanilla's look goals: LookAtPlayer

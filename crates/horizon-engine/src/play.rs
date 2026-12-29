@@ -21483,6 +21483,41 @@ fn command_tree() -> play::Commands {
                     nodes[parent as usize].children.push(index);
                     parent = index;
                 }
+                if modifier == "if" || modifier == "unless" {
+                    // score <target> <objective> matches <range>, or
+                    // score <target> <objective> <op> <source> <objective>.
+                    let score_node = nodes.len() as i32;
+                    nodes.push(command_node(1, "score", None, None));
+                    nodes[modifier_node as usize].children.push(score_node);
+                    let target = nodes.len() as i32;
+                    nodes.push(command_node(2, "target", Some((31, vec![1])), None));
+                    nodes[score_node as usize].children.push(target);
+                    let objective = nodes.len() as i32;
+                    nodes.push(command_node(2, "objective", Some((24, Vec::new())), None));
+                    nodes[target as usize].children.push(objective);
+                    let matches_node = nodes.len() as i32;
+                    nodes.push(command_node(1, "matches", None, None));
+                    nodes[objective as usize].children.push(matches_node);
+                    let range = nodes.len() as i32;
+                    let mut range_node = command_node(2, "range", Some((39, Vec::new())), None);
+                    range_node.redirect = Some(literal);
+                    nodes.push(range_node);
+                    nodes[matches_node as usize].children.push(range);
+                    for operator in ["<", "<=", "=", ">=", ">"] {
+                        let operator_node = nodes.len() as i32;
+                        nodes.push(command_node(1, operator, None, None));
+                        nodes[objective as usize].children.push(operator_node);
+                        let source = nodes.len() as i32;
+                        nodes.push(command_node(2, "source", Some((31, vec![1])), None));
+                        nodes[operator_node as usize].children.push(source);
+                        let source_objective = nodes.len() as i32;
+                        let mut source_objective_node =
+                            command_node(2, "sourceObjective", Some((24, Vec::new())), None);
+                        source_objective_node.redirect = Some(literal);
+                        nodes.push(source_objective_node);
+                        nodes[source as usize].children.push(source_objective);
+                    }
+                }
             }
         } else if COMMAND_NO_ARGS.contains(name) {
             // Executable literal only.
@@ -21676,6 +21711,63 @@ fn handle_chat_command(
                                 allowed = false;
                             }
                             i += 6;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"score")
+                                && i + 5 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let score_of = |target: &str, objective: &str| -> Option<i32> {
+                                let owner = if target == "@s" {
+                                    player.name.as_str()
+                                } else {
+                                    target
+                                };
+                                world.and_then(|world| {
+                                    world
+                                        .scoreboard_scores
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner())
+                                        .get(&(owner.to_owned(), objective.to_owned()))
+                                        .copied()
+                                })
+                            };
+                            let value = score_of(modifiers[i + 2], modifiers[i + 3]);
+                            let (condition, consumed) = if modifiers[i + 4] == "matches" {
+                                let range = modifiers[i + 5];
+                                let in_range = value.is_some_and(|value| {
+                                    if let Some((low, high)) = range.split_once("..") {
+                                        let low_ok = low.is_empty()
+                                            || low.parse::<i32>().is_ok_and(|low| value >= low);
+                                        let high_ok = high.is_empty()
+                                            || high.parse::<i32>().is_ok_and(|high| value <= high);
+                                        low_ok && high_ok
+                                    } else {
+                                        range.parse::<i32>().is_ok_and(|exact| value == exact)
+                                    }
+                                });
+                                (in_range, 6)
+                            } else if i + 6 < modifiers.len() {
+                                let other = score_of(modifiers[i + 5], modifiers[i + 6]);
+                                let compared = match (value, other) {
+                                    (Some(value), Some(other)) => match modifiers[i + 4] {
+                                        "<" => value < other,
+                                        "<=" => value <= other,
+                                        "=" => value == other,
+                                        ">=" => value >= other,
+                                        ">" => value > other,
+                                        _ => false,
+                                    },
+                                    _ => false,
+                                };
+                                (compared, 7)
+                            } else {
+                                (false, 6)
+                            };
+                            if condition == negate {
+                                allowed = false;
+                            }
+                            i += consumed;
                         }
                         "as" | "at" => i += 2,
                         _ => i += 1,

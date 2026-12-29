@@ -4170,7 +4170,11 @@ impl PlayServer {
             for predator in &snapshot {
                 if !matches!(
                     predator.kind.as_str(),
-                    "minecraft:cat" | "minecraft:ocelot" | "minecraft:fox" | "minecraft:wolf"
+                    "minecraft:cat"
+                        | "minecraft:ocelot"
+                        | "minecraft:fox"
+                        | "minecraft:wolf"
+                        | "minecraft:axolotl"
                 ) {
                     continue;
                 }
@@ -17694,6 +17698,20 @@ fn prey_goal(
             | "minecraft:stray"
             | "minecraft:bogged"
             | "minecraft:wither_skeleton" => Some((7, 10)),
+            _ => None,
+        },
+        "minecraft:axolotl" => match prey {
+            // Axolotl hunt targets: fish, squid and aquatic
+            // hostiles.
+            "minecraft:cod"
+            | "minecraft:salmon"
+            | "minecraft:tropical_fish"
+            | "minecraft:pufferfish"
+            | "minecraft:squid"
+            | "minecraft:glow_squid"
+            | "minecraft:drowned"
+            | "minecraft:guardian"
+            | "minecraft:elder_guardian" => Some((1, 10)),
             _ => None,
         },
         "minecraft:fox" => {

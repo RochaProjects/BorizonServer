@@ -141,6 +141,11 @@ pub(crate) struct PreparedPlayWorld {
     teams: Mutex<std::collections::HashMap<String, TeamState>>,
     /// Entity tags by entity id (`/tag`, selector `tag=`).
     entity_tags: Mutex<std::collections::HashMap<i32, Vec<String>>>,
+    /// `/tick rate` target TPS and `/tick freeze` state.
+    tick_rate: std::sync::atomic::AtomicU32,
+    tick_frozen: AtomicBool,
+    /// `/save-off` disables autosave.
+    autosave_enabled: AtomicBool,
     bossbars: Mutex<std::collections::HashMap<String, BossBarState>>,
     forced_chunks: Mutex<HashSet<ChunkPos>>,
     /// Mob spawner countdowns by block position (ticks until next
@@ -2900,14 +2905,28 @@ impl PlayServer {
                     }
                     while Instant::now() >= next_tick {
                         ticks_until_autosave -= 1;
-                        let autosave = ticks_until_autosave <= 0;
-                        if autosave {
+                        let autosave = ticks_until_autosave <= 0
+                            && server
+                                .world
+                                .autosave_enabled
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                        if ticks_until_autosave <= 0 {
                             ticks_until_autosave = AUTOSAVE_TICKS.max(100);
                         }
-                        if let Err(error) = Self::tick_shared_world(&server.world, autosave) {
+                        if !server
+                            .world
+                            .tick_frozen
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            && let Err(error) = Self::tick_shared_world(&server.world, autosave)
+                        {
                             eprintln!("Borizon world tick: {error}");
                         }
-                        next_tick += SERVER_TICK;
+                        let rate = server
+                            .world
+                            .tick_rate
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            .clamp(1, 1000);
+                        next_tick += Duration::from_millis(u64::from(1000 / rate).max(1));
                         match stop_rx.try_recv() {
                             Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
                                 return Self::save_final_world(&server.world);
@@ -13112,6 +13131,9 @@ impl PreparedPlayWorld {
             scoreboard_display: Mutex::new(std::collections::HashMap::new()),
             teams: Mutex::new(std::collections::HashMap::new()),
             entity_tags: Mutex::new(std::collections::HashMap::new()),
+            tick_rate: std::sync::atomic::AtomicU32::new(20),
+            tick_frozen: AtomicBool::new(false),
+            autosave_enabled: AtomicBool::new(true),
             bossbars: Mutex::new(std::collections::HashMap::new()),
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
@@ -22454,12 +22476,15 @@ const COMMAND_NAMES: &[&str] = &[
     "setidletimeout",
     "ban-ip",
     "pardon-ip",
+    "tick",
+    "save-off",
+    "save-on",
 ];
 
 /// Commands whose handler takes no argument as implemented: the
 /// literal is executable with no children, instead of a greedy tail
 /// that would offer an argument the handler ignores.
-const COMMAND_NO_ARGS: &[&str] = &["seed", "save-all", "reload"];
+const COMMAND_NO_ARGS: &[&str] = &["seed", "save-all", "reload", "save-off", "save-on"];
 
 /// Typed argument chains (name, parser id in the 26.3
 /// `command_argument_type` registry, property bytes) for commands
@@ -22530,6 +22555,7 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
     ("setidletimeout", &[("minutes", 3, &[0])]),
     ("ban-ip", &[("target", 5, &[0]), ("reason", 20, &[])]),
     ("pardon-ip", &[("target", 5, &[0])]),
+    ("tick", &[("action", 5, &[0]), ("rate", 1, &[0])]),
     ("me", &[("action", 20, &[])]),
     // minecraft:entity (single), minecraft:resource enchantment,
     // brigadier:integer >= 1.
@@ -25586,6 +25612,69 @@ fn handle_chat_command(
                     }
                     _ => format!("Unknown or incomplete command: /{name}"),
                 }
+            }
+        }
+        "tick" => {
+            // Vanilla /tick query|rate <tps>|freeze|unfreeze|step|sprint, op 3.
+            if permission < 3 {
+                "You do not have permission to use this command".to_string()
+            } else if let Some(world) = world {
+                use std::sync::atomic::Ordering;
+                match args.get(1).copied() {
+                    Some("query") | None => format!(
+                        "Target tick rate: {} per second{}",
+                        world.tick_rate.load(Ordering::Relaxed),
+                        if world.tick_frozen.load(Ordering::Relaxed) {
+                            " (frozen)"
+                        } else {
+                            ""
+                        }
+                    ),
+                    Some("rate") => {
+                        match args.get(2).and_then(|value| value.parse::<f32>().ok()) {
+                            Some(rate) if rate >= 1.0 && rate <= 1000.0 => {
+                                world.tick_rate.store(rate as u32, Ordering::Relaxed);
+                                format!("Set the target tick rate to {rate} per second")
+                            }
+                            _ => "Unknown or incomplete command: /tick".to_string(),
+                        }
+                    }
+                    Some("freeze") => {
+                        world.tick_frozen.store(true, Ordering::Relaxed);
+                        "The game is frozen".to_string()
+                    }
+                    Some("unfreeze") => {
+                        world.tick_frozen.store(false, Ordering::Relaxed);
+                        "The game is running normally".to_string()
+                    }
+                    _ => "Unknown or incomplete command: /tick".to_string(),
+                }
+            } else {
+                "Unknown or incomplete command: /tick".to_string()
+            }
+        }
+        "save-off" => {
+            if permission < 4 {
+                "You do not have permission to use this command".to_string()
+            } else if let Some(world) = world {
+                world
+                    .autosave_enabled
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                "Automatic saving is now disabled".to_string()
+            } else {
+                "Unknown or incomplete command: /save-off".to_string()
+            }
+        }
+        "save-on" => {
+            if permission < 4 {
+                "You do not have permission to use this command".to_string()
+            } else if let Some(world) = world {
+                world
+                    .autosave_enabled
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                "Automatic saving is now enabled".to_string()
+            } else {
+                "Unknown or incomplete command: /save-on".to_string()
             }
         }
         "say" => {
@@ -48232,6 +48321,9 @@ mod tests {
             scoreboard_display: Mutex::new(std::collections::HashMap::new()),
             teams: Mutex::new(std::collections::HashMap::new()),
             entity_tags: Mutex::new(std::collections::HashMap::new()),
+            tick_rate: std::sync::atomic::AtomicU32::new(20),
+            tick_frozen: AtomicBool::new(false),
+            autosave_enabled: AtomicBool::new(true),
             bossbars: Mutex::new(std::collections::HashMap::new()),
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),

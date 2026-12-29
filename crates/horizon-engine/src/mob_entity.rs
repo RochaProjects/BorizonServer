@@ -3550,12 +3550,28 @@ impl MobEntityStore {
         mut steer: impl FnMut(&MobEntity) -> Option<MobSteer>,
         mut move_mob: impl FnMut(&MobEntity, [f64; 3]) -> Result<Option<([f64; 3], bool)>, String>,
     ) -> Result<Vec<MobFallEvent>, String> {
-        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        // Steering runs without the store lock held: goal code in
+        // the steering closure writes state back through the store
+        // setters, which would deadlock on a held lock.
         let mut fall_events = Vec::new();
-        let mut ids: Vec<_> = store.mobs.keys().copied().collect();
+        let mut ids: Vec<_> = self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .mobs
+            .keys()
+            .copied()
+            .collect();
         ids.sort_unstable();
         for id in ids {
-            let Some(snapshot) = store.mobs.get(&id).cloned() else {
+            let Some(snapshot) = self
+                .store
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .mobs
+                .get(&id)
+                .cloned()
+            else {
                 continue;
             };
             let mut velocity = snapshot.velocity;
@@ -3612,10 +3628,10 @@ impl MobEntityStore {
                 velocity[0] *= 0.8;
                 velocity[2] *= 0.8;
             }
-            let mob = store
-                .mobs
-                .get_mut(&id)
-                .expect("mob snapshot remains present");
+            let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+            let Some(mob) = store.mobs.get_mut(&id) else {
+                continue;
+            };
             mob.blocked_horizontal = [0, 2]
                 .iter()
                 .any(|axis| (position[*axis] - wanted[*axis]).abs() > 1.0e-7);
@@ -3670,9 +3686,12 @@ impl MobEntityStore {
                 mob.fire_ticks -= 1;
             }
         }
-        for event in &fall_events {
-            if event.died {
-                store.mobs.remove(&event.id);
+        if fall_events.iter().any(|event| event.died) {
+            let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+            for event in &fall_events {
+                if event.died {
+                    store.mobs.remove(&event.id);
+                }
             }
         }
         Ok(fall_events)
@@ -3689,6 +3708,24 @@ mod tests {
             .spawn(ZOMBIE, [0.5, 64.0, 0.5], 0.0, 20.0)
             .expect("spawn zombie");
         (store, id)
+    }
+
+    #[test]
+    fn tick_steering_can_write_state_back_through_setters() {
+        // Regression: goal steering writes state via store setters;
+        // tick must not hold the store lock while steering.
+        let (store, id) = store_with_zombie();
+        let events = store
+            .tick(
+                |mob| {
+                    store.set_peek(mob.id, 30, 0);
+                    None
+                },
+                |mob, wanted| Ok(Some((wanted, true))),
+            )
+            .expect("tick");
+        assert!(events.is_empty());
+        assert_eq!(store.get(id).map(|mob| mob.peek), Some(30));
     }
 
     #[test]

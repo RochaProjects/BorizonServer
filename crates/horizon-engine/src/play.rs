@@ -9713,6 +9713,14 @@ impl PlayServer {
                         if outcome.died { "death" } else { "hurt" },
                     )?;
                     if outcome.died {
+                        // Projectile kill credit for the shooter.
+                        world.player_broadcast.queue_trigger(
+                            projectile.owner_id,
+                            "minecraft:player_killed_entity",
+                            Some(mob.kind.clone()),
+                            None,
+                            false,
+                        );
                         deferred_mob_loot.push((
                             mob.kind.clone(),
                             outcome.position,

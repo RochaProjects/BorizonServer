@@ -4276,6 +4276,44 @@ impl PlayServer {
                     || piglin_calm
                     || (definition.neutral_until_provoked && !mob.aggro)
                 {
+                    // BegGoal (wolf, priority 9, LOOK only): interested
+                    // flag + face the player holding a bone/food within
+                    // 8 blocks. Updated before any steering return so
+                    // the flag never sticks; the stand-and-face below
+                    // only claims the mob when nothing stronger did.
+                    let beg_target = if mob.kind == "minecraft:wolf" {
+                        all_players
+                            .iter()
+                            .filter(|player| player.game_mode != 3)
+                            .filter(|player| {
+                                (0..3)
+                                    .map(|axis| {
+                                        (player.position[axis] - mob.position[axis]).powi(2)
+                                    })
+                                    .sum::<f64>()
+                                    <= 64.0
+                            })
+                            .find(|player| {
+                                player.equipment.iter().any(|(slot, stack)| {
+                                    matches!(slot, 0 | 1)
+                                        && stack.as_ref().is_some_and(|stack| {
+                                            world
+                                                .resources
+                                                .item_ids
+                                                .name(stack.item)
+                                                .is_some_and(wolf_interesting_item)
+                                        })
+                                })
+                            })
+                            .map(|player| player.position)
+                    } else {
+                        None
+                    };
+                    if mob.kind == "minecraft:wolf" && mob.interested != beg_target.is_some() {
+                        world
+                            .mob_entities
+                            .set_interested(mob.id, beg_target.is_some());
+                    }
                     // Villager panic: flee the nearest sensed hostile
                     // (per-species acceptable distance from
                     // VillagerHostilesSensor, line of sight required)
@@ -4649,6 +4687,16 @@ impl PlayServer {
                         if horizontal <= 3.0 {
                             return None;
                         }
+                    }
+                    if let Some(target) = beg_target {
+                        let dx = target[0] - mob.position[0];
+                        let dz = target[2] - mob.position[2];
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            vertical_velocity: None,
+                            jump_velocity: None,
+                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                        });
                     }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
@@ -14650,6 +14698,26 @@ enum AvoidThreat {
 /// detection range by 0.8; invisibility by `0.7 * armor_cover`
 /// (cover floored at 0.1, so 0.07 bare and 0.7 in full armor).
 /// Armor cover is the equipped armor-piece fraction.
+/// `BegGoal.playerHoldingInteresting`: a bone or wolf food
+/// (`Wolf.isFood`: the meats, raw or cooked, plus rotten flesh).
+fn wolf_interesting_item(item: &str) -> bool {
+    matches!(
+        item,
+        "minecraft:bone"
+            | "minecraft:beef"
+            | "minecraft:cooked_beef"
+            | "minecraft:porkchop"
+            | "minecraft:cooked_porkchop"
+            | "minecraft:chicken"
+            | "minecraft:cooked_chicken"
+            | "minecraft:mutton"
+            | "minecraft:cooked_mutton"
+            | "minecraft:rabbit"
+            | "minecraft:cooked_rabbit"
+            | "minecraft:rotten_flesh"
+    )
+}
+
 /// Vanilla `LookAtPlayerGoal` (animals: 8-block look distance):
 /// yaw toward the nearest non-spectator player inside it, if any.
 fn look_at_player_yaw(position: [f64; 3], players: &[BroadcastedPlayer]) -> Option<f32> {
@@ -33407,12 +33475,22 @@ fn send_mob_metadata(
                 EntityDataValue::Byte(flags(mob)),
             ));
         }
-        if mob.kind == "minecraft:wolf"
-            && previous.map_or(mob.owner.is_some(), |prev| prev.owner != mob.owner)
-            && mob.owner.is_some()
-        {
-            // Wolf.DATA_COLLAR_COLOR: red (14) by default once tamed.
-            values.push((20, entity_data::serializer::INT, EntityDataValue::Int(14)));
+        if mob.kind == "minecraft:wolf" {
+            // Wolf.DATA_INTERESTED_ID (20): BegGoal head tilt.
+            if previous.map_or(mob.interested, |prev| prev.interested != mob.interested) {
+                values.push((
+                    20,
+                    entity_data::serializer::BOOLEAN,
+                    EntityDataValue::Bool(mob.interested),
+                ));
+            }
+            if previous.map_or(mob.owner.is_some(), |prev| prev.owner != mob.owner)
+                && mob.owner.is_some()
+            {
+                // Wolf.DATA_COLLAR_COLOR (21): red (14) by default
+                // once tamed.
+                values.push((21, entity_data::serializer::INT, EntityDataValue::Int(14)));
+            }
         }
     }
     if matches!(
@@ -36947,6 +37025,22 @@ mod tests {
         assert!(!leap_triggers(3.9, true, 10));
         assert!(!leap_triggers(16.1, true, 10));
         assert!(!leap_triggers(9.0, false, 10));
+    }
+
+    #[test]
+    fn wolf_beg_interesting_items_match_vanilla() {
+        for item in [
+            "minecraft:bone",
+            "minecraft:beef",
+            "minecraft:cooked_beef",
+            "minecraft:rotten_flesh",
+            "minecraft:cooked_rabbit",
+        ] {
+            assert!(wolf_interesting_item(item), "{item}");
+        }
+        for item in ["minecraft:wheat", "minecraft:cod", "minecraft:stick"] {
+            assert!(!wolf_interesting_item(item), "{item}");
+        }
     }
 
     #[test]

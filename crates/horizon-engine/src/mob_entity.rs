@@ -1815,6 +1815,9 @@ pub(crate) struct MobEntity {
     /// Age tick until which a sheep's `EatBlockGoal` runs (40 ticks,
     /// head down via entity event 10); 0 = not eating. Runtime only.
     pub(crate) eat_until: u64,
+    /// Wolf `DATA_INTERESTED_ID`: `BegGoal` head tilt while a nearby
+    /// player holds a bone or wolf food. Runtime only.
+    pub(crate) interested: bool,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2212,6 +2215,7 @@ impl MobEntityStore {
                 defending: false,
                 defend_hurt_seq: 0,
                 eat_until: 0,
+                interested: false,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2320,6 +2324,7 @@ impl MobEntityStore {
                 defending: false,
                 defend_hurt_seq: 0,
                 eat_until: 0,
+                interested: false,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2936,6 +2941,13 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.eat_until = until;
+        }
+    }
+
+    pub(crate) fn set_interested(&self, id: i32, interested: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.interested = interested;
         }
     }
 

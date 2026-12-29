@@ -1065,6 +1065,7 @@ mod tests {
             sheared: false,
             eat_until: 0,
             interested: false,
+            wake_at: 0,
             beam_target: 0,
             beam_charge: 0,
             spell_id: 0,

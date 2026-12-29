@@ -3069,6 +3069,120 @@ impl PlayServer {
                         }
                     }
                 }
+                if mob.kind == "minecraft:silverfish" {
+                    let griefing = runtime.game_rules().bool("mob_griefing");
+                    let name_at = |runtime: &LocalWorldRuntime<'static>, pos: BlockPos| -> String {
+                        let resident = runtime
+                            .dimension("minecraft:overworld")
+                            .expect("the PLAY Overworld is registered")
+                            .resident();
+                        if resident.level().is_loaded(pos) {
+                            world
+                                .resources
+                                .registry
+                                .state(resident.level().block_state(pos))
+                                .map(|state| state.name.to_string())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        }
+                    };
+                    if mob.wake_at != 0 && mob.age_ticks >= mob.wake_at {
+                        // SilverfishWakeUpFriendsGoal: infested blocks
+                        // within 10 sideways / 5 vertical break (or
+                        // revert with mobGriefing off), coin flip
+                        // after each, offsets 0,1,-1,2,-2...
+                        world.mob_entities.set_wake_at(mob.id, 0);
+                        let offsets = |limit: i32| {
+                            std::iter::once(0).chain((1..=limit).flat_map(|i| [i, -i]))
+                        };
+                        'wake: for y in offsets(5) {
+                            for x in offsets(10) {
+                                for z in offsets(10) {
+                                    let pos = BlockPos::new(feet.x + x, feet.y + y, feet.z + z);
+                                    let name = name_at(&*runtime, pos);
+                                    let Some(host) = name.strip_prefix("minecraft:infested_")
+                                    else {
+                                        continue;
+                                    };
+                                    let replacement = if griefing {
+                                        "minecraft:air".to_string()
+                                    } else {
+                                        format!("minecraft:{host}")
+                                    };
+                                    if let Some(state) =
+                                        world.resources.registry.default_state(&replacement)
+                                    {
+                                        runtime
+                                            .dimension_mut("minecraft:overworld")
+                                            .expect("the PLAY Overworld is registered")
+                                            .resident_mut()
+                                            .set_block(&world.resources.behaviours, pos, state, 3);
+                                        changes_made = true;
+                                    }
+                                    if griefing
+                                        && runtime.game_rules().bool("block_drops")
+                                        && let Some(definition) =
+                                            crate::mob_entity::definition("minecraft:silverfish")
+                                    {
+                                        let _ = world.mob_entities.spawn(
+                                            definition,
+                                            [
+                                                f64::from(pos.x) + 0.5,
+                                                f64::from(pos.y),
+                                                f64::from(pos.z) + 0.5,
+                                            ],
+                                            mob.yaw,
+                                            definition.max_health,
+                                        );
+                                    }
+                                    let coin = (mob.uuid as u64)
+                                        ^ (pos.x as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                                        ^ (pos.y as u64).wrapping_mul(0xbf58476d1ce4e5b9)
+                                        ^ (pos.z as u64).wrapping_mul(0x94d049bb133111eb);
+                                    if coin % 2 == 0 {
+                                        break 'wake;
+                                    }
+                                }
+                            }
+                        }
+                    } else if griefing && !mob.aggressive {
+                        // SilverfishMergeWithStoneGoal: now and then,
+                        // hide in an adjacent host block and vanish.
+                        let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                            ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                        if roll % 10 == 0 {
+                            const DIRECTIONS: [[i32; 3]; 6] = [
+                                [0, -1, 0],
+                                [0, 1, 0],
+                                [0, 0, -1],
+                                [0, 0, 1],
+                                [-1, 0, 0],
+                                [1, 0, 0],
+                            ];
+                            let d = DIRECTIONS[(roll / 10 % 6) as usize];
+                            let pos = BlockPos::new(
+                                feet.x + d[0],
+                                (mob.position[1] + 0.5).floor() as i32 + d[1],
+                                feet.z + d[2],
+                            );
+                            let name = name_at(&*runtime, pos);
+                            if is_infested_host(&name)
+                                && let Some(infested) = world.resources.registry.default_state(
+                                    &name.replacen("minecraft:", "minecraft:infested_", 1),
+                                )
+                            {
+                                runtime
+                                    .dimension_mut("minecraft:overworld")
+                                    .expect("the PLAY Overworld is registered")
+                                    .resident_mut()
+                                    .set_block(&world.resources.behaviours, pos, infested, 3);
+                                changes_made = true;
+                                world.mob_entities.remove(mob.id);
+                            }
+                        }
+                    }
+                }
                 if mob.kind == "minecraft:zombie"
                     && world.difficulty() == 3
                     && mob.blocked_horizontal
@@ -13644,6 +13758,12 @@ fn process_player_attack(
                 }
             }
         }
+    } else if mob.kind == "minecraft:silverfish" {
+        // Silverfish.hurtServer: a hit starts the 20-tick wake-up
+        // countdown (only if not already counting).
+        world
+            .mob_entities
+            .set_wake_at(target_id, mob.age_ticks + 20);
     } else if mob.kind == "minecraft:zombie" && {
         let mut random = world
             .loot_random
@@ -15181,6 +15301,20 @@ const FOX_DEFEND_PRIORITY: u8 = 3;
 /// (`Mob.canAttack`). The acquisition roll (1-in-10, the
 /// `NearestAttackableTargetGoal` interval) is the caller's.
 #[allow(clippy::too_many_arguments)]
+/// `InfestedBlock.isCompatibleHostBlock`.
+fn is_infested_host(name: &str) -> bool {
+    matches!(
+        name,
+        "minecraft:stone"
+            | "minecraft:cobblestone"
+            | "minecraft:stone_bricks"
+            | "minecraft:mossy_stone_bricks"
+            | "minecraft:cracked_stone_bricks"
+            | "minecraft:chiseled_stone_bricks"
+            | "minecraft:deepslate"
+    )
+}
+
 /// `Wolf.wantsToAttack`: never creepers or ghasts, never a tame
 /// cat/parrot/horse-family mob, never a tame wolf of the same owner.
 fn wolf_wants_to_attack(target_kind: &str, target_tamed: bool, same_owner: bool) -> bool {
@@ -31635,6 +31769,24 @@ fn destroy_player_block(
         }
         if player.game_mode != 1 && correct_tool && block_drops {
             spawn_block_loot(player, world, &old_state, pos, block_entity, locations)?;
+        }
+        // InfestedBlock.spawnAfterBreak: the silverfish comes out
+        // when the block drops.
+        if player.game_mode != 1
+            && block_drops
+            && old_state.name.starts_with("minecraft:infested_")
+            && let Some(definition) = crate::mob_entity::definition("minecraft:silverfish")
+        {
+            let _ = world.mob_entities.spawn(
+                definition,
+                [
+                    f64::from(pos.x) + 0.5,
+                    f64::from(pos.y),
+                    f64::from(pos.z) + 0.5,
+                ],
+                0.0,
+                definition.max_health,
+            );
         }
         spawn_block_experience(player, world, &old_state, pos, block_drops)?;
         let prevents_ice_melting = player_has_enchantment(player, world, "minecraft:silk_touch");

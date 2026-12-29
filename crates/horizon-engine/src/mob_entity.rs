@@ -1818,6 +1818,9 @@ pub(crate) struct MobEntity {
     /// Wolf `DATA_INTERESTED_ID`: `BegGoal` head tilt while a nearby
     /// player holds a bone or wolf food. Runtime only.
     pub(crate) interested: bool,
+    /// Silverfish wake-up countdown end (`SilverfishWakeUpFriendsGoal`
+    /// fires 20 ticks after a hit); 0 = not counting. Runtime only.
+    pub(crate) wake_at: u64,
     /// Guardian beam: target entity ID (0 = none) and charge ticks,
     /// starting at -10 (the reference goal's wind-up delay).
     pub(crate) beam_target: i32,
@@ -2216,6 +2219,7 @@ impl MobEntityStore {
                 defend_hurt_seq: 0,
                 eat_until: 0,
                 interested: false,
+                wake_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2325,6 +2329,7 @@ impl MobEntityStore {
                 defend_hurt_seq: 0,
                 eat_until: 0,
                 interested: false,
+                wake_at: 0,
                 beam_target: 0,
                 beam_charge: 0,
                 spell_id: 0,
@@ -2941,6 +2946,15 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.eat_until = until;
+        }
+    }
+
+    pub(crate) fn set_wake_at(&self, id: i32, wake_at: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            if wake_at == 0 || mob.wake_at == 0 {
+                mob.wake_at = wake_at;
+            }
         }
     }
 

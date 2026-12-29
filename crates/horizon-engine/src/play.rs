@@ -21144,6 +21144,33 @@ const SCOREBOARD_SCORE: &[CommandSpec] = &[CmdArg(
 )];
 const SCOREBOARD_GET: &[CommandSpec] = &[CmdArg("target", 31, &[0], SCOREBOARD_OBJECTIVE)];
 const SCOREBOARD_RESET: &[CommandSpec] = &[CmdArg("target", 31, &[0], SCOREBOARD_OBJECTIVE)];
+const SCOREBOARD_OPERATION_SOURCE: &[CommandSpec] = &[CmdArg(
+    "source",
+    31,
+    &[0],
+    &[CmdArg("sourceObjective", 24, &[], &[])],
+)];
+const SCOREBOARD_OPERATION: &[CommandSpec] = &[CmdArg(
+    "target",
+    31,
+    &[0],
+    &[CmdArg(
+        "targetObjective",
+        24,
+        &[],
+        &[
+            CmdLit("+=", SCOREBOARD_OPERATION_SOURCE),
+            CmdLit("-=", SCOREBOARD_OPERATION_SOURCE),
+            CmdLit("*=", SCOREBOARD_OPERATION_SOURCE),
+            CmdLit("/=", SCOREBOARD_OPERATION_SOURCE),
+            CmdLit("%=", SCOREBOARD_OPERATION_SOURCE),
+            CmdLit("=", SCOREBOARD_OPERATION_SOURCE),
+            CmdLit("<", SCOREBOARD_OPERATION_SOURCE),
+            CmdLit(">", SCOREBOARD_OPERATION_SOURCE),
+            CmdLit("><", SCOREBOARD_OPERATION_SOURCE),
+        ],
+    )],
+)];
 
 const TEAM_MEMBER: &[CommandSpec] = &[CmdArg("member", 31, &[0], &[])];
 const TEAM_BOOL: &[CommandSpec] = &[CmdArg("value", 0, &[], &[])];
@@ -21439,6 +21466,9 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
                     CmdLit("add", SCOREBOARD_SCORE),
                     CmdLit("get", SCOREBOARD_GET),
                     CmdLit("reset", SCOREBOARD_RESET),
+                    CmdLit("remove", SCOREBOARD_SCORE),
+                    CmdLit("operation", SCOREBOARD_OPERATION),
+                    CmdLit("list", SCOREBOARD_GET),
                 ],
             ),
         ],
@@ -23994,7 +24024,83 @@ fn handle_chat_command(
                             }
                         }
                     }
-                    (Some("players"), Some(action @ ("set" | "add" | "get")), Some(world)) => {
+                    (Some("players"), Some("list"), Some(world)) => match args.get(3) {
+                        Some(owner) => {
+                            let scores = world
+                                .scoreboard_scores
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            let mut entries: Vec<String> = scores
+                                .iter()
+                                .filter(|((name, _), _)| name == owner)
+                                .map(|((_, objective), value)| {
+                                    format!("[{objective}]: {value}")
+                                })
+                                .collect();
+                            entries.sort();
+                            if entries.is_empty() {
+                                format!("{owner} has no scores")
+                            } else {
+                                format!("{owner} has {} scores: {}", entries.len(), entries.join(", "))
+                            }
+                        }
+                        None => {
+                            let scores = world
+                                .scoreboard_scores
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            let mut owners: Vec<String> =
+                                scores.keys().map(|(owner, _)| owner.clone()).collect();
+                            owners.sort();
+                            owners.dedup();
+                            if owners.is_empty() {
+                                "There are no tracked players".to_string()
+                            } else {
+                                format!(
+                                    "There are {} tracked players: {}",
+                                    owners.len(),
+                                    owners.join(", ")
+                                )
+                            }
+                        }
+                    },
+                    (Some("players"), Some("operation"), Some(world)) => {
+                        match (args.get(3), args.get(4), args.get(5), args.get(6), args.get(7)) {
+                            (Some(target), Some(objective), Some(operator), Some(source), Some(source_objective)) => {
+                                let mut scores = world
+                                    .scoreboard_scores
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let target_key = (target.to_string(), objective.to_string());
+                                let source_key = (source.to_string(), source_objective.to_string());
+                                let current = scores.get(&target_key).copied().unwrap_or(0);
+                                let other = scores.get(&source_key).copied().unwrap_or(0);
+                                let result = match *operator {
+                                    "+=" => current.wrapping_add(other),
+                                    "-=" => current.wrapping_sub(other),
+                                    "*=" => current.wrapping_mul(other),
+                                    "/=" => {
+                                        if other == 0 { current } else { current / other }
+                                    }
+                                    "%=" => {
+                                        if other == 0 { current } else { current % other }
+                                    }
+                                    "=" => other,
+                                    "<" => current.min(other),
+                                    ">" => current.max(other),
+                                    "><" => {
+                                        scores.insert(source_key, current);
+                                        other
+                                    }
+                                    _ => current,
+                                };
+                                scores.insert(target_key, result);
+                                format!("Set [{objective}] for {target} to {result}")
+                            }
+                            _ => "Unknown or incomplete command: /scoreboard".to_string(),
+                        }
+                    }
+                    (Some("players"), Some(action @ ("set" | "add" | "get" | "remove")), Some(world)) => {
                         match (args.get(3), args.get(4)) {
                             (Some(player_name_arg), Some(objective)) => {
                                 let key = (player_name_arg.to_string(), objective.to_string());
@@ -24017,6 +24123,8 @@ fn handle_chat_command(
                                     let entry = scores.entry(key).or_insert(0);
                                     if action == "set" {
                                         *entry = value;
+                                    } else if action == "remove" {
+                                        *entry -= value;
                                     } else {
                                         *entry += value;
                                     }

@@ -9803,6 +9803,18 @@ impl PlayServer {
                 world.mob_entities.heal(mob.id, 1.0);
             }
         }
+        // Wet wolves shake themselves dry after leaving water.
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:wolf" {
+                continue;
+            }
+            if mob.in_water {
+                world.mob_entities.set_drink(mob.id, 6, 0);
+            } else if mob.drink_kind == 6 {
+                world.mob_entities.set_drink(mob.id, 0, 0);
+                world.publish_named_sound(mob.position, "minecraft:entity.wolf.shake", 1.0, 1.0)?;
+            }
+        }
         // Foxes screech at night occasionally.
         for mob in world.mob_entities.all() {
             if mob.kind != "minecraft:fox" || mob.sleeping || mob.age_ticks % 600 != 0 {

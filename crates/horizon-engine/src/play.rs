@@ -32176,6 +32176,85 @@ fn advance_food_use(
     Ok(())
 }
 
+/// Vanilla ComposterBlock.COMPOSTABLES chances (common entries).
+fn compost_chance(item: &str) -> Option<f32> {
+    Some(match item {
+        "minecraft:kelp"
+        | "minecraft:seagrass"
+        | "minecraft:sweet_berries"
+        | "minecraft:glow_berries"
+        | "minecraft:wheat_seeds"
+        | "minecraft:beetroot_seeds"
+        | "minecraft:melon_seeds"
+        | "minecraft:pumpkin_seeds"
+        | "minecraft:torchflower_seeds"
+        | "minecraft:pitcher_pod"
+        | "minecraft:short_grass"
+        | "minecraft:fern"
+        | "minecraft:hanging_roots"
+        | "minecraft:mangrove_roots"
+        | "minecraft:moss_carpet"
+        | "minecraft:small_dripleaf"
+        | "minecraft:leaf_litter" => 0.3,
+        "minecraft:dried_kelp"
+        | "minecraft:tall_grass"
+        | "minecraft:large_fern"
+        | "minecraft:cactus"
+        | "minecraft:sugar_cane"
+        | "minecraft:vine"
+        | "minecraft:nether_sprouts"
+        | "minecraft:weeping_vines"
+        | "minecraft:twisting_vines"
+        | "minecraft:melon_slice"
+        | "minecraft:glow_lichen"
+        | "minecraft:flowering_azalea_leaves"
+        | "minecraft:azalea_leaves" => 0.5,
+        "minecraft:apple"
+        | "minecraft:beetroot"
+        | "minecraft:carrot"
+        | "minecraft:cocoa_beans"
+        | "minecraft:potato"
+        | "minecraft:wheat"
+        | "minecraft:brown_mushroom"
+        | "minecraft:red_mushroom"
+        | "minecraft:mushroom_stem"
+        | "minecraft:crimson_fungus"
+        | "minecraft:warped_fungus"
+        | "minecraft:nether_wart"
+        | "minecraft:big_dripleaf"
+        | "minecraft:moss_block"
+        | "minecraft:spore_blossom"
+        | "minecraft:sea_pickle"
+        | "minecraft:lily_pad"
+        | "minecraft:pumpkin"
+        | "minecraft:carved_pumpkin"
+        | "minecraft:melon"
+        | "minecraft:shroomlight" => 0.65,
+        "minecraft:baked_potato"
+        | "minecraft:bread"
+        | "minecraft:cookie"
+        | "minecraft:hay_block"
+        | "minecraft:brown_mushroom_block"
+        | "minecraft:red_mushroom_block"
+        | "minecraft:nether_wart_block"
+        | "minecraft:warped_wart_block"
+        | "minecraft:dried_kelp_block" => 0.85,
+        "minecraft:cake" | "minecraft:pumpkin_pie" => 1.0,
+        _ if item.ends_with("_leaves")
+            || item.ends_with("_sapling")
+            || item.ends_with("_flower")
+            || item.ends_with("_tulip")
+            || item.ends_with("_orchid")
+            || item.ends_with("_bluet")
+            || item.ends_with("_daisy")
+            || item.ends_with("_poppy") =>
+        {
+            0.3
+        }
+        _ => return None,
+    })
+}
+
 fn process_use_item_on(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -32513,6 +32592,95 @@ fn process_use_item_on(
             )
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
+    }
+    // ComposterBlock.useItemOn: compostable items raise the level
+    // by chance; at level 8 a click extracts bone meal.
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && state.name == "minecraft:composter"
+    {
+        let level = state
+            .properties
+            .get("level")
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or(0);
+        let chance = held_item.as_deref().and_then(compost_chance);
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        if level >= 8 {
+            if let Some(stack) = item_stack_by_name(world, "minecraft:bone_meal", 1) {
+                let _ = world.item_entities.spawn(stack, at, [0.0, 0.2, 0.0]);
+            }
+            world.publish_named_sound(at, "minecraft:block.composter.empty", 1.0, 1.0)?;
+            let mut emptied = state.clone();
+            emptied.properties.insert("level".into(), "0".into());
+            if let Ok(state_id) = world.resources.registry.resolve(&emptied) {
+                runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+            }
+            let changes = runtime.take_block_changes();
+            let events = runtime.take_level_events();
+            drop(runtime);
+            world.publish_block_changes(changes)?;
+            world.publish_level_events(events)?;
+            return Ok(());
+        }
+        if let Some(chance) = chance {
+            if player.game_mode != 1 {
+                player
+                    .inventory
+                    .consume_hand(action.hand, player.selected_slot);
+            }
+            let roll = {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                random.next_double()
+            };
+            let raised = level == 0 || roll < f64::from(chance);
+            if raised {
+                let mut next = state.clone();
+                next.properties
+                    .insert("level".into(), (level + 1).min(8).to_string());
+                if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                    runtime
+                        .dimension_mut("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered")
+                        .resident_mut()
+                        .set_block(&world.resources.behaviours, pos, state_id, 3);
+                }
+                world.publish_named_sound(
+                    at,
+                    if level + 1 >= 7 {
+                        "minecraft:block.composter.ready"
+                    } else {
+                        "minecraft:block.composter.fill_success"
+                    },
+                    1.0,
+                    1.0,
+                )?;
+            } else {
+                world.publish_named_sound(at, "minecraft:block.composter.fill", 1.0, 1.0)?;
+            }
+            let changes = runtime.take_block_changes();
+            let events = runtime.take_level_events();
+            drop(runtime);
+            world.publish_block_changes(changes)?;
+            world.publish_level_events(events)?;
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| format!("sync inventory after composting: {error}"))?;
+            return Ok(());
+        }
     }
     // VaultBlock.useItemOn: a trial key (ominous key for the
     // ominous vault) ejects the config loot table's items and is

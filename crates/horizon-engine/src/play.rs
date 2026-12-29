@@ -16680,6 +16680,28 @@ fn process_mob_interact(
                 1.0,
             )?;
         }
+        ("minecraft:armadillo", "minecraft:brush") if !mob.baby => {
+            // Brushing an armadillo drops a scute (not while rolled
+            // up), with a short cooldown.
+            if mob.armadillo_state == 0 && mob.age_ticks >= mob.drink_until {
+                world
+                    .mob_entities
+                    .set_drink(target_id, 0, mob.age_ticks + 100);
+                if let Some(stack) = item_stack_by_name(world, "minecraft:armadillo_scute", 1) {
+                    world.item_entities.spawn(
+                        stack,
+                        [mob.position[0], mob.position[1] + 0.5, mob.position[2]],
+                        [0.0, 0.2, 0.0],
+                    )?;
+                }
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.armadillo.brush",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        }
         ("minecraft:mooshroom", "minecraft:shears") => {
             // Shearing a mooshroom turns it into a cow and drops
             // five mushrooms of its colour.

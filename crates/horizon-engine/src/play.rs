@@ -4623,6 +4623,51 @@ impl PlayServer {
                         });
                     }
                 }
+                // Shulker peek: fully open while a target player
+                // is within 20 blocks, idle peeks of 30 for
+                // 1-3 seconds otherwise; never moves.
+                if mob.kind == "minecraft:shulker" {
+                    let target_near = all_players.iter().any(|player| {
+                        !matches!(player.game_mode, 1 | 3)
+                            && (0..3)
+                                .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
+                                .sum::<f64>()
+                                <= 400.0
+                    });
+                    let wanted = if target_near {
+                        100
+                    } else if mob.age_ticks < mob.peek_until {
+                        30
+                    } else {
+                        let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                            ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                        if roll % 40 == 0 {
+                            world.mob_entities.set_peek(
+                                mob.id,
+                                30,
+                                mob.age_ticks + 20 + (roll / 40 % 3) * 20,
+                            );
+                            30
+                        } else {
+                            0
+                        }
+                    };
+                    if wanted != mob.peek {
+                        let sound = if wanted == 0 {
+                            "minecraft:entity.shulker.close"
+                        } else {
+                            "minecraft:entity.shulker.open"
+                        };
+                        let _ = world.publish_named_sound(mob.position, sound, 1.0, 1.0);
+                        world.mob_entities.set_peek(mob.id, wanted, mob.peek_until);
+                    }
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity: [0.0, 0.0],
+                        vertical_velocity: Some(0.0),
+                        jump_velocity: None,
+                        yaw: 0.0,
+                    });
+                }
                 let piglin_calm = (mob.kind == "minecraft:piglin"
                     && !mob.aggro
                     && nearest_target(mob.position, 16.0)
@@ -6202,53 +6247,6 @@ impl PlayServer {
                                 });
                             }
                         }
-                    }
-                    // Shulker peek: fully open while a target player
-                    // is within 20 blocks, idle peeks of 30 for
-                    // 1-3 seconds otherwise; never moves.
-                    if mob.kind == "minecraft:shulker" {
-                        let target_near = all_players.iter().any(|player| {
-                            !matches!(player.game_mode, 1 | 3)
-                                && (0..3)
-                                    .map(|axis| {
-                                        (player.position[axis] - mob.position[axis]).powi(2)
-                                    })
-                                    .sum::<f64>()
-                                    <= 400.0
-                        });
-                        let wanted = if target_near {
-                            100
-                        } else if mob.age_ticks < mob.peek_until {
-                            30
-                        } else {
-                            let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
-                                ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
-                            if roll % 40 == 0 {
-                                world.mob_entities.set_peek(
-                                    mob.id,
-                                    30,
-                                    mob.age_ticks + 20 + (roll / 40 % 3) * 20,
-                                );
-                                30
-                            } else {
-                                0
-                            }
-                        };
-                        if wanted != mob.peek {
-                            let sound = if wanted == 0 {
-                                "minecraft:entity.shulker.close"
-                            } else {
-                                "minecraft:entity.shulker.open"
-                            };
-                            let _ = world.publish_named_sound(mob.position, sound, 1.0, 1.0);
-                            world.mob_entities.set_peek(mob.id, wanted, mob.peek_until);
-                        }
-                        return Some(crate::mob_entity::MobSteer {
-                            velocity: [0.0, 0.0],
-                            vertical_velocity: Some(0.0),
-                            jump_velocity: None,
-                            yaw: 0.0,
-                        });
                     }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle

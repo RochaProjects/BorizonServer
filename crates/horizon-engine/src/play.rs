@@ -32593,6 +32593,86 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // DecoratedPotBlock.useItemOn: insert the held stack (up to a
+    // full stack of the same item) into the pot's stored item.
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && state.name == "minecraft:decorated_pot"
+        && held_item.is_some()
+    {
+        use horizon_world::nbt::{Compound, JavaString, Tag};
+        let held = player
+            .inventory
+            .hand(action.hand, player.selected_slot)
+            .cloned();
+        if let Some(held) = held {
+            let dimension = runtime
+                .dimension_mut("minecraft:overworld")
+                .expect("the PLAY Overworld is registered");
+            let mut block_entity = hive_block_entity(dimension, pos).unwrap_or_else(|| {
+                let mut fields = Compound::new();
+                fields.insert(
+                    JavaString::from("id"),
+                    Tag::String(JavaString::from("minecraft:decorated_pot")),
+                );
+                fields.insert(JavaString::from("x"), Tag::Int(pos.x));
+                fields.insert(JavaString::from("y"), Tag::Int(pos.y));
+                fields.insert(JavaString::from("z"), Tag::Int(pos.z));
+                fields
+            });
+            let stored = block_entity
+                .get(&JavaString::from("item"))
+                .and_then(|item| world.resources.saved_item_nbt.read(item).ok());
+            let max_stack = world
+                .resources
+                .loot
+                .max_stack(held_item.as_deref().unwrap_or_default())
+                .max(1);
+            let (inserted, new_stored) = match stored {
+                None => {
+                    let count = held.count.min(max_stack);
+                    let mut stack = held.clone();
+                    stack.count = count;
+                    (count, Some(stack))
+                }
+                Some(mut existing) if existing.item == held.item => {
+                    let room = (max_stack - existing.count).max(0);
+                    let count = held.count.min(room);
+                    existing.count += count;
+                    (count, Some(existing))
+                }
+                Some(existing) => (0, Some(existing)),
+            };
+            if inserted > 0 {
+                if let Some(stack) = &new_stored
+                    && let Ok(saved) = world.resources.saved_item_nbt.write(stack)
+                {
+                    block_entity.insert(JavaString::from("item"), saved);
+                }
+                let _ = dimension.update_block_entities(pos.chunk(), [(pos, Some(block_entity))]);
+                if player.game_mode != 1 {
+                    for _ in 0..inserted {
+                        player
+                            .inventory
+                            .consume_hand(action.hand, player.selected_slot);
+                    }
+                }
+                let at = [
+                    f64::from(pos.x) + 0.5,
+                    f64::from(pos.y) + 0.5,
+                    f64::from(pos.z) + 0.5,
+                ];
+                world.publish_named_sound(at, "minecraft:block.decorated_pot.insert", 1.0, 1.0)?;
+                drop(runtime);
+                writer
+                    .send(
+                        &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                            .encode(),
+                    )
+                    .map_err(|error| format!("sync inventory after pot insert: {error}"))?;
+                return Ok(());
+            }
+        }
+    }
     // ComposterBlock.useItemOn: compostable items raise the level
     // by chance; at level 8 a click extracts bone meal.
     if let Some(state) = block_state_at(world, &runtime, pos)

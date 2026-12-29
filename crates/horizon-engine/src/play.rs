@@ -1319,6 +1319,13 @@ enum PublishedLevelEvent {
         volume: f32,
         pitch: f32,
         source: i32,
+        /// /playsound minVolume: beyond the audible range the sound
+        /// still plays, clamped toward the listener at this volume
+        /// (vanilla). Zero for every other publisher.
+        min_volume: f32,
+        /// /playsound targets: only these entity ids hear it.
+        /// `None` broadcasts to everyone in range.
+        recipients: Option<Vec<i32>>,
     },
     ItemParticle {
         position: [f64; 3],
@@ -10286,6 +10293,20 @@ impl PreparedPlayWorld {
         pitch: f32,
         source: i32,
     ) -> Result<(), String> {
+        self.publish_targeted_sound(position, sound, volume, pitch, source, 0.0, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_targeted_sound(
+        &self,
+        position: [f64; 3],
+        sound: crate::resources::SoundEventRef,
+        volume: f32,
+        pitch: f32,
+        source: i32,
+        min_volume: f32,
+        recipients: Option<Vec<i32>>,
+    ) -> Result<(), String> {
         self.level_events
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -10297,6 +10318,8 @@ impl PreparedPlayWorld {
                     volume,
                     pitch,
                     source,
+                    min_volume,
+                    recipients,
                 },
             )
     }
@@ -16210,16 +16233,6 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
             ("maxRange", 1, &[1, 0, 0, 0, 0]),
         ],
     ),
-    // Self form: minecraft:resource sound_event; the source word and
-    // the rest of the line are accepted and ignored, as implemented.
-    (
-        "playsound",
-        &[
-            ("sound", 46, b"\x15minecraft:sound_event"),
-            ("source", 5, &[0]),
-            ("args", 20, &[]),
-        ],
-    ),
 ];
 
 /// One node of a branched command grammar (`COMMAND_TREES`): a
@@ -16431,6 +16444,49 @@ const ADVANCEMENT_TAIL: &[CommandSpec] = &[CmdArg(
         CmdLit("only", &[CmdArg("advancement", 5, &[0], &[])]),
     ],
 )];
+
+/// /playsound tail after the source literal: [targets] [pos]
+/// [volume] [pitch] [minVolume] (entity players multiple, vec3,
+/// float >= 0, float 0..=2, float 0..=1, as vanilla).
+const PLAYSOUND_TAIL: &[CommandSpec] = &[CmdArg(
+    "targets",
+    6,
+    &[2],
+    &[CmdArg(
+        "pos",
+        10,
+        &[],
+        &[CmdArg(
+            "volume",
+            1,
+            &[1, 0, 0, 0, 0],
+            &[CmdArg(
+                "pitch",
+                1,
+                &[3, 0, 0, 0, 0, 0x40, 0, 0, 0],
+                &[CmdArg(
+                    "minVolume",
+                    1,
+                    &[3, 0, 0, 0, 0, 0x3f, 0x80, 0, 0],
+                    &[],
+                )],
+            )],
+        )],
+    )],
+)];
+const PLAYSOUND_SOURCES: &[CommandSpec] = &[
+    CmdLit("master", PLAYSOUND_TAIL),
+    CmdLit("music", PLAYSOUND_TAIL),
+    CmdLit("record", PLAYSOUND_TAIL),
+    CmdLit("weather", PLAYSOUND_TAIL),
+    CmdLit("block", PLAYSOUND_TAIL),
+    CmdLit("hostile", PLAYSOUND_TAIL),
+    CmdLit("neutral", PLAYSOUND_TAIL),
+    CmdLit("player", PLAYSOUND_TAIL),
+    CmdLit("ambient", PLAYSOUND_TAIL),
+    CmdLit("voice", PLAYSOUND_TAIL),
+    CmdLit("ui", PLAYSOUND_TAIL),
+];
 
 /// Branched grammars for commands whose implemented syntax mixes
 /// literals and typed arguments or has several forms. Typed as
@@ -16736,6 +16792,18 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
     ),
     // Self form: /loot give rolls for the caller, no argument.
     ("loot", &[CmdLit("give", &[])]),
+    // /playsound <sound> [source [targets [pos [volume [pitch
+    // [minVolume]]]]]]: source is the eleven vanilla SoundSource
+    // literals; the self form without source also runs (master).
+    (
+        "playsound",
+        &[CmdArg(
+            "sound",
+            46,
+            b"\x15minecraft:sound_event",
+            PLAYSOUND_SOURCES,
+        )],
+    ),
     // /trigger <objective> [add|set <value>]: only the two modes the
     // handler runs (anything but `set` adds); every node is
     // executable and the handler defaults a missing value to 1, so
@@ -19555,33 +19623,111 @@ fn handle_chat_command(
             }
         }
         "playsound" => {
-            // Vanilla /playsound <sound> <source> [targets] [pos] [volume]
-            // [pitch]; self form /playsound <sound>, operator level 2.
+            // Vanilla /playsound <sound> <source> [targets] [pos]
+            // [volume] [pitch] [minVolume]; self form
+            // /playsound <sound> (master, at the caller), level 2.
+            // Targets run as @a, @s or a player name.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
-            } else {
-                match (args.get(1).copied(), world) {
-                    (Some(sound), Some(world)) => {
-                        let name = if sound.contains(':') {
-                            sound.to_string()
-                        } else {
-                            format!("minecraft:{sound}")
-                        };
-                        let known = world
-                            .resources
-                            .builtin_registries
-                            .get("minecraft:sound_event")
-                            .and_then(|ids| ids.id(&name))
-                            .is_some();
-                        if known {
-                            world.publish_named_sound(player.position, &name, 1.0, 1.0)?;
-                            format!("Played sound {name} to {player_name}")
-                        } else {
-                            format!("Unknown sound: {name}")
-                        }
+            } else if let (Some(sound), Some(world)) = (args.get(1).copied(), world) {
+                const SOURCES: [&str; 11] = [
+                    "master", "music", "record", "weather", "block", "hostile", "neutral",
+                    "player", "ambient", "voice", "ui",
+                ];
+                let name = if sound.contains(':') {
+                    sound.to_string()
+                } else {
+                    format!("minecraft:{sound}")
+                };
+                let sound_id = world
+                    .resources
+                    .builtin_registries
+                    .get("minecraft:sound_event")
+                    .and_then(|ids| ids.id(&name));
+                let source = match args.get(2) {
+                    None => Some(0),
+                    Some(word) => SOURCES
+                        .iter()
+                        .position(|candidate| candidate == word)
+                        .map(|index| index as i32),
+                };
+                // (valid, recipients): @a broadcasts, @s/name targets.
+                let targets: Option<Option<Vec<i32>>> = match args.get(3).copied() {
+                    None | Some("@a") => Some(None),
+                    Some("@s") => Some(Some(vec![player.entity_id])),
+                    Some(word) if !word.starts_with('@') => world
+                        .player_broadcast
+                        .all()
+                        .into_iter()
+                        .find(|candidate| candidate.name.eq_ignore_ascii_case(word))
+                        .map(|candidate| Some(vec![candidate.entity_id])),
+                    Some(_) => None,
+                };
+                let position: Option<[f64; 3]> = if args.len() <= 4 {
+                    Some(player.position)
+                } else if args.len() >= 7 {
+                    let origin = player.position;
+                    let parsed: Option<Vec<f64>> = args[4..7]
+                        .iter()
+                        .enumerate()
+                        .map(|(axis, arg)| {
+                            if let Some(rest) = arg.strip_prefix('~') {
+                                if rest.is_empty() {
+                                    Some(origin[axis])
+                                } else {
+                                    rest.parse::<f64>()
+                                        .ok()
+                                        .map(|delta| origin[axis] + delta)
+                                }
+                            } else {
+                                arg.parse().ok()
+                            }
+                        })
+                        .collect();
+                    parsed
+                        .filter(|coords| coords.iter().all(|value| value.is_finite()))
+                        .map(|coords| [coords[0], coords[1], coords[2]])
+                } else {
+                    None
+                };
+                let float_arg = |index: usize, default: f32, max: f32| -> Option<f32> {
+                    match args.get(index) {
+                        None => Some(default),
+                        Some(word) => word
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|value| value.is_finite() && (0.0..=max).contains(value)),
                     }
+                };
+                let volume = float_arg(7, 1.0, f32::MAX);
+                let pitch = float_arg(8, 1.0, 2.0);
+                let min_volume = float_arg(9, 0.0, 1.0);
+                match (sound_id, source, targets, position, volume, pitch, min_volume) {
+                    (
+                        Some(id),
+                        Some(source),
+                        Some(recipients),
+                        Some(position),
+                        Some(volume),
+                        Some(pitch),
+                        Some(min_volume),
+                    ) if args.len() <= 10 => {
+                        world.publish_targeted_sound(
+                            position,
+                            crate::resources::SoundEventRef::Registry(id),
+                            volume,
+                            pitch,
+                            source,
+                            min_volume,
+                            recipients,
+                        )?;
+                        format!("Played sound {name} to {player_name}")
+                    }
+                    (None, ..) => format!("Unknown sound: {name}"),
                     _ => "Unknown or incomplete command: /playsound".to_string(),
                 }
+            } else {
+                "Unknown or incomplete command: /playsound".to_string()
             }
         }
         "weather" => {
@@ -31449,7 +31595,13 @@ fn send_pending_level_events(
         }
         let pos = event_pos(&event.event);
         let chunk = ChunkPos::new(pos[0].div_euclid(16), pos[2].div_euclid(16));
-        if !player.sent_chunks.contains(&chunk) {
+        // A /playsound with minVolume reaches listeners however far
+        // away they are (vanilla), so it skips the chunk gate.
+        let far_sound = matches!(
+            &event.event,
+            PublishedLevelEvent::PlayerSound { min_volume, .. } if *min_volume > 0.0
+        );
+        if !far_sound && !player.sent_chunks.contains(&chunk) {
             continue;
         }
         let location = event_location(&event.event);
@@ -31527,11 +31679,35 @@ fn send_pending_level_events(
                 volume,
                 pitch,
                 source,
+                min_volume,
+                recipients,
             } => {
-                let range = if volume > 1.0 { volume * 16.0 } else { 16.0 };
-                if distance_squared > f64::from(range).powi(2) {
-                    continue;
+                if let Some(recipients) = &recipients {
+                    if !recipients.contains(&player.entity_id) {
+                        continue;
+                    }
                 }
+                let range = if volume > 1.0 { volume * 16.0 } else { 16.0 };
+                // Beyond the audible range, minVolume still plays:
+                // vanilla moves the position toward the listener so
+                // it lands inside the range and uses minVolume.
+                let (position, volume) = if distance_squared > f64::from(range).powi(2) {
+                    if min_volume <= 0.0 {
+                        continue;
+                    }
+                    let distance = distance_squared.sqrt();
+                    let scale = f64::from(range) / distance;
+                    (
+                        [
+                            player.position[0] + (position[0] - player.position[0]) * scale,
+                            player.position[1] + (position[1] - player.position[1]) * scale,
+                            player.position[2] + (position[2] - player.position[2]) * scale,
+                        ],
+                        min_volume,
+                    )
+                } else {
+                    (position, volume)
+                };
                 let sound = match sound {
                     crate::resources::SoundEventRef::Registry(id) => (id, None),
                     crate::resources::SoundEventRef::Direct { name, fixed_range } => {
@@ -36340,6 +36516,58 @@ mod tests {
             let value = &tree.nodes[mode.children[0] as usize];
             assert_eq!(value.parser, Some((3, vec![0])), "{} value", mode.name);
             assert!(value.children.is_empty(), "{} end", mode.name);
+        }
+        // /playsound <sound> [source [targets [pos [volume [pitch
+        // [minVolume]]]]]]: eleven source literals, typed tail.
+        let playsound = by_name("playsound");
+        assert_eq!(child_names(playsound), ["sound"]);
+        let sound = &tree.nodes[playsound.children[0] as usize];
+        assert_eq!(
+            sound.parser,
+            Some((46, b"\x15minecraft:sound_event".to_vec()))
+        );
+        assert_eq!(
+            child_names(sound),
+            [
+                "master", "music", "record", "weather", "block", "hostile", "neutral", "player",
+                "ambient", "voice", "ui"
+            ]
+        );
+        for source in &sound.children {
+            let source = &tree.nodes[*source as usize];
+            assert_eq!(source.kind, 1, "{} literal", source.name);
+            assert_eq!(child_names(source), ["targets"], "{} tail", source.name);
+            let targets = &tree.nodes[source.children[0] as usize];
+            assert_eq!(
+                targets.parser,
+                Some((6, vec![2])),
+                "{} targets",
+                source.name
+            );
+            let pos = &tree.nodes[targets.children[0] as usize];
+            assert_eq!(pos.parser, Some((10, Vec::new())), "{} pos", source.name);
+            let volume = &tree.nodes[pos.children[0] as usize];
+            assert_eq!(
+                volume.parser,
+                Some((1, vec![1, 0, 0, 0, 0])),
+                "{} volume",
+                source.name
+            );
+            let pitch = &tree.nodes[volume.children[0] as usize];
+            assert_eq!(
+                pitch.parser,
+                Some((1, vec![3, 0, 0, 0, 0, 0x40, 0, 0, 0])),
+                "{} pitch",
+                source.name
+            );
+            let min_volume = &tree.nodes[pitch.children[0] as usize];
+            assert_eq!(
+                min_volume.parser,
+                Some((1, vec![3, 0, 0, 0, 0, 0x3f, 0x80, 0, 0])),
+                "{} minVolume",
+                source.name
+            );
+            assert!(min_volume.children.is_empty(), "{} end", source.name);
         }
         // /gamerule offers exactly the catalog rules without
         // experimental features, each a literal whose only child is

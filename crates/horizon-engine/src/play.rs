@@ -5561,6 +5561,59 @@ impl PlayServer {
                     // standing on top, GhastTempt toward snowballs
                     // (or a harness for a bare adult) within 16,
                     // stopping at 7.
+                    // Ghastling brain (simplified): follow the
+                    // nearest player or adult happy ghast within
+                    // 32, stopping 3 blocks away.
+                    if mob.kind == "minecraft:happy_ghast" && mob.baby {
+                        let adult = world
+                            .mob_entities
+                            .all()
+                            .into_iter()
+                            .filter(|other| {
+                                other.kind == "minecraft:happy_ghast"
+                                    && !other.baby
+                                    && other.id != mob.id
+                            })
+                            .map(|other| other.position)
+                            .chain(all_players.iter().map(|player| player.position))
+                            .filter(|pos| {
+                                (0..3)
+                                    .map(|axis| (pos[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>()
+                                    <= 1024.0
+                            })
+                            .min_by(|a, b| {
+                                let dist = |pos: &[f64; 3]| {
+                                    (0..3)
+                                        .map(|axis| (pos[axis] - mob.position[axis]).powi(2))
+                                        .sum::<f64>()
+                                };
+                                dist(a).total_cmp(&dist(b))
+                            });
+                        if let Some(pos) = adult {
+                            let dx = pos[0] - mob.position[0];
+                            let dy = pos[1] + 1.0 - mob.position[1];
+                            let dz = pos[2] - mob.position[2];
+                            let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+                            if distance <= 3.0 {
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [0.0, 0.0],
+                                    vertical_velocity: Some(0.0),
+                                    jump_velocity: None,
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
+                            let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * 0.15, dz / horizontal * 0.15],
+                                vertical_velocity: Some(
+                                    (dy / distance.max(0.001) * 0.15).clamp(-0.15, 0.15),
+                                ),
+                                jump_velocity: None,
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
+                    }
                     if mob.kind == "minecraft:happy_ghast" && !mob.baby {
                         let top = mob.position[1] + mob.height;
                         let player_above = mob.passengers.is_empty()

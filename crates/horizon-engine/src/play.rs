@@ -32514,6 +32514,77 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // VaultBlock.useItemOn: a trial key (ominous key for the
+    // ominous vault) ejects the config loot table's items and is
+    // consumed. Per-player rewarded tracking is not modelled.
+    if matches!(
+        held_item.as_deref(),
+        Some("minecraft:trial_key" | "minecraft:ominous_trial_key")
+    ) && let Some(state) = block_state_at(world, &runtime, pos)
+        && state.name == "minecraft:vault"
+    {
+        use horizon_world::nbt::{JavaString, Tag};
+        let ominous = state
+            .properties
+            .get("ominous")
+            .is_some_and(|value| value == "true");
+        let key_matches = ominous == (held_item.as_deref() == Some("minecraft:ominous_trial_key"));
+        if key_matches {
+            let table = {
+                let dimension = runtime
+                    .dimension("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered");
+                let entity = hive_block_entity(dimension, pos);
+                entity.as_ref().and_then(|entity| {
+                    let config = entity.get(&JavaString::from("config"))?;
+                    match config.get("loot_table")? {
+                        Tag::String(table) => Some(table.to_string_lossy()),
+                        _ => None,
+                    }
+                })
+            };
+            let at = [
+                f64::from(pos.x) + 0.5,
+                f64::from(pos.y) + 1.0,
+                f64::from(pos.z) + 0.5,
+            ];
+            if let Some(table) = &table {
+                let biome = {
+                    let dimension = runtime.dimension("minecraft:overworld");
+                    biome_name_at(dimension, pos)
+                };
+                let filled = world
+                    .resources
+                    .loot
+                    .fill(table, 0, 27, Some(biome.as_str()));
+                for drop in filled.into_iter().flatten() {
+                    if let Ok(stack) = block_loot_stack(&drop, world, at) {
+                        let _ = world.item_entities.spawn(stack, at, [0.0, 0.3, 0.0]);
+                    }
+                }
+                player.pending_advancement_triggers.push((
+                    "minecraft:player_generates_container_loot",
+                    Some(table.clone()),
+                    None,
+                    false,
+                ));
+            }
+            world.publish_named_sound(at, "minecraft:block.vault.insert_item", 1.0, 1.0)?;
+            if player.game_mode != 1 {
+                player
+                    .inventory
+                    .consume_hand(action.hand, player.selected_slot);
+            }
+            drop(runtime);
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| format!("sync inventory after vault use: {error}"))?;
+            return Ok(());
+        }
+    }
     // WeatheringCopperGolemStatueBlock.useItemOn: an axe scrapes a
     // weathered statue one oxidation stage; on the unoxidized statue
     // it turns back into a copper golem at the block's feet, facing

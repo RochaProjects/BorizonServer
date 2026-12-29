@@ -32663,6 +32663,100 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after brushing: {error}"))?;
         return Ok(());
     }
+    // CakeBlock.useItemOn: eat a slice (2 nutrition, 0.1
+    // saturation modifier) when hungry; last slice removes it.
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && state.name == "minecraft:cake"
+        && player.food.needs_food()
+    {
+        let bites = state
+            .properties
+            .get("bites")
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or(0);
+        player.food.eat(2, 0.1);
+        let mut next = state.clone();
+        if bites >= 6 {
+            next.name = "minecraft:air".to_owned();
+            next.properties = Default::default();
+            if let Some(state_id) = world.resources.registry.id(&next) {
+                runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+            }
+        } else {
+            next.properties
+                .insert("bites".into(), (bites + 1).to_string());
+            if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+            }
+        }
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        world.publish_named_sound(at, "minecraft:entity.generic.eat", 1.0, 1.0)?;
+        let changes = runtime.take_block_changes();
+        let events = runtime.take_level_events();
+        drop(runtime);
+        world.publish_block_changes(changes)?;
+        world.publish_level_events(events)?;
+        return Ok(());
+    }
+    // CandleBlock: flint and steel / fire charge lights, empty
+    // hand extinguishes a lit candle (and candle cake).
+    if let Some(state) = block_state_at(world, &runtime, pos)
+        && (state.name.ends_with("candle") || state.name.ends_with("candle_cake"))
+    {
+        let lit = state
+            .properties
+            .get("lit")
+            .is_some_and(|value| value == "true");
+        let lighter = matches!(
+            held_item.as_deref(),
+            Some("minecraft:flint_and_steel" | "minecraft:fire_charge")
+        );
+        if (!lit && lighter) || (lit && held_item.is_none()) {
+            let mut next = state.clone();
+            next.properties
+                .insert("lit".into(), if lit { "false" } else { "true" }.into());
+            if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+            }
+            let at = [
+                f64::from(pos.x) + 0.5,
+                f64::from(pos.y) + 0.5,
+                f64::from(pos.z) + 0.5,
+            ];
+            world.publish_named_sound(
+                at,
+                if lit {
+                    "minecraft:block.candle.extinguish"
+                } else {
+                    "minecraft:item.flintandsteel.use"
+                },
+                1.0,
+                1.0,
+            )?;
+            let changes = runtime.take_block_changes();
+            let events = runtime.take_level_events();
+            drop(runtime);
+            world.publish_block_changes(changes)?;
+            world.publish_level_events(events)?;
+            return Ok(());
+        }
+    }
     // RepeaterBlock/ComparatorBlock.useItemOn: cycle delay
     // 1-4 / toggle compare-subtract mode.
     if let Some(state) = block_state_at(world, &runtime, pos)

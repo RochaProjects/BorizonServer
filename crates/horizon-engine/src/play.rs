@@ -21559,6 +21559,7 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
             CmdLit("on", &[]),
             CmdLit("off", &[]),
             CmdLit("list", &[]),
+            CmdLit("reload", &[]),
             CmdLit("add", WHITELIST_TARGET),
             CmdLit("remove", WHITELIST_TARGET),
         ],
@@ -26210,6 +26211,15 @@ fn handle_chat_command(
                     (Some("off"), Some(world)) => {
                         world.whitelist_enabled.store(false, Ordering::Relaxed);
                         "Whitelist is now turned off".to_string()
+                    }
+                    (Some("reload"), Some(world)) => {
+                        // Reloading re-reads whitelist.json and the
+                        // enabled flag from server.properties.
+                        world.whitelist_enabled.store(
+                            whitelist_enabled_in_properties(&world.world_root),
+                            Ordering::Relaxed,
+                        );
+                        "Reloaded the whitelist".to_string()
                     }
                     (Some("list"), Some(world)) => {
                         let names = world

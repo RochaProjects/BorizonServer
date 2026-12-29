@@ -31216,6 +31216,33 @@ fn start_food_use(
                     0.5,
                     1.0,
                 )?;
+                // FishingHook.retrieve: catching costs the rod 1
+                // durability (main hand; offhand rod not damaged yet,
+                // ground/entity retrieve costs not modelled).
+                if player.game_mode != 1 && packet.hand == 0 {
+                    let mut random = world
+                        .loot_random
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    player.inventory.damage_hotbar_tool_with_unbreaking(
+                        player.selected_slot,
+                        1,
+                        world.resources.loot.max_damage("minecraft:fishing_rod"),
+                        world.resources.unbreaking_enchantment_id,
+                        &mut *random,
+                    );
+                    drop(random);
+                    writer
+                        .send(
+                            &play::Clientbound::ContainerSetContent(
+                                player.inventory.content_packet(),
+                            )
+                            .encode(),
+                        )
+                        .map_err(|error| {
+                            format!("sync inventory after fishing rod damage: {error}")
+                        })?;
+                }
             }
         } else {
             let yaw = f64::from(player.yaw).to_radians();

@@ -21,6 +21,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # Bookworm (glibc antiga) para o binário rodar em Linux comum e na
+    # imagem Java do Egg; ubuntu-latest gera binário que exige glibc nova.
+    container: rust:bookworm
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
@@ -31,7 +34,6 @@ jobs:
       - id: tag
         run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -43,6 +45,8 @@ jobs:
       - name: Empacotar assets
         run: |
           mkdir -p dist/assets
+          echo "glibc máxima exigida pelo binário:"
+          objdump -T target/release/horizon-engine | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
           strip target/release/horizon-engine
           tar -czf dist/assets/borizon-linux-x86_64.tar.gz -C target/release horizon-engine
           tar -czf dist/assets/borizon-tools.tar.gz -C tools server-data

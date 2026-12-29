@@ -17059,6 +17059,7 @@ fn advance_player_survival(
             .player_broadcast
             .hurt_by(player.entity_id)
             .and_then(|(attacker, _)| world.mob_entities.get(attacker));
+        let killer_kind = mob_attacker.as_ref().map(|mob| mob.kind.clone());
         if let Some(mob) = mob_attacker.filter(|_| death_message_key != "death.attack.player") {
             let name = mob
                 .custom_name
@@ -17156,6 +17157,14 @@ fn advance_player_survival(
             player.position[2].floor() as i32,
         ]);
         player.death_announced = true;
+        if let Some(kind) = killer_kind {
+            player.pending_advancement_triggers.push((
+                "minecraft:entity_killed_player",
+                Some(kind),
+                None,
+                false,
+            ));
+        }
     }
 
     let state = (player.health, player.food.food, player.food.saturation);
@@ -18423,6 +18432,12 @@ fn process_mob_interact(
                 player.inventory.add_stack(&bucket, max_stack);
             }
             sync_inventory = true;
+            player.pending_advancement_triggers.push((
+                "minecraft:filled_bucket",
+                None,
+                Some(bucket_item.clone()),
+                false,
+            ));
             world.mob_entities.remove(target_id);
             world.publish_named_sound(mob.position, "minecraft:item.bucket.fill_fish", 1.0, 1.0)?;
         }
@@ -28860,6 +28875,12 @@ fn shoot_charged_crossbow(
         )?;
         world.publish_named_sound(player.position, "minecraft:item.crossbow.shoot", 1.0, 1.0)?;
     }
+    player.pending_advancement_triggers.push((
+        "minecraft:shot_crossbow",
+        None,
+        Some("minecraft:crossbow".to_owned()),
+        false,
+    ));
     writer
         .send(&play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode())
         .map_err(|error| format!("sync inventory after crossbow shot: {error}"))?;
@@ -29811,9 +29832,12 @@ fn hurt_player_environmentally(
                 );
             }
             world.publish_named_sound(player.position, "minecraft:item.totem.use", 1.0, 1.0)?;
-            player
-                .pending_advancement_triggers
-                .push(("minecraft:used_totem", None, None, false));
+            player.pending_advancement_triggers.push((
+                "minecraft:used_totem",
+                None,
+                Some("minecraft:totem_of_undying".to_owned()),
+                false,
+            ));
         }
     }
     Ok(())
@@ -30084,6 +30108,12 @@ fn advance_status_effects(
         mine
     };
     for amplifier in hero_awards {
+        player.pending_advancement_triggers.push((
+            "minecraft:hero_of_the_village",
+            None,
+            None,
+            false,
+        ));
         if let Some(id) = world
             .resources
             .mob_effect_ids
@@ -34060,6 +34090,12 @@ fn process_enchanting_button(
                         item.added = components;
                     }
                 }
+                player.pending_advancement_triggers.push((
+                    "minecraft:enchanted_item",
+                    None,
+                    None,
+                    false,
+                ));
                 menu.seed = menu.seed.wrapping_mul(1103515245).wrapping_add(12345);
                 world.publish_named_sound(
                     player.position,
@@ -35079,6 +35115,14 @@ fn process_brewing_click(
                 .map(|name| world.resources.loot.max_stack(name))
                 .unwrap_or(64)
         };
+        let bottle_before: Vec<Option<String>> = slots[0..3]
+            .iter()
+            .map(|slot| {
+                slot.as_ref()
+                    .and_then(|stack| world.resources.item_ids.name(stack.item))
+                    .map(str::to_owned)
+            })
+            .collect();
         let changed = match packet.input {
             0 => player.inventory.click_chest_menu(
                 &mut slots,
@@ -35095,6 +35139,25 @@ fn process_brewing_click(
             _ => false,
         };
         if changed {
+            // BrewedPotionTrigger: taking a brewed potion out of
+            // one of the bottle slots.
+            let took_potion = (0..3).any(|slot| {
+                bottle_before[slot]
+                    .as_deref()
+                    .is_some_and(|name| name.contains("potion"))
+                    && slots[slot]
+                        .as_ref()
+                        .and_then(|stack| world.resources.item_ids.name(stack.item))
+                        != bottle_before[slot].as_deref()
+            });
+            if took_potion {
+                player.pending_advancement_triggers.push((
+                    "minecraft:brewed_potion",
+                    None,
+                    None,
+                    false,
+                ));
+            }
             save_furnace_slots(world, menu.pos, &slots)?;
             world
                 .brewing_stands

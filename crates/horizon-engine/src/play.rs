@@ -28682,137 +28682,137 @@ fn handle_chat_command(
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
             } else if let Some(world) = world {
-                let parsed: Option<(u8, [f64; 3], String)> = match args.get(1).copied() {
-                    Some("give")
-                        if args.get(3).copied() == Some("loot")
-                            && args
-                                .get(2)
-                                .is_some_and(|target| {
-                                    *target == "@s"
-                                        || target.eq_ignore_ascii_case(player_name)
-                                }) =>
-                    {
-                        args.get(4).map(|table| {
-                            (
-                                0,
-                                player.position,
-                                if table.contains(':') {
-                                    table.to_string()
-                                } else {
-                                    format!("minecraft:{table}")
-                                },
-                            )
-                        })
+                // Vanilla grammar: /loot give <targets>|spawn <pos>|
+                // insert <pos> <source>, where source is loot <table>,
+                // fish <table> <pos> [tool], mine <pos> [tool] or
+                // kill <target>. Bare fish/mine/kill keep working as
+                // spawn-at-source shorthand.
+                let parse_pos = |words: &[&str]| -> Option<[f64; 3]> {
+                    if words.len() < 3 {
+                        return None;
                     }
-                    Some(mode @ ("spawn" | "insert"))
-                        if args.get(5).copied() == Some("loot") =>
-                    {
-                        let origin = player.position;
-                        let coords: Option<Vec<f64>> = args
-                            .get(2..5)
-                            .map(|words| {
-                                words
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(axis, word)| {
-                                        if let Some(rest) = word.strip_prefix('~') {
-                                            if rest.is_empty() {
-                                                Some(origin[axis])
+                    let origin = player.position;
+                    let mut coords = [0.0; 3];
+                    for axis in 0..3 {
+                        let word = words[axis];
+                        coords[axis] = if let Some(rest) = word.strip_prefix('~') {
+                            if rest.is_empty() {
+                                origin[axis]
+                            } else {
+                                origin[axis] + rest.parse::<f64>().ok()?
+                            }
+                        } else {
+                            word.parse().ok()?
+                        };
+                    }
+                    Some(coords)
+                };
+                let namespaced = |table: &str| {
+                    if table.contains(':') {
+                        table.to_string()
+                    } else {
+                        format!("minecraft:{table}")
+                    }
+                };
+                // (destination mode, destination pos, table, mine pos)
+                let parsed: Option<(u8, [f64; 3], String, Option<[f64; 3]>)> = {
+                    let (mode, position, source_at) = match args.get(1).copied() {
+                        Some("give")
+                            if args.get(2).is_some_and(|target| {
+                                *target == "@s"
+                                    || target.eq_ignore_ascii_case(player_name)
+                            }) =>
+                        {
+                            (0, player.position, 3)
+                        }
+                        Some("spawn") => match args.get(2..5).and_then(parse_pos) {
+                            Some(position) => (1, position, 5),
+                            None => (0, player.position, usize::MAX),
+                        },
+                        Some("insert") => match args.get(2..5).and_then(parse_pos) {
+                            Some(position) => (2, position, 5),
+                            None => (0, player.position, usize::MAX),
+                        },
+                        Some("fish" | "mine" | "kill") => (1, player.position, 1),
+                        _ => (0, player.position, usize::MAX),
+                    };
+                    if source_at == usize::MAX {
+                        None
+                    } else {
+                        match args.get(source_at).copied() {
+                            Some("loot") => args
+                                .get(source_at + 1)
+                                .map(|table| (mode, position, namespaced(table), None)),
+                            Some("fish") => match (
+                                args.get(source_at + 1),
+                                args.get(source_at + 2..source_at + 5)
+                                    .and_then(parse_pos),
+                            ) {
+                                (Some(table), Some(_)) => {
+                                    Some((mode, position, namespaced(table), None))
+                                }
+                                // Legacy bare form: table defaults to
+                                // the fishing table.
+                                _ if source_at == 1 => Some((
+                                    mode,
+                                    position,
+                                    "minecraft:gameplay/fishing".to_owned(),
+                                    None,
+                                )),
+                                _ => None,
+                            },
+                            Some("mine") => args
+                                .get(source_at + 1..source_at + 4)
+                                .and_then(parse_pos)
+                                .map(|mine_pos| {
+                                    let position = if source_at == 1 {
+                                        mine_pos
+                                    } else {
+                                        position
+                                    };
+                                    (mode, position, String::new(), Some(mine_pos))
+                                }),
+                            Some("kill") => args.get(source_at + 1).and_then(|target| {
+                                parse_selector(target).and_then(|selector| {
+                                    world
+                                        .mob_entities
+                                        .all()
+                                        .into_iter()
+                                        .find(|mob| {
+                                            selector.type_filter.as_deref().is_none_or(
+                                                |kind| kind == mob.kind,
+                                            )
+                                        })
+                                        .map(|mob| {
+                                            let position = if source_at == 1 {
+                                                mob.position
                                             } else {
-                                                rest.parse::<f64>()
-                                                    .ok()
-                                                    .map(|delta| origin[axis] + delta)
-                                            }
-                                        } else {
-                                            word.parse().ok()
-                                        }
-                                    })
-                                    .collect()
-                            })
-                            .flatten();
-                        match (coords, args.get(6)) {
-                            (Some(coords), Some(table)) => Some((
-                                if mode == "insert" { 2 } else { 1 },
-                                [coords[0], coords[1], coords[2]],
-                                if table.contains(':') {
-                                    table.to_string()
-                                } else {
-                                    format!("minecraft:{table}")
-                                },
-                            )),
+                                                position
+                                            };
+                                            (
+                                                mode,
+                                                position,
+                                                format!(
+                                                    "minecraft:entities/{}",
+                                                    mob.kind
+                                                        .trim_start_matches("minecraft:")
+                                                ),
+                                                None,
+                                            )
+                                        })
+                                })
+                            }),
                             _ => None,
                         }
                     }
-                    Some("fish") => Some((
-                        4,
-                        player.position,
-                        "minecraft:gameplay/fishing".to_owned(),
-                    )),
-                    Some("kill") => args.get(2).and_then(|target| {
-                        parse_selector(target).and_then(|selector| {
-                            world
-                                .mob_entities
-                                .all()
-                                .into_iter()
-                                .find(|mob| {
-                                    selector
-                                        .type_filter
-                                        .as_deref()
-                                        .is_none_or(|kind| kind == mob.kind)
-                                })
-                                .map(|mob| {
-                                    (
-                                        5,
-                                        mob.position,
-                                        format!(
-                                            "minecraft:entities/{}",
-                                            mob.kind.trim_start_matches("minecraft:")
-                                        ),
-                                    )
-                                })
-                        })
-                    }),
-                    Some("mine") => {
-                        let origin = player.position;
-                        let coords: Option<Vec<f64>> = args
-                            .get(2..5)
-                            .map(|words| {
-                                words
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(axis, word)| {
-                                        if let Some(rest) = word.strip_prefix('~') {
-                                            if rest.is_empty() {
-                                                Some(origin[axis])
-                                            } else {
-                                                rest.parse::<f64>()
-                                                    .ok()
-                                                    .map(|delta| origin[axis] + delta)
-                                            }
-                                        } else {
-                                            word.parse().ok()
-                                        }
-                                    })
-                                    .collect()
-                            })
-                            .flatten();
-                        coords.map(|coords| {
-                            (
-                                3,
-                                [coords[0], coords[1], coords[2]],
-                                String::new(),
-                            )
-                        })
-                    }
-                    _ => None,
                 };
                 match parsed {
-                    Some((mode, position, table)) => {
-                        let drops = if mode == 3 {
+                    Some((mode, position, table, mine_pos)) => {
+                        let drops = if let Some(mine_pos) = mine_pos {
                             let pos = BlockPos::new(
-                                position[0].floor() as i32,
-                                position[1].floor() as i32,
-                                position[2].floor() as i32,
+                                mine_pos[0].floor() as i32,
+                                mine_pos[1].floor() as i32,
+                                mine_pos[2].floor() as i32,
                             );
                             let state = {
                                 let runtime = world
@@ -28954,9 +28954,6 @@ fn handle_chat_command(
                                 "{} {given} items from loot table [{table}]",
                                 match mode {
                                     2 => "Inserted",
-                                    3 => "Mined",
-                                    4 => "Fished",
-                                    5 => "Killed for",
                                     _ => "Spawned",
                                 }
                             )

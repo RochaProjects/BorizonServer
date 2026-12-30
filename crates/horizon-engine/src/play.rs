@@ -38202,7 +38202,7 @@ fn process_use_item_on(
     // CarvedPumpkinBlock.onPlace / WitherSkullBlock.checkSpawn: a head or
     // skull completing a golem/wither pattern builds the mob.
     if let Some(at) = placed_pos {
-        check_pattern_spawn(world, &mut runtime, player, at)?;
+        check_pattern_spawn(world, &mut runtime, Some(player), at)?;
     }
     let changes = runtime.take_block_changes();
     let events = runtime.take_level_events();
@@ -38883,13 +38883,14 @@ fn is_hive_block(name: &str) -> bool {
 /// skull completing the wither T, clears the pattern blocks (destroy
 /// event 2001 each), spawns the mob and queues `summoned_entity` for
 /// every player within reach of its box (5 for golems, 50 for the
-/// wither). Approximations, declared in the coverage matrix: only player
-/// placement is checked (dispensers do not build yet), and the wither
-/// spawns at full health without its invulnerable growth phase.
+/// wither). Player placement and dispenser head placement both run
+/// this (the dispenser passes no placer). Approximation, declared in
+/// the coverage matrix: the wither spawns at full health without its
+/// invulnerable growth phase.
 fn check_pattern_spawn(
     world: &PreparedPlayWorld,
     runtime: &mut LocalWorldRuntime<'static>,
-    player: &mut PlayerSession,
+    player: Option<&mut PlayerSession>,
     placed: BlockPos,
 ) -> Result<(), String> {
     use crate::block_pattern::{IRON_GOLEM_FULL, SNOW_GOLEM_FULL, WITHER_FULL};
@@ -39133,7 +39134,10 @@ fn check_pattern_spawn(
     let mut queued_placer = false;
     for other in world.player_broadcast.all() {
         if near(other.position) {
-            if other.entity_id == player.entity_id {
+            if player
+                .as_ref()
+                .is_some_and(|player| other.entity_id == player.entity_id)
+            {
                 queued_placer = true;
             }
             world.player_broadcast.queue_trigger(
@@ -39145,7 +39149,10 @@ fn check_pattern_spawn(
             );
         }
     }
-    if !queued_placer && near(player.position) {
+    if !queued_placer
+        && let Some(player) = player
+        && near(player.position)
+    {
         player.pending_advancement_triggers.push((
             "minecraft:summoned_entity",
             Some(kind.to_owned()),
@@ -45178,7 +45185,7 @@ fn tick_dispensers(world: &PreparedPlayWorld) {
     if players.is_empty() {
         return;
     }
-    let mut dispensers: Vec<BlockPos> = Vec::new();
+    let mut dispensers: Vec<(BlockPos, bool)> = Vec::new();
     {
         let runtime = world
             .runtime
@@ -45210,16 +45217,16 @@ fn tick_dispensers(world: &PreparedPlayWorld) {
                             "minecraft:dispenser" | "minecraft:dropper"
                         ) && block.properties.get("triggered").map(String::as_str)
                             == Some("true")
-                            && !dispensers.contains(&pos)
+                            && !dispensers.iter().any(|(known, _)| *known == pos)
                         {
-                            dispensers.push(pos);
+                            dispensers.push((pos, block.name == "minecraft:dispenser"));
                         }
                     }
                 }
             }
         }
     }
-    for pos in dispensers {
+    for (pos, is_dispenser) in dispensers {
         let facing = {
             let runtime = world
                 .runtime
@@ -45259,6 +45266,63 @@ fn tick_dispensers(world: &PreparedPlayWorld) {
             f64::from(pos.y) + 0.5 + dir[1] * 0.7,
             f64::from(pos.z) + 0.5 + dir[2] * 0.7,
         ];
+        // DispenserBehavior for heads/skulls (vanilla
+        // DispenseItemBehavior$... / ArmorItem dispenser behavior
+        // narrowed to pattern heads): a dispenser places a carved
+        // pumpkin, jack o'lantern or wither skeleton skull as a block
+        // in front when that cell is air, then the golem/wither
+        // pattern check runs like a player placement. Dropper still
+        // drops it, and a blocked front cell falls back to dropping.
+        let head_block = is_dispenser
+            && matches!(
+                item_name.as_str(),
+                "minecraft:carved_pumpkin"
+                    | "minecraft:jack_o_lantern"
+                    | "minecraft:wither_skeleton_skull"
+            );
+        let mut placed_head = false;
+        if head_block {
+            let target = BlockPos::new(
+                pos.x + dir[0] as i32,
+                pos.y + dir[1] as i32,
+                pos.z + dir[2] as i32,
+            );
+            let mut runtime = world
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let front_is_air = runtime
+                .dimension("minecraft:overworld")
+                .map(|dimension| dimension.resident().level().block_state(target))
+                .and_then(|state| world.resources.registry.state(state))
+                .is_some_and(|block| {
+                    matches!(
+                        block.name.as_str(),
+                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                    )
+                });
+            if front_is_air
+                && let Some(state) = parse_block_state_arg(
+                    world,
+                    &format!(
+                        "{}[facing={}]",
+                        item_name,
+                        if matches!(facing.as_str(), "north" | "south" | "east" | "west") {
+                            facing.as_str()
+                        } else {
+                            "north"
+                        }
+                    ),
+                )
+                && let Some(dimension) = runtime.dimension_mut("minecraft:overworld")
+                && dimension
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, target, state, 3)
+            {
+                placed_head = true;
+                let _ = check_pattern_spawn(world, &mut runtime, None, target);
+            }
+        }
         let projectile = match item_name.as_str() {
             "minecraft:arrow" => Some(("minecraft:arrow", 1.1, 4.0)),
             "minecraft:snowball" => Some(("minecraft:snowball", 1.1, 0.0)),
@@ -45266,7 +45330,9 @@ fn tick_dispensers(world: &PreparedPlayWorld) {
             "minecraft:fire_charge" => Some(("minecraft:small_fireball", 1.0, 5.0)),
             _ => None,
         };
-        if let Some((kind, speed, damage)) = projectile {
+        if placed_head {
+            // Consumed as the placed block below; nothing ejects.
+        } else if let Some((kind, speed, damage)) = projectile {
             let _ = world.projectile_entities.spawn(
                 kind,
                 origin,

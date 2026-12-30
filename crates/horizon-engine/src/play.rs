@@ -25652,6 +25652,21 @@ fn handle_chat_command(
                         {
                             if modifiers[i + 2] == "@s" || modifiers[i + 2] == player.name {
                                 position = player.position;
+                            } else if let Some(world) = world {
+                                if let Some(mob) =
+                                    resolve_mob_selector(world, position, modifiers[i + 2])
+                                        .into_iter()
+                                        .next()
+                                {
+                                    position = mob.position;
+                                } else if let Some(other) =
+                                    resolve_player_selector(world, player, modifiers[i + 2])
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .next()
+                                {
+                                    position = other.position;
+                                }
                             }
                             i += 3;
                         }
@@ -25661,6 +25676,23 @@ fn handle_chat_command(
                             if modifiers[i + 2] == "@s" || modifiers[i + 2] == player.name {
                                 yaw = player.yaw;
                                 pitch = player.pitch;
+                            } else if let Some(world) = world {
+                                if let Some(mob) =
+                                    resolve_mob_selector(world, position, modifiers[i + 2])
+                                        .into_iter()
+                                        .next()
+                                {
+                                    yaw = mob.yaw;
+                                    pitch = mob.pitch;
+                                } else if let Some(other) =
+                                    resolve_player_selector(world, player, modifiers[i + 2])
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .next()
+                                {
+                                    yaw = other.yaw;
+                                    pitch = other.pitch;
+                                }
                             }
                             i += 3;
                         }
@@ -26105,6 +26137,89 @@ fn handle_chat_command(
                                 }
                             }
                             i += 4;
+                        }
+                        "in" if i + 1 < modifiers.len() => {
+                            // Only the Overworld is modelled; other
+                            // dimensions gate the command off.
+                            if !matches!(modifiers[i + 1], "minecraft:overworld" | "overworld") {
+                                allowed = false;
+                            }
+                            i += 2;
+                        }
+                        "summon" if i + 1 < modifiers.len() => {
+                            // Vanilla: summon at the execution
+                            // position and continue as that entity
+                            // (identity approximated by position).
+                            if let Some(world) = world {
+                                let kind = if modifiers[i + 1].contains(':') {
+                                    modifiers[i + 1].to_owned()
+                                } else {
+                                    format!("minecraft:{}", modifiers[i + 1])
+                                };
+                                if let Some(definition) = crate::mob_entity::definition(&kind) {
+                                    let _ = world.mob_entities.spawn(
+                                        definition,
+                                        position,
+                                        yaw,
+                                        definition.max_health,
+                                    );
+                                } else {
+                                    allowed = false;
+                                }
+                            }
+                            i += 2;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"data")
+                                && modifiers.get(i + 2) == Some(&"entity")
+                                && i + 3 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let target = modifiers[i + 3];
+                            let exists = target == "@s"
+                                || target == player.name
+                                || world.is_some_and(|world| {
+                                    !resolve_mob_selector(world, position, target).is_empty()
+                                        || !resolve_player_selector(world, player, target)
+                                            .unwrap_or_default()
+                                            .is_empty()
+                                });
+                            if exists == negate {
+                                allowed = false;
+                            }
+                            i += 4;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"data")
+                                && modifiers.get(i + 2) == Some(&"block")
+                                && i + 5 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let mut at = [0i32; 3];
+                            for axis in 0..3 {
+                                at[axis] = parse_coord(modifiers[i + 3 + axis], position[axis])
+                                    .map(|value| value.floor() as i32)
+                                    .unwrap_or(0);
+                            }
+                            let exists = world.is_some_and(|world| {
+                                let runtime = world
+                                    .runtime
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                runtime
+                                    .dimension("minecraft:overworld")
+                                    .is_some_and(|dimension| {
+                                        hive_block_entity(
+                                            dimension,
+                                            BlockPos::new(at[0], at[1], at[2]),
+                                        )
+                                        .is_some()
+                                    })
+                            });
+                            if exists == negate {
+                                allowed = false;
+                            }
+                            i += 6;
                         }
                         "as" | "at" => i += 2,
                         _ => i += 1,

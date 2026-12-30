@@ -153,6 +153,8 @@ pub(crate) struct PreparedPlayWorld {
     /// Mob spawner countdowns by block position (ticks until next
     /// spawn attempt); seeded from the block entity Delay on sight.
     spawner_delays: Mutex<HashMap<[i32; 3], i32>>,
+    /// Trial spawner waves by block position.
+    trial_spawners: Mutex<HashMap<[i32; 3], TrialSpawnerState>>,
     /// Campfire cooking: position -> (raw item, ready game tick).
     campfire_cooking: Mutex<HashMap<[i32; 3], Vec<(String, i64)>>>,
     /// Primed TNT: (position, explode game tick).
@@ -213,6 +215,15 @@ struct RaidState {
 
 /// Custom boss bar (`/bossbar`); shown to every session while visible
 /// (per-player assignment is a later slice).
+/// One trial spawner's wave progress.
+#[derive(Default)]
+struct TrialSpawnerState {
+    spawned: i32,
+    alive: Vec<i32>,
+    cooldown_until: u64,
+    detected: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct BossBarState {
     uuid: u128,
@@ -12245,7 +12256,7 @@ impl PlayServer {
                 .collect();
             if !players.is_empty() {
                 let level = resident.level();
-                let mut spawners: Vec<BlockPos> = Vec::new();
+                let mut spawners: Vec<(BlockPos, bool)> = Vec::new();
                 for player in &players {
                     let center = [
                         player.position[0].floor() as i32,
@@ -12258,24 +12269,23 @@ impl PlayServer {
                                 let pos =
                                     BlockPos::new(center[0] + dx, center[1] + dy, center[2] + dz);
                                 if level.is_loaded(pos)
-                                    && world
-                                        .resources
-                                        .registry
-                                        .state(level.block_state(pos))
-                                        .is_some_and(|block| {
-                                            block.name == "minecraft:spawner"
-                                                || block.name == "minecraft:mob_spawner"
-                                                || block.name == "minecraft:trial_spawner"
-                                        })
-                                    && !spawners.contains(&pos)
+                                    && let Some(block) =
+                                        world.resources.registry.state(level.block_state(pos))
+                                    && matches!(
+                                        block.name.as_str(),
+                                        "minecraft:spawner"
+                                            | "minecraft:mob_spawner"
+                                            | "minecraft:trial_spawner"
+                                    )
+                                    && !spawners.iter().any(|(known, _)| *known == pos)
                                 {
-                                    spawners.push(pos);
+                                    spawners.push((pos, block.name == "minecraft:trial_spawner"));
                                 }
                             }
                         }
                     }
                 }
-                for pos in spawners {
+                for (pos, is_trial) in spawners {
                     let kind = runtime
                         .dimension("minecraft:overworld")
                         .and_then(|dimension| dimension.retained_chunk_data(pos.chunk()))
@@ -12322,6 +12332,156 @@ impl PlayServer {
                     let Some(definition) = crate::mob_entity::definition(&kind) else {
                         continue;
                     };
+                    if is_trial {
+                        // TrialSpawner: waves of `total_mobs` with at
+                        // most `simultaneous_mobs` alive, players
+                        // detected within 14 blocks; when the wave is
+                        // cleared it ejects a trial key per detected
+                        // player and cools down for 36000 ticks.
+                        let (total_mobs, simultaneous, spawn_range) = runtime
+                            .dimension("minecraft:overworld")
+                            .and_then(|dimension| dimension.retained_chunk_data(pos.chunk()))
+                            .and_then(|chunk| read_chest_block_entity(&chunk.root().tag, pos))
+                            .and_then(|entity| {
+                                let config = entity
+                                    .get(&horizon_world::nbt::JavaString::from("normal_config"))?
+                                    .clone();
+                                let number = |key: &str| match config.get(key) {
+                                    Some(horizon_world::nbt::Tag::Int(value)) => Some(*value),
+                                    Some(horizon_world::nbt::Tag::Float(value)) => {
+                                        Some(f32::from_bits(*value) as i32)
+                                    }
+                                    Some(horizon_world::nbt::Tag::Double(value)) => {
+                                        Some(f64::from_bits(*value) as i32)
+                                    }
+                                    _ => None,
+                                };
+                                Some((
+                                    number("total_mobs").unwrap_or(6),
+                                    number("simultaneous_mobs").unwrap_or(2),
+                                    number("spawn_range").unwrap_or(4),
+                                ))
+                            })
+                            .unwrap_or((6, 2, 4));
+                        let now = runtime.game_time() as u64;
+                        let key = [pos.x, pos.y, pos.z];
+                        let mut eject_keys = 0usize;
+                        let mut spawn_one = false;
+                        {
+                            let mut states = world
+                                .trial_spawners
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            let state = states.entry(key).or_default();
+                            state.alive.retain(|id| {
+                                world
+                                    .mob_entities
+                                    .get(*id)
+                                    .is_some_and(|mob| mob.health > 0.0)
+                            });
+                            for player in &players {
+                                let distance = (0..3)
+                                    .map(|axis| {
+                                        (player.position[axis]
+                                            - f64::from([pos.x, pos.y, pos.z][axis]))
+                                        .powi(2)
+                                    })
+                                    .sum::<f64>();
+                                if distance <= 196.0 && !state.detected.contains(&player.name) {
+                                    state.detected.push(player.name.clone());
+                                }
+                            }
+                            if now < state.cooldown_until {
+                                // Cooling down.
+                            } else if state.spawned >= total_mobs && state.alive.is_empty() {
+                                if state.spawned > 0 {
+                                    eject_keys = state.detected.len().max(1);
+                                    state.cooldown_until = now + 36_000;
+                                    state.spawned = 0;
+                                    state.detected.clear();
+                                }
+                            } else if !state.detected.is_empty()
+                                && state.spawned < total_mobs
+                                && (state.alive.len() as i32) < simultaneous
+                            {
+                                spawn_one = true;
+                            }
+                        }
+                        if eject_keys > 0 {
+                            if let Some(key_stack) =
+                                item_stack_by_name(world, "minecraft:trial_key", 1)
+                            {
+                                for _ in 0..eject_keys {
+                                    let _ = world.item_entities.spawn(
+                                        key_stack.clone(),
+                                        [
+                                            f64::from(pos.x) + 0.5,
+                                            f64::from(pos.y) + 1.2,
+                                            f64::from(pos.z) + 0.5,
+                                        ],
+                                        [0.0, 0.25, 0.0],
+                                    );
+                                }
+                            }
+                            world.publish_named_sound(
+                                [f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)],
+                                "minecraft:block.trial_spawner.eject_item",
+                                1.0,
+                                1.0,
+                            )?;
+                        }
+                        if spawn_one {
+                            let (x, y, z) = {
+                                let mut random = world
+                                    .loot_random
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let range = f64::from(spawn_range.max(1));
+                                (
+                                    f64::from(pos.x) + (random.next_double() * 2.0 - 1.0) * range,
+                                    f64::from(pos.y),
+                                    f64::from(pos.z) + (random.next_double() * 2.0 - 1.0) * range,
+                                )
+                            };
+                            let cell =
+                                BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
+                            let empty = |at: BlockPos| {
+                                level.is_loaded(at)
+                                    && world
+                                        .resources
+                                        .behaviours
+                                        .facts(level.block_state(at))
+                                        .flags
+                                        & state_flags::COLLISION_EMPTY
+                                        != 0
+                            };
+                            if empty(cell)
+                                && empty(BlockPos::new(cell.x, cell.y + 1, cell.z))
+                                && let Ok(id) = world.mob_entities.spawn(
+                                    definition,
+                                    [x, y, z],
+                                    0.0,
+                                    definition.max_health,
+                                )
+                            {
+                                let mut states = world
+                                    .trial_spawners
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let state = states.entry(key).or_default();
+                                state.spawned += 1;
+                                state.alive.push(id);
+                                drop(states);
+                                world.publish_named_sound(
+                                    [f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)],
+                                    "minecraft:block.trial_spawner.spawn_mob",
+                                    1.0,
+                                    1.0,
+                                )?;
+                            }
+                        }
+                        continue;
+                    }
                     let key = [pos.x, pos.y, pos.z];
                     let ready = {
                         let mut delays = world
@@ -13699,6 +13859,7 @@ impl PreparedPlayWorld {
             bossbars: Mutex::new(std::collections::HashMap::new()),
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
+            trial_spawners: Mutex::new(HashMap::new()),
             campfire_cooking: Mutex::new(HashMap::new()),
             primed_tnt: Mutex::new(Vec::new()),
             furnaces: Mutex::new(HashMap::new()),
@@ -53598,6 +53759,7 @@ mod tests {
             bossbars: Mutex::new(std::collections::HashMap::new()),
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
+            trial_spawners: Mutex::new(HashMap::new()),
             campfire_cooking: Mutex::new(HashMap::new()),
             primed_tnt: Mutex::new(Vec::new()),
             furnaces: Mutex::new(HashMap::new()),

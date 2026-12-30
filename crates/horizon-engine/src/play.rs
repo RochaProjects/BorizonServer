@@ -25776,6 +25776,42 @@ fn command_tree() -> play::Commands {
                         nodes.push(mode_node);
                         nodes[parent as usize].children.push(node);
                     }
+                    // items|slots entity <targets> <slot> <predicate>
+                    // and items|slots block <pos> <slot> <predicate>
+                    // (item_slot = 34, item_predicate = 15).
+                    for branch in ["items", "slots"] {
+                        let branch_node = nodes.len() as i32;
+                        nodes.push(command_node(1, branch, None, None));
+                        nodes[modifier_node as usize].children.push(branch_node);
+                        for (owner, owner_args) in [
+                            ("entity", vec![("targets", 6_i32, vec![1_u8])]),
+                            ("block", vec![("pos", 8_i32, Vec::new())]),
+                        ] {
+                            let owner_node = nodes.len() as i32;
+                            nodes.push(command_node(1, owner, None, None));
+                            nodes[branch_node as usize].children.push(owner_node);
+                            let mut parent = owner_node;
+                            for (arg_name, parser, properties) in
+                                owner_args.into_iter().chain([("slot", 34, Vec::new())])
+                            {
+                                let index = nodes.len() as i32;
+                                nodes.push(command_node(
+                                    2,
+                                    arg_name,
+                                    Some((parser, properties)),
+                                    None,
+                                ));
+                                nodes[parent as usize].children.push(index);
+                                parent = index;
+                            }
+                            let predicate = nodes.len() as i32;
+                            let mut predicate_node =
+                                command_node(2, "item_predicate", Some((15, Vec::new())), None);
+                            predicate_node.redirect = Some(literal);
+                            nodes.push(predicate_node);
+                            nodes[parent as usize].children.push(predicate);
+                        }
+                    }
                 }
                 if modifier == "positioned" || modifier == "rotated" {
                     let as_node = nodes.len() as i32;
@@ -26522,6 +26558,83 @@ fn handle_chat_command(
                                 allowed = false;
                             }
                             i += 6;
+                        }
+                        "if" | "unless"
+                            if matches!(modifiers.get(i + 1), Some(&"items" | &"slots"))
+                                && matches!(modifiers.get(i + 2), Some(&"entity" | &"block")) =>
+                        {
+                            // Vanilla `if items|slots entity|block
+                            // <owner> <slot> <item_predicate>`, narrowed
+                            // to the caller's own player slots and
+                            // 27-slot containers, predicate `*` or an
+                            // item name (components/tags not matched).
+                            let negate = modifiers[i] == "unless";
+                            let (stack, consumed) = if modifiers[i + 2] == "entity"
+                                && i + 5 < modifiers.len()
+                            {
+                                let target = modifiers[i + 3];
+                                let stack = if target == "@s"
+                                    || target.eq_ignore_ascii_case(&player.name)
+                                {
+                                    player
+                                        .inventory
+                                        .stack_by_slot_name(modifiers[i + 4], player.selected_slot)
+                                } else {
+                                    None
+                                };
+                                (stack, 6)
+                            } else if modifiers[i + 2] == "block" && i + 7 < modifiers.len() {
+                                let mut at = [0i32; 3];
+                                for axis in 0..3 {
+                                    at[axis] = parse_coord(modifiers[i + 3 + axis], position[axis])
+                                        .map(|value| value.floor() as i32)
+                                        .unwrap_or(0);
+                                }
+                                let stack = modifiers[i + 6]
+                                    .strip_prefix("container.")
+                                    .and_then(|index| index.parse::<usize>().ok())
+                                    .filter(|index| *index < 27)
+                                    .and_then(|index| {
+                                        world.and_then(|world| {
+                                            load_chest_menu_slots(
+                                                world,
+                                                [
+                                                    BlockPos::new(at[0], at[1], at[2]),
+                                                    BlockPos::new(at[0], at[1], at[2]),
+                                                ],
+                                                1,
+                                            )
+                                            .ok()
+                                            .and_then(
+                                                |slots| slots.into_iter().nth(index).flatten(),
+                                            )
+                                        })
+                                    });
+                                (stack, 8)
+                            } else {
+                                (None, 1)
+                            };
+                            if consumed > 1 {
+                                let predicate = modifiers[i + consumed - 1];
+                                let matches_item = stack.is_some_and(|stack| {
+                                    predicate == "*"
+                                        || world.is_some_and(|world| {
+                                            let want =
+                                                predicate.split('[').next().unwrap_or(predicate);
+                                            let want = if want.contains(':') {
+                                                want.to_owned()
+                                            } else {
+                                                format!("minecraft:{want}")
+                                            };
+                                            world.resources.item_ids.name(stack.item)
+                                                == Some(want.as_str())
+                                        })
+                                });
+                                if matches_item == negate {
+                                    allowed = false;
+                                }
+                            }
+                            i += consumed;
                         }
                         "store" if matches!(modifiers.get(i + 1), Some(&"result" | &"success")) => {
                             let is_result = modifiers[i + 1] == "result";

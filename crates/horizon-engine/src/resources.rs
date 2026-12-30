@@ -458,9 +458,33 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         ));
     }
     crate::status::boot_phase("resources: light occlusion");
-    let behaviours = Behaviours::load(registry, root)
-        .map_err(|error| format!("load vanilla block behaviours: {error}"))?;
-    crate::status::boot_phase("resources: behaviours");
+    // The three heavy independent loads (behaviours, worldgen data,
+    // loot) run in parallel: measured 2026-12-30 they were ~1.8s,
+    // ~3.2s and ~1.3s of a ~6.7s resources load on the saved-world
+    // boot. Each only reads the bundle and the leaked registry.
+    let (behaviours, worldgen, loot) = std::thread::scope(|scope| {
+        let behaviours = scope.spawn(|| {
+            Behaviours::load(registry, root)
+                .map_err(|error| format!("load vanilla block behaviours: {error}"))
+        });
+        let worldgen = scope.spawn(|| {
+            GeneratorData::load(&root.join("worldgen"), registry)
+                .map_err(|error| format!("load vanilla worldgen resources: {error}"))
+        });
+        let loot = scope.spawn(|| {
+            LootData::load(root, &PackOverlay::NONE)
+                .map_err(|error| format!("load vanilla item defaults and loot data: {error}"))
+        });
+        fn join<T>(
+            handle: std::thread::ScopedJoinHandle<'_, Result<T, String>>,
+        ) -> Result<T, String> {
+            handle
+                .join()
+                .map_err(|_| "resource load thread panicked".to_owned())?
+        }
+        Ok::<_, String>((join(behaviours)?, join(worldgen)?, join(loot)?))
+    })?;
+    crate::status::boot_phase("resources: behaviours+worldgen+loot (parallel)");
     let movement_path = root.join("movement-properties.nbt");
     let movement_bytes = fs::read(&movement_path)
         .map_err(|error| format!("read {}: {error}", movement_path.display()))?;
@@ -498,9 +522,6 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
             .map_err(|error| format!("prepare contextual block collision registry: {error}"))?,
     );
     crate::status::boot_phase("resources: movement/landing/collision");
-    let worldgen = GeneratorData::load(&root.join("worldgen"), registry)
-        .map_err(|error| format!("load vanilla worldgen resources: {error}"))?;
-    crate::status::boot_phase("resources: worldgen data");
     let synchronized_registries = RegistryBundle::load(root)?;
     crate::status::boot_phase("resources: synchronized registries");
     let builtin_registries = Builtin::load(&root.join("registries.json"))
@@ -730,8 +751,6 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         }
     }
     crate::status::boot_phase("resources: items/attributes/damage");
-    let loot = LootData::load(root, &PackOverlay::NONE)
-        .map_err(|error| format!("load vanilla item defaults and loot data: {error}"))?;
     let suffocation = bind_suffocation(&collisions, registry, &loot)?;
     if !loot.has_table("minecraft:blocks/stone") {
         return Err(

@@ -664,6 +664,23 @@ impl ChunkGeneration {
                                         let result = region
                                             .iter_mut()
                                             .try_for_each(|proto| {
+                                                // A proto already restored from
+                                                // this saved snapshot (decorated
+                                                // + full, only restore sets both)
+                                                // needs no second restore: the
+                                                // pipeline keeps the same saved
+                                                // snapshot while the proto lives,
+                                                // and re-restoring every overlap
+                                                // (up to nine FEATURES centers)
+                                                // dominated FEATURES time on
+                                                // saved worlds. Section writes a
+                                                // neighbor decoration made into
+                                                // it stay, as they do in the
+                                                // persisted chunk they were
+                                                // collected for.
+                                                if proto.is_decorated() && proto.is_full() {
+                                                    return Ok::<_, String>(());
+                                                }
                                                 if let Some(data) = saved.get(&proto.position()) {
                                                     proto.restore_saved_final(&data).map_err(
                                                         |error| {
@@ -740,9 +757,11 @@ impl ChunkGeneration {
                                         ChunkWorkResult::Light(position, result)
                                     }
                                 };
-                                if work_started.elapsed() > Duration::from_secs(5) {
+                                if work_started.elapsed() > Duration::from_secs(5)
+                                    || std::env::var_os("BORIZON_CHUNK_DEBUG").is_some()
+                                {
                                     eprintln!(
-                                        "chunk generation: slow {work_label} job took {:?}",
+                                        "chunk generation: {work_label} job took {:?}",
                                         work_started.elapsed()
                                     );
                                 }

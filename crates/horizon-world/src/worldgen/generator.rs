@@ -1278,15 +1278,30 @@ impl ProtoChunk {
                 .and_then(|states| *states)
                 .map(|tag| crate::chunk::PalettedContainer::from_nbt(tag, 4096, 4))
                 .transpose()?;
+            // Resolve each distinct palette entry once, on first use;
+            // resolving per cell hashed the entry NBT and took the registry
+            // cache lock for all 4096 cells of every section. Lazy, so an
+            // unused unknown entry still does not fail the restore.
+            let mut resolved: Vec<Option<BlockStateId>> = palette
+                .as_ref()
+                .map_or_else(Vec::new, |palette| vec![None; palette.palette_len()]);
             for index in 0..4096 {
                 let state = if let Some(palette) = &palette {
-                    registry
-                        .saved_state_id(palette.get(index)?)
-                        .ok_or_else(|| {
-                            resource(format!(
-                                "saved chunk contains an unknown block state at section Y={section_y}"
-                            ))
-                        })?
+                    let entry = palette.index_at(index)?;
+                    match resolved[entry] {
+                        Some(state) => state,
+                        None => {
+                            let state = registry
+                                .saved_state_id(&palette.palette_entries()[entry])
+                                .ok_or_else(|| {
+                                    resource(format!(
+                                        "saved chunk contains an unknown block state at section Y={section_y}"
+                                    ))
+                                })?;
+                            resolved[entry] = Some(state);
+                            state
+                        }
+                    }
                 } else {
                     air
                 };

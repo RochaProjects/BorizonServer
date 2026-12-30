@@ -114,6 +114,18 @@ impl PalettedContainer {
         let palette_index = self.storage.as_ref().map_or(0, |s| s.get(index).unwrap()) as usize;
         Ok(&self.palette[palette_index])
     }
+    /// The palette entries themselves, so a caller resolving every cell can
+    /// resolve each distinct entry once instead of once per cell.
+    pub fn palette_entries(&self) -> &[Tag] {
+        &self.palette
+    }
+    /// Palette index of one cell (0 for a uniform container).
+    pub fn index_at(&self, index: usize) -> io::Result<usize> {
+        if index >= self.entries {
+            return Err(invalid("section index out of bounds"));
+        }
+        Ok(self.storage.as_ref().map_or(0, |s| s.get(index).unwrap()) as usize)
+    }
 
     pub fn set(&mut self, index: usize, value: Tag) -> io::Result<Tag> {
         let old = self.get(index)?.clone();

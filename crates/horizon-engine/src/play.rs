@@ -2888,7 +2888,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, list, say, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, item, stop".to_string()
+                "Console commands: op, deop, give, gamemode, list, say, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3437,6 +3437,59 @@ impl PlayServer {
                         }
                     }
                     None => "Unknown or incomplete command: /item".to_string(),
+                }
+            }
+            "summon" => {
+                // Console form: summon <entity> [x y z] (world spawn
+                // when no position; no NBT argument from the panel).
+                let kind = args.get(1).map(|kind| {
+                    if kind.contains(':') {
+                        kind.to_string()
+                    } else {
+                        format!("minecraft:{kind}")
+                    }
+                });
+                let position = match args.len() {
+                    2 => Some(world.spawn),
+                    len if len >= 5 => {
+                        let parsed: Option<Vec<f64>> =
+                            args[2..5].iter().map(|arg| arg.parse().ok()).collect();
+                        parsed
+                            .filter(|coords| coords.iter().all(|value| value.is_finite()))
+                            .map(|coords| [coords[0], coords[1], coords[2]])
+                    }
+                    _ => None,
+                };
+                match (kind, position) {
+                    (Some(kind), Some(position)) => {
+                        match crate::mob_entity::definition(&kind) {
+                            Some(definition) => {
+                                let max_health = world
+                                    .resources
+                                    .entity_attribute_default(&kind, "minecraft:max_health")
+                                    .map(|value| value as f32)
+                                    .filter(|value| value.is_finite() && *value > 0.0)
+                                    .unwrap_or(definition.max_health);
+                                match world
+                                    .mob_entities
+                                    .spawn(definition, position, 0.0, max_health)
+                                {
+                                    Ok(id) => {
+                                        world.mob_entities.set_persistent(id);
+                                        world
+                                            .entity_chunks_to_save
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(entity_chunk(position));
+                                        format!("Summoned new {kind}")
+                                    }
+                                    Err(error) => format!("Could not summon {kind}: {error}"),
+                                }
+                            }
+                            None => format!("Unknown entity: {kind}"),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /summon".to_string(),
                 }
             }
             _ => format!("Unknown command: {line}"),

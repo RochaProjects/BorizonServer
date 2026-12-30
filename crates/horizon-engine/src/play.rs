@@ -31011,10 +31011,14 @@ fn handle_chat_command(
                     .get(1..5)
                     .map(|words| words.iter().map(|arg| arg.parse().ok()).collect())
                     .unwrap_or_default();
-                let target_arg = if args.get(5).copied() == Some("under") {
-                    args.get(7).copied()
+                let (target_arg, max_height) = if args.get(5).copied() == Some("under")
+                {
+                    (
+                        args.get(7).copied(),
+                        args.get(6).and_then(|v| v.parse::<f64>().ok()),
+                    )
                 } else {
-                    args.get(5).copied()
+                    (args.get(5).copied(), None)
                 };
                 match (coords, target_arg, world) {
                     (Some(coords), Some(target), Some(world)) if coords.len() == 4 => {
@@ -31079,6 +31083,14 @@ fn handle_chat_command(
                                             })
                                         })
                                 };
+                                if let (Some(max_height), Some(surface)) =
+                                    (max_height, surface_y)
+                                    && surface > max_height
+                                {
+                                    // `under <maxHeight>`: no valid
+                                    // landing at this spot.
+                                    continue;
+                                }
                                 let position = [
                                     x,
                                     surface_y.unwrap_or(player.position[1] + 16.0),
@@ -31094,7 +31106,7 @@ fn handle_chat_command(
                                     );
                                 }
                             }
-                            format!("Spread {} players", targets.len())
+                            format!("Spread {} players", placed.len())
                         }
                     }
                     _ => "Unknown or incomplete command: /spreadplayers".to_string(),

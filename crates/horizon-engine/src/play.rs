@@ -19881,7 +19881,7 @@ fn process_player_attack(
             .insert(entity_chunk(center));
         return Ok(());
     }
-    if !matches!(attacker.game_mode, 0 | 2) {
+    if !matches!(attacker.game_mode, 0 | 1 | 2) {
         return Ok(());
     }
     let player_target = world
@@ -20007,6 +20007,16 @@ fn process_player_attack(
         damage * (1.0 - effective / 25.0)
     } else if mob.kind == "minecraft:armadillo" && matches!(mob.armadillo_state, 1 | 2) {
         ((damage - 1.0) / 2.0).max(0.0)
+    } else {
+        damage
+    };
+    // Creative melee kills in one hit, bosses excepted.
+    let damage = if attacker.game_mode == 1
+        && !matches!(
+            mob.kind.as_str(),
+            "minecraft:wither" | "minecraft:ender_dragon" | "minecraft:warden"
+        ) {
+        f64::from(mob.health) + 1000.0
     } else {
         damage
     };

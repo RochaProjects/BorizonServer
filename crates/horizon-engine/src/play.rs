@@ -25336,7 +25336,7 @@ fn command_usage(command: &str) -> Option<&'static str> {
         "execute" => "/execute <modifiers> run <command>",
         "scoreboard" => "/scoreboard objectives|players ...",
         "team" => "/team add|remove|list|join|leave|modify ...",
-        "item" => "/item replace entity|block <target> <slot> with|from ...",
+        "item" => "/item replace|modify entity|block <target> <slot> ...",
         "loot" => "/loot give <targets>|spawn <pos>|insert <pos> loot|fish|mine|kill ...",
         "time" => "/time set|add|query <value>",
         "weather" => "/weather clear|rain|thunder [duration]",
@@ -25940,29 +25940,56 @@ const ITEM_SOURCE: &[CommandSpec] = &[
         ],
     ),
 ];
-const ITEM_TREE: &[CommandSpec] = &[CmdLit(
-    "replace",
-    &[
-        CmdLit(
-            "entity",
-            &[CmdArg(
-                "targets",
-                6,
-                &[2],
-                &[CmdArg("slot", 34, &[], ITEM_SOURCE)],
-            )],
-        ),
-        CmdLit(
-            "block",
-            &[CmdArg(
-                "targetPos",
-                8,
-                &[],
-                &[CmdArg("slot", 34, &[], ITEM_SOURCE)],
-            )],
-        ),
-    ],
-)];
+const ITEM_TREE: &[CommandSpec] = &[
+    CmdLit(
+        "replace",
+        &[
+            CmdLit(
+                "entity",
+                &[CmdArg(
+                    "targets",
+                    6,
+                    &[2],
+                    &[CmdArg("slot", 34, &[], ITEM_SOURCE)],
+                )],
+            ),
+            CmdLit(
+                "block",
+                &[CmdArg(
+                    "targetPos",
+                    8,
+                    &[],
+                    &[CmdArg("slot", 34, &[], ITEM_SOURCE)],
+                )],
+            ),
+        ],
+    ),
+    // /item modify entity|block <target> <slot> <modifier>
+    // (minecraft:loot_modifier = 54)
+    CmdLit(
+        "modify",
+        &[
+            CmdLit(
+                "entity",
+                &[CmdArg(
+                    "targets",
+                    6,
+                    &[2],
+                    &[CmdArg("slot", 34, &[], &[CmdArg("modifier", 54, &[], &[])])],
+                )],
+            ),
+            CmdLit(
+                "block",
+                &[CmdArg(
+                    "targetPos",
+                    8,
+                    &[],
+                    &[CmdArg("slot", 34, &[], &[CmdArg("modifier", 54, &[], &[])])],
+                )],
+            ),
+        ],
+    ),
+];
 
 const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
     // /help [command] (brigadier:string), /list [uuids]
@@ -26095,31 +26122,6 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
                     &[CmdArg("pos", 8, &[], &[CmdArg("path", 23, &[], &[])])],
                 ),
             ],
-        )],
-    ),
-    // /item replace entity <target> <slot> with <item> [count]
-    // (minecraft:item_slot = 34, minecraft:item_stack = 14)
-    (
-        "item",
-        &[CmdLit(
-            "replace",
-            &[CmdLit(
-                "entity",
-                &[CmdArg(
-                    "target",
-                    6,
-                    &[1],
-                    &[CmdArg(
-                        "slot",
-                        34,
-                        &[],
-                        &[CmdLit(
-                            "with",
-                            &[CmdArg("item", 14, &[], &[CmdArg("count", 3, &[0], &[])])],
-                        )],
-                    )],
-                )],
-            )],
         )],
     ),
     // /time set <day|noon|night|midnight|value> | add <value> |
@@ -39654,8 +39656,10 @@ fn block_state_at(
 /// `with <item> [count]` (`minecraft:air` clears) and `from entity
 /// <self> <slot>` / `from block <pos> container.N`. Approximations,
 /// declared in the coverage matrix: no mob/horse/enderchest slots, no
-/// `from` another player's inventory, no item modifiers
-/// (`/item modify`, `fill`/`override` forms).
+/// `from` another player's inventory, no `fill`/`override` forms.
+/// `/item modify` (datapack id or inline JSON) covers the executing
+/// player's slots and container slots; the stack round-trips through
+/// the loot model, losing components it does not carry.
 fn handle_item_command(
     writer: &mut horizon_protocol::connection::ConnWriter,
     player: &mut PlayerSession,
@@ -39664,9 +39668,11 @@ fn handle_item_command(
     args: &[&str],
 ) -> Result<String, String> {
     let incomplete = || "Unknown or incomplete command: /item".to_string();
-    if args.get(1).copied() != Some("replace") {
-        return Ok(incomplete());
-    }
+    let modifying = match args.get(1).copied() {
+        Some("replace") => false,
+        Some("modify") => true,
+        _ => return Ok(incomplete()),
+    };
     enum Destination {
         Players(Vec<BroadcastedPlayer>, String),
         Container(BlockPos, usize),
@@ -39724,6 +39730,107 @@ fn handle_item_command(
         }
         _ => return Ok(incomplete()),
     };
+    if modifying {
+        // `/item modify entity|block <target> <slot> <modifier>`:
+        // modifier is a datapack id or inline JSON (object/list).
+        // Entity targets are the executing player only (another
+        // player's current stack is not readable here); the stack
+        // round-trips through the loot model, so components the loot
+        // model does not carry (custom name, lore...) are lost.
+        let Some(modifier_text) = args.get(source_at..).map(|rest| rest.join(" ")) else {
+            return Ok(incomplete());
+        };
+        if modifier_text.is_empty() {
+            return Ok(incomplete());
+        }
+        let modifier: serde_json::Value =
+            if modifier_text.starts_with('{') || modifier_text.starts_with('[') {
+                match serde_json::from_str(&modifier_text) {
+                    Ok(value) => value,
+                    Err(_) => return Ok(incomplete()),
+                }
+            } else {
+                let id = if modifier_text.contains(':') {
+                    modifier_text.clone()
+                } else {
+                    format!("minecraft:{modifier_text}")
+                };
+                if !world.resources.loot.has_item_modifier(&id) {
+                    return Ok(format!("Unknown item modifier: {id}"));
+                }
+                serde_json::Value::String(id)
+            };
+        let apply = |current: Option<Stack>| -> Option<Option<Stack>> {
+            let current = current?;
+            let loot_stack = loot_tool_stack(&current, world)?;
+            let modified = {
+                let mut random = world
+                    .loot_random
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                world
+                    .resources
+                    .loot
+                    .apply_item_modifier(&modifier, loot_stack, &mut *random)
+            };
+            if modified.is_empty() {
+                return Some(None);
+            }
+            block_loot_stack(&modified, world, player.position)
+                .ok()
+                .map(Some)
+        };
+        return match destination {
+            Destination::Players(targets, slot) => {
+                if targets.len() != 1 || targets[0].entity_id != player.entity_id {
+                    return Ok("No entity was found".to_string());
+                }
+                let current = player
+                    .inventory
+                    .stack_by_slot_name(&slot, player.selected_slot);
+                match apply(current) {
+                    Some(new_stack) => {
+                        player
+                            .inventory
+                            .set_by_slot_name(&slot, player.selected_slot, new_stack);
+                        writer
+                            .send(
+                                &play::Clientbound::ContainerSetContent(
+                                    player.inventory.content_packet(),
+                                )
+                                .encode(),
+                            )
+                            .map_err(|error| {
+                                format!("sync inventory after /item modify: {error}")
+                            })?;
+                        Ok(format!("Modified slot {slot} of {player_name}"))
+                    }
+                    None => Ok(incomplete()),
+                }
+            }
+            Destination::Container(pos, index) => {
+                let Ok(mut slots) = load_chest_menu_slots(world, [pos, pos], 1) else {
+                    return Ok("That block is not a container".to_string());
+                };
+                if index >= slots.len() {
+                    return Ok(format!("Unknown slot: container.{index}"));
+                }
+                match apply(slots[index].clone()) {
+                    Some(new_stack) => {
+                        slots[index] = new_stack;
+                        match save_chest_menu_slots(world, [pos, pos], 1, &slots) {
+                            Ok(()) => Ok(format!(
+                                "Modified slot container.{index} of the block at {}, {}, {}",
+                                pos.x, pos.y, pos.z
+                            )),
+                            Err(error) => Ok(format!("Could not modify container slot: {error}")),
+                        }
+                    }
+                    None => Ok(incomplete()),
+                }
+            }
+        };
+    }
     let stack: Option<Stack> = match args.get(source_at).copied() {
         Some("with") => {
             let Some(item) = args.get(source_at + 1).copied() else {

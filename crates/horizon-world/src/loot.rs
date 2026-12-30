@@ -1315,6 +1315,36 @@ impl LootData {
             .map(|tool| tool.damage_per_block.max(0))
     }
     /// Whether a registry tag (`entity_type`, `damage_type`, `item`...) holds `id`.
+    /// Whether a datapack item modifier id exists (`/item modify`).
+    pub fn has_item_modifier(&self, id: &str) -> bool {
+        self.modifiers.contains_key(id)
+    }
+
+    /// Apply one item modifier (registry id string, inline object or
+    /// list) outside a loot table, for `/item modify`. Context-bound
+    /// functions (copy_state, exploration_map...) see no block/entity
+    /// and mostly no-op, as their conditions fail.
+    pub fn apply_item_modifier<R: RandomSource + Clone>(
+        &self,
+        modifier: &Value,
+        stack: LootStack,
+        random: &mut R,
+    ) -> LootStack {
+        let mut context = Context {
+            data: self,
+            random: random.clone(),
+            biome: None,
+            visited: Vec::new(),
+            luck: 0.0,
+            open_water: None,
+            entity: None,
+            block: None,
+        };
+        let result = context.modify(modifier, stack);
+        *random = context.random;
+        result
+    }
+
     pub fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool {
         self.tag(registry, tag).iter().any(|m| m == id)
     }

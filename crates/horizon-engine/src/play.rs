@@ -3433,11 +3433,8 @@ impl PlayServer {
                 }
             }
             "fill" => {
-                // Console form mirrors the in-game /fill <from> <to>
-                // <block> with the vanilla volume cap; the fill modes
-                // (replace/destroy/keep/hollow/outline) are not offered
-                // in-game either yet.
-                let coords: Option<Vec<i32>> = if args.len() == 8 {
+                // Console form mirrors the in-game /fill with modes.
+                let coords: Option<Vec<i32>> = if args.len() >= 8 {
                     args[1..7].iter().map(|arg| arg.parse().ok()).collect()
                 } else {
                     None
@@ -3449,51 +3446,42 @@ impl PlayServer {
                                 (i64::from(coords[axis + 3]) - i64::from(coords[axis])).abs() + 1
                             })
                             .product::<i64>();
-                        if volume > 32_768 {
+                        if volume > max_block_modifications(world) {
                             "Too many blocks in the specified area".to_string()
                         } else {
                             match parse_block_state_arg(world, block) {
                                 Some(state) => {
-                                    let (changed, changes, events) = {
-                                        let mut runtime = world
-                                            .runtime
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        let mut changed = 0;
-                                        if let Some(dimension) =
-                                            runtime.dimension_mut("minecraft:overworld")
-                                        {
-                                            let resident = dimension.resident_mut();
-                                            for x in
-                                                coords[0].min(coords[3])..=coords[0].max(coords[3])
-                                            {
-                                                for y in coords[1].min(coords[4])
-                                                    ..=coords[1].max(coords[4])
-                                                {
-                                                    for z in coords[2].min(coords[5])
-                                                        ..=coords[2].max(coords[5])
-                                                    {
-                                                        if resident.set_block(
-                                                            &world.resources.behaviours,
-                                                            BlockPos::new(x, y, z),
-                                                            state,
-                                                            3,
-                                                        ) {
-                                                            changed += 1;
-                                                        }
-                                                    }
+                                    let mode = match args.get(8).copied() {
+                                        None => Some(FillMode::Replace(None)),
+                                        Some("destroy") => Some(FillMode::Destroy),
+                                        Some("keep") => Some(FillMode::Keep),
+                                        Some("hollow") => Some(FillMode::Hollow),
+                                        Some("outline") => Some(FillMode::Outline),
+                                        Some("replace" | "strict") => match args.get(9) {
+                                            None => Some(FillMode::Replace(None)),
+                                            Some(filter) => {
+                                                parse_block_state_arg(world, filter)
+                                                    .map(|f| FillMode::Replace(Some(f)))
+                                            }
+                                        },
+                                        Some(_) => None,
+                                    };
+                                    match mode {
+                                        Some(mode) => {
+                                            match fill_blocks(world, &coords, state, mode) {
+                                                Ok(0) => {
+                                                    "No blocks were filled".to_string()
                                                 }
+                                                Ok(changed) => {
+                                                    format!("Successfully filled {changed} blocks")
+                                                }
+                                                Err(error) => error,
                                             }
                                         }
-                                        (
-                                            changed,
-                                            runtime.take_block_changes(),
-                                            runtime.take_level_events(),
-                                        )
-                                    };
-                                    let _ = world.publish_block_changes(changes);
-                                    let _ = world.publish_level_events(events);
-                                    format!("Successfully filled {changed} blocks")
+                                        None => {
+                                            "Unknown or incomplete command: /fill".to_string()
+                                        }
+                                    }
                                 }
                                 None => format!("Unknown block: {block}"),
                             }
@@ -3503,10 +3491,8 @@ impl PlayServer {
                 }
             }
             "clone" => {
-                // Console form mirrors the in-game /clone <begin> <end>
-                // <destination> with the same volume cap; masked/filtered
-                // modes are not offered in-game either yet.
-                let coords: Option<Vec<i32>> = if args.len() == 10 {
+                // Console form mirrors the in-game /clone with modes.
+                let coords: Option<Vec<i32>> = if args.len() >= 10 {
                     args[1..10].iter().map(|arg| arg.parse().ok()).collect()
                 } else {
                     None
@@ -3520,75 +3506,51 @@ impl PlayServer {
                         ];
                         let volume =
                             i64::from(size[0]) * i64::from(size[1]) * i64::from(size[2]);
-                        if volume > 32_768 {
+                        if volume > max_block_modifications(world) {
                             "Too many blocks in the specified area".to_string()
                         } else {
-                            let origin = [
-                                coords[0].min(coords[3]),
-                                coords[1].min(coords[4]),
-                                coords[2].min(coords[5]),
-                            ];
-                            let (changed, changes, events) = {
-                                let mut runtime = world
-                                    .runtime
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                let snapshot: Vec<_> = match runtime
-                                    .dimension("minecraft:overworld")
-                                {
-                                    Some(dimension) => {
-                                        let resident = dimension.resident();
-                                        let mut blocks = Vec::new();
-                                        for dx in 0..size[0] {
-                                            for dy in 0..size[1] {
-                                                for dz in 0..size[2] {
-                                                    let pos = BlockPos::new(
-                                                        origin[0] + dx,
-                                                        origin[1] + dy,
-                                                        origin[2] + dz,
-                                                    );
-                                                    blocks.push((
-                                                        dx,
-                                                        dy,
-                                                        dz,
-                                                        resident.level().block_state(pos),
-                                                    ));
-                                                }
-                                            }
+                            let mut rest = &args[10..];
+                            let mut mask = "replace";
+                            let mut filter = None;
+                            let mut valid = true;
+                            match rest.first().copied() {
+                                Some("masked" | "replace") => {
+                                    mask = rest[0];
+                                    rest = &rest[1..];
+                                }
+                                Some("filtered") => {
+                                    mask = "filtered";
+                                    match rest.get(1) {
+                                        Some(arg) => {
+                                            filter = parse_block_state_arg(world, arg);
+                                            valid = filter.is_some();
+                                            rest = &rest[2..];
                                         }
-                                        blocks
-                                    }
-                                    None => Vec::new(),
-                                };
-                                let mut changed = 0;
-                                if let Some(dimension) =
-                                    runtime.dimension_mut("minecraft:overworld")
-                                {
-                                    let resident = dimension.resident_mut();
-                                    for (dx, dy, dz, state) in snapshot {
-                                        if resident.set_block(
-                                            &world.resources.behaviours,
-                                            BlockPos::new(
-                                                coords[6] + dx,
-                                                coords[7] + dy,
-                                                coords[8] + dz,
-                                            ),
-                                            state,
-                                            3,
-                                        ) {
-                                            changed += 1;
-                                        }
+                                        None => valid = false,
                                     }
                                 }
-                                (
-                                    changed,
-                                    runtime.take_block_changes(),
-                                    runtime.take_level_events(),
-                                )
+                                _ => {}
+                            }
+                            let clone_mode = match rest.first().copied() {
+                                None => "normal",
+                                Some(mode @ ("force" | "move" | "normal")) => mode,
+                                Some(_) => {
+                                    valid = false;
+                                    "normal"
+                                }
                             };
-                            let _ = world.publish_block_changes(changes);
-                            let _ = world.publish_level_events(events);
-                            format!("Successfully cloned {changed} blocks")
+                            if !valid {
+                                "Unknown or incomplete command: /clone".to_string()
+                            } else {
+                                match clone_blocks(world, &coords, mask, filter, clone_mode) {
+                                    Ok(Ok(0)) => "No blocks were cloned".to_string(),
+                                    Ok(Ok(changed)) => {
+                                        format!("Successfully cloned {changed} blocks")
+                                    }
+                                    Ok(Err(message)) => message.to_string(),
+                                    Err(error) => error,
+                                }
+                            }
                         }
                     }
                     None => "Unknown or incomplete command: /clone".to_string(),
@@ -24746,6 +24708,229 @@ fn parse_block_state_arg(
     world.resources.registry.id(&state)
 }
 
+/// Vanilla fill/clone volume cap: the `max_block_modifications`
+/// gamerule (default 32768).
+fn max_block_modifications(world: &PreparedPlayWorld) -> i64 {
+    let runtime = world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    i64::from(runtime.game_rules().int("max_block_modifications"))
+}
+
+/// Vanilla `/fill` modes. `Replace` carries the optional filter state
+/// (exact state match; a predicate's unspecified properties are not
+/// modelled, so `minecraft:stone` matches default stone only).
+#[derive(Clone, Copy, PartialEq)]
+enum FillMode {
+    Replace(Option<horizon_world::registry::BlockStateId>),
+    Destroy,
+    Keep,
+    Hollow,
+    Outline,
+}
+
+/// Shared `/fill` body for the in-game command and the panel console.
+/// `coords` is from(3) + to(3), already volume-capped by the caller.
+/// Returns the vanilla changed count.
+fn fill_blocks(
+    world: &PreparedPlayWorld,
+    coords: &[i32],
+    state: horizon_world::registry::BlockStateId,
+    mode: FillMode,
+) -> Result<usize, String> {
+    let air = world.resources.registry.default_state("minecraft:air");
+    let (changed, changes, events) = {
+        let mut runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut changed = 0;
+        if let Some(dimension) = runtime.dimension_mut("minecraft:overworld") {
+            let resident = dimension.resident_mut();
+            let lo = [
+                coords[0].min(coords[3]),
+                coords[1].min(coords[4]),
+                coords[2].min(coords[5]),
+            ];
+            let hi = [
+                coords[0].max(coords[3]),
+                coords[1].max(coords[4]),
+                coords[2].max(coords[5]),
+            ];
+            for x in lo[0]..=hi[0] {
+                for y in lo[1]..=hi[1] {
+                    for z in lo[2]..=hi[2] {
+                        let pos = BlockPos::new(x, y, z);
+                        let shell = x == lo[0]
+                            || x == hi[0]
+                            || y == lo[1]
+                            || y == hi[1]
+                            || z == lo[2]
+                            || z == hi[2];
+                        let target = match mode {
+                            FillMode::Outline if !shell => continue,
+                            FillMode::Hollow if !shell => match air {
+                                Some(air) => air,
+                                None => continue,
+                            },
+                            _ => state,
+                        };
+                        match mode {
+                            FillMode::Keep => {
+                                let current = resident.level().block_state(pos);
+                                if Some(current) != air
+                                    && world
+                                        .resources
+                                        .registry
+                                        .state(current)
+                                        .is_none_or(|s| !s.name.ends_with("_air"))
+                                {
+                                    continue;
+                                }
+                            }
+                            FillMode::Replace(Some(filter)) => {
+                                if resident.level().block_state(pos) != filter {
+                                    continue;
+                                }
+                            }
+                            FillMode::Destroy => {
+                                // Break with drops first, as vanilla;
+                                // a destroyed cell counts as affected
+                                // even when the new block is air.
+                                if resident.destroy_block(&world.resources.behaviours, pos, true) {
+                                    changed += 1;
+                                    // The set below would double-count
+                                    // a cell that took the new block;
+                                    // vanilla counts it once.
+                                    if resident.set_block(
+                                        &world.resources.behaviours,
+                                        pos,
+                                        target,
+                                        3,
+                                    ) {
+                                        // already counted
+                                    }
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if resident.set_block(&world.resources.behaviours, pos, target, 3) {
+                            changed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        (
+            changed,
+            runtime.take_block_changes(),
+            runtime.take_level_events(),
+        )
+    };
+    world.publish_block_changes(changes)?;
+    world.publish_level_events(events)?;
+    Ok(changed)
+}
+
+/// Shared `/clone` body for the in-game command and the panel console.
+/// `coords` is begin(3) + end(3) + destination(3), volume-capped by
+/// the caller. Mask: `replace` copies everything, `masked` skips air
+/// source cells, `filtered` copies only the filter state. Clone mode:
+/// `normal` refuses overlapping source/destination, `force` allows
+/// it, `move` also clears the source. Returns the changed count, or
+/// the vanilla overlap refusal.
+fn clone_blocks(
+    world: &PreparedPlayWorld,
+    coords: &[i32],
+    mask: &str,
+    filter: Option<horizon_world::registry::BlockStateId>,
+    clone_mode: &str,
+) -> Result<Result<usize, &'static str>, String> {
+    let size = [
+        (coords[3] - coords[0]).abs() + 1,
+        (coords[4] - coords[1]).abs() + 1,
+        (coords[5] - coords[2]).abs() + 1,
+    ];
+    let origin = [
+        coords[0].min(coords[3]),
+        coords[1].min(coords[4]),
+        coords[2].min(coords[5]),
+    ];
+    let dest = [coords[6], coords[7], coords[8]];
+    let overlaps = (0..3).all(|axis| {
+        dest[axis] <= origin[axis] + size[axis] - 1 && origin[axis] <= dest[axis] + size[axis] - 1
+    });
+    if overlaps && clone_mode == "normal" {
+        return Ok(Err("Source and destination can not overlap"));
+    }
+    let air = world.resources.registry.default_state("minecraft:air");
+    let (changed, changes, events) = {
+        let mut runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let snapshot: Vec<_> = match runtime.dimension("minecraft:overworld") {
+            Some(dimension) => {
+                let resident = dimension.resident();
+                let mut blocks = Vec::new();
+                for dx in 0..size[0] {
+                    for dy in 0..size[1] {
+                        for dz in 0..size[2] {
+                            let pos = BlockPos::new(origin[0] + dx, origin[1] + dy, origin[2] + dz);
+                            blocks.push((dx, dy, dz, resident.level().block_state(pos)));
+                        }
+                    }
+                }
+                blocks
+            }
+            None => Vec::new(),
+        };
+        let mut changed = 0;
+        if let Some(dimension) = runtime.dimension_mut("minecraft:overworld") {
+            let resident = dimension.resident_mut();
+            for (dx, dy, dz, state) in &snapshot {
+                let copy = match mask {
+                    "masked" => Some(*state) != air,
+                    "filtered" => filter == Some(*state),
+                    _ => true,
+                };
+                if copy
+                    && resident.set_block(
+                        &world.resources.behaviours,
+                        BlockPos::new(dest[0] + dx, dest[1] + dy, dest[2] + dz),
+                        *state,
+                        3,
+                    )
+                {
+                    changed += 1;
+                }
+            }
+            if clone_mode == "move" {
+                if let Some(air) = air {
+                    for (dx, dy, dz, _) in &snapshot {
+                        resident.set_block(
+                            &world.resources.behaviours,
+                            BlockPos::new(origin[0] + dx, origin[1] + dy, origin[2] + dz),
+                            air,
+                            3,
+                        );
+                    }
+                }
+            }
+        }
+        (
+            changed,
+            runtime.take_block_changes(),
+            runtime.take_level_events(),
+        )
+    };
+    world.publish_block_changes(changes)?;
+    world.publish_level_events(events)?;
+    Ok(Ok(changed))
+}
+
 /// One step of an NBT path (`a.b[0].c`).
 #[derive(Clone, Debug, PartialEq)]
 enum NbtPathSeg {
@@ -25070,8 +25255,10 @@ fn command_usage(command: &str) -> Option<&'static str> {
         "tp" | "teleport" => "/tp [targets] <destination> | /tp <x> <y> <z>",
         "gamemode" => "/gamemode <mode> [targets]",
         "setblock" => "/setblock <x> <y> <z> <block>",
-        "fill" => "/fill <from> <to> <block>",
-        "clone" => "/clone <begin> <end> <destination>",
+        "fill" => "/fill <from> <to> <block> [destroy|hollow|keep|outline|replace [<filter>]]",
+        "clone" => {
+            "/clone <begin> <end> <destination> [masked|replace|filtered <filter>] [force|move|normal]"
+        }
         "summon" => "/summon <entity> [x y z] [nbt]",
         "data" => "/data get|merge|modify|remove entity|block|storage ...",
         "execute" => "/execute <modifiers> run <command>",
@@ -25297,16 +25484,6 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
     ("deop", &[("target", 7, &[])]),
     ("ban", &[("target", 7, &[]), ("reason", 20, &[])]),
     ("pardon", &[("target", 7, &[])]),
-    // minecraft:block_pos x2, minecraft:block_state.
-    (
-        "fill",
-        &[("from", 8, &[]), ("to", 8, &[]), ("block", 12, &[])],
-    ),
-    // minecraft:block_pos x3.
-    (
-        "clone",
-        &[("begin", 8, &[]), ("end", 8, &[]), ("destination", 8, &[])],
-    ),
     // Self form: minecraft:entity (single), brigadier:float >= 0
     // (flags byte: min present; f32 big-endian).
     (
@@ -25720,6 +25897,89 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
     ("help", &[CmdArg("command", 5, &[1], &[])]),
     ("?", &[CmdArg("command", 5, &[1], &[])]),
     ("list", &[CmdLit("uuids", &[])]),
+    // /fill <from> <to> <block> [destroy|hollow|keep|outline|
+    // replace [<filter>]] (block_pos 8, block_state 12,
+    // block_predicate 13)
+    (
+        "fill",
+        &[CmdArg(
+            "from",
+            8,
+            &[],
+            &[CmdArg(
+                "to",
+                8,
+                &[],
+                &[CmdArg(
+                    "block",
+                    12,
+                    &[],
+                    &[
+                        CmdLit("destroy", &[]),
+                        CmdLit("hollow", &[]),
+                        CmdLit("keep", &[]),
+                        CmdLit("outline", &[]),
+                        CmdLit("replace", &[CmdArg("filter", 13, &[], &[])]),
+                        CmdLit("strict", &[]),
+                    ],
+                )],
+            )],
+        )],
+    ),
+    // /clone <begin> <end> <destination> [masked|replace|
+    // filtered <filter>] [force|move|normal]
+    (
+        "clone",
+        &[CmdArg(
+            "begin",
+            8,
+            &[],
+            &[CmdArg(
+                "end",
+                8,
+                &[],
+                &[CmdArg(
+                    "destination",
+                    8,
+                    &[],
+                    &[
+                        CmdLit(
+                            "masked",
+                            &[
+                                CmdLit("force", &[]),
+                                CmdLit("move", &[]),
+                                CmdLit("normal", &[]),
+                            ],
+                        ),
+                        CmdLit(
+                            "replace",
+                            &[
+                                CmdLit("force", &[]),
+                                CmdLit("move", &[]),
+                                CmdLit("normal", &[]),
+                            ],
+                        ),
+                        CmdLit(
+                            "filtered",
+                            &[CmdArg(
+                                "filter",
+                                13,
+                                &[],
+                                &[
+                                    CmdLit("force", &[]),
+                                    CmdLit("move", &[]),
+                                    CmdLit("normal", &[]),
+                                ],
+                            )],
+                        ),
+                        CmdLit("force", &[]),
+                        CmdLit("move", &[]),
+                        CmdLit("normal", &[]),
+                    ],
+                )],
+            )],
+        )],
+    ),
     ("tp", TELEPORT_TREE),
     ("item", ITEM_TREE),
     ("teleport", TELEPORT_TREE),
@@ -28494,9 +28754,9 @@ fn handle_chat_command(
             }
         }
         "fill" => {
-            // Vanilla /fill <from> <to> <block>, operator level 2, with
-            // the vanilla volume cap.
-            let coords: Option<Vec<i32>> = if args.len() == 8 {
+            // Vanilla /fill <from> <to> <block> [destroy|hollow|keep|
+            // outline|replace [<filter>]], operator level 2, volume cap.
+            let coords: Option<Vec<i32>> = if args.len() >= 8 {
                 parse_block_coords(&args[1..7], player.position)
             } else {
                 None
@@ -28515,47 +28775,35 @@ fn handle_chat_command(
                             (i64::from(coords[axis + 3]) - i64::from(coords[axis])).abs() + 1
                         })
                         .product::<i64>();
-                    if volume > 32_768 {
+                    if volume > max_block_modifications(world) {
                         "Too many blocks in the specified area".to_string()
                     } else {
                         match parse_block_state_arg(world, &block) {
                             Some(state) => {
-                                let (changed, changes, events) = {
-                                    let mut runtime = world
-                                        .runtime
-                                        .lock()
-                                        .unwrap_or_else(|error| error.into_inner());
-                                    let resident = runtime
-                                        .dimension_mut("minecraft:overworld")
-                                        .expect("the PLAY Overworld is registered")
-                                        .resident_mut();
-                                    let mut changed = 0;
-                                    for x in coords[0].min(coords[3])..=coords[0].max(coords[3]) {
-                                        for y in coords[1].min(coords[4])..=coords[1].max(coords[4])
-                                        {
-                                            for z in
-                                                coords[2].min(coords[5])..=coords[2].max(coords[5])
-                                            {
-                                                if resident.set_block(
-                                                    &world.resources.behaviours,
-                                                    BlockPos::new(x, y, z),
-                                                    state,
-                                                    3,
-                                                ) {
-                                                    changed += 1;
-                                                }
-                                            }
+                                let mode = match args.get(8).copied() {
+                                    None => Some(FillMode::Replace(None)),
+                                    Some("destroy") => Some(FillMode::Destroy),
+                                    Some("keep") => Some(FillMode::Keep),
+                                    Some("hollow") => Some(FillMode::Hollow),
+                                    Some("outline") => Some(FillMode::Outline),
+                                    Some("replace" | "strict") => match args.get(9) {
+                                        None => Some(FillMode::Replace(None)),
+                                        Some(filter) => parse_block_state_arg(world, filter)
+                                            .map(|filter| FillMode::Replace(Some(filter))),
+                                    },
+                                    Some(_) => None,
+                                };
+                                match mode {
+                                    Some(mode) => {
+                                        let changed = fill_blocks(world, &coords, state, mode)?;
+                                        if changed == 0 {
+                                            "No blocks were filled".to_string()
+                                        } else {
+                                            format!("Successfully filled {changed} blocks")
                                         }
                                     }
-                                    (
-                                        changed,
-                                        runtime.take_block_changes(),
-                                        runtime.take_level_events(),
-                                    )
-                                };
-                                world.publish_block_changes(changes)?;
-                                world.publish_level_events(events)?;
-                                format!("Successfully filled {changed} blocks")
+                                    None => "Unknown or incomplete command: /fill".to_string(),
+                                }
                             }
                             None => format!("Unknown block: {block}"),
                         }
@@ -31499,9 +31747,10 @@ fn handle_chat_command(
             }
         }
         "clone" => {
-            // Vanilla /clone <begin> <end> <destination>, operator
+            // Vanilla /clone <begin> <end> <destination> [masked|
+            // replace|filtered <filter>] [force|move|normal], operator
             // level 2, volume cap like /fill.
-            let coords: Option<Vec<i32>> = if args.len() == 10 {
+            let coords: Option<Vec<i32>> = if args.len() >= 10 {
                 parse_block_coords(&args[1..10], player.position)
             } else {
                 None
@@ -31514,72 +31763,50 @@ fn handle_chat_command(
                         (coords[5] - coords[2]).abs() + 1,
                     ];
                     let volume = i64::from(size[0]) * i64::from(size[1]) * i64::from(size[2]);
-                    if volume > 32_768 {
+                    if volume > max_block_modifications(world) {
                         "Too many blocks in the specified area".to_string()
                     } else {
-                        let origin = [
-                            coords[0].min(coords[3]),
-                            coords[1].min(coords[4]),
-                            coords[2].min(coords[5]),
-                        ];
-                        let (changed, changes, events) = {
-                            let mut runtime = world
-                                .runtime
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner());
-                            let snapshot: Vec<_> = {
-                                let resident = runtime
-                                    .dimension("minecraft:overworld")
-                                    .expect("the PLAY Overworld is registered")
-                                    .resident();
-                                let mut blocks = Vec::new();
-                                for dx in 0..size[0] {
-                                    for dy in 0..size[1] {
-                                        for dz in 0..size[2] {
-                                            let pos = BlockPos::new(
-                                                origin[0] + dx,
-                                                origin[1] + dy,
-                                                origin[2] + dz,
-                                            );
-                                            blocks.push((
-                                                dx,
-                                                dy,
-                                                dz,
-                                                resident.level().block_state(pos),
-                                            ));
-                                        }
+                        let mut rest = &args[10..];
+                        let mut mask = "replace";
+                        let mut filter = None;
+                        let mut valid = true;
+                        match rest.first().copied() {
+                            Some("masked" | "replace") => {
+                                mask = rest[0];
+                                rest = &rest[1..];
+                            }
+                            Some("filtered") => {
+                                mask = "filtered";
+                                match rest.get(1) {
+                                    Some(arg) => {
+                                        filter = parse_block_state_arg(world, arg);
+                                        valid = filter.is_some();
+                                        rest = &rest[2..];
                                     }
-                                }
-                                blocks
-                            };
-                            let resident = runtime
-                                .dimension_mut("minecraft:overworld")
-                                .expect("the PLAY Overworld is registered")
-                                .resident_mut();
-                            let mut changed = 0;
-                            for (dx, dy, dz, state) in snapshot {
-                                if resident.set_block(
-                                    &world.resources.behaviours,
-                                    BlockPos::new(
-                                        coords[6] + dx,
-                                        coords[7] + dy,
-                                        coords[8] + dz,
-                                    ),
-                                    state,
-                                    3,
-                                ) {
-                                    changed += 1;
+                                    None => valid = false,
                                 }
                             }
-                            (
-                                changed,
-                                runtime.take_block_changes(),
-                                runtime.take_level_events(),
-                            )
+                            _ => {}
+                        }
+                        let clone_mode = match rest.first().copied() {
+                            None => "normal",
+                            Some(mode @ ("force" | "move" | "normal")) => mode,
+                            Some(_) => {
+                                valid = false;
+                                "normal"
+                            }
                         };
-                        world.publish_block_changes(changes)?;
-                        world.publish_level_events(events)?;
-                        format!("Successfully cloned {changed} blocks")
+                        if !valid {
+                            "Unknown or incomplete command: /clone".to_string()
+                        } else {
+                            match clone_blocks(world, &coords, mask, filter, clone_mode)? {
+                                Ok(0) => "No blocks were cloned".to_string(),
+                                Ok(changed) => {
+                                    format!("Successfully cloned {changed} blocks")
+                                }
+                                Err(message) => message.to_string(),
+                            }
+                        }
                     }
                 }
                 (false, _, _) => "You do not have permission to use this command".to_string(),

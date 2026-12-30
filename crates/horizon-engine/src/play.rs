@@ -118,6 +118,10 @@ pub(crate) struct PreparedPlayWorld {
     raw_entity_tags: Mutex<HashMap<u128, Tag>>,
     experience_orb_targets: Mutex<HashMap<i32, crate::experience_orb::ExperienceOrbTarget>>,
     loot_random: Mutex<LegacyRandom>,
+    /// Brushable-block stroke counters by position: (count,
+    /// resets_at game time, cooldown_ends_at game time). Vanilla
+    /// never saves them; the `dusted` state is what persists.
+    brushing: Mutex<HashMap<[i32; 3], (i32, i64, i64)>>,
     random_sequences: Mutex<horizon_world::random_sequences::RandomSequences>,
     player_broadcast: Arc<PlayerBroadcast>,
     /// `/locate` searches currently running off the session threads.
@@ -14589,6 +14593,7 @@ impl PreparedPlayWorld {
             raw_entity_tags: Mutex::new(HashMap::new()),
             experience_orb_targets: Mutex::new(HashMap::new()),
             loot_random: Mutex::new(LegacyRandom::new(seed)),
+            brushing: Mutex::new(HashMap::new()),
             random_sequences: Mutex::new(random_sequences),
             player_broadcast: Arc::new(PlayerBroadcast::default()),
             locate_searches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -36848,10 +36853,13 @@ fn process_use_item_on(
             .map_err(|error| format!("sync inventory after hive harvest: {error}"))?;
         return Ok(());
     }
-    // BrushItem on suspicious sand/gravel: archaeology. Vanilla
-    // brushes over ~10 uses; here one use completes it (declared):
-    // the block entity's loot table generates one item, the block
-    // turns back into sand/gravel and the brush takes damage.
+    // BrushItem on suspicious sand/gravel: archaeology.
+    // `BrushableBlockEntity.brush`: one counted stroke per 10 ticks,
+    // the counter resets after 40 idle ticks, `dusted` follows the
+    // completion state (0, 1-2, 3-5, 6+), and the tenth stroke
+    // completes: loot item out, block back to sand/gravel. Each
+    // interaction here is one stroke (vanilla strokes while held).
+    // The brush wears only when the block changed state.
     if held_item.as_deref() == Some("minecraft:brush")
         && let Some(state) = block_state_at(world, &runtime, pos)
         && matches!(
@@ -36859,6 +36867,94 @@ fn process_use_item_on(
             "minecraft:suspicious_sand" | "minecraft:suspicious_gravel"
         )
     {
+        let now = runtime.game_time();
+        let key = [pos.x, pos.y, pos.z];
+        let completion = |count: i32| match count {
+            0 => 0,
+            1..=2 => 1,
+            3..=5 => 2,
+            _ => 3,
+        };
+        let (count, dusted_changed) = {
+            let mut brushing = world
+                .brushing
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let entry = brushing.entry(key).or_insert((0, 0, 0));
+            if now > entry.1 {
+                entry.0 = 0;
+            }
+            entry.1 = now + 40;
+            if now < entry.2 {
+                (entry.0, false)
+            } else {
+                entry.2 = now + 10;
+                let before = completion(entry.0);
+                entry.0 += 1;
+                let after = completion(entry.0);
+                (entry.0, before != after)
+            }
+        };
+        if count < 10 {
+            let at = [
+                f64::from(pos.x) + 0.5,
+                f64::from(pos.y) + 0.5,
+                f64::from(pos.z) + 0.5,
+            ];
+            world.publish_named_sound(
+                at,
+                if state.name == "minecraft:suspicious_sand" {
+                    "minecraft:item.brush.brushing.sand"
+                } else {
+                    "minecraft:item.brush.brushing.gravel"
+                },
+                1.0,
+                1.0,
+            )?;
+            if dusted_changed {
+                let mut dusted_state = state.clone();
+                dusted_state
+                    .properties
+                    .insert("dusted".to_owned(), completion(count).to_string());
+                if let Some(state_id) = world.resources.registry.id(&dusted_state) {
+                    runtime
+                        .dimension_mut("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered")
+                        .resident_mut()
+                        .set_block(&world.resources.behaviours, pos, state_id, 3);
+                }
+                if player.game_mode != 1 && action.hand == 0 {
+                    let mut random = world
+                        .loot_random
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    player.inventory.damage_hotbar_tool_with_unbreaking(
+                        player.selected_slot,
+                        1,
+                        world.resources.loot.max_damage("minecraft:brush"),
+                        world.resources.unbreaking_enchantment_id,
+                        &mut *random,
+                    );
+                }
+            }
+            let changes = runtime.take_block_changes();
+            let events = runtime.take_level_events();
+            drop(runtime);
+            world.publish_block_changes(changes)?;
+            world.publish_level_events(events)?;
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| format!("sync inventory after brushing: {error}"))?;
+            return Ok(());
+        }
+        world
+            .brushing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&key);
         use horizon_world::nbt::{JavaString, Tag};
         let (table, seed) = {
             let dimension = runtime
@@ -56392,6 +56488,7 @@ mod tests {
             raw_entity_tags: Mutex::new(HashMap::new()),
             experience_orb_targets: Mutex::new(HashMap::new()),
             loot_random: Mutex::new(LegacyRandom::new(0)),
+            brushing: Mutex::new(HashMap::new()),
             random_sequences: Mutex::new(
                 horizon_world::random_sequences::RandomSequences::default(),
             ),

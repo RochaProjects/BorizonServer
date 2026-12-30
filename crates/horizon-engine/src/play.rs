@@ -13905,8 +13905,10 @@ impl PreparedPlayWorld {
         let random_sequences = saved_world
             .load_random_sequences()
             .map_err(|error| format!("read PLAY random sequences: {error}"))?;
+        crate::status::boot_phase("saved world basics loaded");
         let generator = OverworldGenerator::new(resources.worldgen.clone(), seed)
             .map_err(|error| format!("create vanilla Overworld generator: {error}"))?;
+        crate::status::boot_phase("generator ready");
         let origin = ChunkPos::new(0, 0);
         let mut worker = generator.worker();
         let (spawn, spawn_center, initial_terrain) = if let Some([x, y, z]) = saved_basics.spawn {
@@ -14066,7 +14068,9 @@ impl PreparedPlayWorld {
                 });
             }
         }
+        crate::status::boot_phase("world state assembled, preparing spawn chunks");
         prepared.prepare_spawn_chunks(spawn_center)?;
+        crate::status::boot_phase("spawn chunks prepared");
         Ok(prepared)
     }
 

@@ -284,6 +284,7 @@ fn run_default_server() -> Result<String, String> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("resources"));
     let resources = std::sync::Arc::new(resources::load(&resources_dir)?);
+    status::boot_phase("resources loaded");
     let world_root = PathBuf::from(&properties.level_name);
     let world = play::PreparedPlayWorld::build_with_settings(
         resources.clone(),
@@ -296,6 +297,7 @@ fn run_default_server() -> Result<String, String> {
         properties.max_players.max(1) as usize,
         properties.hardcore,
     )?;
+    status::boot_phase("world built (spawn chunks prepared)");
     let online = properties
         .online_mode
         .then(|| login::OnlineAuthenticator::generate(properties.prevent_proxy_connections))

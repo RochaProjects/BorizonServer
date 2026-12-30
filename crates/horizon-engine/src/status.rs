@@ -63,6 +63,20 @@ pub(crate) fn vanilla_info(message: impl std::fmt::Display) {
 /// line reports real boot time (world build included).
 pub(crate) static PROCESS_START: std::sync::OnceLock<std::time::Instant> =
     std::sync::OnceLock::new();
+
+/// Boot phase timing for `BORIZON_BOOT_DEBUG=1`: elapsed since process
+/// start at each named phase, so a slow boot can be split into
+/// resources / world build / spawn chunks without guessing.
+pub(crate) fn boot_phase(phase: &str) {
+    if std::env::var_os("BORIZON_BOOT_DEBUG").is_some()
+        && let Some(start) = PROCESS_START.get()
+    {
+        eprintln!(
+            "boot phase {phase}: {:.3}s since start",
+            start.elapsed().as_secs_f64()
+        );
+    }
+}
 const PROTOCOL_VERSION: i32 = 777;
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);

@@ -448,6 +448,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
     let registry = Box::leak(Box::new(
         load_registry(root).map_err(|error| format!("load block registry: {error}"))?,
     ));
+    crate::status::boot_phase("resources: block registry");
     let light_occlusion = crate::light::LightOcclusion::load(root)?;
     if light_occlusion.state_count() != registry.len() {
         return Err(format!(
@@ -456,8 +457,10 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
             registry.len()
         ));
     }
+    crate::status::boot_phase("resources: light occlusion");
     let behaviours = Behaviours::load(registry, root)
         .map_err(|error| format!("load vanilla block behaviours: {error}"))?;
+    crate::status::boot_phase("resources: behaviours");
     let movement_path = root.join("movement-properties.nbt");
     let movement_bytes = fs::read(&movement_path)
         .map_err(|error| format!("read {}: {error}", movement_path.display()))?;
@@ -494,9 +497,12 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         BlockCollisionRegistry::new(Arc::new(cached_collisions))
             .map_err(|error| format!("prepare contextual block collision registry: {error}"))?,
     );
+    crate::status::boot_phase("resources: movement/landing/collision");
     let worldgen = GeneratorData::load(&root.join("worldgen"), registry)
         .map_err(|error| format!("load vanilla worldgen resources: {error}"))?;
+    crate::status::boot_phase("resources: worldgen data");
     let synchronized_registries = RegistryBundle::load(root)?;
+    crate::status::boot_phase("resources: synchronized registries");
     let builtin_registries = Builtin::load(&root.join("registries.json"))
         .map_err(|error| format!("load vanilla built-in registries: {error}"))?;
     let item_ids = builtin_registries
@@ -723,6 +729,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
             return Err(format!("damage resources have no required type {name}"));
         }
     }
+    crate::status::boot_phase("resources: items/attributes/damage");
     let loot = LootData::load(root, &PackOverlay::NONE)
         .map_err(|error| format!("load vanilla item defaults and loot data: {error}"))?;
     let suffocation = bind_suffocation(&collisions, registry, &loot)?;
@@ -740,6 +747,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         horizon_world::json_file::read(&root.join("worldgen/structures.json"))
             .map(|value| parse_structure_spawn_overrides(&value))
             .unwrap_or_default();
+    crate::status::boot_phase("resources: loot/suffocation/spawns");
     Ok(ServerResources {
         registry,
         behaviours,

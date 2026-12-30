@@ -1940,6 +1940,7 @@ fn load_runtime_entity_chunk(
                 villager_level,
                 villager_xp,
                 trade_uses,
+                trade_demand,
                 saddled,
                 has_chest,
                 chest_items,
@@ -2012,6 +2013,7 @@ fn load_runtime_entity_chunk(
                             villager_xp,
                         );
                         stores.mob_entities.set_trade_uses(id, trade_uses);
+                        stores.mob_entities.set_trade_demand(id, trade_demand);
                         if let Some(owner) = owner {
                             stores.mob_entities.set_owner(id, owner);
                             if sitting {
@@ -37403,7 +37405,7 @@ fn merchant_offers_packet(
                 -((discount * f64::from(offer.cost_a.1)).floor() as i32).max(1)
             }),
             price_multiplier: 0.05,
-            demand: 0,
+            demand: mob.trade_demand.get(index).copied().unwrap_or(0),
         });
     }
     let trader = mob.kind == "minecraft:wandering_trader";
@@ -37424,10 +37426,30 @@ fn merchant_offers_packet(
 /// The offer the current payment slots satisfy, if any: the selected
 /// offer wins, otherwise the first matching in-stock offer (vanilla
 /// `MerchantMenu.getResult` recomputes from the payment slots).
+/// `MerchantOffer.getCostA` count: base plus demand markup
+/// (floor(base * demand * priceMultiplier)) plus the hero
+/// special-price diff, at least 1.
+fn adjusted_cost_a(
+    mob: &MobEntity,
+    index: usize,
+    offer: &crate::mob_entity::TradeOffer,
+    hero: Option<i32>,
+) -> i32 {
+    let base = offer.cost_a.1;
+    let demand = mob.trade_demand.get(index).copied().unwrap_or(0);
+    let markup = (f64::from(base) * f64::from(demand) * 0.05).floor() as i32;
+    let special = hero.map_or(0, |amplifier| {
+        let discount = 0.3 + 0.0625 * f64::from(amplifier);
+        -((discount * f64::from(base)).floor() as i32).max(1)
+    });
+    (base + markup.max(0) + special).max(1)
+}
+
 fn merchant_result(
     world: &PreparedPlayWorld,
     menu: &OpenMerchant,
     mob: &MobEntity,
+    hero: Option<i32>,
 ) -> Option<(usize, crate::mob_entity::TradeOffer, Stack)> {
     let offers = offers_for_mob(mob);
     let satisfies = |slot: &Option<Stack>, want: Option<(&str, i32)>| match (slot, want) {
@@ -37444,8 +37466,10 @@ fn merchant_result(
         if mob.trade_uses.get(index).copied().unwrap_or(0) >= offer.max_uses {
             continue;
         }
-        if satisfies(&menu.costs[0], Some(offer.cost_a))
-            && satisfies(&menu.costs[1], offer.cost_b)
+        if satisfies(
+            &menu.costs[0],
+            Some((offer.cost_a.0, adjusted_cost_a(mob, index, &offer, hero))),
+        ) && satisfies(&menu.costs[1], offer.cost_b)
             && let Some(result) = merchant_result_stack(world, mob, index, &offer)
         {
             return Some((index, offer, result));
@@ -37463,7 +37487,14 @@ fn send_merchant_state(
     let result = world
         .mob_entities
         .get(menu.villager_id)
-        .and_then(|mob| merchant_result(world, menu, &mob))
+        .and_then(|mob| {
+            merchant_result(
+                world,
+                menu,
+                &mob,
+                player_effect_amplifier(player, "minecraft:hero_of_the_village"),
+            )
+        })
         .map(|(_, _, result)| result);
     writer
         .send(
@@ -37799,7 +37830,13 @@ fn open_merchant_menu(
         close_merchant_menu(writer, player, Some(world), true)?;
     }
     if mob.kind == "minecraft:villager" {
-        world.mob_entities.restock_trades(mob.id, world_day(world));
+        let max_uses: Vec<i32> = offers_for_mob(mob)
+            .iter()
+            .map(|offer| offer.max_uses)
+            .collect();
+        world
+            .mob_entities
+            .restock_trades(mob.id, world_day(world), &max_uses);
     }
     let Some(mob) = world.mob_entities.get(mob.id) else {
         return Ok(());
@@ -37993,7 +38030,8 @@ fn process_merchant_click(
                 let Some(mob) = world.mob_entities.get(menu.villager_id) else {
                     break;
                 };
-                let Some((index, offer, result)) = merchant_result(world, &menu, &mob) else {
+                let hero = player_effect_amplifier(player, "minecraft:hero_of_the_village");
+                let Some((index, offer, result)) = merchant_result(world, &menu, &mob, hero) else {
                     break;
                 };
                 if !world
@@ -38002,10 +38040,11 @@ fn process_merchant_click(
                 {
                     break;
                 }
+                let adjusted = adjusted_cost_a(&mob, index, &offer, hero);
                 for (slot, want) in menu
                     .costs
                     .iter_mut()
-                    .zip([Some(offer.cost_a), offer.cost_b])
+                    .zip([Some((offer.cost_a.0, adjusted)), offer.cost_b])
                 {
                     if let (Some(stack), Some((_, count))) = (slot.as_mut(), want) {
                         stack.count -= count;

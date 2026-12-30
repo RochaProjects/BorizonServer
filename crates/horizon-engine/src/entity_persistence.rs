@@ -70,6 +70,7 @@ pub(crate) enum RestoredEntity {
         villager_level: u8,
         villager_xp: i32,
         trade_uses: Vec<i32>,
+        trade_demand: Vec<i32>,
         saddled: bool,
         has_chest: bool,
         chest_items: Vec<Option<horizon_protocol::item::Stack>>,
@@ -425,6 +426,17 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                         .collect(),
                     _ => Vec::new(),
                 },
+                trade_demand: match tag.get("Offers").and_then(|offers| offers.get("Recipes")) {
+                    Some(Tag::List(recipes)) => recipes
+                        .iter()
+                        .map(|recipe| {
+                            number(recipe.get("demand"))
+                                .map(|value| value.clamp(0, 1024) as i32)
+                                .unwrap_or(0)
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                },
                 saddled: number(tag.get("Saddled")).is_some_and(|value| value != 0),
                 has_chest: number(tag.get("ChestedHorse")).is_some_and(|value| value != 0),
                 // `AbstractChestedHorse` inventory: vanilla `Items`
@@ -718,14 +730,24 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
     if matches!(
         mob.kind.as_str(),
         "minecraft:villager" | "minecraft:wandering_trader"
-    ) && !mob.trade_uses.is_empty()
+    ) && (!mob.trade_uses.is_empty() || !mob.trade_demand.is_empty())
     {
-        // Vanilla Offers shape; only uses are modelled, the offer
+        // Vanilla Offers shape; uses/demand are modelled, the offer
         // list itself is rebuilt from profession/level on open.
-        let recipes = mob
-            .trade_uses
-            .iter()
-            .map(|uses| Tag::compound([("uses", Tag::Int(*uses))]))
+        let count = mob.trade_uses.len().max(mob.trade_demand.len());
+        let recipes = (0..count)
+            .map(|index| {
+                Tag::compound([
+                    (
+                        "uses",
+                        Tag::Int(mob.trade_uses.get(index).copied().unwrap_or(0)),
+                    ),
+                    (
+                        "demand",
+                        Tag::Int(mob.trade_demand.get(index).copied().unwrap_or(0)),
+                    ),
+                ])
+            })
             .collect();
         put(
             &mut tag,
@@ -1188,6 +1210,7 @@ mod tests {
             villager_level: 1,
             villager_xp: 0,
             trade_uses: Vec::new(),
+            trade_demand: Vec::new(),
             trade_restock_day: -1,
             saddled: false,
             has_chest: false,

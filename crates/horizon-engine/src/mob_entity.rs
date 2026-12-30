@@ -1991,6 +1991,7 @@ pub(crate) struct MobEntity {
     /// Per-offer trade uses (index-aligned with `villager_offers`) and
     /// the world day of the last restock; uses reset on a new day.
     pub(crate) trade_uses: Vec<i32>,
+    pub(crate) trade_demand: Vec<i32>,
     pub(crate) trade_restock_day: i64,
     /// Saddle equipped (mountable families); persisted.
     pub(crate) saddled: bool,
@@ -2347,6 +2348,7 @@ impl MobEntityStore {
                 villager_level: 1,
                 villager_xp: 0,
                 trade_uses: Vec::new(),
+                trade_demand: Vec::new(),
                 trade_restock_day: -1,
                 saddled: false,
                 has_chest: false,
@@ -2523,6 +2525,7 @@ impl MobEntityStore {
                 villager_level: 1,
                 villager_xp: 0,
                 trade_uses: Vec::new(),
+                trade_demand: Vec::new(),
                 trade_restock_day: -1,
                 saddled: false,
                 has_chest: false,
@@ -3072,15 +3075,34 @@ impl MobEntityStore {
         }
     }
 
-    /// Restock on a new world day: uses reset (vanilla restocks at the
-    /// job site up to twice a day; the day boundary is this slice's
-    /// stand-in until POI scheduling lands).
-    pub(crate) fn restock_trades(&self, id: i32, day: i64) {
+    pub(crate) fn set_trade_demand(&self, id: i32, demand: Vec<i32>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.trade_demand = demand;
+        }
+    }
+
+    /// Restock on a new world day: uses reset and demand updates
+    /// (`MerchantOffer.updateDemand`: demand += uses - (maxUses -
+    /// uses), floored at 0). Vanilla restocks at the job site up to
+    /// twice a day; the day boundary is this slice's stand-in until
+    /// POI scheduling lands.
+    pub(crate) fn restock_trades(&self, id: i32, day: i64, max_uses: &[i32]) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id)
             && mob.trade_restock_day != day
         {
             mob.trade_restock_day = day;
+            if mob.trade_demand.len() < mob.trade_uses.len() {
+                mob.trade_demand.resize(mob.trade_uses.len(), 0);
+            }
+            for (index, uses) in mob.trade_uses.iter().enumerate() {
+                if *uses > 0 {
+                    let max = max_uses.get(index).copied().unwrap_or(*uses);
+                    mob.trade_demand[index] =
+                        (mob.trade_demand[index] + uses - (max - uses)).max(0);
+                }
+            }
             mob.trade_uses.clear();
         }
     }
@@ -4574,10 +4596,15 @@ mod tests {
         assert!(store.record_trade(id, 0, 2));
         assert!(store.record_trade(id, 0, 2));
         assert!(!store.record_trade(id, 0, 2), "out of stock");
-        store.restock_trades(id, 4);
+        store.restock_trades(id, 4, &[2]);
         assert!(store.get(id).unwrap().trade_uses.is_empty());
+        assert_eq!(
+            store.get(id).unwrap().trade_demand,
+            vec![2],
+            "sold out: demand rises by uses"
+        );
         assert!(store.record_trade(id, 0, 2));
-        store.restock_trades(id, 4);
+        store.restock_trades(id, 4, &[2]);
         assert_eq!(
             store.get(id).unwrap().trade_uses,
             vec![1],

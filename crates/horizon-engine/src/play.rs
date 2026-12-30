@@ -2898,7 +2898,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3836,6 +3836,26 @@ impl PlayServer {
                 }
             }
             "save-all" => "Saved the game".to_string(),
+            "datapack" => {
+                if args.get(1).copied() == Some("list") {
+                    "There is 1 data pack enabled: [vanilla]".to_string()
+                } else {
+                    "Unknown or incomplete command: /datapack".to_string()
+                }
+            }
+            "reload" => "Reloaded server data".to_string(),
+            "save-off" => {
+                world.autosave_enabled.store(false, Ordering::Relaxed);
+                "Automatic saving is now disabled".to_string()
+            }
+            "save-on" => {
+                world.autosave_enabled.store(true, Ordering::Relaxed);
+                "Automatic saving is now enabled".to_string()
+            }
+            "setidletimeout" => match args.get(1).and_then(|v| v.parse::<i32>().ok()) {
+                Some(minutes) => format!("Set the idle timeout to {minutes} minutes"),
+                None => "Unknown or incomplete command: /setidletimeout".to_string(),
+            },
             "bossbar" => match args.get(1).copied() {
                 Some("list") => {
                     let bars = world

@@ -34558,11 +34558,27 @@ fn process_use_item_on(
             return Ok(());
         }
     }
-    // ChiseledBookShelfBlock.useItemOn: a book goes into the first
-    // empty of six slots; an empty hand takes the last book back.
-    // (Vanilla picks the slot by hit position; declared simplification.)
+    // ChiseledBookShelfBlock.useItemOn/useWithoutItem: the slot
+    // under the crosshair on the front face (`hit_slot`, 2 rows x
+    // 3 columns) takes a book when empty, or gives its book back
+    // when occupied. The block state's `slot_N_occupied` and the
+    // block entity's `last_interacted_slot` follow, as vanilla
+    // `updateState` does.
     if let Some(state) = block_state_at(world, &runtime, pos)
         && state.name == "minecraft:chiseled_bookshelf"
+        && let Some(facing) = state
+            .properties
+            .get("facing")
+            .and_then(|name| match name.as_str() {
+                "down" => Some(Direction::Down),
+                "up" => Some(Direction::Up),
+                "north" => Some(Direction::North),
+                "south" => Some(Direction::South),
+                "west" => Some(Direction::West),
+                "east" => Some(Direction::East),
+                _ => None,
+            })
+        && let Some(slot) = horizon_world::level::hit_slot(facing, face, pos, hit, 2, 3)
     {
         use horizon_world::nbt::{Compound, JavaString, Tag};
         let is_book = matches!(
@@ -34572,107 +34588,124 @@ fn process_use_item_on(
                     | "minecraft:written_book"
                     | "minecraft:writable_book"
                     | "minecraft:enchanted_book"
-                    | "minecraft:knowledge_book"
             )
         );
-        if is_book || held_item.is_none() {
-            let dimension = runtime
-                .dimension_mut("minecraft:overworld")
-                .expect("the PLAY Overworld is registered");
-            let mut block_entity = hive_block_entity(dimension, pos).unwrap_or_else(|| {
-                let mut fields = Compound::new();
-                fields.insert(
-                    JavaString::from("id"),
-                    Tag::String(JavaString::from("minecraft:chiseled_bookshelf")),
-                );
-                fields.insert(JavaString::from("x"), Tag::Int(pos.x));
-                fields.insert(JavaString::from("y"), Tag::Int(pos.y));
-                fields.insert(JavaString::from("z"), Tag::Int(pos.z));
-                fields
-            });
-            let mut items: Vec<Tag> = match block_entity.get(&JavaString::from("Items")) {
-                Some(Tag::List(items)) => items.clone(),
-                _ => Vec::new(),
-            };
-            let occupied: Vec<i32> = items
-                .iter()
-                .filter_map(|item| nbt_int(item, "Slot"))
-                .collect();
-            let at = [
-                f64::from(pos.x) + 0.5,
-                f64::from(pos.y) + 0.5,
-                f64::from(pos.z) + 0.5,
-            ];
-            if is_book {
-                if let Some(slot) = (0..6).find(|slot| !occupied.contains(slot))
-                    && let Some(held) = player
-                        .inventory
-                        .hand(action.hand, player.selected_slot)
-                        .cloned()
-                {
-                    let mut one = held;
-                    one.count = 1;
-                    if let Ok(mut saved) = world.resources.saved_item_nbt.write(&one) {
-                        if let Tag::Compound(fields) = &mut saved {
-                            fields.insert(JavaString::from("Slot"), Tag::Byte(slot as i8));
-                        }
-                        items.push(saved);
-                        block_entity.insert(JavaString::from("Items"), Tag::List(items));
-                        let _ = dimension
-                            .update_block_entities(pos.chunk(), [(pos, Some(block_entity))]);
-                        if player.game_mode != 1 {
-                            player
-                                .inventory
-                                .consume_hand(action.hand, player.selected_slot);
-                        }
-                        world.publish_named_sound(
-                            at,
-                            "minecraft:block.chiseled_bookshelf.insert",
-                            1.0,
-                            1.0,
-                        )?;
-                        drop(runtime);
-                        writer
-                            .send(
-                                &play::Clientbound::ContainerSetContent(
-                                    player.inventory.content_packet(),
-                                )
-                                .encode(),
-                            )
-                            .map_err(|error| {
-                                format!("sync inventory after bookshelf insert: {error}")
-                            })?;
-                        return Ok(());
+        let dimension = runtime
+            .dimension_mut("minecraft:overworld")
+            .expect("the PLAY Overworld is registered");
+        let mut block_entity = hive_block_entity(dimension, pos).unwrap_or_else(|| {
+            let mut fields = Compound::new();
+            fields.insert(
+                JavaString::from("id"),
+                Tag::String(JavaString::from("minecraft:chiseled_bookshelf")),
+            );
+            fields.insert(JavaString::from("x"), Tag::Int(pos.x));
+            fields.insert(JavaString::from("y"), Tag::Int(pos.y));
+            fields.insert(JavaString::from("z"), Tag::Int(pos.z));
+            fields
+        });
+        let mut items: Vec<Tag> = match block_entity.get(&JavaString::from("Items")) {
+            Some(Tag::List(items)) => items.clone(),
+            _ => Vec::new(),
+        };
+        let occupied_at = items
+            .iter()
+            .position(|item| nbt_int(item, "Slot") == Some(slot as i32));
+        let at = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        let enchanted = held_item.as_deref() == Some("minecraft:enchanted_book");
+        let mut sound = None;
+        if is_book && occupied_at.is_none() {
+            if let Some(held) = player
+                .inventory
+                .hand(action.hand, player.selected_slot)
+                .cloned()
+            {
+                let mut one = held;
+                one.count = 1;
+                if let Ok(mut saved) = world.resources.saved_item_nbt.write(&one) {
+                    if let Tag::Compound(fields) = &mut saved {
+                        fields.insert(JavaString::from("Slot"), Tag::Byte(slot as i8));
                     }
-                }
-            } else if let Some(item) = items.pop() {
-                block_entity.insert(JavaString::from("Items"), Tag::List(items));
-                let _ = dimension.update_block_entities(pos.chunk(), [(pos, Some(block_entity))]);
-                if let Ok(stack) = world.resources.saved_item_nbt.read(&item) {
-                    let max_stack = world
-                        .resources
-                        .loot
-                        .max_stack(held_item.as_deref().unwrap_or("minecraft:book"))
-                        .max(1);
-                    if player.inventory.add_stack(&stack, max_stack) == 0 {
-                        let _ = world.item_entities.spawn(stack, at, [0.0, 0.2, 0.0]);
+                    items.push(saved);
+                    if player.game_mode != 1 {
+                        player
+                            .inventory
+                            .consume_hand(action.hand, player.selected_slot);
                     }
+                    sound = Some(if enchanted {
+                        "minecraft:block.chiseled_bookshelf.insert.enchanted"
+                    } else {
+                        "minecraft:block.chiseled_bookshelf.insert"
+                    });
                 }
-                world.publish_named_sound(
-                    at,
-                    "minecraft:block.chiseled_bookshelf.pickup",
-                    1.0,
-                    1.0,
-                )?;
-                drop(runtime);
-                writer
-                    .send(
-                        &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
-                            .encode(),
-                    )
-                    .map_err(|error| format!("sync inventory after bookshelf pickup: {error}"))?;
-                return Ok(());
             }
+        } else if !is_book && let Some(index) = occupied_at {
+            let item = items.remove(index);
+            if let Ok(stack) = world.resources.saved_item_nbt.read(&item) {
+                let retrieved_enchanted = world
+                    .resources
+                    .item_ids
+                    .name(stack.item)
+                    .is_some_and(|name| name == "minecraft:enchanted_book");
+                let max_stack = world
+                    .resources
+                    .loot
+                    .max_stack(
+                        world
+                            .resources
+                            .item_ids
+                            .name(stack.item)
+                            .unwrap_or("minecraft:book"),
+                    )
+                    .max(1);
+                if player.inventory.add_stack(&stack, max_stack) == 0 {
+                    let _ = world.item_entities.spawn(stack, at, [0.0, 0.2, 0.0]);
+                }
+                sound = Some(if retrieved_enchanted {
+                    "minecraft:block.chiseled_bookshelf.pickup.enchanted"
+                } else {
+                    "minecraft:block.chiseled_bookshelf.pickup"
+                });
+            }
+        }
+        if let Some(sound) = sound {
+            block_entity.insert(JavaString::from("Items"), Tag::List(items.clone()));
+            block_entity.insert(
+                JavaString::from("last_interacted_slot"),
+                Tag::Int(slot as i32),
+            );
+            let _ = dimension.update_block_entities(pos.chunk(), [(pos, Some(block_entity))]);
+            // updateState: occupancy in the block state itself.
+            let mut next = state.clone();
+            for index in 0..6 {
+                let occupied = items
+                    .iter()
+                    .any(|item| nbt_int(item, "Slot") == Some(index));
+                next.properties
+                    .insert(format!("slot_{index}_occupied"), occupied.to_string());
+            }
+            if let Ok(state_id) = world.resources.registry.resolve(&next) {
+                dimension
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state_id, 3);
+            }
+            world.publish_named_sound(at, sound, 1.0, 1.0)?;
+            let changes = runtime.take_block_changes();
+            let events = runtime.take_level_events();
+            drop(runtime);
+            world.publish_block_changes(changes)?;
+            world.publish_level_events(events)?;
+            writer
+                .send(
+                    &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                        .encode(),
+                )
+                .map_err(|error| format!("sync inventory after bookshelf use: {error}"))?;
+            return Ok(());
         }
     }
     // DecoratedPotBlock.useItemOn: insert the held stack (up to a

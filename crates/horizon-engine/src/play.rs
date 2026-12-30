@@ -10365,6 +10365,13 @@ impl PlayServer {
                 if damage > 0.0
                     && let Some(outcome) = world.mob_entities.hurt(mob.id, damage, [0.0; 3])
                 {
+                    // Hurt-by attribution for pet defence / aggro.
+                    world
+                        .mob_entities
+                        .record_hurt_by(mob.id, projectile.owner_id, next_hurt_seq());
+                    world
+                        .player_broadcast
+                        .record_last_hurt(projectile.owner_id, mob.id);
                     world
                         .entity_chunks_to_save
                         .lock()

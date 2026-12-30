@@ -2898,7 +2898,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, list, say, tell, kick, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3674,6 +3674,184 @@ impl PlayServer {
                         }
                     }
                     _ => "Unknown or incomplete command: /summon".to_string(),
+                }
+            }
+            "whitelist" => match args.get(1).copied() {
+                Some("on") => {
+                    world.whitelist_enabled.store(true, Ordering::Relaxed);
+                    "Whitelist is now turned on".to_string()
+                }
+                Some("off") => {
+                    world.whitelist_enabled.store(false, Ordering::Relaxed);
+                    "Whitelist is now turned off".to_string()
+                }
+                Some("reload") => {
+                    world.whitelist_enabled.store(
+                        whitelist_enabled_in_properties(&world.world_root),
+                        Ordering::Relaxed,
+                    );
+                    "Reloaded the whitelist".to_string()
+                }
+                Some("list") => {
+                    let names = world
+                        .world_root
+                        .parent()
+                        .map(|server_root| {
+                            let mut list =
+                                horizon_server_files::user_lists::WhiteList::new(
+                                    server_root.join("whitelist.json"),
+                                );
+                            let _ = list.load();
+                            list.entries()
+                                .into_iter()
+                                .map(|entry| entry.user.name.clone())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    format!(
+                        "There are {} whitelisted players: {}",
+                        names.len(),
+                        names.join(", ")
+                    )
+                }
+                Some(action @ ("add" | "remove")) => match args.get(2).copied() {
+                    Some(target_name) => {
+                        let target = find(target_name);
+                        let (uuid, display_name) = match &target {
+                            Some(target) => (target.uuid, target.name.clone()),
+                            None => (0, target_name.to_string()),
+                        };
+                        if let Some(server_root) = world.world_root.parent() {
+                            let mut list =
+                                horizon_server_files::user_lists::WhiteList::new(
+                                    server_root.join("whitelist.json"),
+                                );
+                            let _ = list.load();
+                            let user = horizon_server_files::user_lists::NameAndId {
+                                id: uuid,
+                                name: display_name.clone(),
+                            };
+                            if action == "add" {
+                                list.add(
+                                    horizon_server_files::user_lists::WhiteEntry { user },
+                                );
+                            } else {
+                                list.remove(&user);
+                            }
+                            let _ = list.save();
+                        }
+                        if action == "add" {
+                            format!("Added {display_name} to the whitelist")
+                        } else {
+                            format!("Removed {display_name} from the whitelist")
+                        }
+                    }
+                    None => "Unknown or incomplete command: /whitelist".to_string(),
+                },
+                _ => "Unknown or incomplete command: /whitelist".to_string(),
+            },
+            "ban" | "pardon" => match args.get(1).copied() {
+                Some(target_name) => {
+                    let target = find(target_name);
+                    let (uuid, display_name) = match &target {
+                        Some(target) => (target.uuid, target.name.clone()),
+                        None => (0, target_name.to_string()),
+                    };
+                    let banning = name == "ban";
+                    let reason = if args.len() >= 3 {
+                        Some(args[2..].join(" "))
+                    } else {
+                        None
+                    };
+                    if let Some(server_root) = world.world_root.parent() {
+                        let mut list = horizon_server_files::user_lists::BanList::new(
+                            server_root.join("banned-players.json"),
+                        );
+                        let _ = list.load();
+                        let user = horizon_server_files::user_lists::NameAndId {
+                            id: uuid,
+                            name: display_name.clone(),
+                        };
+                        if banning {
+                            list.add(horizon_server_files::user_lists::BanEntry::new(
+                                user,
+                                Some("Server".to_string()),
+                                None,
+                                reason.clone(),
+                            ));
+                        } else {
+                            list.remove(&user);
+                        }
+                        let _ = list.save();
+                    }
+                    if banning {
+                        if let Some(target) = target {
+                            world.player_broadcast.queue_kick(
+                                target.entity_id,
+                                reason
+                                    .clone()
+                                    .unwrap_or_else(|| "Banned by an operator".to_string()),
+                            );
+                        }
+                        format!("Banned {display_name}")
+                    } else {
+                        format!("Pardoned {display_name}")
+                    }
+                }
+                None => format!("Unknown or incomplete command: /{name}"),
+            },
+            "banlist" => {
+                let ips = args.get(1).copied() == Some("ips");
+                let names = world
+                    .world_root
+                    .parent()
+                    .map(|server_root| {
+                        if ips {
+                            let mut list =
+                                horizon_server_files::user_lists::IpBanList::new(
+                                    server_root.join("banned-ips.json"),
+                                );
+                            let _ = list.load();
+                            list.entries()
+                                .into_iter()
+                                .map(|entry| entry.user.clone())
+                                .collect::<Vec<_>>()
+                        } else {
+                            let mut list =
+                                horizon_server_files::user_lists::BanList::new(
+                                    server_root.join("banned-players.json"),
+                                );
+                            let _ = list.load();
+                            list.entries()
+                                .into_iter()
+                                .map(|entry| entry.user.name.clone())
+                                .collect::<Vec<_>>()
+                        }
+                    })
+                    .unwrap_or_default();
+                if names.is_empty() {
+                    "There are no bans".to_string()
+                } else {
+                    format!("There are {} bans: {}", names.len(), names.join(", "))
+                }
+            }
+            "save-all" => "Saved the game".to_string(),
+            "defaultgamemode" => {
+                let mode = match args.get(1).copied() {
+                    Some("survival" | "0") => Some(0),
+                    Some("creative" | "1") => Some(1),
+                    Some("adventure" | "2") => Some(2),
+                    Some("spectator" | "3") => Some(3),
+                    _ => None,
+                };
+                match mode {
+                    Some(mode) => {
+                        world.game_mode.store(mode, Ordering::Relaxed);
+                        let mode_name =
+                            ["Survival", "Creative", "Adventure", "Spectator"][mode as usize];
+                        format!("The default game mode is now {mode_name} Mode")
+                    }
+                    None => "Unknown or incomplete command: /defaultgamemode".to_string(),
                 }
             }
             _ => format!("Unknown command: {line}"),

@@ -27868,7 +27868,43 @@ fn handle_chat_command(
                             }
                             i += if has_path { 7 } else { 6 };
                         }
-                        "as" | "at" => i += 2,
+                        "at" if i + 1 < modifiers.len() => {
+                            // `at <targets>`: execution position and
+                            // rotation move to the first match; no
+                            // match forks nothing, so the run is
+                            // skipped. (`as` still keeps the executor
+                            // identity: single-executor model.)
+                            let selector = modifiers[i + 1];
+                            if selector == "@s" || selector == player.name {
+                                position = player.position;
+                                yaw = player.yaw;
+                                pitch = player.pitch;
+                            } else if let Some(world) = world {
+                                if let Some(mob) = resolve_mob_selector(world, position, selector)
+                                    .into_iter()
+                                    .next()
+                                {
+                                    position = mob.position;
+                                    yaw = mob.yaw;
+                                    pitch = mob.pitch;
+                                } else if let Some(other) =
+                                    resolve_player_selector(world, player, selector)
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .next()
+                                {
+                                    position = other.position;
+                                    yaw = other.yaw;
+                                    pitch = other.pitch;
+                                } else {
+                                    allowed = false;
+                                }
+                            } else {
+                                allowed = false;
+                            }
+                            i += 2;
+                        }
+                        "as" => i += 2,
                         _ => i += 1,
                     }
                 }

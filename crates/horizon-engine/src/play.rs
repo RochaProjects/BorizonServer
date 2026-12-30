@@ -30889,6 +30889,69 @@ fn handle_chat_command(
                                 }
                             })
                             .unwrap_or_else(|| "minecraft:generic".to_owned());
+                        // `at x y z` / `by <entity>` tail: knockback
+                        // origin and attacker attribution.
+                        let tail_start = if args
+                            .get(3)
+                            .is_some_and(|kind| !matches!(*kind, "at" | "by"))
+                        {
+                            4
+                        } else {
+                            3
+                        };
+                        let (mut origin, mut attacker_name): (
+                            Option<[f64; 3]>,
+                            Option<String>,
+                        ) = (None, None);
+                        match args.get(tail_start).copied() {
+                            Some("at") => {
+                                let coords: Option<Vec<f64>> = (1..4)
+                                    .map(|offset| {
+                                        args.get(tail_start + offset)
+                                            .and_then(|v| v.parse::<f64>().ok())
+                                    })
+                                    .collect();
+                                if let Some(coords) = coords {
+                                    origin = Some([coords[0], coords[1], coords[2]]);
+                                }
+                            }
+                            Some("by") => {
+                                if let Some(who) = args.get(tail_start + 1).copied() {
+                                    let others =
+                                        resolve_player_selector(world, player, who)
+                                            .unwrap_or_default();
+                                    if let Some(other) = others.first() {
+                                        origin = Some(other.position);
+                                        attacker_name = Some(other.name.clone());
+                                    } else if let Some(mob) =
+                                        resolve_mob_selector(world, player.position, who)
+                                            .first()
+                                    {
+                                        origin = Some(mob.position);
+                                        attacker_name = mob
+                                            .custom_name
+                                            .clone()
+                                            .or_else(|| Some(mob.kind.clone()));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        let knockback_from = |position: [f64; 3]| -> [f64; 3] {
+                            match origin {
+                                Some(origin) => {
+                                    let dx = position[0] - origin[0];
+                                    let dz = position[2] - origin[2];
+                                    let length = (dx * dx + dz * dz).sqrt();
+                                    if length > 0.01 {
+                                        [dx / length * 0.4, 0.4, dz / length * 0.4]
+                                    } else {
+                                        [0.0; 3]
+                                    }
+                                }
+                                None => [0.0; 3],
+                            }
+                        };
                         let players =
                             resolve_player_selector(world, player, target)
                                 .unwrap_or_default();
@@ -30903,15 +30966,21 @@ fn handle_chat_command(
                                         damage: amount,
                                         source_yaw: player.yaw,
                                         damage_name: damage_name.clone().into(),
-                                        attacker_name: None,
+                                        attacker_name: attacker_name.clone(),
                                         effect: None,
-                                        knockback: [0.0; 3],
+                                        knockback: knockback_from(
+                                            target_player.position,
+                                        ),
                                     },
                                 );
                             }
                             for mob in &mobs {
                                 if let Some(outcome) =
-                                    world.mob_entities.hurt(mob.id, amount, [0.0; 3])
+                                    world.mob_entities.hurt(
+                                        mob.id,
+                                        amount,
+                                        knockback_from(mob.position),
+                                    )
                                 {
                                     let _ = world.publish_entity_status(
                                         mob.id,

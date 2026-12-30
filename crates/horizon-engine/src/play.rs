@@ -33122,6 +33122,12 @@ fn shoot_charged_crossbow(
             None,
         )?;
         world.projectile_entities.mark_from_crossbow(projectile_id);
+        if count > 1 && index > 0 {
+            // Multishot side arrows are intangible.
+            world
+                .projectile_entities
+                .set_pickup_allowed(projectile_id, false);
+        }
         world.publish_named_sound(player.position, "minecraft:item.crossbow.shoot", 1.0, 1.0)?;
     }
     player.pending_advancement_triggers.push((
@@ -46747,6 +46753,48 @@ fn sync_item_entities(
                 &play::Clientbound::ContainerSetContent(player.inventory.content_packet()).encode(),
             )
             .map_err(|error| format!("sync inventory after item pickup: {error}"))?;
+    }
+    // Stuck arrows are picked up by walking over them
+    // (`AbstractArrow.playerTouch`), except intangible ones.
+    if player.game_mode != 3 {
+        for projectile in world.projectile_entities.all() {
+            if !projectile.in_ground
+                || !projectile.pickup_allowed
+                || !matches!(
+                    projectile.kind.as_str(),
+                    "minecraft:arrow" | "minecraft:spectral_arrow"
+                )
+            {
+                continue;
+            }
+            let distance = (0..3)
+                .map(|axis| (projectile.position[axis] - player.position[axis]).powi(2))
+                .sum::<f64>();
+            if distance > 2.25 {
+                continue;
+            }
+            if let Some(stack) = item_stack_by_name(world, &projectile.kind, 1)
+                && player.inventory.add_stack(&stack, 64) > 0
+            {
+                world.projectile_entities.remove(projectile.id);
+                writer
+                    .send(
+                        &play::Clientbound::TakeItemEntity(play::TakeItemEntity {
+                            item: projectile.id,
+                            player: player.entity_id,
+                            amount: 1,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send arrow pickup animation: {error}"))?;
+                writer
+                    .send(
+                        &play::Clientbound::ContainerSetContent(player.inventory.content_packet())
+                            .encode(),
+                    )
+                    .map_err(|error| format!("sync inventory after arrow pickup: {error}"))?;
+            }
+        }
     }
     let items = world.item_entities.all();
     let mut visible = HashSet::new();

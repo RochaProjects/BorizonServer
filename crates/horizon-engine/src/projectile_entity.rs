@@ -53,6 +53,9 @@ pub(crate) struct ProjectileEntity {
     /// Fishing bobber hooked into an entity (`FishingHook.hookedIn`):
     /// the entity ID it sticks to until retrieved.
     pub(crate) hooked_id: Option<i32>,
+    /// `AbstractArrow.pickup`: Multishot side arrows are intangible
+    /// (never picked up).
+    pub(crate) pickup_allowed: bool,
 }
 
 /// Vanilla arrows despawn after a minute stuck in the ground; flying ones
@@ -150,6 +153,7 @@ impl ProjectileEntityStore {
                 no_physics: false,
                 returning: false,
                 hooked_id: None,
+                pickup_allowed: true,
             },
         );
         Ok(id)
@@ -236,6 +240,13 @@ impl ProjectileEntityStore {
 
     /// Set/clear a fishing bobber's hooked entity; hooking zeroes
     /// its velocity, as `FishingHook.onHitEntity` does.
+    pub(crate) fn set_pickup_allowed(&self, id: i32, allowed: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(projectile) = store.projectiles.get_mut(&id) {
+            projectile.pickup_allowed = allowed;
+        }
+    }
+
     pub(crate) fn set_hooked(&self, id: i32, hooked_id: Option<i32>) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(projectile) = store.projectiles.get_mut(&id) {

@@ -39,6 +39,11 @@ pub(crate) struct SavedPlayer {
     pub(crate) ender_items: Vec<Option<Stack>>,
     /// Vanilla entity tags (`Tags` string list).
     pub(crate) tags: Vec<String>,
+    /// Vanilla `attributes` list: base overrides and modifiers set by
+    /// `/attribute`, as (attribute, base) and
+    /// (attribute, modifier id, amount, operation).
+    pub(crate) attribute_bases: Vec<(String, f64)>,
+    pub(crate) attribute_modifiers: Vec<(String, String, f64, String)>,
 }
 
 const RECIPE_BOOK_SETTING_KEYS: [(&str, &str); 4] = [
@@ -216,6 +221,8 @@ pub(crate) fn load(
         recipes_to_display: load_recipe_list(&root, "toBeDisplayed"),
         advancements_done: load_advancements(&root),
         ender_items,
+        attribute_bases: load_attribute_bases(&root),
+        attribute_modifiers: load_attribute_modifiers(&root),
         tags: match root.get("Tags") {
             Some(Tag::List(entries)) => entries
                 .iter()
@@ -227,6 +234,61 @@ pub(crate) fn load(
             _ => Vec::new(),
         },
     }))
+}
+
+fn nbt_text(tag: Option<&Tag>) -> Option<String> {
+    match tag {
+        Some(Tag::String(value)) => value.to_string().ok(),
+        _ => None,
+    }
+}
+
+fn nbt_real(tag: Option<&Tag>) -> Option<f64> {
+    let value = match tag {
+        Some(Tag::Double(value)) => f64::from_bits(*value),
+        Some(Tag::Float(value)) => f64::from(f32::from_bits(*value)),
+        Some(Tag::Int(value)) => f64::from(*value),
+        Some(Tag::Long(value)) => *value as f64,
+        _ => return None,
+    };
+    value.is_finite().then_some(value)
+}
+
+fn load_attribute_bases(root: &Tag) -> Vec<(String, f64)> {
+    match root.get("attributes") {
+        Some(Tag::List(entries)) => entries
+            .iter()
+            .filter_map(|entry| Some((nbt_text(entry.get("id"))?, nbt_real(entry.get("base"))?)))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn load_attribute_modifiers(root: &Tag) -> Vec<(String, String, f64, String)> {
+    match root.get("attributes") {
+        Some(Tag::List(entries)) => entries
+            .iter()
+            .flat_map(|entry| {
+                let attribute = nbt_text(entry.get("id")).unwrap_or_default();
+                match entry.get("modifiers") {
+                    Some(Tag::List(modifiers)) => modifiers
+                        .iter()
+                        .filter_map(|modifier| {
+                            Some((
+                                attribute.clone(),
+                                nbt_text(modifier.get("id"))?,
+                                nbt_real(modifier.get("amount"))?,
+                                nbt_text(modifier.get("operation"))
+                                    .unwrap_or_else(|| "add_value".to_owned()),
+                            ))
+                        })
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn load_recipe_book_settings(root: &Tag) -> [(bool, bool); 4] {
@@ -510,6 +572,8 @@ pub(crate) fn save(
     advancements_done: &std::collections::HashMap<String, Vec<String>>,
     ender_items: &[Option<Stack>],
     tags: &[String],
+    attribute_bases: &[(String, f64)],
+    attribute_modifiers: &[(String, String, f64, String)],
 ) -> Result<(), String> {
     if position.iter().any(|value| !value.is_finite())
         || !fall_distance.is_finite()
@@ -570,6 +634,45 @@ pub(crate) fn save(
         fields.insert("EnderItems".into(), Tag::List(items));
     }
     fields.insert("Health".into(), Tag::Float(health.to_bits()));
+    if attribute_bases.is_empty() && attribute_modifiers.is_empty() {
+        fields.remove(&JavaString::from("attributes"));
+    } else {
+        let mut attributes: Vec<String> = attribute_bases
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        for (name, _, _, _) in attribute_modifiers {
+            if !attributes.contains(name) {
+                attributes.push(name.clone());
+            }
+        }
+        let entries = attributes
+            .iter()
+            .map(|attribute| {
+                let mut entry = vec![("id", Tag::String(attribute.as_str().into()))];
+                if let Some((_, base)) = attribute_bases.iter().find(|(name, _)| name == attribute)
+                {
+                    entry.push(("base", Tag::Double(base.to_bits())));
+                }
+                let modifiers: Vec<Tag> = attribute_modifiers
+                    .iter()
+                    .filter(|(name, _, _, _)| name == attribute)
+                    .map(|(_, id, amount, operation)| {
+                        Tag::compound([
+                            ("id", Tag::String(id.as_str().into())),
+                            ("amount", Tag::Double(amount.to_bits())),
+                            ("operation", Tag::String(operation.as_str().into())),
+                        ])
+                    })
+                    .collect();
+                if !modifiers.is_empty() {
+                    entry.push(("modifiers", Tag::List(modifiers)));
+                }
+                Tag::compound(entry)
+            })
+            .collect();
+        fields.insert("attributes".into(), Tag::List(entries));
+    }
     if tags.is_empty() {
         fields.remove(&JavaString::from("Tags"));
     } else {
@@ -858,6 +961,13 @@ mod tests {
             &Default::default(),
             &[],
             &["marked".to_owned()],
+            &[("minecraft:max_health".to_owned(), 30.0)],
+            &[(
+                "minecraft:movement_speed".to_owned(),
+                "test:boost".to_owned(),
+                0.5,
+                "add_multiplied_total".to_owned(),
+            )],
         )
         .unwrap();
 
@@ -870,6 +980,19 @@ mod tests {
         let restored = load(&world, uuid, &item_nbt).unwrap().unwrap();
         assert_eq!(restored.fall_distance, 4.75);
         assert_eq!(restored.tags, ["marked"]);
+        assert_eq!(
+            restored.attribute_bases,
+            [("minecraft:max_health".to_owned(), 30.0)]
+        );
+        assert_eq!(
+            restored.attribute_modifiers,
+            [(
+                "minecraft:movement_speed".to_owned(),
+                "test:boost".to_owned(),
+                0.5,
+                "add_multiplied_total".to_owned()
+            )]
+        );
         fs::remove_dir_all(world).unwrap();
     }
 
@@ -917,11 +1040,14 @@ mod tests {
             &Default::default(),
             &[],
             &[],
+            &[],
+            &[],
         )
         .unwrap();
 
         let saved = read_dat(&path(&world, uuid)).unwrap().unwrap();
         assert_eq!(saved.get("Tags"), None);
+        assert_eq!(saved.get("attributes"), None);
         assert_eq!(
             saved.get("DataVersion"),
             Some(&Tag::Int(horizon_world::datafix::CURRENT))

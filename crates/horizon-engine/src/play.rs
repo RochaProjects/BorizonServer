@@ -14980,6 +14980,12 @@ impl PreparedPlayWorld {
         let ender_items = saved_player
             .as_ref()
             .map_or_else(|| vec![None; 27], |saved| saved.ender_items.clone());
+        let saved_attribute_bases = saved_player
+            .as_ref()
+            .map_or_else(Vec::new, |saved| saved.attribute_bases.clone());
+        let saved_attribute_modifiers = saved_player
+            .as_ref()
+            .map_or_else(Vec::new, |saved| saved.attribute_modifiers.clone());
         let saved_tags = saved_player
             .as_ref()
             .map_or_else(Vec::new, |saved| saved.tags.clone());
@@ -15309,6 +15315,8 @@ impl PreparedPlayWorld {
             known_recipes,
             recipes_to_display,
             advancements_done,
+            saved_attribute_bases,
+            saved_attribute_modifiers,
             Some(shutdown),
             Some(self),
             view_distance,
@@ -15435,6 +15443,8 @@ impl PreparedPlayWorld {
                 .get(&player.entity_id)
                 .cloned()
                 .unwrap_or_default(),
+            &player.attribute_bases,
+            &player.attribute_modifiers,
         )
     }
 
@@ -16773,6 +16783,7 @@ struct PlayerSession {
     item_use: Option<FoodUseState>,
     active_effects: HashMap<i32, ActiveStatusEffect>,
     last_health_sync: Option<(f32, i32, f32)>,
+    attributes_synced: bool,
     experience_progress: f32,
     experience_level: i32,
     experience_total: i32,
@@ -17223,6 +17234,7 @@ impl PlayerSession {
             item_use: None,
             active_effects: HashMap::new(),
             last_health_sync: None,
+            attributes_synced: false,
             experience_progress: 0.0,
             experience_level: 0,
             experience_total: 0,
@@ -17445,6 +17457,8 @@ fn serve_until_disconnect(
         BTreeSet::new(),
         BTreeSet::new(),
         Default::default(),
+        Vec::new(),
+        Vec::new(),
         None,
         world,
         view_distance,
@@ -17478,6 +17492,8 @@ fn serve_until_disconnect_with_player_data(
     known_recipes: BTreeSet<String>,
     recipes_to_display: BTreeSet<String>,
     advancements_done: std::collections::HashMap<String, Vec<String>>,
+    attribute_bases: Vec<(String, f64)>,
+    attribute_modifiers: Vec<(String, String, f64, String)>,
     shutdown: Option<Arc<AtomicBool>>,
     world: Option<&PreparedPlayWorld>,
     view_distance: i32,
@@ -17498,6 +17514,8 @@ fn serve_until_disconnect_with_player_data(
     player.known_recipes = known_recipes;
     player.recipes_to_display = recipes_to_display;
     player.advancements_done = advancements_done;
+    player.attribute_bases = attribute_bases;
+    player.attribute_modifiers = attribute_modifiers;
     player.active_effects = active_effects
         .into_iter()
         .map(|effect| (effect.id, effect))
@@ -19686,6 +19704,24 @@ fn advance_player_survival(
         }
     }
 
+    if !player.attributes_synced {
+        // Restored `/attribute` bases/modifiers reach the client once
+        // per session, like the join attribute snapshot.
+        let mut attributes: Vec<String> = player
+            .attribute_bases
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        for (name, _, _, _) in &player.attribute_modifiers {
+            if !attributes.contains(name) {
+                attributes.push(name.clone());
+            }
+        }
+        for attribute in &attributes {
+            send_player_attribute(writer, player, world, attribute)?;
+        }
+        player.attributes_synced = true;
+    }
     let state = (player.health, player.food.food, player.food.saturation);
     if player.last_health_sync != Some(state) {
         writer

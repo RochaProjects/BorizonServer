@@ -613,8 +613,32 @@ fn fail(message: &str) -> io::Error {
 
 /// From the file's bytes in memory: several times faster than through a
 /// reader on gameplay-facts.json (55 MB), which a first start parses.
+/// With `BORIZON_BOOT_DEBUG` set, a behaviours sub-phase slower than
+/// 50ms logs its name and time: boot profiling tied the parallel
+/// behaviours/worldgen loads on the critical path, and these reads
+/// bypass `json_file::read`, so they were invisible to its logging.
+fn boot_phase(name: &str, started: std::time::Instant) {
+    let elapsed = started.elapsed();
+    if elapsed >= std::time::Duration::from_millis(50)
+        && std::env::var_os("BORIZON_BOOT_DEBUG").is_some()
+    {
+        eprintln!("boot behaviours {name}: {:.3}s", elapsed.as_secs_f64());
+    }
+}
+
 fn read_json(path: &Path) -> io::Result<Value> {
-    serde_json::from_slice(&fs::read(path)?).map_err(|e| invalid(e.to_string()))
+    let started = std::time::Instant::now();
+    let bytes = fs::read(path)?;
+    let parsed = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()));
+    if std::env::var_os("BORIZON_BOOT_DEBUG").is_some() {
+        eprintln!(
+            "boot behaviours read {}: {} bytes in {:.3}s",
+            path.display(),
+            bytes.len(),
+            started.elapsed().as_secs_f64()
+        );
+    }
+    parsed
 }
 
 fn interned(cache: &mut HashMap<String, Arc<str>>, text: &str) -> Arc<str> {
@@ -695,11 +719,18 @@ fn cached(
     root: &Path,
     build: impl FnOnce() -> io::Result<Behaviours>,
 ) -> io::Result<Behaviours> {
+    let started = std::time::Instant::now();
     if let Some(behaviours) = cache::load(registry, root) {
+        boot_phase("cache load (hit)", started);
         return Ok(behaviours);
     }
+    boot_phase("cache load (miss)", started);
+    let started = std::time::Instant::now();
     let behaviours = build()?;
+    boot_phase("build uncached", started);
+    let started = std::time::Instant::now();
     cache::store(registry, root, &behaviours);
+    boot_phase("cache store", started);
     Ok(behaviours)
 }
 

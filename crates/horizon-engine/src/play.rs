@@ -2898,7 +2898,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, me, setworldspawn, worldborder, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, me, setworldspawn, worldborder, title, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3836,6 +3836,49 @@ impl PlayServer {
                 }
             }
             "save-all" => "Saved the game".to_string(),
+            "title" => {
+                let targets: Vec<BroadcastedPlayer> = match args.get(1).copied() {
+                    Some("@a") => world.player_broadcast.all(),
+                    Some(target) => find(target).into_iter().collect(),
+                    None => Vec::new(),
+                };
+                let kind = args.get(2).copied().filter(|kind| {
+                    matches!(
+                        *kind,
+                        "clear" | "reset" | "times" | "title" | "subtitle" | "actionbar"
+                    )
+                });
+                match (targets.is_empty(), kind) {
+                    (false, Some(kind)) => {
+                        let text = if matches!(kind, "title" | "subtitle" | "actionbar") {
+                            args[3..].join(" ")
+                        } else {
+                            String::new()
+                        };
+                        let times = if kind == "times" {
+                            [
+                                args.get(3).and_then(|v| v.parse().ok()).unwrap_or(0),
+                                args.get(4).and_then(|v| v.parse().ok()).unwrap_or(0),
+                                args.get(5).and_then(|v| v.parse().ok()).unwrap_or(0),
+                            ]
+                        } else {
+                            [0; 3]
+                        };
+                        for target in &targets {
+                            world.player_broadcast.queue_action(
+                                target.entity_id,
+                                PendingPlayerAction::Title(
+                                    kind.to_string(),
+                                    text.clone(),
+                                    times,
+                                ),
+                            );
+                        }
+                        format!("Showing {kind} to {} players", targets.len())
+                    }
+                    _ => "Unknown or incomplete command: /title".to_string(),
+                }
+            }
             "worldborder" => match args.get(1).copied() {
                 Some("get") => {
                     let border = *world

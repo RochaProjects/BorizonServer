@@ -2898,7 +2898,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3836,6 +3836,93 @@ impl PlayServer {
                 }
             }
             "save-all" => "Saved the game".to_string(),
+            "bossbar" => match args.get(1).copied() {
+                Some("list") => {
+                    let bars = world
+                        .bossbars
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if bars.is_empty() {
+                        "There are no custom bossbars".to_string()
+                    } else {
+                        let mut names: Vec<_> = bars.keys().cloned().collect();
+                        names.sort();
+                        format!(
+                            "There are {} custom bossbars: {}",
+                            names.len(),
+                            names.join(", ")
+                        )
+                    }
+                }
+                Some("add") => match args.get(2) {
+                    Some(id) => {
+                        let title = if args.len() > 3 {
+                            args[3..].join(" ")
+                        } else {
+                            id.to_string()
+                        };
+                        let mut uuid = 0xcbf29ce484222325u128;
+                        for byte in id.bytes() {
+                            uuid ^= u128::from(byte);
+                            uuid = uuid.wrapping_mul(0x100000001b3);
+                        }
+                        world
+                            .bossbars
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(
+                                id.to_string(),
+                                BossBarState {
+                                    uuid,
+                                    title: title.clone(),
+                                    value: 0,
+                                    max: 100,
+                                    color: 6,
+                                    overlay: 0,
+                                    visible: true,
+                                    players: None,
+                                },
+                            );
+                        format!("Created custom bossbar [{title}]")
+                    }
+                    None => "Unknown or incomplete command: /bossbar".to_string(),
+                },
+                Some("remove") => match args.get(2) {
+                    Some(id)
+                        if world
+                            .bossbars
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .remove(*id)
+                            .is_some() =>
+                    {
+                        format!("Removed custom bossbar [{id}]")
+                    }
+                    _ => "Unknown bossbar".to_string(),
+                },
+                Some("get") => {
+                    let bars = world
+                        .bossbars
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    match (args.get(2), args.get(3).copied()) {
+                        (Some(id), Some(field)) => match bars.get(*id) {
+                            Some(bar) => bossbar_get_feedback(
+                                id,
+                                bar,
+                                field,
+                                world.player_broadcast.all().len(),
+                            )
+                            .unwrap_or_else(|| {
+                                "Unknown or incomplete command: /bossbar".to_string()
+                            }),
+                            None => "Unknown bossbar".to_string(),
+                        },
+                        _ => "Unknown or incomplete command: /bossbar".to_string(),
+                    }
+                }
+                _ => "Unknown or incomplete command: /bossbar".to_string(),
+            },
             "team" => match args.get(1).copied() {
                 Some("add") => match args.get(2) {
                     Some(name) => {

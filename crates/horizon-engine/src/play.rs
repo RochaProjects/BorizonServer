@@ -45497,6 +45497,11 @@ fn tick_dispensers(world: &PreparedPlayWorld) {
                 "minecraft:carved_pumpkin"
                     | "minecraft:jack_o_lantern"
                     | "minecraft:wither_skeleton_skull"
+                    | "minecraft:skeleton_skull"
+                    | "minecraft:zombie_head"
+                    | "minecraft:creeper_head"
+                    | "minecraft:dragon_head"
+                    | "minecraft:piglin_head"
             );
         let mut placed_head = false;
         if head_block {
@@ -45519,19 +45524,23 @@ fn tick_dispensers(world: &PreparedPlayWorld) {
                         "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
                     )
                 });
+            // Pumpkins take `facing`; floor skulls/heads take
+            // `rotation` instead, so fall back to the default state.
+            let head_state = parse_block_state_arg(
+                world,
+                &format!(
+                    "{}[facing={}]",
+                    item_name,
+                    if matches!(facing.as_str(), "north" | "south" | "east" | "west") {
+                        facing.as_str()
+                    } else {
+                        "north"
+                    }
+                ),
+            )
+            .or_else(|| world.resources.registry.default_state(&item_name));
             if front_is_air
-                && let Some(state) = parse_block_state_arg(
-                    world,
-                    &format!(
-                        "{}[facing={}]",
-                        item_name,
-                        if matches!(facing.as_str(), "north" | "south" | "east" | "west") {
-                            facing.as_str()
-                        } else {
-                            "north"
-                        }
-                    ),
-                )
+                && let Some(state) = head_state
                 && let Some(dimension) = runtime.dimension_mut("minecraft:overworld")
                 && dimension
                     .resident_mut()

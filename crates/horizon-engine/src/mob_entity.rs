@@ -3243,6 +3243,31 @@ impl MobEntityStore {
         }
     }
 
+    /// `GossipContainer.transferFrom`: hear another villager's
+    /// gossips weakened by the retelling (max wins).
+    pub(crate) fn transfer_gossip(&self, id: i32, source: &[(String, [i32; 5])]) {
+        const DECAY: [i32; 5] = [10, 20, 5, 20, 20];
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            for (player, values) in source {
+                for (index, value) in values.iter().enumerate() {
+                    let decayed = value - DECAY[index];
+                    if decayed < 2 {
+                        continue;
+                    }
+                    let entry = match mob.gossips.iter_mut().find(|(name, _)| name == player) {
+                        Some(entry) => entry,
+                        None => {
+                            mob.gossips.push((player.clone(), [0; 5]));
+                            mob.gossips.last_mut().expect("just pushed")
+                        }
+                    };
+                    entry.1[index] = entry.1[index].max(decayed);
+                }
+            }
+        }
+    }
+
     pub(crate) fn set_gossips(&self, id: i32, gossips: Vec<(String, [i32; 5])>) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {

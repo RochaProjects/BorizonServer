@@ -3471,6 +3471,31 @@ impl PlayServer {
                 }
             }
         }
+        // Villager gossip transfer: nearby villagers retell
+        // gossips to each other periodically.
+        if runtime.game_time() % 1200 == 0 {
+            let villagers: Vec<_> = world
+                .mob_entities
+                .all()
+                .into_iter()
+                .filter(|mob| mob.kind == "minecraft:villager" && !mob.gossips.is_empty())
+                .collect();
+            for source in &villagers {
+                for target in world.mob_entities.all() {
+                    if target.kind != "minecraft:villager" || target.id == source.id {
+                        continue;
+                    }
+                    let distance = (0..3)
+                        .map(|axis| (target.position[axis] - source.position[axis]).powi(2))
+                        .sum::<f64>();
+                    if distance <= 64.0 {
+                        world
+                            .mob_entities
+                            .transfer_gossip(target.id, &source.gossips);
+                    }
+                }
+            }
+        }
         // Cat morning gift: a tamed cat that was lying on its
         // sleeping owner may drop a gift when the owner wakes in
         // the morning window (70% chance, day tick 23667..362).

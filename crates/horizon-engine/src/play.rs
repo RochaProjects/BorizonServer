@@ -651,6 +651,16 @@ impl ChunkGeneration {
                                         ChunkWorkResult::Terrain(position, result)
                                     }
                                     ChunkWork::Features(position, mut region, saved) => {
+                                        // Set after restoring saved chunks, before
+                                        // decorating: a decorated center makes
+                                        // decorate a no-op (generator_decoration
+                                        // returns early), so every restored proto
+                                        // still equals its saved data and there
+                                        // can be no saved-final writes to collect.
+                                        // Skipping the collection avoids decoding
+                                        // each saved chunk a second time per job,
+                                        // which dominated FEATURES on saved worlds.
+                                        let mut center_already_decorated = false;
                                         let result = region
                                             .iter_mut()
                                             .try_for_each(|proto| {
@@ -668,6 +678,8 @@ impl ChunkGeneration {
                                                 Ok::<_, String>(())
                                             })
                                             .and_then(|_| {
+                                                center_already_decorated =
+                                                    region[4].is_decorated();
                                                 worker.decorate(region.as_mut()).map_err(|error| {
                                                     format!("decorate features around ({},{}): {error}", position.x, position.z)
                                                 })
@@ -685,7 +697,10 @@ impl ChunkGeneration {
                                                     ));
                                                 }
                                                 let mut final_writes = Vec::new();
-                                                for proto in region.iter() {
+                                                for proto in region
+                                                    .iter()
+                                                    .filter(|_| !center_already_decorated)
+                                                {
                                                     if let Some(data) = saved.get(&proto.position()) {
                                                         final_writes.extend(
                                                             proto

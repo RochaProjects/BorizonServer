@@ -28437,7 +28437,12 @@ fn handle_chat_command(
                     (Some("players"), Some(action @ ("set" | "add" | "get" | "remove")), Some(world)) => {
                         match (args.get(3), args.get(4)) {
                             (Some(player_name_arg), Some(objective)) => {
-                                let key = (player_name_arg.to_string(), objective.to_string());
+                                let owner = if *player_name_arg == "@s" {
+                                    player_name.to_string()
+                                } else {
+                                    player_name_arg.to_string()
+                                };
+                                let key = (owner, objective.to_string());
                                 let mut scores = world
                                     .scoreboard_scores
                                     .lock()

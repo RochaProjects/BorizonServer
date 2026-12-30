@@ -32578,6 +32578,7 @@ fn handle_chat_command(
                             Option<[f64; 3]>,
                             Option<String>,
                         ) = (None, None);
+                        let mut attacker_is_player = false;
                         match args.get(tail_start).copied() {
                             Some("at") => {
                                 let coords: Option<Vec<f64>> = (1..4)
@@ -32598,6 +32599,7 @@ fn handle_chat_command(
                                     if let Some(other) = others.first() {
                                         origin = Some(other.position);
                                         attacker_name = Some(other.name.clone());
+                                        attacker_is_player = true;
                                     } else if let Some(mob) =
                                         resolve_mob_selector(world, player.position, who)
                                             .first()
@@ -32662,6 +32664,39 @@ fn handle_chat_command(
                                         outcome.position,
                                         if outcome.died { 3 } else { 2 },
                                     );
+                                    // Villager gossip follows the
+                                    // attributed player, as in melee.
+                                    if mob.kind == "minecraft:villager"
+                                        && attacker_is_player
+                                        && let Some(attacker) = &attacker_name
+                                    {
+                                        if outcome.died {
+                                            for witness in world.mob_entities.all() {
+                                                if witness.kind == "minecraft:villager"
+                                                    && witness.id != mob.id
+                                                    && (0..3)
+                                                        .map(|axis| {
+                                                            (witness.position[axis]
+                                                                - mob.position[axis])
+                                                                .powi(2)
+                                                        })
+                                                        .sum::<f64>()
+                                                        <= 256.0
+                                                {
+                                                    world.mob_entities.add_gossip(
+                                                        witness.id,
+                                                        attacker,
+                                                        0,
+                                                        25,
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            world
+                                                .mob_entities
+                                                .add_gossip(mob.id, attacker, 1, 25);
+                                        }
+                                    }
                                 }
                             }
                             format!(

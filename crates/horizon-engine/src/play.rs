@@ -15602,6 +15602,9 @@ struct PlayerSession {
     /// Y where the current levitation started (LevitationTrigger).
     levitation_start_y: Option<f64>,
     scheduled_functions: Vec<(u64, String)>,
+    /// Last `/return <value>` inside a datapack function, read by
+    /// `execute store result ... run function`.
+    function_return: Option<i32>,
     /// Tick of the last wind-charge launch (FallAfterExplosion).
     wind_launch_tick: Option<u64>,
     /// Recent spear kills (tick, kind) for SpearMobsTrigger.
@@ -16058,6 +16061,7 @@ impl PlayerSession {
             fall_distance: 0.0,
             levitation_start_y: None,
             scheduled_functions: Vec::new(),
+            function_return: None,
             wind_launch_tick: None,
             spear_recent_kills: Vec::new(),
             crossbow_kill_kinds: Vec::new(),
@@ -24047,6 +24051,7 @@ fn command_result_value(
                 0
             }
         }
+        ["function", ..] => player.function_return.unwrap_or(1),
         ["gamerule", rule] => {
             let runtime = world
                 .runtime
@@ -25532,10 +25537,32 @@ fn handle_chat_command(
             match world.and_then(|world| read_datapack_function(world, id)) {
                 Some(lines) => {
                     let mut ran = 0usize;
+                    player.function_return = None;
                     for line in lines {
                         let line = line.trim();
                         if line.is_empty() || line.starts_with('#') {
                             continue;
+                        }
+                        if let Some(rest) = line
+                            .trim_start_matches('/')
+                            .strip_prefix("return")
+                            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                        {
+                            // `return run <command>` and
+                            // `return <value>` end the function.
+                            let rest = rest.trim();
+                            if let Some(inner) = rest.strip_prefix("run ") {
+                                handle_chat_command(writer, inner, player, world)?;
+                                player.function_return = Some(command_result_value(
+                                    world,
+                                    player,
+                                    &inner.split_whitespace().collect::<Vec<_>>(),
+                                ));
+                            } else {
+                                player.function_return = Some(rest.parse::<i32>().unwrap_or(0));
+                            }
+                            ran += 1;
+                            break;
                         }
                         handle_chat_command(writer, line, player, world)?;
                         ran += 1;

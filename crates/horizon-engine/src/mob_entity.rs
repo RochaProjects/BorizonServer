@@ -3121,6 +3121,18 @@ impl MobEntityStore {
                 }
             }
             mob.trade_uses.clear();
+            // GossipContainer.decay once per day.
+            const DECAY: [i32; 5] = [10, 20, 1, 0, 2];
+            for (_, values) in mob.gossips.iter_mut() {
+                for (index, value) in values.iter_mut().enumerate() {
+                    if *value != 0 {
+                        let next = *value - DECAY[index];
+                        *value = if next < 2 { 0 } else { next };
+                    }
+                }
+            }
+            mob.gossips
+                .retain(|(_, values)| values.iter().any(|v| *v != 0));
         }
     }
 

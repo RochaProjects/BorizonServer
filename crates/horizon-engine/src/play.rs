@@ -23137,6 +23137,78 @@ fn parse_selector(arg: &str) -> Option<Selector> {
 /// Resolve a selector (or player name) to connected players, sorted
 /// and limited per the selector. `@e` resolves to players here; mob
 /// handling for `@e` lives in `/kill`.
+/// Resolve an `@e[...]` selector against live mobs with the
+/// modelled filters (type, name, tag, distance around x/y/z or the
+/// executor, sort nearest/furthest, limit).
+fn resolve_mob_selector(
+    world: &PreparedPlayWorld,
+    executor_position: [f64; 3],
+    arg: &str,
+) -> Vec<crate::mob_entity::MobEntity> {
+    let Some(selector) = parse_selector(arg) else {
+        return Vec::new();
+    };
+    if selector.base != 'e' {
+        return Vec::new();
+    }
+    let center = [
+        selector.center[0].unwrap_or(executor_position[0]),
+        selector.center[1].unwrap_or(executor_position[1]),
+        selector.center[2].unwrap_or(executor_position[2]),
+    ];
+    let mut mobs: Vec<_> = world
+        .mob_entities
+        .all()
+        .into_iter()
+        .filter(|mob| {
+            selector
+                .type_filter
+                .as_deref()
+                .is_none_or(|kind| (kind == mob.kind) != selector.type_negated)
+                && selector
+                    .name_filter
+                    .as_deref()
+                    .is_none_or(|name| mob.custom_name.as_deref() == Some(name))
+                && selector.tag_filter.as_deref().is_none_or(|tag| {
+                    mob.tags.iter().any(|held| held == tag) != selector.tag_negated
+                })
+        })
+        .filter(|mob| {
+            let distance = (0..3)
+                .map(|axis| (mob.position[axis] - center[axis]).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            selector.distance_min.is_none_or(|min| distance >= min)
+                && selector.distance_max.is_none_or(|max| distance <= max)
+        })
+        .collect();
+    match selector.sort {
+        "nearest" => mobs.sort_by(|a, b| {
+            let da = (0..3)
+                .map(|axis| (a.position[axis] - center[axis]).powi(2))
+                .sum::<f64>();
+            let db = (0..3)
+                .map(|axis| (b.position[axis] - center[axis]).powi(2))
+                .sum::<f64>();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        }),
+        "furthest" => mobs.sort_by(|a, b| {
+            let da = (0..3)
+                .map(|axis| (a.position[axis] - center[axis]).powi(2))
+                .sum::<f64>();
+            let db = (0..3)
+                .map(|axis| (b.position[axis] - center[axis]).powi(2))
+                .sum::<f64>();
+            db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+        }),
+        _ => {}
+    }
+    if let Some(limit) = selector.limit {
+        mobs.truncate(limit);
+    }
+    mobs
+}
+
 fn resolve_player_selector(
     world: &PreparedPlayWorld,
     player: &PlayerSession,
@@ -27640,17 +27712,10 @@ fn handle_chat_command(
                         };
                         let kind = if target == "@s" || target.eq_ignore_ascii_case(&player_name) {
                             Some("minecraft:player".to_string())
-                        } else if let Some(selector) = parse_selector(target) {
-                            world
-                                .mob_entities
-                                .all()
+                        } else if target.starts_with("@e") {
+                            resolve_mob_selector(world, player.position, target)
                                 .into_iter()
-                                .find(|mob| {
-                                    selector
-                                        .type_filter
-                                        .as_deref()
-                                        .is_none_or(|kind| kind == mob.kind)
-                                })
+                                .next()
                                 .map(|mob| mob.kind)
                         } else {
                             None
@@ -27673,14 +27738,9 @@ fn handle_chat_command(
                         } else {
                             format!("minecraft:{attribute}")
                         };
-                        let mob = parse_selector(target).and_then(|selector| {
-                            world.mob_entities.all().into_iter().find(|mob| {
-                                selector
-                                    .type_filter
-                                    .as_deref()
-                                    .is_none_or(|kind| kind == mob.kind)
-                            })
-                        });
+                        let mob = resolve_mob_selector(world, player.position, target)
+                            .into_iter()
+                            .next();
                         match (args.get(4).copied(), mob) {
                             (Some("get"), Some(mob))
                                 if attribute == "minecraft:max_health" =>
@@ -27766,13 +27826,11 @@ fn handle_chat_command(
                                     player.position[2]
                                 ),
                             }
-                        } else if let Some(selector) = parse_selector(target) {
-                            match world.mob_entities.all().into_iter().find(|mob| {
-                                selector
-                                    .type_filter
-                                    .as_deref()
-                                    .is_none_or(|kind| kind == mob.kind)
-                            }) {
+                        } else if target.starts_with("@e") {
+                            match resolve_mob_selector(world, player.position, target)
+                                .into_iter()
+                                .next()
+                            {
                                 Some(mob) => match path {
                                     Some("Health") => format!(
                                         "{} has the following entity data: {}f",
@@ -28773,17 +28831,10 @@ fn handle_chat_command(
                                     (mode, position, String::new(), Some(mine_pos))
                                 }),
                             Some("kill") => args.get(source_at + 1).and_then(|target| {
-                                parse_selector(target).and_then(|selector| {
-                                    world
-                                        .mob_entities
-                                        .all()
-                                        .into_iter()
-                                        .find(|mob| {
-                                            selector.type_filter.as_deref().is_none_or(
-                                                |kind| kind == mob.kind,
-                                            )
-                                        })
-                                        .map(|mob| {
+                                resolve_mob_selector(world, player.position, target)
+                                    .into_iter()
+                                    .next()
+                                    .map(|mob| {
                                             let position = if source_at == 1 {
                                                 mob.position
                                             } else {
@@ -28800,7 +28851,6 @@ fn handle_chat_command(
                                                 None,
                                             )
                                         })
-                                })
                             }),
                             _ => None,
                         }

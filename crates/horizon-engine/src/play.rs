@@ -2898,7 +2898,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3836,6 +3836,106 @@ impl PlayServer {
                 }
             }
             "save-all" => "Saved the game".to_string(),
+            "team" => match args.get(1).copied() {
+                Some("add") => match args.get(2) {
+                    Some(name) => {
+                        world
+                            .teams
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .entry(name.to_string())
+                            .or_insert_with(|| TeamState {
+                                display_name: name.to_string(),
+                                ..TeamState::default()
+                            });
+                        format!("Created new team [{name}]")
+                    }
+                    None => "Unknown or incomplete command: /team".to_string(),
+                },
+                Some("list") => {
+                    let teams = world
+                        .teams
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    match args.get(2) {
+                        Some(name) => match teams.get(*name) {
+                            Some(team) => {
+                                let mut members = team.members.clone();
+                                members.sort();
+                                if members.is_empty() {
+                                    format!("Team [{name}] has no members")
+                                } else {
+                                    format!(
+                                        "Team [{name}] has {} members: {}",
+                                        members.len(),
+                                        members.join(", ")
+                                    )
+                                }
+                            }
+                            None => "Unknown team".to_string(),
+                        },
+                        None if teams.is_empty() => "There are no teams".to_string(),
+                        None => {
+                            let mut names: Vec<_> = teams.keys().cloned().collect();
+                            names.sort();
+                            format!("There are {} teams: {}", names.len(), names.join(", "))
+                        }
+                    }
+                }
+                Some("remove") => match args.get(2) {
+                    Some(name)
+                        if world
+                            .teams
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .remove(*name)
+                            .is_some() =>
+                    {
+                        format!("Removed team [{name}]")
+                    }
+                    _ => "Unknown team".to_string(),
+                },
+                Some("join") => match (args.get(2), args.get(3)) {
+                    (Some(name), Some(member)) => {
+                        let mut teams = world
+                            .teams
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        match teams.get_mut(*name) {
+                            Some(team) => {
+                                if !team.members.iter().any(|m| m == member) {
+                                    team.members.push(member.to_string());
+                                }
+                                format!("Added {member} to team [{name}]")
+                            }
+                            None => "Unknown team".to_string(),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /team".to_string(),
+                },
+                Some("leave") => match args.get(2) {
+                    Some(member) => {
+                        let mut teams = world
+                            .teams
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let mut left = None;
+                        for (name, team) in teams.iter_mut() {
+                            if let Some(index) = team.members.iter().position(|m| m == member) {
+                                team.members.remove(index);
+                                left = Some(name.clone());
+                                break;
+                            }
+                        }
+                        match left {
+                            Some(name) => format!("Removed {member} from team [{name}]"),
+                            None => format!("{member} is not in a team"),
+                        }
+                    }
+                    None => "Unknown or incomplete command: /team".to_string(),
+                },
+                _ => "Unknown or incomplete command: /team".to_string(),
+            },
             "scoreboard" => match (args.get(1).copied(), args.get(2).copied()) {
                 (Some("objectives"), Some("add")) => match (args.get(3), args.get(4)) {
                     (Some(name), Some(criterion)) => {

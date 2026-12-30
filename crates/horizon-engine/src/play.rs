@@ -23434,7 +23434,7 @@ fn parse_selector(arg: &str) -> Option<Selector> {
     let rest = arg.strip_prefix('@')?;
     let mut chars = rest.chars();
     let base = chars.next()?;
-    if !matches!(base, 'a' | 'p' | 'r' | 's' | 'e') {
+    if !matches!(base, 'a' | 'p' | 'r' | 's' | 'e' | 'n') {
         return None;
     }
     let tail = chars.as_str();
@@ -23444,7 +23444,7 @@ fn parse_selector(arg: &str) -> Option<Selector> {
         type_negated: false,
         limit: None,
         sort: match base {
-            'p' => "nearest",
+            'p' | 'n' => "nearest",
             'r' => "random",
             _ => "arbitrary",
         },
@@ -23670,7 +23670,7 @@ fn resolve_mob_selector(
     let Some(selector) = parse_selector(arg) else {
         return Vec::new();
     };
-    if selector.base != 'e' {
+    if !matches!(selector.base, 'e' | 'n') {
         return Vec::new();
     }
     let center = [
@@ -23725,7 +23725,10 @@ fn resolve_mob_selector(
         }),
         _ => {}
     }
-    if let Some(limit) = selector.limit {
+    let limit = selector
+        .limit
+        .or(if selector.base == 'n' { Some(1) } else { None });
+    if let Some(limit) = limit {
         mobs.truncate(limit);
     }
     mobs
@@ -23877,7 +23880,7 @@ fn resolve_player_selector(
         _ => candidates.sort_by_key(|candidate| candidate.entity_id),
     }
     let limit = selector.limit.or(match selector.base {
-        'p' | 'r' | 's' => Some(1),
+        'p' | 'r' | 's' | 'n' => Some(1),
         _ => None,
     });
     if let Some(limit) = limit {

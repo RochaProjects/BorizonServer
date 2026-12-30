@@ -2357,6 +2357,8 @@ enum PendingPlayerAction {
     GameEvent(u8, f32),
     /// A wind-charge explosion launched this player.
     WindLaunch,
+    /// `/enchant` on this player's held item (enchantment id, level).
+    EnchantHeld(i32, i32),
 }
 
 #[derive(Clone, Debug)]
@@ -22362,6 +22364,21 @@ fn apply_pending_player_attacks(
             PendingPlayerAction::WindLaunch => {
                 player.wind_launch_tick = Some(player.server_tick);
             }
+            PendingPlayerAction::EnchantHeld(id, level) => {
+                if player
+                    .inventory
+                    .enchant_held(player.selected_slot, id, level)
+                {
+                    writer
+                        .send(
+                            &play::Clientbound::ContainerSetContent(
+                                player.inventory.content_packet(),
+                            )
+                            .encode(),
+                        )
+                        .map_err(|error| format!("sync inventory after /enchant: {error}"))?;
+                }
+            }
             PendingPlayerAction::ClearEffects(effect_id) => {
                 let removed: Vec<i32> = match effect_id {
                     Some(id) => {
@@ -23124,12 +23141,12 @@ const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
         &[("action", 5, &[0]), ("feature", 5, &[0]), ("pos", 8, &[])],
     ),
     ("me", &[("action", 20, &[])]),
-    // minecraft:entity (single), minecraft:resource enchantment,
+    // minecraft:entity (players), minecraft:resource enchantment,
     // brigadier:integer >= 1.
     (
         "enchant",
         &[
-            ("target", 6, &[1]),
+            ("targets", 6, &[2]),
             ("enchantment", 46, b"\x15minecraft:enchantment"),
             ("level", 3, &[1, 0, 0, 0, 1]),
         ],
@@ -27214,15 +27231,15 @@ fn handle_chat_command(
             }
         }
         "enchant" => {
-            // Vanilla /enchant <targets> <enchantment> [level]; self
-            // form applies to the held item.
+            // Vanilla /enchant <targets> <enchantment> [level]:
+            // targets are players (name or selector); the held item
+            // of each takes the enchantment. Other players apply it
+            // in their own session via the pending-action queue.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
             } else {
                 match (args.get(1).copied(), args.get(2).copied(), world) {
-                    (Some(target), Some(enchantment), Some(world))
-                        if target == "@s" || target.eq_ignore_ascii_case(&player_name) =>
-                    {
+                    (Some(target), Some(enchantment), Some(world)) => {
                         let enchantment = if enchantment.contains(':') {
                             enchantment.to_string()
                         } else {
@@ -27233,29 +27250,58 @@ fn handle_chat_command(
                             .and_then(|value| value.parse::<i32>().ok())
                             .unwrap_or(1)
                             .clamp(1, 255);
+                        let targets =
+                            resolve_player_selector(world, player, target).unwrap_or_default();
                         match world
                             .resources
                             .dynamic_registries
                             .id("minecraft:enchantment", &enchantment)
                         {
-                            Some(id)
-                                if player
-                                    .inventory
-                                    .enchant_held(player.selected_slot, id, level) =>
-                            {
-                                writer
-                                    .send(
-                                        &play::Clientbound::ContainerSetContent(
-                                            player.inventory.content_packet(),
-                                        )
-                                        .encode(),
+                            Some(id) if !targets.is_empty() => {
+                                let mut applied = 0;
+                                for target in &targets {
+                                    if target.entity_id == player.entity_id {
+                                        if player.inventory.enchant_held(
+                                            player.selected_slot,
+                                            id,
+                                            level,
+                                        ) {
+                                            applied += 1;
+                                            writer
+                                                .send(
+                                                    &play::Clientbound::ContainerSetContent(
+                                                        player.inventory.content_packet(),
+                                                    )
+                                                    .encode(),
+                                                )
+                                                .map_err(|error| {
+                                                    format!(
+                                                        "sync inventory after /enchant: {error}"
+                                                    )
+                                                })?;
+                                        }
+                                    } else {
+                                        world.player_broadcast.queue_action(
+                                            target.entity_id,
+                                            PendingPlayerAction::EnchantHeld(id, level),
+                                        );
+                                        applied += 1;
+                                    }
+                                }
+                                if applied == 0 {
+                                    "The target is not holding an item".to_string()
+                                } else if targets.len() == 1 {
+                                    format!(
+                                        "Applied enchantment {enchantment} {level} to {}'s held item",
+                                        targets[0].name
                                     )
-                                    .map_err(|error| {
-                                        format!("sync inventory after /enchant: {error}")
-                                    })?;
-                                format!("Applied enchantment {enchantment} {level} to {player_name}'s held item")
+                                } else {
+                                    format!(
+                                        "Applied enchantment {enchantment} {level} to {applied} players' held items"
+                                    )
+                                }
                             }
-                            Some(_) => "The target is not holding an item".to_string(),
+                            Some(_) => "No entity was found".to_string(),
                             None => format!("Unknown enchantment: {enchantment}"),
                         }
                     }

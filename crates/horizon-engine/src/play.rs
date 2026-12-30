@@ -27245,6 +27245,41 @@ fn send_player_attribute(
         .map_err(|error| format!("send player attribute: {error}"))
 }
 
+/// SNBT-ish rendering of the saved `attributes` list for
+/// `/data get entity <target> attributes`.
+fn format_attribute_list(
+    bases: &[(String, f64)],
+    modifiers: &[(String, String, f64, String)],
+) -> String {
+    let mut attributes: Vec<String> = bases.iter().map(|(name, _)| name.clone()).collect();
+    for (name, _, _, _) in modifiers {
+        if !attributes.contains(name) {
+            attributes.push(name.clone());
+        }
+    }
+    attributes
+        .iter()
+        .map(|attribute| {
+            let mut fields = vec![format!("id: \"{attribute}\"")];
+            if let Some((_, base)) = bases.iter().find(|(name, _)| name == attribute) {
+                fields.push(format!("base: {base}"));
+            }
+            let mods: Vec<String> = modifiers
+                .iter()
+                .filter(|(name, _, _, _)| name == attribute)
+                .map(|(_, id, amount, operation)| {
+                    format!("{{id: \"{id}\", amount: {amount}, operation: \"{operation}\"}}")
+                })
+                .collect();
+            if !mods.is_empty() {
+                fields.push(format!("modifiers: [{}]", mods.join(", ")));
+            }
+            format!("{{{}}}", fields.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn handle_chat_command(
     writer: &mut horizon_protocol::connection::ConnWriter,
     command: &str,
@@ -30610,6 +30645,13 @@ fn handle_chat_command(
                                 Some("id") => format!(
                                     "{player_name} has the following entity data: \"minecraft:player\""
                                 ),
+                                Some("attributes") => format!(
+                                    "{player_name} has the following entity data: [{}]",
+                                    format_attribute_list(
+                                        &player.attribute_bases,
+                                        &player.attribute_modifiers,
+                                    )
+                                ),
                                 _ => format!(
                                     "{player_name} has the following entity data: {{Health: {}f, Pos: [{}, {}, {}]}}",
                                     player.health,
@@ -30665,6 +30707,45 @@ fn handle_chat_command(
                                             .map(|tag| format!("\"{tag}\""))
                                             .collect::<Vec<_>>()
                                             .join(", ")
+                                    ),
+                                    Some("Gossips") => {
+                                        const KINDS: [&str; 5] = [
+                                            "major_negative",
+                                            "minor_negative",
+                                            "minor_positive",
+                                            "major_positive",
+                                            "trading",
+                                        ];
+                                        let entries: Vec<String> = mob
+                                            .gossips
+                                            .iter()
+                                            .flat_map(|(player, values)| {
+                                                values
+                                                    .iter()
+                                                    .enumerate()
+                                                    .filter(|(_, value)| **value != 0)
+                                                    .map(|(index, value)| {
+                                                        format!(
+                                                            "{{Target: \"{player}\", Type: \"{}\", Value: {value}}}",
+                                                            KINDS[index]
+                                                        )
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                            })
+                                            .collect();
+                                        format!(
+                                            "{} has the following entity data: [{}]",
+                                            mob.kind,
+                                            entries.join(", ")
+                                        )
+                                    }
+                                    Some("attributes") => format!(
+                                        "{} has the following entity data: [{}]",
+                                        mob.kind,
+                                        format_attribute_list(
+                                            &mob.attribute_bases,
+                                            &mob.attribute_modifiers,
+                                        )
                                     ),
                                     Some("CustomName") => match &mob.custom_name {
                                         Some(name) => format!(

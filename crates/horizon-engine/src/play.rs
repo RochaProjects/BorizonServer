@@ -2888,7 +2888,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, list, say, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, stop".to_string()
+                "Console commands: op, deop, give, gamemode, list, say, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, item, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3336,6 +3336,107 @@ impl PlayServer {
                         format!("Enchanted {}'s held item", target.name)
                     }
                     _ => "Unknown or incomplete command: /enchant".to_string(),
+                }
+            }
+            "setblock" => {
+                let parsed = (|| {
+                    let pos = BlockPos::new(
+                        args.get(1)?.parse().ok()?,
+                        args.get(2)?.parse().ok()?,
+                        args.get(3)?.parse().ok()?,
+                    );
+                    let state = parse_block_state_arg(world, args.get(4)?)?;
+                    Some((pos, state))
+                })();
+                match parsed {
+                    Some((pos, state)) => {
+                        let mut runtime = world
+                            .runtime
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let placed = runtime
+                            .dimension_mut("minecraft:overworld")
+                            .is_some_and(|dimension| {
+                                dimension.resident_mut().set_block(
+                                    &world.resources.behaviours,
+                                    pos,
+                                    state,
+                                    3,
+                                )
+                            });
+                        if placed {
+                            // A head/skull set from the console builds
+                            // like a player placement.
+                            let _ = check_pattern_spawn(world, &mut runtime, None, pos);
+                            format!("Changed the block at {}, {}, {}", pos.x, pos.y, pos.z)
+                        } else {
+                            "That position is not loaded".to_string()
+                        }
+                    }
+                    None => "Unknown or incomplete command: /setblock".to_string(),
+                }
+            }
+            "item" => {
+                // Console form: item replace block <x> <y> <z>
+                // container.N with <item> [count] (air clears). Entity
+                // forms need a player session and stay in-game.
+                let parsed = (|| {
+                    if args.get(1).copied() != Some("replace")
+                        || args.get(2).copied() != Some("block")
+                        || args.get(7).copied() != Some("with")
+                    {
+                        return None;
+                    }
+                    let pos = BlockPos::new(
+                        args.get(3)?.parse().ok()?,
+                        args.get(4)?.parse().ok()?,
+                        args.get(5)?.parse().ok()?,
+                    );
+                    let index = args
+                        .get(6)?
+                        .strip_prefix("container.")?
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|index| *index < 27)?;
+                    let item = args.get(8).copied()?;
+                    let item = if item.contains(':') {
+                        item.to_string()
+                    } else {
+                        format!("minecraft:{item}")
+                    };
+                    let count = match args.get(9) {
+                        None => 1,
+                        Some(value) => value.parse::<i32>().ok().filter(|c| *c > 0)?,
+                    };
+                    Some((pos, index, item, count))
+                })();
+                match parsed {
+                    Some((pos, index, item, count)) => {
+                        let stack = if item == "minecraft:air" {
+                            None
+                        } else {
+                            match item_stack_by_name(world, &item, count) {
+                                Some(stack) => Some(stack),
+                                None => return format!("Unknown item: {item}"),
+                            }
+                        };
+                        match load_chest_menu_slots(world, [pos, pos], 1) {
+                            Ok(mut slots) if index < slots.len() => {
+                                slots[index] = stack;
+                                match save_chest_menu_slots(world, [pos, pos], 1, &slots) {
+                                    Ok(()) => format!(
+                                        "Replaced slot container.{index} of the block at {}, {}, {}",
+                                        pos.x, pos.y, pos.z
+                                    ),
+                                    Err(error) => {
+                                        format!("Could not replace container slot: {error}")
+                                    }
+                                }
+                            }
+                            _ => "That block is not a container".to_string(),
+                        }
+                    }
+                    None => "Unknown or incomplete command: /item".to_string(),
                 }
             }
             _ => format!("Unknown command: {line}"),

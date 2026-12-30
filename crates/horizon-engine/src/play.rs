@@ -2898,7 +2898,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3836,6 +3836,33 @@ impl PlayServer {
                 }
             }
             "save-all" => "Saved the game".to_string(),
+            "tick" => match args.get(1).copied() {
+                Some("query") | None => format!(
+                    "Target tick rate: {} per second{}",
+                    world.tick_rate.load(Ordering::Relaxed),
+                    if world.tick_frozen.load(Ordering::Relaxed) {
+                        " (frozen)"
+                    } else {
+                        ""
+                    }
+                ),
+                Some("rate") => match args.get(2).and_then(|v| v.parse::<f32>().ok()) {
+                    Some(rate) if (1.0..=1000.0).contains(&rate) => {
+                        world.tick_rate.store(rate as u32, Ordering::Relaxed);
+                        format!("Set the target tick rate to {rate} per second")
+                    }
+                    _ => "Unknown or incomplete command: /tick".to_string(),
+                },
+                Some("freeze") => {
+                    world.tick_frozen.store(true, Ordering::Relaxed);
+                    "The game is frozen".to_string()
+                }
+                Some("unfreeze") => {
+                    world.tick_frozen.store(false, Ordering::Relaxed);
+                    "The game is running normally".to_string()
+                }
+                _ => "Unknown or incomplete command: /tick".to_string(),
+            },
             "ban-ip" | "pardon-ip" => match args.get(1).copied() {
                 Some(address) => {
                     let banning = name == "ban-ip";

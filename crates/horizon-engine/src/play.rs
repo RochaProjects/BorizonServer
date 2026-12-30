@@ -147,7 +147,7 @@ pub(crate) struct PreparedPlayWorld {
     /// `/save-off` disables autosave.
     autosave_enabled: AtomicBool,
     /// `/data storage` command storages (raw NBT text per id/path).
-    command_storage: Mutex<std::collections::HashMap<String, String>>,
+    command_storage: Mutex<std::collections::HashMap<String, horizon_world::nbt::Tag>>,
     bossbars: Mutex<std::collections::HashMap<String, BossBarState>>,
     forced_chunks: Mutex<HashSet<ChunkPos>>,
     /// Mob spawner countdowns by block position (ticks until next
@@ -23365,6 +23365,226 @@ fn parse_block_state_arg(
     world.resources.registry.id(&state)
 }
 
+/// One step of an NBT path (`a.b[0].c`).
+#[derive(Clone, Debug, PartialEq)]
+enum NbtPathSeg {
+    Name(String),
+    Index(usize),
+}
+
+fn parse_nbt_path(path: &str) -> Option<Vec<NbtPathSeg>> {
+    if path.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut segments = Vec::new();
+    let mut rest = path;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('[') {
+            let (index, tail) = after.split_once(']')?;
+            segments.push(NbtPathSeg::Index(index.parse().ok()?));
+            rest = tail.strip_prefix('.').unwrap_or(tail);
+        } else {
+            let end = rest.find(['.', '[']).unwrap_or(rest.len());
+            let name = &rest[..end];
+            if name.is_empty() {
+                return None;
+            }
+            segments.push(NbtPathSeg::Name(name.to_owned()));
+            rest = &rest[end..];
+            if let Some(tail) = rest.strip_prefix('.') {
+                rest = tail;
+                if rest.is_empty() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(segments)
+}
+
+fn nbt_get_path<'a>(
+    root: &'a horizon_world::nbt::Tag,
+    path: &[NbtPathSeg],
+) -> Option<&'a horizon_world::nbt::Tag> {
+    use horizon_world::nbt::Tag;
+    let mut current = root;
+    for segment in path {
+        current = match (segment, current) {
+            (NbtPathSeg::Name(name), Tag::Compound(fields)) => {
+                fields.get(&horizon_world::nbt::JavaString::from(name.as_str()))?
+            }
+            (NbtPathSeg::Index(index), Tag::List(items)) => items.get(*index)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn nbt_get_path_mut<'a>(
+    root: &'a mut horizon_world::nbt::Tag,
+    path: &[NbtPathSeg],
+) -> Option<&'a mut horizon_world::nbt::Tag> {
+    use horizon_world::nbt::Tag;
+    let mut current = root;
+    for segment in path {
+        current = match (segment, current) {
+            (NbtPathSeg::Name(name), Tag::Compound(fields)) => {
+                fields.get_mut(&horizon_world::nbt::JavaString::from(name.as_str()))?
+            }
+            (NbtPathSeg::Index(index), Tag::List(items)) => items.get_mut(*index)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+/// Set a path, creating compound intermediates (vanilla
+/// `DataModify` creates the parents it needs for named steps).
+fn nbt_set_path(
+    root: &mut horizon_world::nbt::Tag,
+    path: &[NbtPathSeg],
+    value: horizon_world::nbt::Tag,
+) -> bool {
+    use horizon_world::nbt::{Compound, JavaString, Tag};
+    if path.is_empty() {
+        *root = value;
+        return true;
+    }
+    let (last, parents) = path.split_last().expect("non-empty path");
+    let mut current = root;
+    for segment in parents {
+        current = match segment {
+            NbtPathSeg::Name(name) => {
+                if !matches!(current, Tag::Compound(_)) {
+                    return false;
+                }
+                let Tag::Compound(fields) = current else {
+                    unreachable!()
+                };
+                fields
+                    .entry(JavaString::from(name.as_str()))
+                    .or_insert_with(|| Tag::Compound(Compound::new()))
+            }
+            NbtPathSeg::Index(index) => match current {
+                Tag::List(items) => match items.get_mut(*index) {
+                    Some(item) => item,
+                    None => return false,
+                },
+                _ => return false,
+            },
+        };
+    }
+    match (last, current) {
+        (NbtPathSeg::Name(name), Tag::Compound(fields)) => {
+            fields.insert(JavaString::from(name.as_str()), value);
+            true
+        }
+        (NbtPathSeg::Index(index), Tag::List(items)) => {
+            if *index < items.len() {
+                items[*index] = value;
+                true
+            } else if *index == items.len() {
+                items.push(value);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn nbt_remove_path(root: &mut horizon_world::nbt::Tag, path: &[NbtPathSeg]) -> bool {
+    use horizon_world::nbt::Tag;
+    if path.is_empty() {
+        return false;
+    }
+    let (last, parents) = path.split_last().expect("non-empty path");
+    let Some(parent) = nbt_get_path_mut(root, parents) else {
+        return false;
+    };
+    match (last, parent) {
+        (NbtPathSeg::Name(name), Tag::Compound(fields)) => fields
+            .remove(&horizon_world::nbt::JavaString::from(name.as_str()))
+            .is_some(),
+        (NbtPathSeg::Index(index), Tag::List(items)) if *index < items.len() => {
+            items.remove(*index);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Vanilla compound merge: nested compounds merge key by key,
+/// everything else replaces.
+fn nbt_merge(target: &mut horizon_world::nbt::Tag, source: horizon_world::nbt::Tag) {
+    use horizon_world::nbt::Tag;
+    match (target, source) {
+        (Tag::Compound(target_fields), Tag::Compound(source_fields)) => {
+            for (key, value) in source_fields {
+                match target_fields.get_mut(&key) {
+                    Some(existing) => nbt_merge(existing, value),
+                    None => {
+                        target_fields.insert(key, value);
+                    }
+                }
+            }
+        }
+        (target, source) => *target = source,
+    }
+}
+
+/// SNBT rendering for `/data get` answers.
+fn format_snbt(tag: &horizon_world::nbt::Tag) -> String {
+    use horizon_world::nbt::Tag;
+    match tag {
+        Tag::End => "null".to_owned(),
+        Tag::Byte(value) => format!("{value}b"),
+        Tag::Short(value) => format!("{value}s"),
+        Tag::Int(value) => value.to_string(),
+        Tag::Long(value) => format!("{value}L"),
+        Tag::Float(value) => format!("{}f", f32::from_bits(*value)),
+        Tag::Double(value) => format!("{}d", f64::from_bits(*value)),
+        Tag::ByteArray(values) => format!(
+            "[B;{}]",
+            values
+                .iter()
+                .map(|value| format!("{}b", *value as i8))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Tag::String(value) => format!("\"{}\"", value.to_string_lossy().replace('"', "\\\"")),
+        Tag::List(items) => format!(
+            "[{}]",
+            items.iter().map(format_snbt).collect::<Vec<_>>().join(",")
+        ),
+        Tag::Compound(fields) => format!(
+            "{{{}}}",
+            fields
+                .iter()
+                .map(|(key, value)| format!("{}:{}", key.to_string_lossy(), format_snbt(value)))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Tag::IntArray(values) => format!(
+            "[I;{}]",
+            values
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Tag::LongArray(values) => format!(
+            "[L;{}]",
+            values
+                .iter()
+                .map(|value| format!("{value}L"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    }
+}
+
 /// Command names this server implements (`handle_chat_command`),
 /// including vanilla aliases. The client command tree is built from
 /// this list so tab-completion offers exactly what runs. Argument
@@ -25246,11 +25466,17 @@ fn handle_chat_command(
                             let id = modifiers[i + 3];
                             let path = modifiers.get(i + 4).copied().unwrap_or_default();
                             let exists = world.is_some_and(|world| {
-                                world
+                                let storage = world
                                     .command_storage
                                     .lock()
-                                    .unwrap_or_else(|error| error.into_inner())
-                                    .contains_key(&format!("{id}|{path}"))
+                                    .unwrap_or_else(|error| error.into_inner());
+                                storage.get(id).is_some_and(|root| {
+                                    path.is_empty()
+                                        || path == "run"
+                                        || parse_nbt_path(path).is_some_and(|segments| {
+                                            nbt_get_path(root, &segments).is_some()
+                                        })
+                                })
                             });
                             if exists == negate {
                                 allowed = false;
@@ -27489,60 +27715,132 @@ fn handle_chat_command(
                     }
                     (Some("get"), Some("storage"), Some(id), Some(world)) => {
                         let path = args.get(4).copied().unwrap_or_default();
-                        let key = format!("{id}|{path}");
-                        match world
+                        let storage = world
                             .command_storage
                             .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .get(&key)
-                        {
+                            .unwrap_or_else(|error| error.into_inner());
+                        match storage.get(id).and_then(|root| {
+                            parse_nbt_path(path)
+                                .and_then(|segments| nbt_get_path(root, &segments))
+                        }) {
                             Some(value) => format!(
-                                "Storage {id} has the following contents: {value}"
+                                "Storage {id} has the following contents: {}",
+                                format_snbt(value)
                             ),
                             None => "Found no elements matching the path".to_string(),
                         }
                     }
                     (Some("merge"), Some("storage"), Some(id), Some(world)) => {
-                        // Raw NBT text stored verbatim (not parsed).
-                        let value = args[4..].join(" ");
-                        if value.is_empty() {
-                            "Unknown or incomplete command: /data".to_string()
-                        } else {
-                            world
-                                .command_storage
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .insert(format!("{id}|"), value);
-                            format!("Modified storage {id}")
-                        }
-                    }
-                    (Some("modify"), Some("storage"), Some(id), Some(world)) => {
-                        // /data modify storage <id> <path> set value <nbt>
-                        match (
-                            args.get(4).copied(),
-                            args.get(5).copied(),
-                            args.get(6).copied(),
-                        ) {
-                            (Some(path), Some("set"), Some("value")) => {
-                                let value = args[7..].join(" ");
-                                world
+                        // Vanilla: merge a compound into the storage
+                        // root, nested compounds key by key.
+                        let text = args[4..].join(" ");
+                        match horizon_world::nbt::parse_snbt(&text) {
+                            Ok((value @ horizon_world::nbt::Tag::Compound(_), _)) => {
+                                let mut storage = world
                                     .command_storage
                                     .lock()
-                                    .unwrap_or_else(|error| error.into_inner())
-                                    .insert(format!("{id}|{path}"), value);
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let root = storage.entry(id.to_owned()).or_insert_with(|| {
+                                    horizon_world::nbt::Tag::Compound(
+                                        horizon_world::nbt::Compound::new(),
+                                    )
+                                });
+                                nbt_merge(root, value);
                                 format!("Modified storage {id}")
                             }
                             _ => "Unknown or incomplete command: /data".to_string(),
                         }
                     }
+                    (Some("modify"), Some("storage"), Some(id), Some(world)) => {
+                        // /data modify storage <id> <path>
+                        // set|append|prepend|merge value <nbt>, or
+                        // insert <index> value <nbt>.
+                        let parsed = (|| {
+                            let path = parse_nbt_path(args.get(4).copied()?)?;
+                            let (operation, insert_at, value_at) =
+                                match args.get(5).copied()? {
+                                    operation @ ("set" | "append" | "prepend" | "merge")
+                                        if args.get(6).copied() == Some("value") =>
+                                    {
+                                        (operation, None, 7)
+                                    }
+                                    "insert" => (
+                                        "insert",
+                                        Some(args.get(6)?.parse::<usize>().ok()?),
+                                        8,
+                                    ),
+                                    _ => return None,
+                                };
+                            if operation == "insert"
+                                && args.get(7).copied() != Some("value")
+                            {
+                                return None;
+                            }
+                            let text = args[value_at..].join(" ");
+                            let (value, _) = horizon_world::nbt::parse_snbt(&text).ok()?;
+                            Some((path, operation, insert_at, value))
+                        })();
+                        match parsed {
+                            Some((path, operation, insert_at, value)) => {
+                                let mut storage = world
+                                    .command_storage
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let root = storage.entry(id.to_owned()).or_insert_with(|| {
+                                    horizon_world::nbt::Tag::Compound(
+                                        horizon_world::nbt::Compound::new(),
+                                    )
+                                });
+                                let done = match operation {
+                                    "set" => nbt_set_path(root, &path, value),
+                                    "merge" => match nbt_get_path_mut(root, &path) {
+                                        Some(target) => {
+                                            nbt_merge(target, value);
+                                            true
+                                        }
+                                        None => nbt_set_path(root, &path, value),
+                                    },
+                                    _ => match nbt_get_path_mut(root, &path) {
+                                        Some(horizon_world::nbt::Tag::List(items)) => {
+                                            match operation {
+                                                "append" => items.push(value),
+                                                "prepend" => items.insert(0, value),
+                                                _ => {
+                                                    let index = insert_at
+                                                        .unwrap_or(0)
+                                                        .min(items.len());
+                                                    items.insert(index, value);
+                                                }
+                                            }
+                                            true
+                                        }
+                                        _ => false,
+                                    },
+                                };
+                                if done {
+                                    format!("Modified storage {id}")
+                                } else {
+                                    "Found no elements matching the path".to_string()
+                                }
+                            }
+                            None => "Unknown or incomplete command: /data".to_string(),
+                        }
+                    }
                     (Some("remove"), Some("storage"), Some(id), Some(world)) => {
                         let path = args.get(4).copied().unwrap_or_default();
-                        world
+                        let mut storage = world
                             .command_storage
                             .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .remove(&format!("{id}|{path}"));
-                        format!("Modified storage {id}")
+                            .unwrap_or_else(|error| error.into_inner());
+                        let removed = storage.get_mut(id).is_some_and(|root| {
+                            parse_nbt_path(path)
+                                .is_some_and(|segments| nbt_remove_path(root, &segments))
+                        });
+                        if removed {
+                            format!("Modified storage {id}")
+                        } else {
+                            "Found no elements matching the path".to_string()
+                        }
                     }
                     _ => "Unknown or incomplete command: /data".to_string(),
                 }
@@ -51232,6 +51530,40 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn nbt_storage_paths_merge_modify_and_format() {
+        use horizon_world::nbt::{Tag, parse_snbt};
+        let mut root = Tag::Compound(Default::default());
+        let (value, _) = parse_snbt("{a:{b:1,list:[10,20]},c:\"x\"}").unwrap();
+        nbt_merge(&mut root, value);
+        let (value, _) = parse_snbt("{a:{d:2}}").unwrap();
+        nbt_merge(&mut root, value);
+        assert_eq!(format_snbt(&root), "{a:{b:1,d:2,list:[10,20]},c:\"x\"}");
+        let path = parse_nbt_path("a.list[1]").unwrap();
+        assert_eq!(nbt_get_path(&root, &path), Some(&Tag::Int(20)));
+        assert!(nbt_set_path(
+            &mut root,
+            &parse_nbt_path("a.new.deep").unwrap(),
+            Tag::Int(7)
+        ));
+        assert_eq!(
+            nbt_get_path(&root, &parse_nbt_path("a.new.deep").unwrap()),
+            Some(&Tag::Int(7))
+        );
+        assert!(nbt_remove_path(
+            &mut root,
+            &parse_nbt_path("a.list[0]").unwrap()
+        ));
+        assert_eq!(
+            nbt_get_path(&root, &parse_nbt_path("a.list").unwrap())
+                .map(format_snbt)
+                .as_deref(),
+            Some("[20]")
+        );
+        assert!(parse_nbt_path("a..b").is_none());
+        assert!(parse_nbt_path("a[x]").is_none());
     }
 
     #[test]

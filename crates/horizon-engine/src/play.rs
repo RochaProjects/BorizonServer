@@ -15776,6 +15776,9 @@ struct PlayerSession {
     /// Last `/return <value>` inside a datapack function, read by
     /// `execute store result ... run function`.
     function_return: Option<i32>,
+    /// `/attribute @s` base overrides and modifiers (session).
+    attribute_bases: Vec<(String, f64)>,
+    attribute_modifiers: Vec<(String, String, f64, String)>,
     /// Tick of the last wind-charge launch (FallAfterExplosion).
     wind_launch_tick: Option<u64>,
     /// Recent spear kills (tick, kind) for SpearMobsTrigger.
@@ -16233,6 +16236,8 @@ impl PlayerSession {
             levitation_start_y: None,
             scheduled_functions: Vec::new(),
             function_return: None,
+            attribute_bases: Vec::new(),
+            attribute_modifiers: Vec::new(),
             wind_launch_tick: None,
             spear_recent_kills: Vec::new(),
             crossbow_kill_kinds: Vec::new(),
@@ -25720,6 +25725,99 @@ fn send_system_chat(
         .map_err(|error| format!("send system chat: {error}"))
 }
 
+/// A player's attribute value with `/attribute @s` overrides:
+/// base (override or registry default), then add_value,
+/// add_multiplied_base, add_multiplied_total.
+fn player_attribute_value(
+    world: &PreparedPlayWorld,
+    player: &PlayerSession,
+    attribute: &str,
+) -> Option<f64> {
+    let base = player
+        .attribute_bases
+        .iter()
+        .find(|(name, _)| name == attribute)
+        .map(|(_, value)| *value)
+        .or_else(|| {
+            world
+                .resources
+                .entity_attribute_default("minecraft:player", attribute)
+        })?;
+    let mut value = base;
+    for (name, _, amount, operation) in &player.attribute_modifiers {
+        if name == attribute && operation == "add_value" {
+            value += amount;
+        }
+    }
+    for (name, _, amount, operation) in &player.attribute_modifiers {
+        if name == attribute && operation == "add_multiplied_base" {
+            value += base * amount;
+        }
+    }
+    for (name, _, amount, operation) in &player.attribute_modifiers {
+        if name == attribute && operation == "add_multiplied_total" {
+            value *= 1.0 + amount;
+        }
+    }
+    Some(value)
+}
+
+/// Sync one player attribute instance to the client
+/// (ClientboundUpdateAttributesPacket).
+fn send_player_attribute(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &PlayerSession,
+    world: &PreparedPlayWorld,
+    attribute: &str,
+) -> Result<(), String> {
+    let Some(attribute_id) = world
+        .resources
+        .builtin_registries
+        .get("minecraft:attribute")
+        .and_then(|ids| ids.id(attribute))
+    else {
+        return Ok(());
+    };
+    let base = player
+        .attribute_bases
+        .iter()
+        .find(|(name, _)| name == attribute)
+        .map(|(_, value)| *value)
+        .or_else(|| {
+            world
+                .resources
+                .entity_attribute_default("minecraft:player", attribute)
+        })
+        .unwrap_or(0.0);
+    let modifiers = player
+        .attribute_modifiers
+        .iter()
+        .filter(|(name, _, _, _)| name == attribute)
+        .map(|(_, id, amount, operation)| play::AttributeModifier {
+            id: id.clone(),
+            amount: *amount,
+            operation: match operation.as_str() {
+                "add_multiplied_base" => 1,
+                "add_multiplied_total" => 2,
+                _ => 0,
+            },
+        })
+        .collect();
+    writer
+        .send(
+            &play::Clientbound::UpdateAttributes(play::UpdateAttributes {
+                id: player.entity_id,
+                values: vec![play::AttributeSnapshot {
+                    attribute: attribute_id,
+                    base,
+                    modifiers,
+                }],
+            })
+            .encode(),
+        )
+        .map_err(|error| format!("send player attribute: {error}"))
+}
+
 fn handle_chat_command(
     writer: &mut horizon_protocol::connection::ConnWriter,
     command: &str,
@@ -28485,13 +28583,17 @@ fn handle_chat_command(
                                 if target == "@s"
                                     || target.eq_ignore_ascii_case(&player_name) =>
                             {
-                                match world
-                                    .resources
-                                    .entity_attribute_default("minecraft:player", &attribute)
-                                {
-                                    Some(value) => format!(
-                                        "Value of attribute {attribute} for minecraft:player is {value}"
-                                    ),
+                                match player_attribute_value(world, player, &attribute) {
+                                    Some(value) => {
+                                        let scale = args
+                                            .get(4)
+                                            .and_then(|value| value.parse::<f64>().ok())
+                                            .unwrap_or(1.0);
+                                        format!(
+                                            "Value of attribute {attribute} for minecraft:player is {}",
+                                            value * scale
+                                        )
+                                    }
                                     None => {
                                         "No entity was found or unknown attribute".to_string()
                                     }
@@ -28654,6 +28756,176 @@ fn handle_chat_command(
                                 },
                                 _ => "Unknown or incomplete command: /attribute".to_string(),
                             },
+                            ("base", None)
+                                if target == "@s"
+                                    || target.eq_ignore_ascii_case(&player_name) =>
+                            {
+                                match args.get(4).copied() {
+                                    Some("get") => {
+                                        let base = player
+                                            .attribute_bases
+                                            .iter()
+                                            .find(|(name, _)| name == &attribute)
+                                            .map(|(_, value)| *value)
+                                            .or_else(|| {
+                                                world.resources.entity_attribute_default(
+                                                    "minecraft:player",
+                                                    &attribute,
+                                                )
+                                            });
+                                        match base {
+                                            Some(value) => format!(
+                                                "Base value of attribute {attribute} for minecraft:player is {value}"
+                                            ),
+                                            None => {
+                                                "No entity was found or unknown attribute"
+                                                    .to_string()
+                                            }
+                                        }
+                                    }
+                                    Some("set") => match args
+                                        .get(5)
+                                        .and_then(|value| value.parse::<f64>().ok())
+                                        .filter(|value| value.is_finite())
+                                    {
+                                        Some(value) => {
+                                            player
+                                                .attribute_bases
+                                                .retain(|(name, _)| name != &attribute);
+                                            player
+                                                .attribute_bases
+                                                .push((attribute.clone(), value));
+                                            let _ = send_player_attribute(
+                                                writer, player, world, &attribute,
+                                            );
+                                            format!(
+                                                "Set base value of attribute {attribute} for minecraft:player to {value}"
+                                            )
+                                        }
+                                        None => {
+                                            "Unknown or incomplete command: /attribute"
+                                                .to_string()
+                                        }
+                                    },
+                                    _ => {
+                                        "Unknown or incomplete command: /attribute".to_string()
+                                    }
+                                }
+                            }
+                            ("modifier", None)
+                                if target == "@s"
+                                    || target.eq_ignore_ascii_case(&player_name) =>
+                            {
+                                match args.get(4).copied() {
+                                    Some("add") => {
+                                        let parsed = (
+                                            args.get(5).copied(),
+                                            args.get(6)
+                                                .and_then(|value| value.parse::<f64>().ok()),
+                                            args.get(7).copied(),
+                                        );
+                                        match parsed {
+                                            (
+                                                Some(id),
+                                                Some(amount),
+                                                Some(
+                                                    operation @ ("add_value"
+                                                    | "add_multiplied_base"
+                                                    | "add_multiplied_total"),
+                                                ),
+                                            ) if amount.is_finite() => {
+                                                if player.attribute_modifiers.iter().any(
+                                                    |(name, mid, _, _)| {
+                                                        name == &attribute && mid == id
+                                                    },
+                                                ) {
+                                                    format!(
+                                                        "Modifier {id} already exists on attribute {attribute}"
+                                                    )
+                                                } else {
+                                                    player.attribute_modifiers.push((
+                                                        attribute.clone(),
+                                                        id.to_string(),
+                                                        amount,
+                                                        operation.to_string(),
+                                                    ));
+                                                    let _ = send_player_attribute(
+                                                        writer, player, world, &attribute,
+                                                    );
+                                                    format!(
+                                                        "Added modifier {id} to attribute {attribute} for minecraft:player"
+                                                    )
+                                                }
+                                            }
+                                            _ => {
+                                                "Unknown or incomplete command: /attribute"
+                                                    .to_string()
+                                            }
+                                        }
+                                    }
+                                    Some("remove") => match args.get(5).copied() {
+                                        Some(id) => {
+                                            let before = player.attribute_modifiers.len();
+                                            player.attribute_modifiers.retain(
+                                                |(name, mid, _, _)| {
+                                                    !(name == &attribute && mid == id)
+                                                },
+                                            );
+                                            if player.attribute_modifiers.len() < before {
+                                                let _ = send_player_attribute(
+                                                    writer, player, world, &attribute,
+                                                );
+                                                format!(
+                                                    "Removed modifier {id} from attribute {attribute} for minecraft:player"
+                                                )
+                                            } else {
+                                                format!(
+                                                    "No modifier {id} on attribute {attribute}"
+                                                )
+                                            }
+                                        }
+                                        None => {
+                                            "Unknown or incomplete command: /attribute"
+                                                .to_string()
+                                        }
+                                    },
+                                    Some("value") => match (
+                                        args.get(5).copied(),
+                                        args.get(6).copied(),
+                                    ) {
+                                        (Some("get"), Some(id)) => {
+                                            match player.attribute_modifiers.iter().find(
+                                                |(name, mid, _, _)| {
+                                                    name == &attribute && mid == id
+                                                },
+                                            ) {
+                                                Some((_, _, amount, _)) => {
+                                                    let scale = args
+                                                        .get(7)
+                                                        .and_then(|value| {
+                                                            value.parse::<f64>().ok()
+                                                        })
+                                                        .unwrap_or(1.0);
+                                                    format!(
+                                                        "Value of modifier {id} on attribute {attribute} is {}",
+                                                        amount * scale
+                                                    )
+                                                }
+                                                None => format!(
+                                                    "No modifier {id} on attribute {attribute}"
+                                                ),
+                                            }
+                                        }
+                                        _ => {
+                                            "Unknown or incomplete command: /attribute"
+                                                .to_string()
+                                        }
+                                    },
+                                    _ => {
+                                        "Unknown or incomplete command: /attribute".to_string()
+                                    }
+                                }
+                            }
                             _ => "No entity was found or unknown attribute".to_string(),
                         }
                     }

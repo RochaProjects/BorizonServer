@@ -2888,7 +2888,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, list, say, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, list, say, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3374,6 +3374,168 @@ impl PlayServer {
                         }
                     }
                     None => "Unknown or incomplete command: /setblock".to_string(),
+                }
+            }
+            "fill" => {
+                // Console form mirrors the in-game /fill <from> <to>
+                // <block> with the vanilla volume cap; the fill modes
+                // (replace/destroy/keep/hollow/outline) are not offered
+                // in-game either yet.
+                let coords: Option<Vec<i32>> = if args.len() == 8 {
+                    args[1..7].iter().map(|arg| arg.parse().ok()).collect()
+                } else {
+                    None
+                };
+                match (coords, args.get(7).copied()) {
+                    (Some(coords), Some(block)) => {
+                        let volume = (0..3)
+                            .map(|axis| {
+                                (i64::from(coords[axis + 3]) - i64::from(coords[axis])).abs() + 1
+                            })
+                            .product::<i64>();
+                        if volume > 32_768 {
+                            "Too many blocks in the specified area".to_string()
+                        } else {
+                            match parse_block_state_arg(world, block) {
+                                Some(state) => {
+                                    let (changed, changes, events) = {
+                                        let mut runtime = world
+                                            .runtime
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let mut changed = 0;
+                                        if let Some(dimension) =
+                                            runtime.dimension_mut("minecraft:overworld")
+                                        {
+                                            let resident = dimension.resident_mut();
+                                            for x in
+                                                coords[0].min(coords[3])..=coords[0].max(coords[3])
+                                            {
+                                                for y in coords[1].min(coords[4])
+                                                    ..=coords[1].max(coords[4])
+                                                {
+                                                    for z in coords[2].min(coords[5])
+                                                        ..=coords[2].max(coords[5])
+                                                    {
+                                                        if resident.set_block(
+                                                            &world.resources.behaviours,
+                                                            BlockPos::new(x, y, z),
+                                                            state,
+                                                            3,
+                                                        ) {
+                                                            changed += 1;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        (
+                                            changed,
+                                            runtime.take_block_changes(),
+                                            runtime.take_level_events(),
+                                        )
+                                    };
+                                    let _ = world.publish_block_changes(changes);
+                                    let _ = world.publish_level_events(events);
+                                    format!("Successfully filled {changed} blocks")
+                                }
+                                None => format!("Unknown block: {block}"),
+                            }
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /fill".to_string(),
+                }
+            }
+            "clone" => {
+                // Console form mirrors the in-game /clone <begin> <end>
+                // <destination> with the same volume cap; masked/filtered
+                // modes are not offered in-game either yet.
+                let coords: Option<Vec<i32>> = if args.len() == 10 {
+                    args[1..10].iter().map(|arg| arg.parse().ok()).collect()
+                } else {
+                    None
+                };
+                match coords {
+                    Some(coords) => {
+                        let size = [
+                            (coords[3] - coords[0]).abs() + 1,
+                            (coords[4] - coords[1]).abs() + 1,
+                            (coords[5] - coords[2]).abs() + 1,
+                        ];
+                        let volume =
+                            i64::from(size[0]) * i64::from(size[1]) * i64::from(size[2]);
+                        if volume > 32_768 {
+                            "Too many blocks in the specified area".to_string()
+                        } else {
+                            let origin = [
+                                coords[0].min(coords[3]),
+                                coords[1].min(coords[4]),
+                                coords[2].min(coords[5]),
+                            ];
+                            let (changed, changes, events) = {
+                                let mut runtime = world
+                                    .runtime
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let snapshot: Vec<_> = match runtime
+                                    .dimension("minecraft:overworld")
+                                {
+                                    Some(dimension) => {
+                                        let resident = dimension.resident();
+                                        let mut blocks = Vec::new();
+                                        for dx in 0..size[0] {
+                                            for dy in 0..size[1] {
+                                                for dz in 0..size[2] {
+                                                    let pos = BlockPos::new(
+                                                        origin[0] + dx,
+                                                        origin[1] + dy,
+                                                        origin[2] + dz,
+                                                    );
+                                                    blocks.push((
+                                                        dx,
+                                                        dy,
+                                                        dz,
+                                                        resident.level().block_state(pos),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        blocks
+                                    }
+                                    None => Vec::new(),
+                                };
+                                let mut changed = 0;
+                                if let Some(dimension) =
+                                    runtime.dimension_mut("minecraft:overworld")
+                                {
+                                    let resident = dimension.resident_mut();
+                                    for (dx, dy, dz, state) in snapshot {
+                                        if resident.set_block(
+                                            &world.resources.behaviours,
+                                            BlockPos::new(
+                                                coords[6] + dx,
+                                                coords[7] + dy,
+                                                coords[8] + dz,
+                                            ),
+                                            state,
+                                            3,
+                                        ) {
+                                            changed += 1;
+                                        }
+                                    }
+                                }
+                                (
+                                    changed,
+                                    runtime.take_block_changes(),
+                                    runtime.take_level_events(),
+                                )
+                            };
+                            let _ = world.publish_block_changes(changes);
+                            let _ = world.publish_level_events(events);
+                            format!("Successfully cloned {changed} blocks")
+                        }
+                    }
+                    None => "Unknown or incomplete command: /clone".to_string(),
                 }
             }
             "item" => {

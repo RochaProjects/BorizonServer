@@ -27269,6 +27269,21 @@ fn handle_chat_command(
                             } else {
                                 format!("minecraft:{want}")
                             };
+                            // Block predicate: name plus any specified
+                            // `[prop=value,...]` properties must match;
+                            // unspecified properties are free.
+                            let (want_name, want_props) = match want.split_once('[') {
+                                Some((name, rest)) => (
+                                    name.to_owned(),
+                                    rest.strip_suffix(']')
+                                        .unwrap_or(rest)
+                                        .split(',')
+                                        .filter_map(|pair| pair.split_once('='))
+                                        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                                        .collect::<Vec<_>>(),
+                                ),
+                                None => (want.clone(), Vec::new()),
+                            };
                             let matches_block = world.is_some_and(|world| {
                                 let runtime = world
                                     .runtime
@@ -27281,11 +27296,12 @@ fn handle_chat_command(
                                             .resident()
                                             .level()
                                             .block_state(BlockPos::new(at[0], at[1], at[2]));
-                                        world
-                                            .resources
-                                            .registry
-                                            .state(state)
-                                            .is_some_and(|block| block.name == want)
+                                        world.resources.registry.state(state).is_some_and(|block| {
+                                            block.name == want_name
+                                                && want_props.iter().all(|(key, value)| {
+                                                    block.properties.get(key) == Some(value)
+                                                })
+                                        })
                                     })
                             });
                             if matches_block == negate {
@@ -27393,6 +27409,11 @@ fn handle_chat_command(
                                 "@e" => world.is_some_and(|world| {
                                     !world.player_broadcast.all().is_empty()
                                         || !world.mob_entities.all().is_empty()
+                                }),
+                                name if name.starts_with('@') => world.is_some_and(|world| {
+                                    !resolve_mob_selector(world, position, name).is_empty()
+                                        || resolve_player_selector(world, player, name)
+                                            .is_some_and(|players| !players.is_empty())
                                 }),
                                 name => {
                                     name == player.name

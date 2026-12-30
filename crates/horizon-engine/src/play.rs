@@ -19817,13 +19817,18 @@ fn process_mob_interact(
             | "minecraft:tropical_fish",
         ) => {
             // Dolphin.mobInteract: a #fishes item; an adult
-            // remembers it (gotFish) and swims to a treasure.
-            // Baby growth by a tenth is not modeled (no age).
+            // remembers it (gotFish) and swims to a treasure, a
+            // baby grows by a tenth of its remaining childhood
+            // (`AgeableMob.ageUp` feeding speedup).
             if !creative {
                 player.inventory.consume_hand(hand, player.selected_slot);
                 sync_inventory = true;
             }
-            if !mob.baby {
+            if mob.baby {
+                let remaining_seconds = 24_000u64.saturating_sub(mob.age_ticks) / 20;
+                world.mob_entities.age_up(target_id, remaining_seconds / 10);
+                world.publish_entity_status(target_id, mob.position, 7)?;
+            } else {
                 world
                     .mob_entities
                     .set_dolphin_treasure(target_id, true, None);

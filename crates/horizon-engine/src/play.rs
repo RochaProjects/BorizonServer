@@ -2898,7 +2898,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, me, setworldspawn, worldborder, title, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3836,6 +3836,144 @@ impl PlayServer {
                 }
             }
             "save-all" => "Saved the game".to_string(),
+            "scoreboard" => match (args.get(1).copied(), args.get(2).copied()) {
+                (Some("objectives"), Some("add")) => match (args.get(3), args.get(4)) {
+                    (Some(name), Some(criterion)) => {
+                        world
+                            .scoreboard_objectives
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(name.to_string(), criterion.to_string());
+                        format!("Created new objective [{name}]")
+                    }
+                    _ => "Unknown or incomplete command: /scoreboard".to_string(),
+                },
+                (Some("objectives"), Some("list")) => {
+                    let objectives = world
+                        .scoreboard_objectives
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if objectives.is_empty() {
+                        "There are no objectives".to_string()
+                    } else {
+                        let mut names: Vec<_> = objectives.keys().cloned().collect();
+                        names.sort();
+                        format!("There are {} objectives: {}", names.len(), names.join(", "))
+                    }
+                }
+                (Some("objectives"), Some("remove")) => match args.get(3) {
+                    Some(name)
+                        if world
+                            .scoreboard_objectives
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .remove(*name)
+                            .is_some() =>
+                    {
+                        world
+                            .scoreboard_scores
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .retain(|(_, objective), _| objective != name);
+                        world
+                            .scoreboard_display
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .retain(|_, objective| objective != name);
+                        format!("Removed objective [{name}]")
+                    }
+                    _ => "Unknown objective".to_string(),
+                },
+                (Some("players"), Some(action @ ("set" | "add" | "get" | "remove"))) => {
+                    match (args.get(3), args.get(4)) {
+                        (Some(owner), Some(objective)) => {
+                            let key = (owner.to_string(), objective.to_string());
+                            let mut scores = world
+                                .scoreboard_scores
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if action == "get" {
+                                format!(
+                                    "{owner} has {} [{objective}]",
+                                    scores.get(&key).copied().unwrap_or(0)
+                                )
+                            } else {
+                                let value = args
+                                    .get(5)
+                                    .and_then(|value| value.parse::<i32>().ok())
+                                    .unwrap_or(0);
+                                let entry = scores.entry(key).or_insert(0);
+                                match action {
+                                    "set" => *entry = value,
+                                    "remove" => *entry -= value,
+                                    _ => *entry += value,
+                                }
+                                format!("Set [{objective}] for {owner} to {entry}")
+                            }
+                        }
+                        _ => "Unknown or incomplete command: /scoreboard".to_string(),
+                    }
+                }
+                (Some("players"), Some("list")) => match args.get(3) {
+                    Some(owner) => {
+                        let scores = world
+                            .scoreboard_scores
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let mut entries: Vec<String> = scores
+                            .iter()
+                            .filter(|((name, _), _)| name == owner)
+                            .map(|((_, objective), value)| format!("[{objective}]: {value}"))
+                            .collect();
+                        entries.sort();
+                        if entries.is_empty() {
+                            format!("{owner} has no scores")
+                        } else {
+                            format!(
+                                "{owner} has {} scores: {}",
+                                entries.len(),
+                                entries.join(", ")
+                            )
+                        }
+                    }
+                    None => {
+                        let scores = world
+                            .scoreboard_scores
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let mut owners: Vec<String> =
+                            scores.keys().map(|(owner, _)| owner.clone()).collect();
+                        owners.sort();
+                        owners.dedup();
+                        if owners.is_empty() {
+                            "There are no tracked players".to_string()
+                        } else {
+                            format!(
+                                "There are {} tracked players: {}",
+                                owners.len(),
+                                owners.join(", ")
+                            )
+                        }
+                    }
+                },
+                (Some("players"), Some("reset")) => match args.get(3) {
+                    Some(owner) => {
+                        let mut scores = world
+                            .scoreboard_scores
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        match args.get(4) {
+                            Some(objective) => {
+                                scores.remove(&(owner.to_string(), objective.to_string()));
+                            }
+                            None => scores.retain(|(name, _), _| name != owner),
+                        }
+                        format!("Reset scores for {owner}")
+                    }
+                    None => "Unknown or incomplete command: /scoreboard".to_string(),
+                },
+                _ => "Unknown or incomplete command: /scoreboard".to_string(),
+            },
             "title" => {
                 let targets: Vec<BroadcastedPlayer> = match args.get(1).copied() {
                     Some("@a") => world.player_broadcast.all(),

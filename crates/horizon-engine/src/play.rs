@@ -2766,10 +2766,13 @@ impl PlayServer {
     /// Server console command (panel stdin), vanilla-style: runs with
     /// full operator authority against the live world. Supported:
     /// op/deop, give <player|@a> <item> [count], gamemode <mode>
-    /// <player>, list, say, help. Anything else is answered as
-    /// unknown instead of being silently dropped.
+    /// <player>, list, say, help, seed, time, weather, difficulty,
+    /// gamerule, tp, kill, clear, xp. A leading `/` is accepted.
+    /// Anything else is answered as unknown instead of being
+    /// silently dropped.
     pub(crate) fn console_command(&self, line: &str) -> String {
         let world = &self.world;
+        let line = line.trim().trim_start_matches('/');
         let args: Vec<&str> = line.split_whitespace().collect();
         let name = args.first().copied().unwrap_or_default();
         let find = |target: &str| {
@@ -2781,7 +2784,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, list, say, stop".to_string()
+                "Console commands: op, deop, give, gamemode, list, say, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -2891,6 +2894,260 @@ impl PlayServer {
                     .player_broadcast
                     .queue_action(target.entity_id, PendingPlayerAction::Gamemode(mode_id));
                 format!("Set {target_name}'s game mode to {mode} mode")
+            }
+            "seed" => format!("Seed: [{}]", world.world_seed),
+            "time" => {
+                let (day_time, game_time) = {
+                    let runtime = world
+                        .runtime
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (
+                        runtime
+                            .dimension("minecraft:overworld")
+                            .map_or(0, |dimension| dimension.day_time()),
+                        runtime.game_time(),
+                    )
+                };
+                match (args.get(1).copied(), args.get(2).copied()) {
+                    (Some("query"), Some("daytime")) => format!("The time is {day_time}"),
+                    (Some("query"), Some("gametime")) => format!("The time is {game_time}"),
+                    (Some("query"), Some("day")) => {
+                        format!("The day is {}", day_time.div_euclid(24_000))
+                    }
+                    (Some("set"), Some(value)) => {
+                        let target = match value {
+                            "day" => Some(1_000),
+                            "noon" => Some(6_000),
+                            "night" => Some(13_000),
+                            "midnight" => Some(18_000),
+                            other => other.parse::<i64>().ok(),
+                        };
+                        match target {
+                            Some(target) => {
+                                let mut runtime = world
+                                    .runtime
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if let Some(dimension) =
+                                    runtime.dimension_mut("minecraft:overworld")
+                                {
+                                    dimension.set_day_time(target);
+                                }
+                                format!("Set the time to {target}")
+                            }
+                            None => "Unknown or incomplete command: /time".to_string(),
+                        }
+                    }
+                    (Some("add"), Some(value)) => match value.parse::<i64>() {
+                        Ok(delta) => {
+                            let target = day_time + delta;
+                            let mut runtime = world
+                                .runtime
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if let Some(dimension) =
+                                runtime.dimension_mut("minecraft:overworld")
+                            {
+                                dimension.set_day_time(target);
+                            }
+                            format!("Set the time to {target}")
+                        }
+                        Err(_) => "Unknown or incomplete command: /time".to_string(),
+                    },
+                    _ => "Unknown or incomplete command: /time".to_string(),
+                }
+            }
+            "weather" => match args.get(1).copied() {
+                Some(kind @ ("clear" | "rain" | "thunder")) => {
+                    let duration = args
+                        .get(2)
+                        .and_then(|value| value.parse::<i32>().ok())
+                        .map(|seconds| seconds.saturating_mul(20));
+                    let mut weather = world
+                        .weather
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match kind {
+                        "clear" => {
+                            weather.set_parameters(duration.unwrap_or(12_000), 0, false, false)
+                        }
+                        "rain" => {
+                            weather.set_parameters(0, duration.unwrap_or(12_000), true, false)
+                        }
+                        _ => weather.set_parameters(0, duration.unwrap_or(6_000), true, true),
+                    }
+                    format!("Set the weather to {kind}")
+                }
+                _ => "Unknown or incomplete command: /weather".to_string(),
+            },
+            "difficulty" => {
+                let level = match args.get(1).copied() {
+                    None => None,
+                    Some("peaceful" | "0") => Some(0),
+                    Some("easy" | "1") => Some(1),
+                    Some("normal" | "2") => Some(2),
+                    Some("hard" | "3") => Some(3),
+                    Some(_) => Some(-1),
+                };
+                match (args.len(), level) {
+                    (1, _) => {
+                        let level = world.difficulty().clamp(0, 3);
+                        let name = ["Peaceful", "Easy", "Normal", "Hard"][level as usize];
+                        format!("The difficulty is {name}")
+                    }
+                    (2, Some(level)) if level >= 0 => {
+                        world.set_difficulty(level);
+                        let name = ["Peaceful", "Easy", "Normal", "Hard"][level as usize];
+                        format!("The difficulty has been set to {name}")
+                    }
+                    _ => "Unknown or incomplete command: /difficulty".to_string(),
+                }
+            }
+            "gamerule" => match (args.get(1).copied(), args.get(2).copied()) {
+                (Some(rule), None) => {
+                    let value = world
+                        .runtime
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .game_rules()
+                        .get(rule);
+                    match value {
+                        Some(value) => {
+                            format!("Gamerule {rule} is currently set to: {value}")
+                        }
+                        None => "Unknown or incomplete command: /gamerule".to_string(),
+                    }
+                }
+                (Some(rule), Some(value)) => {
+                    let mut runtime = world
+                        .runtime
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if runtime.game_rules_mut().set_string(rule, value) {
+                        let current = runtime.game_rules().get(rule);
+                        let immediate = (rule == "immediate_respawn")
+                            .then(|| runtime.game_rules().bool("immediate_respawn"));
+                        drop(runtime);
+                        if let Some(on) = immediate {
+                            for other in world.player_broadcast.all() {
+                                world.player_broadcast.queue_action(
+                                    other.entity_id,
+                                    PendingPlayerAction::GameEvent(
+                                        11,
+                                        if on { 1.0 } else { 0.0 },
+                                    ),
+                                );
+                            }
+                        }
+                        format!("Gamerule {rule} is now set to: {}", current.unwrap())
+                    } else {
+                        "Unknown or incomplete command: /gamerule".to_string()
+                    }
+                }
+                _ => "Unknown or incomplete command: /gamerule".to_string(),
+            },
+            "tp" | "teleport" => {
+                // Console form: tp <player> <x> <y> <z> | tp <player> <player>.
+                let Some(target) = args.get(1).copied().and_then(find) else {
+                    return "No entity was found".to_string();
+                };
+                let destination = if args.len() == 5 {
+                    let coords: Option<Vec<f64>> =
+                        args[2..].iter().map(|arg| arg.parse().ok()).collect();
+                    coords.map(|coords| [coords[0], coords[1], coords[2]])
+                } else if args.len() == 3 {
+                    find(args[2]).map(|destination| destination.position)
+                } else {
+                    None
+                };
+                match destination {
+                    Some(position) => {
+                        world.player_broadcast.queue_action(
+                            target.entity_id,
+                            PendingPlayerAction::Teleport(position),
+                        );
+                        format!("Teleported {} to {}, {}, {}", target.name, position[0], position[1], position[2])
+                    }
+                    None => "Unknown or incomplete command: /tp".to_string(),
+                }
+            }
+            "kill" => {
+                let targets: Vec<BroadcastedPlayer> = match args.get(1).copied() {
+                    Some("@a") => world.player_broadcast.all(),
+                    Some(target) => find(target).into_iter().collect(),
+                    None => Vec::new(),
+                };
+                if targets.is_empty() {
+                    "No entity was found".to_string()
+                } else {
+                    for target in &targets {
+                        world.player_broadcast.queue_attack(
+                            target.entity_id,
+                            PendingPlayerAttack {
+                                damage: f32::MAX / 4.0,
+                                source_yaw: 0.0,
+                                damage_name: "minecraft:generic_kill".into(),
+                                attacker_name: None,
+                                effect: None,
+                                knockback: [0.0; 3],
+                            },
+                        );
+                    }
+                    format!("Killed {} entities", targets.len())
+                }
+            }
+            "clear" => {
+                let targets: Vec<BroadcastedPlayer> = match args.get(1).copied() {
+                    Some("@a") => world.player_broadcast.all(),
+                    Some(target) => find(target).into_iter().collect(),
+                    None => Vec::new(),
+                };
+                if targets.is_empty() {
+                    "No entity was found".to_string()
+                } else {
+                    let item = args.get(2).map(|item| {
+                        if item.contains(':') {
+                            item.to_string()
+                        } else {
+                            format!("minecraft:{item}")
+                        }
+                    });
+                    let max_count = args
+                        .get(3)
+                        .and_then(|value| value.parse::<i32>().ok())
+                        .unwrap_or(0);
+                    for target in &targets {
+                        world.player_broadcast.queue_action(
+                            target.entity_id,
+                            PendingPlayerAction::ClearInventory(item.clone(), max_count),
+                        );
+                    }
+                    format!("Cleared inventory of {} players", targets.len())
+                }
+            }
+            "xp" | "experience" => {
+                // Console form: xp add|set <player> <amount> [points|levels].
+                let verb = args.get(1).copied();
+                let target = args.get(2).copied().and_then(find);
+                let amount = args.get(3).and_then(|value| value.parse::<i32>().ok());
+                match (verb, target, amount) {
+                    (Some(verb @ ("add" | "set")), Some(target), Some(amount)) => {
+                        let levels = args.get(4).copied() == Some("levels");
+                        world.player_broadcast.queue_action(
+                            target.entity_id,
+                            PendingPlayerAction::Experience(amount, levels, verb == "set"),
+                        );
+                        format!(
+                            "{} {} experience {} for {}",
+                            if verb == "set" { "Set" } else { "Gave" },
+                            amount,
+                            if levels { "levels" } else { "points" },
+                            target.name
+                        )
+                    }
+                    _ => "Unknown or incomplete command: /xp".to_string(),
+                }
             }
             _ => format!("Unknown command: {line}"),
         }

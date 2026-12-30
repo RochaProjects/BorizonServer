@@ -1216,6 +1216,7 @@ mod tests {
             path: Vec::new(),
             aggro: false,
             frightened_until: 0,
+            sleep_cooldown_until: 0,
             love_until: 0,
             love_caused_by: None,
             leashed_to: None,

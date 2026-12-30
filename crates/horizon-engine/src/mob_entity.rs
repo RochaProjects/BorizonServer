@@ -1823,6 +1823,8 @@ pub(crate) struct MobEntity {
     pub(crate) aggro: bool,
     /// Age tick until which a hurt passive flees (panic goal).
     pub(crate) frightened_until: u64,
+    /// Fox `SleepGoal` countdown after waking (age tick).
+    pub(crate) sleep_cooldown_until: u64,
     /// Age tick until which a fed adult is in love mode (breeding).
     pub(crate) love_until: u64,
     pub(crate) love_caused_by: Option<i32>,
@@ -2291,6 +2293,7 @@ impl MobEntityStore {
                 path: Vec::new(),
                 aggro: false,
                 frightened_until: 0,
+                sleep_cooldown_until: 0,
                 love_until: 0,
                 love_caused_by: None,
                 leashed_to: None,
@@ -2501,6 +2504,7 @@ impl MobEntityStore {
                 path: Vec::new(),
                 aggro: false,
                 frightened_until: 0,
+                sleep_cooldown_until: 0,
                 love_until: 0,
                 love_caused_by: None,
                 leashed_to: None,
@@ -3456,6 +3460,13 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.sleeping = sleeping;
+        }
+    }
+
+    pub(crate) fn set_sleep_cooldown(&self, id: i32, until: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.sleep_cooldown_until = until;
         }
     }
 

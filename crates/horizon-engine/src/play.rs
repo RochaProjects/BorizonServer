@@ -5894,13 +5894,14 @@ impl PlayServer {
                     // Fox.SleepGoal (priority 7): nap by day in shelter
                     // (no sky light at the head) with nothing alertable
                     // within 12 blocks; waking is immediate when that
-                    // stops holding. Countdown after waking is not
-                    // modeled.
+                    // stops holding, then a 0-140 tick countdown
+                    // before it can nap again.
                     let fox_can_sleep = mob.kind == "minecraft:fox"
                         && day_time < 12_000
                         && !mob.defending
                         && mob.prey_target.is_none()
                         && mob.age_ticks >= mob.frightened_until
+                        && (mob.sleeping || mob.age_ticks >= mob.sleep_cooldown_until)
                         && sky_light_at_pos(BlockPos::new(
                             mob.position[0].floor() as i32,
                             (mob.position[1] + mob.height).floor() as i32,
@@ -5935,6 +5936,11 @@ impl PlayServer {
                         });
                     if mob.kind == "minecraft:fox" && mob.sleeping && !fox_can_sleep {
                         world.mob_entities.set_sleeping(mob.id, false);
+                        let countdown =
+                            (mob.uuid as u64 ^ mob.age_ticks.wrapping_mul(0x9e3779b9)) % 140;
+                        world
+                            .mob_entities
+                            .set_sleep_cooldown(mob.id, mob.age_ticks + countdown);
                     }
                     // Villager panic: flee the nearest sensed hostile
                     // (per-species acceptable distance from

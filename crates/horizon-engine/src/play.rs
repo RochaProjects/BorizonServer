@@ -2888,7 +2888,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, list, say, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, list, say, tell, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -2900,7 +2900,38 @@ impl PlayServer {
                     names.join(", ")
                 )
             }
-            "say" => format!("[Server] {}", args[1..].join(" ")),
+            "say" => {
+                // Vanilla console say broadcasts to every player, not
+                // just back to the panel log.
+                let message = args[1..].join(" ");
+                for player in world.player_broadcast.all() {
+                    world
+                        .player_broadcast
+                        .queue_message(player.entity_id, format!("[Server] {message}"));
+                }
+                format!("[Server] {message}")
+            }
+            "tell" | "msg" | "w" => {
+                // Console form: tell <player|@a> <message>, delivered
+                // like the in-game whisper from the server.
+                let targets: Vec<BroadcastedPlayer> = match args.get(1).copied() {
+                    Some("@a") => world.player_broadcast.all(),
+                    Some(target) => find(target).into_iter().collect(),
+                    None => Vec::new(),
+                };
+                if targets.is_empty() || args.len() < 3 {
+                    "No player was found".to_string()
+                } else {
+                    let message = args[2..].join(" ");
+                    for target in &targets {
+                        world.player_broadcast.queue_message(
+                            target.entity_id,
+                            format!("Server whispers to you: {message}"),
+                        );
+                    }
+                    format!("You whisper to {}: {message}", targets[0].name)
+                }
+            }
             "op" | "deop" => {
                 let Some(target_name) = args.get(1).copied() else {
                     return format!("Unknown or incomplete command: /{name}");

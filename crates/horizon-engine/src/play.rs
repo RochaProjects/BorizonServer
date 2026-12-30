@@ -2403,6 +2403,9 @@ enum PendingPlayerAction {
     PullVelocity([f64; 3]),
     /// `/rotate` on this player (yaw, pitch).
     Rotate(f32, f32),
+    /// `/title <targets> ...` for another player: kind, text JSON
+    /// (empty for clear/reset/times packed as kind), times.
+    Title(String, String, [i32; 3]),
 }
 
 #[derive(Clone, Debug)]
@@ -23309,6 +23312,29 @@ fn apply_pending_player_attacks(
                     )
                     .map_err(|error| format!("send fishing hook pull: {error}"))?;
             }
+            PendingPlayerAction::Title(kind, text, times) => {
+                let packet = match kind.as_str() {
+                    "clear" => play::Clientbound::ClearTitles(play::Bool1 { value: false }),
+                    "reset" => play::Clientbound::ClearTitles(play::Bool1 { value: true }),
+                    "times" => play::Clientbound::SetTitlesAnimation(play::TitlesAnimation {
+                        fade_in: times[0],
+                        stay: times[1],
+                        fade_out: times[2],
+                    }),
+                    "subtitle" => play::Clientbound::SetSubtitleText(play::Text {
+                        text: horizon_world::nbt::Tag::String(text.as_str().into()),
+                    }),
+                    "actionbar" => play::Clientbound::SetActionBarText(play::Text {
+                        text: horizon_world::nbt::Tag::String(text.as_str().into()),
+                    }),
+                    _ => play::Clientbound::SetTitleText(play::Text {
+                        text: horizon_world::nbt::Tag::String(text.as_str().into()),
+                    }),
+                };
+                writer
+                    .send(&packet.encode())
+                    .map_err(|error| format!("send queued title: {error}"))?;
+            }
             PendingPlayerAction::Rotate(yaw, pitch) => {
                 player.yaw = yaw;
                 player.pitch = pitch;
@@ -31592,6 +31618,52 @@ fn handle_chat_command(
             // <text>; self form, operator level 2.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
+            } else if let (Some(targets_arg), Some(kind), Some(world)) = (
+                args.get(1).copied().filter(|arg| {
+                    !matches!(
+                        *arg,
+                        "clear" | "reset" | "times" | "title" | "subtitle" | "actionbar"
+                    )
+                }),
+                args.get(2).copied().filter(|kind| {
+                    matches!(
+                        *kind,
+                        "clear" | "reset" | "times" | "title" | "subtitle" | "actionbar"
+                    )
+                }),
+                world,
+            ) {
+                let targets =
+                    resolve_player_selector(world, player, targets_arg).unwrap_or_default();
+                if targets.is_empty() {
+                    "No entity was found".to_string()
+                } else {
+                    let text = if matches!(kind, "title" | "subtitle" | "actionbar") {
+                        args[3..].join(" ")
+                    } else {
+                        String::new()
+                    };
+                    let times = if kind == "times" {
+                        [
+                            args.get(3).and_then(|v| v.parse().ok()).unwrap_or(0),
+                            args.get(4).and_then(|v| v.parse().ok()).unwrap_or(0),
+                            args.get(5).and_then(|v| v.parse().ok()).unwrap_or(0),
+                        ]
+                    } else {
+                        [0; 3]
+                    };
+                    for target in &targets {
+                        world.player_broadcast.queue_action(
+                            target.entity_id,
+                            PendingPlayerAction::Title(
+                                kind.to_string(),
+                                text.clone(),
+                                times,
+                            ),
+                        );
+                    }
+                    format!("Showing {kind} to {} players", targets.len())
+                }
             } else {
                 match args.get(1).copied() {
                     Some("clear") => {

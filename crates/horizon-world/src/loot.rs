@@ -219,6 +219,11 @@ pub struct LootData {
     enchantments: Vec<Enchantment>,
     /// Raw tag files by (registry, tag id).
     tags: HashMap<(String, String), Vec<Value>>,
+    /// Expanded tag members, computed once per (registry, tag):
+    /// expansion is recursive with dedup, and `in_tag` sits on hot
+    /// paths (boot suffocation binding called it per block name,
+    /// re-expanding an ~800-member tag every time).
+    tag_cache: Mutex<HashMap<(String, String), Arc<Vec<String>>>>,
     /// Smelting recipes in recipe id order: (ingredient, result, result count).
     smelting: Vec<(Value, String, i32)>,
     /// Native crafting recipes retained in deterministic identifier order.
@@ -1223,6 +1228,7 @@ impl LootData {
             items,
             enchantments,
             tags,
+            tag_cache: Mutex::new(HashMap::new()),
             smelting,
             crafting,
             station,
@@ -1376,6 +1382,24 @@ impl LootData {
     /// Tag members in tag order (nested tags expanded in place, duplicates
     /// dropped).
     fn tag(&self, registry: &str, name: &str) -> Vec<String> {
+        let key = (registry.to_owned(), name.to_owned());
+        if let Some(cached) = self
+            .tag_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+        {
+            return cached.as_ref().clone();
+        }
+        let expanded = self.expand_tag(registry, name);
+        self.tag_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key, Arc::new(expanded.clone()));
+        expanded
+    }
+
+    fn expand_tag(&self, registry: &str, name: &str) -> Vec<String> {
         fn visit(data: &LootData, registry: &str, name: &str, out: &mut Vec<String>, depth: u32) {
             if depth > 16 {
                 return;

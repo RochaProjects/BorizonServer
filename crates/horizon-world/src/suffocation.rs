@@ -4,12 +4,17 @@ use crate::{
     compression::invalid,
     registry::BlockStateId,
 };
-use horizon_core::geometry::{ShapeOp, VoxelShape};
+use horizon_core::geometry::{Aabb, Vec3, VoxelShape};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io,
     sync::Arc,
 };
+
+/// Exact unit-cube test: one decomposed box spanning the whole cell.
+fn is_unit_cube(shape: &VoxelShape) -> bool {
+    shape.boxes() == [Aabb::unit_cube(Vec3::ZERO)]
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum SuffocationDefinition {
@@ -77,9 +82,10 @@ impl<'r> SuffocationRegistry<'r> {
                         let full = if let Some(full) = full_shapes.get(&identity) {
                             *full
                         } else {
-                            let full = !shape
-                                .join_is_not_empty(&VoxelShape::block(), ShapeOp::XOR)
-                                .map_err(|e| invalid(e.to_string()))?;
+                            // A shape equal to the unit cube decomposes
+                            // to exactly one [0,0,0]-[1,1,1] box; the
+                            // XOR join it replaces cost ~1s of boot.
+                            let full = is_unit_cube(shape);
                             full_shapes.insert(identity, full);
                             full
                         };
@@ -111,10 +117,8 @@ impl<'r> SuffocationRegistry<'r> {
                 .map_err(CollisionQueryError::Context),
             Rule::DynamicFull => self
                 .collisions
-                .collision_shape(world, state, position)?
-                .join_is_not_empty(&VoxelShape::block(), ShapeOp::XOR)
-                .map(|different| !different)
-                .map_err(|error| CollisionQueryError::Data(invalid(error.to_string()))),
+                .collision_shape(world, state, position)
+                .map(|shape| is_unit_cube(&shape)),
         }
     }
 }

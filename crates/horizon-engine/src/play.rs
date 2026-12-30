@@ -1946,6 +1946,7 @@ fn load_runtime_entity_chunk(
                 body_armor,
                 trusted,
                 fox_variant,
+                tags,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
                     .ok_or_else(|| format!("mob kind {kind} lost its definition during restore"));
@@ -2000,6 +2001,9 @@ fn load_runtime_entity_chunk(
                         }
                         if trusted.iter().any(Option::is_some) {
                             stores.mob_entities.set_trusted(id, trusted);
+                        }
+                        if !tags.is_empty() {
+                            stores.mob_entities.set_tags(id, tags);
                         }
                         stores.mob_entities.set_villager_data(
                             id,
@@ -13455,6 +13459,15 @@ impl PreparedPlayWorld {
         let ender_items = saved_player
             .as_ref()
             .map_or_else(|| vec![None; 27], |saved| saved.ender_items.clone());
+        let saved_tags = saved_player
+            .as_ref()
+            .map_or_else(Vec::new, |saved| saved.tags.clone());
+        if !saved_tags.is_empty() {
+            self.entity_tags
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(player_id, saved_tags);
+        }
         let inventory = saved_player.map_or_else(PlayerInventory::default, |saved| saved.inventory);
         let view_distance = configured
             .client_information
@@ -13894,6 +13907,13 @@ impl PreparedPlayWorld {
             &player.recipes_to_display,
             &player.advancements_done,
             &player.ender_items,
+            &self
+                .entity_tags
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&player.entity_id)
+                .cloned()
+                .unwrap_or_default(),
         )
     }
 
@@ -25105,7 +25125,20 @@ fn handle_chat_command(
                                         } else {
                                             kind == mob.kind
                                         }
-                                    }) && {
+                                    }) && selector.name_filter.as_deref().is_none_or(
+                                        |name| {
+                                            mob.custom_name
+                                                .as_deref()
+                                                .is_some_and(|custom| {
+                                                    custom.eq_ignore_ascii_case(name)
+                                                })
+                                        },
+                                    ) && selector.tag_filter.as_deref().is_none_or(
+                                        |tag| {
+                                            mob.tags.iter().any(|existing| existing == tag)
+                                                != selector.tag_negated
+                                        },
+                                    ) && {
                                         let distance = (0..3)
                                             .map(|axis| {
                                                 (mob.position[axis] - player.position[axis])
@@ -25984,6 +26017,9 @@ fn handle_chat_command(
         }
         "tag" => {
             // Vanilla /tag <targets> add|remove|list [name], op 2.
+            // Targets are players (name/@a/@p/@r/@s) and, through
+            // @e, mobs too; tags persist as the vanilla `Tags` list
+            // on both.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
             } else {
@@ -25991,49 +26027,153 @@ fn handle_chat_command(
                     (Some(target), Some(action), Some(world)) => {
                         let targets = resolve_player_selector(world, player, target)
                             .unwrap_or_default();
-                        if targets.is_empty() {
+                        let selector = parse_selector(target);
+                        let mut mobs: Vec<MobEntity> = match &selector {
+                            Some(selector) if selector.base == 'e' => world
+                                .mob_entities
+                                .all()
+                                .into_iter()
+                                .filter(|mob| {
+                                    selector.type_filter.as_deref().is_none_or(|kind| {
+                                        if selector.type_negated {
+                                            kind != mob.kind
+                                        } else {
+                                            kind == mob.kind
+                                        }
+                                    }) && selector.name_filter.as_deref().is_none_or(
+                                        |name| {
+                                            mob.custom_name.as_deref().is_some_and(
+                                                |custom| {
+                                                    custom.eq_ignore_ascii_case(name)
+                                                },
+                                            )
+                                        },
+                                    ) && selector.tag_filter.as_deref().is_none_or(
+                                        |tag| {
+                                            mob.tags
+                                                .iter()
+                                                .any(|existing| existing == tag)
+                                                != selector.tag_negated
+                                        },
+                                    ) && {
+                                        let center = [
+                                            selector.center[0]
+                                                .unwrap_or(player.position[0]),
+                                            selector.center[1]
+                                                .unwrap_or(player.position[1]),
+                                            selector.center[2]
+                                                .unwrap_or(player.position[2]),
+                                        ];
+                                        let distance = (0..3)
+                                            .map(|axis| {
+                                                (mob.position[axis] - center[axis]).powi(2)
+                                            })
+                                            .sum::<f64>()
+                                            .sqrt();
+                                        selector
+                                            .distance_min
+                                            .is_none_or(|min| distance >= min)
+                                            && selector
+                                                .distance_max
+                                                .is_none_or(|max| distance <= max)
+                                    }
+                                })
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        if let Some(selector) = &selector
+                            && selector.sort == "nearest"
+                        {
+                            mobs.sort_by(|a, b| {
+                                let dist = |mob: &MobEntity| {
+                                    (0..3)
+                                        .map(|axis| {
+                                            (mob.position[axis] - player.position[axis])
+                                                .powi(2)
+                                        })
+                                        .sum::<f64>()
+                                };
+                                dist(a).total_cmp(&dist(b))
+                            });
+                        }
+                        if let Some(limit) = selector.as_ref().and_then(|s| s.limit) {
+                            mobs.truncate(limit.saturating_sub(targets.len()));
+                        }
+                        if targets.is_empty() && mobs.is_empty() {
                             "No entity was found".to_string()
                         } else {
-                            let mut tags = world
-                                .entity_tags
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner());
                             match (action, args.get(3).copied()) {
-                                ("add", Some(tag)) => {
-                                    let mut added = 0;
-                                    for target in &targets {
-                                        let list = tags.entry(target.entity_id).or_default();
-                                        if !list.contains(&tag.to_string()) {
-                                            list.push(tag.to_string());
-                                            added += 1;
+                                ("add", Some(tag)) | ("remove", Some(tag)) => {
+                                    let add = action == "add";
+                                    let mut changed = 0;
+                                    {
+                                        let mut tags = world
+                                            .entity_tags
+                                            .lock()
+                                            .unwrap_or_else(|error| error.into_inner());
+                                        for target in &targets {
+                                            if add {
+                                                let list =
+                                                    tags.entry(target.entity_id).or_default();
+                                                if !list.contains(&tag.to_string()) {
+                                                    list.push(tag.to_string());
+                                                    changed += 1;
+                                                }
+                                            } else if let Some(list) =
+                                                tags.get_mut(&target.entity_id)
+                                                && list.contains(&tag.to_string())
+                                            {
+                                                list.retain(|existing| existing != tag);
+                                                changed += 1;
+                                            }
                                         }
                                     }
-                                    format!("Added tag '{tag}' to {added} entities")
-                                }
-                                ("remove", Some(tag)) => {
-                                    let mut removed = 0;
-                                    for target in &targets {
-                                        if let Some(list) = tags.get_mut(&target.entity_id)
-                                            && list.contains(&tag.to_string())
-                                        {
-                                            list.retain(|existing| existing != tag);
-                                            removed += 1;
+                                    for mob in &mobs {
+                                        if world.mob_entities.modify_tag(mob.id, tag, add) {
+                                            changed += 1;
+                                            world
+                                                .entity_chunks_to_save
+                                                .lock()
+                                                .unwrap_or_else(|error| error.into_inner())
+                                                .insert(entity_chunk(mob.position));
                                         }
                                     }
-                                    format!("Removed tag '{tag}' from {removed} entities")
-                                }
-                                ("list", _) => {
-                                    let first = &targets[0];
-                                    let list = tags
-                                        .get(&first.entity_id)
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    if list.is_empty() {
-                                        format!("{} has no tags", first.name)
+                                    if add {
+                                        format!("Added tag '{tag}' to {changed} entities")
                                     } else {
                                         format!(
-                                            "{} has {} tags: {}",
-                                            first.name,
+                                            "Removed tag '{tag}' from {changed} entities"
+                                        )
+                                    }
+                                }
+                                ("list", _) => {
+                                    let (name, list) = if let Some(first) = targets.first()
+                                    {
+                                        (
+                                            first.name.clone(),
+                                            world
+                                                .entity_tags
+                                                .lock()
+                                                .unwrap_or_else(|error| error.into_inner())
+                                                .get(&first.entity_id)
+                                                .cloned()
+                                                .unwrap_or_default(),
+                                        )
+                                    } else {
+                                        let first = &mobs[0];
+                                        (
+                                            first
+                                                .custom_name
+                                                .clone()
+                                                .unwrap_or_else(|| first.kind.clone()),
+                                            first.tags.clone(),
+                                        )
+                                    };
+                                    if list.is_empty() {
+                                        format!("{name} has no tags")
+                                    } else {
+                                        format!(
+                                            "{name} has {} tags: {}",
                                             list.len(),
                                             list.join(", ")
                                         )

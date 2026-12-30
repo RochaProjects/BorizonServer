@@ -77,6 +77,8 @@ pub(crate) enum RestoredEntity {
         /// Fox `Trusted` UUIDs, slot-folded (`addTrustedEntity`).
         trusted: [Option<u128>; 2],
         fox_variant: u8,
+        /// Vanilla entity tags (`Tags` string list).
+        tags: Vec<String>,
     },
 }
 
@@ -474,6 +476,16 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                     }
                     trusted
                 },
+                tags: match tag.get("Tags") {
+                    Some(Tag::List(entries)) => entries
+                        .iter()
+                        .filter_map(|entry| match entry {
+                            Tag::String(name) => name.to_string().ok(),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                },
                 body_armor: match tag
                     .get("equipment")
                     .and_then(|equipment| equipment.get("body"))
@@ -665,6 +677,23 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
     }
     if let Some(name) = &mob.custom_name {
         put(&mut tag, "CustomName", Tag::String(name.as_str().into()));
+    }
+    // Modeled tags win over the preserved compound: a removed tag
+    // must not resurrect from the raw `Tags`.
+    if let Tag::Compound(fields) = &mut tag {
+        fields.remove(&"Tags".into());
+    }
+    if !mob.tags.is_empty() {
+        put(
+            &mut tag,
+            "Tags",
+            Tag::List(
+                mob.tags
+                    .iter()
+                    .map(|tag| Tag::String(tag.as_str().into()))
+                    .collect(),
+            ),
+        );
     }
     if matches!(
         mob.kind.as_str(),
@@ -1184,10 +1213,19 @@ mod tests {
             fox_pouncing: false,
             fox_faceplanted_until: 0,
             fox_crouch_since: 0,
+            tags: vec!["marked".to_owned()],
         };
         let saved = encode_mob(&mob, Some(&raw), &nbt);
         assert_eq!(saved.get("Health"), Some(&Tag::Float(9.0f32.to_bits())));
         assert_eq!(saved.get("custom_data"), Some(&custom));
+        assert_eq!(
+            saved.get("Tags"),
+            Some(&Tag::List(vec![Tag::String("marked".into())]))
+        );
+        assert!(matches!(
+            decode(&saved, &nbt),
+            Some(RestoredEntity::Mob { tags, .. }) if tags == ["marked"]
+        ));
         assert!(matches!(
             decode(&saved, &nbt),
             Some(RestoredEntity::Mob { health, .. }) if health == 9.0

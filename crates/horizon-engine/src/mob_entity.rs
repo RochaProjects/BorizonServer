@@ -2050,6 +2050,8 @@ pub(crate) struct MobEntity {
     pub(crate) fox_pouncing: bool,
     pub(crate) fox_faceplanted_until: u64,
     pub(crate) fox_crouch_since: u64,
+    /// Vanilla entity tags (`/tag`, saved as the `Tags` list).
+    pub(crate) tags: Vec<String>,
 }
 
 /// `Fox.addTrustedEntity`: the first free slot, and once both are
@@ -2370,6 +2372,7 @@ impl MobEntityStore {
                 fox_pouncing: false,
                 fox_faceplanted_until: 0,
                 fox_crouch_since: 0,
+                tags: Vec::new(),
                 eat_until: 0,
                 interested: false,
                 wake_at: 0,
@@ -2545,6 +2548,7 @@ impl MobEntityStore {
                 fox_pouncing: false,
                 fox_faceplanted_until: 0,
                 fox_crouch_since: 0,
+                tags: Vec::new(),
                 eat_until: 0,
                 interested: false,
                 wake_at: 0,
@@ -2964,6 +2968,35 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.ignited = true;
+        }
+    }
+
+    /// Restore saved entity tags (`Tags`).
+    pub(crate) fn set_tags(&self, id: i32, tags: Vec<String>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.tags = tags;
+        }
+    }
+
+    /// `/tag add|remove` on a mob; true when the list changed.
+    pub(crate) fn modify_tag(&self, id: i32, tag: &str, add: bool) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return false;
+        };
+        if add {
+            if mob.tags.iter().any(|existing| existing == tag) {
+                false
+            } else {
+                mob.tags.push(tag.to_owned());
+                true
+            }
+        } else if mob.tags.iter().any(|existing| existing == tag) {
+            mob.tags.retain(|existing| existing != tag);
+            true
+        } else {
+            false
         }
     }
 

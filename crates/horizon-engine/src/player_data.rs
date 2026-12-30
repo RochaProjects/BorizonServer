@@ -37,6 +37,8 @@ pub(crate) struct SavedPlayer {
     pub(crate) recipes_to_display: BTreeSet<String>,
     pub(crate) advancements_done: std::collections::HashMap<String, Vec<String>>,
     pub(crate) ender_items: Vec<Option<Stack>>,
+    /// Vanilla entity tags (`Tags` string list).
+    pub(crate) tags: Vec<String>,
 }
 
 const RECIPE_BOOK_SETTING_KEYS: [(&str, &str); 4] = [
@@ -214,6 +216,16 @@ pub(crate) fn load(
         recipes_to_display: load_recipe_list(&root, "toBeDisplayed"),
         advancements_done: load_advancements(&root),
         ender_items,
+        tags: match root.get("Tags") {
+            Some(Tag::List(entries)) => entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Tag::String(name) => name.to_string().ok(),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
     }))
 }
 
@@ -497,6 +509,7 @@ pub(crate) fn save(
     recipes_to_display: &BTreeSet<String>,
     advancements_done: &std::collections::HashMap<String, Vec<String>>,
     ender_items: &[Option<Stack>],
+    tags: &[String],
 ) -> Result<(), String> {
     if position.iter().any(|value| !value.is_finite())
         || !fall_distance.is_finite()
@@ -557,6 +570,18 @@ pub(crate) fn save(
         fields.insert("EnderItems".into(), Tag::List(items));
     }
     fields.insert("Health".into(), Tag::Float(health.to_bits()));
+    if tags.is_empty() {
+        fields.remove(&JavaString::from("Tags"));
+    } else {
+        fields.insert(
+            "Tags".into(),
+            Tag::List(
+                tags.iter()
+                    .map(|tag| Tag::String(tag.as_str().into()))
+                    .collect(),
+            ),
+        );
+    }
     fields.insert(
         "Fire".into(),
         Tag::Short(fire_ticks.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16),
@@ -832,13 +857,19 @@ mod tests {
             &BTreeSet::new(),
             &Default::default(),
             &[],
+            &["marked".to_owned()],
         )
         .unwrap();
 
         let saved = read_dat(&path(&world, uuid)).unwrap().unwrap();
         assert_eq!(load_fall_distance(&saved), 4.75);
+        assert_eq!(
+            saved.get("Tags"),
+            Some(&Tag::List(vec![Tag::String("marked".into())]))
+        );
         let restored = load(&world, uuid, &item_nbt).unwrap().unwrap();
         assert_eq!(restored.fall_distance, 4.75);
+        assert_eq!(restored.tags, ["marked"]);
         fs::remove_dir_all(world).unwrap();
     }
 
@@ -885,10 +916,12 @@ mod tests {
             &BTreeSet::new(),
             &Default::default(),
             &[],
+            &[],
         )
         .unwrap();
 
         let saved = read_dat(&path(&world, uuid)).unwrap().unwrap();
+        assert_eq!(saved.get("Tags"), None);
         assert_eq!(
             saved.get("DataVersion"),
             Some(&Tag::Int(horizon_world::datafix::CURRENT))

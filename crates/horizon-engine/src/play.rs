@@ -5993,6 +5993,13 @@ impl PlayServer {
         // threats (a rabbit flees wolves and monsters, creeper included,
         // so this is not the golem's non-exploding hostile list).
         let all_players = world.player_broadcast.all();
+        // Villagers with their gossips, for golem DefendVillage steering.
+        let villager_snapshot: Vec<MobEntity> = world
+            .mob_entities
+            .all()
+            .into_iter()
+            .filter(|mob| mob.kind == "minecraft:villager")
+            .collect();
         let bees_stay = {
             let daytime = runtime
                 .dimension("minecraft:overworld")
@@ -6133,6 +6140,32 @@ impl PlayServer {
                     }
                 }
                 if definition.attacks_hostiles {
+                    // DefendVillage: chase the badly-reputed player
+                    // before hostile mobs.
+                    if let Some(player) = golem_defend_target(mob, &all_players, &villager_snapshot)
+                    {
+                        let dx = player.position[0] - mob.position[0];
+                        let dz = player.position[2] - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                        let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                        if horizontal <= 1.8 {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                jump_velocity: None,
+                                yaw,
+                                vertical_velocity: None,
+                            });
+                        }
+                        let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                            .unwrap_or(0.25)
+                            / 2.0;
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                            jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                            yaw,
+                            vertical_velocity: None,
+                        });
+                    }
                     // Iron golem: chase the nearest hostile mob inside 16
                     // blocks, otherwise fall through to passive wander.
                     let nearest = hostile_positions
@@ -9218,13 +9251,52 @@ impl PlayServer {
                 );
             }
         }
-        // Iron golems melee hostile mobs in reach (never creepers).
+        // Iron golems melee hostile mobs in reach (never creepers),
+        // and a village golem also melees its DefendVillage player.
         for golem in world.mob_entities.all() {
             if golem.attack_cooldown > 0
                 || !crate::mob_entity::definition(&golem.kind)
                     .is_some_and(|definition| definition.attacks_hostiles)
             {
                 continue;
+            }
+            {
+                let villagers: Vec<MobEntity> = world
+                    .mob_entities
+                    .all()
+                    .into_iter()
+                    .filter(|mob| mob.kind == "minecraft:villager")
+                    .collect();
+                if let Some(player) = golem_defend_target(&golem, &mob_targets, &villagers) {
+                    let dx = player.position[0] - golem.position[0];
+                    let dy = player.position[1] - golem.position[1];
+                    let dz = player.position[2] - golem.position[2];
+                    if dx * dx + dy * dy + dz * dz <= 2.8 * 2.8
+                        && world.mob_entities.try_attack(golem.id)
+                    {
+                        let damage = world
+                            .resources
+                            .entity_attribute_default(&golem.kind, "minecraft:attack_damage")
+                            .unwrap_or(15.0) as f32;
+                        let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                        world
+                            .player_broadcast
+                            .record_hurt_by(player.entity_id, golem.id);
+                        world.player_broadcast.queue_attack(
+                            player.entity_id,
+                            PendingPlayerAttack {
+                                damage,
+                                source_yaw: (-(dx as f32)).atan2(dz as f32).to_degrees(),
+                                damage_name: "minecraft:mob_attack".into(),
+                                attacker_name: None,
+                                effect: None,
+                                // The golem launch: mostly upward.
+                                knockback: [dx / horizontal * 0.4, 0.9, dz / horizontal * 0.4],
+                            },
+                        );
+                        continue;
+                    }
+                }
             }
             let target = world
                 .mob_entities
@@ -40618,6 +40690,36 @@ fn merchant_offers_packet(
 /// `Villager.getPlayerReputation`: weighted gossip sum
 /// (major_negative -5, minor_negative -1, minor_positive 1,
 /// major_positive 5, trading 1).
+/// `DefendVillageTargetGoal`: a village iron golem (not player-built)
+/// attacks a survival player on sight when a villager within its
+/// 10x8x10 box holds reputation -100 or worse for that player.
+/// Player-built golems spare players (`IronGolem.canAttack`).
+fn golem_defend_target<'a>(
+    golem: &MobEntity,
+    players: &'a [BroadcastedPlayer],
+    villagers: &[MobEntity],
+) -> Option<&'a BroadcastedPlayer> {
+    if golem.kind != "minecraft:iron_golem" || golem.player_created {
+        return None;
+    }
+    players
+        .iter()
+        .filter(|player| !matches!(player.game_mode, 1 | 3))
+        .filter(|player| {
+            (player.position[0] - golem.position[0]).abs() <= 10.0
+                && (player.position[1] - golem.position[1]).abs() <= 8.0
+                && (player.position[2] - golem.position[2]).abs() <= 10.0
+        })
+        .find(|player| {
+            villagers.iter().any(|villager| {
+                (villager.position[0] - golem.position[0]).abs() <= 10.0
+                    && (villager.position[1] - golem.position[1]).abs() <= 8.0
+                    && (villager.position[2] - golem.position[2]).abs() <= 10.0
+                    && villager_reputation(villager, &player.name) <= -100
+            })
+        })
+}
+
 fn villager_reputation(mob: &MobEntity, player_name: &str) -> i32 {
     const WEIGHTS: [i32; 5] = [-5, -1, 1, 5, 1];
     mob.gossips

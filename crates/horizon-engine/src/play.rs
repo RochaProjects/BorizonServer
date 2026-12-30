@@ -29085,7 +29085,7 @@ fn handle_chat_command(
                                     player.position[2]
                                 ),
                             }
-                        } else if target.starts_with("@e") {
+                        } else if target.starts_with("@e") || target.starts_with("@n") {
                             match resolve_mob_selector(world, player.position, target)
                                 .into_iter()
                                 .next()
@@ -29124,6 +29124,24 @@ fn handle_chat_command(
                                         "{} has the following entity data: \"{}\"",
                                         mob.kind, mob.kind
                                     ),
+                                    Some("Tags") => format!(
+                                        "{} has the following entity data: [{}]",
+                                        mob.kind,
+                                        mob.tags
+                                            .iter()
+                                            .map(|tag| format!("\"{tag}\""))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    ),
+                                    Some("CustomName") => match &mob.custom_name {
+                                        Some(name) => format!(
+                                            "{} has the following entity data: \"{name}\"",
+                                            mob.kind
+                                        ),
+                                        None => {
+                                            "Found no elements matching the path".to_string()
+                                        }
+                                    },
                                     _ => format!(
                                         "{} has the following entity data: {{Health: {}f, Pos: [{}, {}, {}]}}",
                                         mob.kind,
@@ -29170,11 +29188,19 @@ fn handle_chat_command(
                                     Some(fields) => {
                                         let path = args.get(6).copied();
                                         match path.and_then(|path| {
-                                            fields
-                                                .get(&horizon_world::nbt::JavaString::from(path))
+                                            parse_nbt_path(path).and_then(|segments| {
+                                                nbt_get_path(
+                                                    &horizon_world::nbt::Tag::Compound(
+                                                        fields.clone(),
+                                                    ),
+                                                    &segments,
+                                                )
+                                                .cloned()
+                                            })
                                         }) {
                                             Some(value) => format!(
-                                                "Block at {at:?} has the following block data: {value:?}"
+                                                "Block at {at:?} has the following block data: {}",
+                                                format_snbt(&value)
                                             ),
                                             None if path.is_some() => {
                                                 "Found no elements matching the path".to_string()

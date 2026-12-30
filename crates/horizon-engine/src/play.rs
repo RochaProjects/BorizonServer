@@ -155,6 +155,8 @@ pub(crate) struct PreparedPlayWorld {
     spawner_delays: Mutex<HashMap<[i32; 3], i32>>,
     /// Trial spawner waves by block position.
     trial_spawners: Mutex<HashMap<[i32; 3], TrialSpawnerState>>,
+    /// Vault fail/reject sound throttle (15 ticks) by position.
+    vault_sound_until: Mutex<HashMap<[i32; 3], u64>>,
     /// Campfire cooking: position -> (raw item, ready game tick).
     campfire_cooking: Mutex<HashMap<[i32; 3], Vec<(String, i64)>>>,
     /// Primed TNT: (position, explode game tick).
@@ -13860,6 +13862,7 @@ impl PreparedPlayWorld {
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
             trial_spawners: Mutex::new(HashMap::new()),
+            vault_sound_until: Mutex::new(HashMap::new()),
             campfire_cooking: Mutex::new(HashMap::new()),
             primed_tnt: Mutex::new(Vec::new()),
             furnaces: Mutex::new(HashMap::new()),
@@ -37229,22 +37232,41 @@ fn process_use_item_on(
                     .unwrap_or_default();
                 (table, rewarded)
             };
+            // Fail/reject sounds throttle to one per 15 ticks.
+            let vault_sound_ready = {
+                let now = runtime.game_time() as u64;
+                let mut until = world
+                    .vault_sound_until
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let entry = until.entry([pos.x, pos.y, pos.z]).or_insert(0);
+                if now >= *entry {
+                    *entry = now + 15;
+                    true
+                } else {
+                    false
+                }
+            };
             if rewarded.contains(&player.uuid) {
-                world.publish_named_sound(
-                    at,
-                    "minecraft:block.vault.reject_rewarded_player",
-                    1.0,
-                    1.0,
-                )?;
+                if vault_sound_ready {
+                    world.publish_named_sound(
+                        at,
+                        "minecraft:block.vault.reject_rewarded_player",
+                        1.0,
+                        1.0,
+                    )?;
+                }
                 return Ok(());
             }
             let Some(table) = table else {
-                world.publish_named_sound(
-                    at,
-                    "minecraft:block.vault.insert_item_fail",
-                    1.0,
-                    1.0,
-                )?;
+                if vault_sound_ready {
+                    world.publish_named_sound(
+                        at,
+                        "minecraft:block.vault.insert_item_fail",
+                        1.0,
+                        1.0,
+                    )?;
+                }
                 return Ok(());
             };
             let biome = {
@@ -54146,6 +54168,7 @@ mod tests {
             forced_chunks: Mutex::new(HashSet::new()),
             spawner_delays: Mutex::new(HashMap::new()),
             trial_spawners: Mutex::new(HashMap::new()),
+            vault_sound_until: Mutex::new(HashMap::new()),
             campfire_cooking: Mutex::new(HashMap::new()),
             primed_tnt: Mutex::new(Vec::new()),
             furnaces: Mutex::new(HashMap::new()),

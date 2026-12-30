@@ -22874,6 +22874,25 @@ fn resolve_player_selector(
     Some(candidates)
 }
 
+/// Whether an argument names command targets: a selector, or a
+/// plain online player name (vanilla accepts both wherever a
+/// targets argument goes). Handlers with a self form (`/give
+/// <item>`, `/clear <item>`, `/effect give <effect>`) use this to
+/// tell the targets form from the self form; a name that is not
+/// online is not a target, so the self form still parses.
+fn is_player_target_arg(
+    world: Option<&PreparedPlayWorld>,
+    player: &PlayerSession,
+    arg: &str,
+) -> bool {
+    parse_selector(arg).is_some()
+        || world.is_some_and(|world| {
+            !resolve_player_selector(world, player, arg)
+                .unwrap_or_default()
+                .is_empty()
+        })
+}
+
 /// Minimal unsigned command surface until the vanilla command tree is
 /// ported: known commands answer, unknown ones get the vanilla-style
 /// error, and no command packet may end the PLAY session. Write commands
@@ -23007,9 +23026,6 @@ const COMMAND_NO_ARGS: &[&str] = &[
 const COMMAND_TYPED_ARGS: &[(&str, &[(&str, i32, &[u8])])] = &[
     // minecraft:entity, multiple, any entity.
     ("kill", &[("targets", 6, &[0])]),
-    // Self form: minecraft:item_stack, then brigadier:integer >= 1
-    // (flags byte: min present; i32 big-endian).
-    ("give", &[("item", 14, &[]), ("count", 3, &[1, 0, 0, 0, 1])]),
     // minecraft:entity (players only), minecraft:item_predicate,
     // brigadier:integer >= 0.
     (
@@ -23224,6 +23240,24 @@ const EFFECT_CLEAR: &[CommandSpec] = &[
 ];
 
 const GAMEMODE_TARGETS: &[CommandSpec] = &[CmdArg("targets", 6, &[2], &[])];
+/// /give: vanilla <targets> <item> [count] plus the implemented
+/// self form <item> [count] (minecraft:item_stack = 14, count is
+/// brigadier:integer >= 1).
+const GIVE_ITEM: &[CommandSpec] = &[CmdArg(
+    "item",
+    14,
+    &[],
+    &[CmdArg("count", 3, &[1, 0, 0, 0, 1], &[])],
+)];
+const GIVE_TREE: &[CommandSpec] = &[
+    CmdArg("targets", 6, &[2], GIVE_ITEM),
+    CmdArg(
+        "item",
+        14,
+        &[],
+        &[CmdArg("count", 3, &[1, 0, 0, 0, 1], &[])],
+    ),
+];
 /// Mode literals plus the implemented numeric form (integer 0..=3).
 const DIFFICULTY_TREE: &[CommandSpec] = &[
     CmdLit("peaceful", &[]),
@@ -23558,6 +23592,7 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
     ("difficulty", DIFFICULTY_TREE),
     ("gamemode", GAMEMODE_TREE),
     ("defaultgamemode", DEFAULTGAMEMODE_TREE),
+    ("give", GIVE_TREE),
     ("xp", XP_TREE),
     ("experience", XP_TREE),
     (
@@ -25137,7 +25172,11 @@ fn handle_chat_command(
                 }
             }
         }
-        "give" if args.get(1).is_some_and(|arg| parse_selector(arg).is_some()) => {
+        "give"
+            if args
+                .get(1)
+                .is_some_and(|arg| is_player_target_arg(world, player, arg)) =>
+        {
             // Vanilla /give <targets> <item> [count], operator level 2.
             let item = args.get(2).map(|item| {
                 if item.contains(':') {
@@ -25264,7 +25303,9 @@ fn handle_chat_command(
                     )
                     .map_err(|error| format!("sync inventory after /clear: {error}"))?;
                 format!("Removed {removed} items from player {player_name}")
-            } else if args.get(1).is_some_and(|arg| parse_selector(arg).is_some())
+            } else if args
+                .get(1)
+                .is_some_and(|arg| is_player_target_arg(world, player, arg))
                 && world.is_some()
             {
                 let world = world.expect("checked above");
@@ -25360,14 +25401,9 @@ fn handle_chat_command(
             // convenience. Add/set require operator level 2.
             let verb = args.get(1).copied();
             // Target may be a selector or a plain online player name.
-            let target_arg = args.get(2).is_some_and(|arg| {
-                parse_selector(arg).is_some()
-                    || world.is_some_and(|world| {
-                        !resolve_player_selector(world, player, arg)
-                            .unwrap_or_default()
-                            .is_empty()
-                    })
-            });
+            let target_arg = args
+                .get(2)
+                .is_some_and(|arg| is_player_target_arg(world, player, arg));
             if matches!(verb, Some("add" | "set")) && permission < 2 {
                 "You do not have permission to use this command".to_string()
             } else if matches!(verb, Some("add" | "set")) && target_arg && world.is_some()
@@ -25509,7 +25545,7 @@ fn handle_chat_command(
             } else if matches!(args.get(1).copied(), Some("give" | "clear"))
                 && args
                     .get(2)
-                    .is_some_and(|arg| parse_selector(arg).is_some())
+                    .is_some_and(|arg| is_player_target_arg(world, player, arg))
                 && world.is_some()
             {
                 // Selector form: /effect give <targets> <effect>
@@ -49351,13 +49387,20 @@ mod tests {
                 assert!(tree.nodes[*grandchild as usize].executable);
             }
         }
-        // Typed chain: /give <item_stack> [integer >= 1].
+        // /give branches: vanilla <targets> <item> [count] and the
+        // self form <item> [count].
         let give = by_name("give");
-        assert_eq!(give.children.len(), 1);
-        let item = &tree.nodes[give.children[0] as usize];
+        assert_eq!(give.children.len(), 2);
+        let targets = &tree.nodes[give.children[0] as usize];
+        assert_eq!(targets.name, "targets");
+        assert_eq!(targets.parser, Some((6, vec![2])));
+        let item = &tree.nodes[targets.children[0] as usize];
         assert_eq!(item.parser, Some((14, Vec::new())));
         let count = &tree.nodes[item.children[0] as usize];
         assert_eq!(count.parser, Some((3, vec![1, 0, 0, 0, 1])));
+        let self_item = &tree.nodes[give.children[1] as usize];
+        assert_eq!(self_item.name, "item");
+        assert_eq!(self_item.parser, Some((14, Vec::new())));
         // Resource parser carries its registry name.
         let summon = by_name("summon");
         let entity = &tree.nodes[summon.children[0] as usize];

@@ -30289,36 +30289,102 @@ fn handle_chat_command(
             }
         }
         "spreadplayers" => {
-            // Vanilla /spreadplayers <x> <z> <spread> <maxRange> <targets>;
-            // self form teleports to a random spot in range.
+            // Vanilla /spreadplayers <x> <z> <spreadDistance>
+            // <maxRange> [under <maxHeight>] <targets>: each target
+            // lands on the surface at a random spot in range, at
+            // least spreadDistance from the others when possible.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
             } else {
-                let parsed: Option<Vec<f64>> = args
+                let coords: Option<Vec<f64>> = args
                     .get(1..5)
-                    .map(|coords| coords.iter().map(|arg| arg.parse().ok()).collect())
+                    .map(|words| words.iter().map(|arg| arg.parse().ok()).collect())
                     .unwrap_or_default();
-                match (parsed, world) {
-                    (Some(coords), Some(world)) if coords.len() == 4 => {
-                        let (roll_x, roll_z) = {
-                            let mut random = world
-                                .loot_random
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner());
-                            (random.next_double(), random.next_double())
-                        };
-                        let range = coords[3].max(1.0);
-                        let position = [
-                            coords[0] + (roll_x * 2.0 - 1.0) * range,
-                            player.position[1] + 16.0,
-                            coords[1] + (roll_z * 2.0 - 1.0) * range,
-                        ];
-                        player.send_correction(writer, position)?;
-                        format!(
-                            "Spread {player_name} to {}, {}",
-                            position[0].floor() as i32,
-                            position[2].floor() as i32
-                        )
+                let target_arg = if args.get(5).copied() == Some("under") {
+                    args.get(7).copied()
+                } else {
+                    args.get(5).copied()
+                };
+                match (coords, target_arg, world) {
+                    (Some(coords), Some(target), Some(world)) if coords.len() == 4 => {
+                        let targets =
+                            resolve_player_selector(world, player, target).unwrap_or_default();
+                        if targets.is_empty() {
+                            "No entity was found".to_string()
+                        } else {
+                            let spread = coords[2].max(0.0);
+                            let range = coords[3].max(1.0);
+                            let mut placed: Vec<[f64; 3]> = Vec::new();
+                            for target_player in &targets {
+                                let mut chosen = None;
+                                for _ in 0..32 {
+                                    let (roll_x, roll_z) = {
+                                        let mut random = world
+                                            .loot_random
+                                            .lock()
+                                            .unwrap_or_else(|error| error.into_inner());
+                                        (random.next_double(), random.next_double())
+                                    };
+                                    let x = coords[0] + (roll_x * 2.0 - 1.0) * range;
+                                    let z = coords[1] + (roll_z * 2.0 - 1.0) * range;
+                                    if placed.iter().all(|other| {
+                                        (other[0] - x).powi(2) + (other[2] - z).powi(2)
+                                            >= spread * spread
+                                    }) {
+                                        chosen = Some([x, z]);
+                                        break;
+                                    }
+                                    chosen.get_or_insert([x, z]);
+                                }
+                                let [x, z] = chosen.unwrap_or([coords[0], coords[1]]);
+                                // Land on the surface when the column
+                                // is loaded; otherwise drop from above.
+                                let surface_y = {
+                                    let runtime = world
+                                        .runtime
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    runtime
+                                        .dimension("minecraft:overworld")
+                                        .and_then(|dimension| {
+                                            let resident = dimension.resident();
+                                            let bx = x.floor() as i32;
+                                            let bz = z.floor() as i32;
+                                            if !resident
+                                                .level()
+                                                .is_loaded(BlockPos::new(bx, 64, bz))
+                                            {
+                                                return None;
+                                            }
+                                            (0..=320).rev().find_map(|y| {
+                                                let pos = BlockPos::new(bx, y, bz);
+                                                let state = world
+                                                    .resources
+                                                    .registry
+                                                    .state(resident.level().block_state(pos))?;
+                                                (state.name != "minecraft:air"
+                                                    && state.name != "minecraft:cave_air")
+                                                    .then_some(f64::from(y) + 1.0)
+                                            })
+                                        })
+                                };
+                                let position = [
+                                    x,
+                                    surface_y.unwrap_or(player.position[1] + 16.0),
+                                    z,
+                                ];
+                                placed.push(position);
+                                if target_player.entity_id == player.entity_id {
+                                    player.send_correction(writer, position)?;
+                                } else {
+                                    world.player_broadcast.queue_action(
+                                        target_player.entity_id,
+                                        PendingPlayerAction::Teleport(position),
+                                    );
+                                }
+                            }
+                            format!("Spread {} players", targets.len())
+                        }
                     }
                     _ => "Unknown or incomplete command: /spreadplayers".to_string(),
                 }

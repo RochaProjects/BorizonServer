@@ -34879,58 +34879,137 @@ fn process_use_item_on(
     }
     // VaultBlock.useItemOn: a trial key (ominous key for the
     // ominous vault) ejects the config loot table's items and is
-    // consumed. Per-player rewarded tracking is not modelled.
+    // consumed, once per player: `server_data.rewarded_players`
+    // (oldest first, capped at 128 like
+    // `VaultServerData.MAX_REWARD_PLAYERS`) refuses a rewarded
+    // player with the reject sound and keeps their key.
     if matches!(
         held_item.as_deref(),
         Some("minecraft:trial_key" | "minecraft:ominous_trial_key")
     ) && let Some(state) = block_state_at(world, &runtime, pos)
         && state.name == "minecraft:vault"
     {
-        use horizon_world::nbt::{JavaString, Tag};
+        use horizon_world::nbt::{Compound, JavaString, Tag};
         let ominous = state
             .properties
             .get("ominous")
             .is_some_and(|value| value == "true");
         let key_matches = ominous == (held_item.as_deref() == Some("minecraft:ominous_trial_key"));
         if key_matches {
-            let table = {
-                let dimension = runtime
-                    .dimension("minecraft:overworld")
-                    .expect("the PLAY Overworld is registered");
-                let entity = hive_block_entity(dimension, pos);
-                entity.as_ref().and_then(|entity| {
-                    let config = entity.get(&JavaString::from("config"))?;
-                    match config.get("loot_table")? {
-                        Tag::String(table) => Some(table.to_string_lossy()),
-                        _ => None,
-                    }
-                })
-            };
             let at = [
                 f64::from(pos.x) + 0.5,
                 f64::from(pos.y) + 1.0,
                 f64::from(pos.z) + 0.5,
             ];
-            if let Some(table) = &table {
-                let biome = {
-                    let dimension = runtime.dimension("minecraft:overworld");
-                    biome_name_at(dimension, pos)
-                };
-                let filled = world
-                    .resources
-                    .loot
-                    .fill(table, 0, 27, Some(biome.as_str()));
-                for drop in filled.into_iter().flatten() {
-                    if let Ok(stack) = block_loot_stack(&drop, world, at) {
-                        let _ = world.item_entities.spawn(stack, at, [0.0, 0.3, 0.0]);
+            let (table, rewarded) = {
+                let dimension = runtime
+                    .dimension("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered");
+                let entity = hive_block_entity(dimension, pos);
+                let table = entity.as_ref().and_then(|entity| {
+                    let config = entity.get(&JavaString::from("config"))?;
+                    match config.get("loot_table")? {
+                        Tag::String(table) => Some(table.to_string_lossy()),
+                        _ => None,
                     }
+                });
+                let rewarded: Vec<u128> = entity
+                    .as_ref()
+                    .and_then(|entity| entity.get(&JavaString::from("server_data")))
+                    .and_then(|data| data.get("rewarded_players"))
+                    .map(|list| match list {
+                        Tag::List(entries) => entries
+                            .iter()
+                            .filter_map(|entry| {
+                                crate::entity_persistence::uuid_from_tag(Some(entry))
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    })
+                    .unwrap_or_default();
+                (table, rewarded)
+            };
+            if rewarded.contains(&player.uuid) {
+                world.publish_named_sound(
+                    at,
+                    "minecraft:block.vault.reject_rewarded_player",
+                    1.0,
+                    1.0,
+                )?;
+                return Ok(());
+            }
+            let Some(table) = table else {
+                world.publish_named_sound(
+                    at,
+                    "minecraft:block.vault.insert_item_fail",
+                    1.0,
+                    1.0,
+                )?;
+                return Ok(());
+            };
+            let biome = {
+                let dimension = runtime.dimension("minecraft:overworld");
+                biome_name_at(dimension, pos)
+            };
+            let filled = world
+                .resources
+                .loot
+                .fill(&table, 0, 27, Some(biome.as_str()));
+            let mut ejected = 0;
+            for drop in filled.into_iter().flatten() {
+                if let Ok(stack) = block_loot_stack(&drop, world, at) {
+                    let _ = world.item_entities.spawn(stack, at, [0.0, 0.3, 0.0]);
+                    ejected += 1;
                 }
-                player.pending_advancement_triggers.push((
-                    "minecraft:player_generates_container_loot",
-                    Some(table.clone()),
-                    None,
-                    false,
-                ));
+            }
+            if ejected == 0 {
+                // An empty roll takes no key, like tryInsertKey.
+                return Ok(());
+            }
+            player.pending_advancement_triggers.push((
+                "minecraft:player_generates_container_loot",
+                Some(table.clone()),
+                None,
+                false,
+            ));
+            // addToRewardedPlayers, persisted in the block entity.
+            {
+                let dimension = runtime
+                    .dimension_mut("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered");
+                if let Some(mut entity) = hive_block_entity(dimension, pos) {
+                    let mut rewarded = rewarded;
+                    rewarded.push(player.uuid);
+                    while rewarded.len() > 128 {
+                        rewarded.remove(0);
+                    }
+                    let mut server_data = match entity.get(&JavaString::from("server_data")) {
+                        Some(Tag::Compound(fields)) => fields.clone(),
+                        _ => Compound::new(),
+                    };
+                    server_data.insert(
+                        JavaString::from("rewarded_players"),
+                        Tag::List(
+                            rewarded
+                                .iter()
+                                .map(|uuid| {
+                                    Tag::IntArray(
+                                        uuid.to_be_bytes()
+                                            .chunks_exact(4)
+                                            .map(|chunk| {
+                                                i32::from_be_bytes(
+                                                    chunk.try_into().expect("4 bytes"),
+                                                )
+                                            })
+                                            .collect(),
+                                    )
+                                })
+                                .collect(),
+                        ),
+                    );
+                    entity.insert(JavaString::from("server_data"), Tag::Compound(server_data));
+                    let _ = dimension.update_block_entities(pos.chunk(), [(pos, Some(entity))]);
+                }
             }
             world.publish_named_sound(at, "minecraft:block.vault.insert_item", 1.0, 1.0)?;
             if player.game_mode != 1 {

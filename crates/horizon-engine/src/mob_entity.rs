@@ -1933,6 +1933,10 @@ pub(crate) struct MobEntity {
     pub(crate) peek_until: u64,
     /// Warden anger 0..=150 (angry at 80). Runtime only.
     pub(crate) anger: i32,
+    /// Wither `invulnerableTicks` (`Invul`): the 220-tick charge after
+    /// a pattern build, healing 10 every 10 ticks and ending in the
+    /// spawn explosion. Persisted.
+    pub(crate) wither_invuln_ticks: i32,
     /// Witch drinking: kind (1 healing, 2 fire resistance,
     /// 3 water breathing) and finish tick. Runtime only.
     pub(crate) drink_kind: u8,
@@ -2443,6 +2447,7 @@ impl MobEntityStore {
                 peek: 0,
                 peek_until: 0,
                 anger: 0,
+                wither_invuln_ticks: 0,
                 drink_kind: 0,
                 drink_until: 0,
                 speed_until: 0,
@@ -2625,6 +2630,7 @@ impl MobEntityStore {
                 peek: 0,
                 peek_until: 0,
                 anger: 0,
+                wither_invuln_ticks: 0,
                 drink_kind: 0,
                 drink_until: 0,
                 speed_until: 0,
@@ -2700,6 +2706,12 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         let mob = store.mobs.get_mut(&id)?;
         if mob.health <= 0.0 {
+            return None;
+        }
+        // `WitherBoss.hurtServer`: nothing lands while charging
+        // (bypasses-invulnerability sources like /kill remove the mob
+        // directly and never reach this path).
+        if mob.kind == "minecraft:wither" && mob.wither_invuln_ticks > 0 {
             return None;
         }
         let applied = if mob.invulnerable_time > 10 {
@@ -2798,6 +2810,41 @@ impl MobEntityStore {
             mob.patrol_leader = true;
             mob.persistent = true;
         }
+    }
+
+    /// `WitherBoss.makeInvulnerable`: a third of its health, charging
+    /// for 220 ticks. Only the block-pattern build calls this; a plain
+    /// `/summon minecraft:wither` spawns charged-up, as vanilla.
+    pub(crate) fn make_wither_invulnerable(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.wither_invuln_ticks = 220;
+            mob.health = mob.max_health / 3.0;
+        }
+    }
+
+    pub(crate) fn set_wither_invuln_ticks(&self, id: i32, ticks: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.wither_invuln_ticks = ticks.max(0);
+        }
+    }
+
+    /// One charge tick: counts down, heals 10 every 10 age ticks, and
+    /// reports the tick the charge ends (the caller explodes it).
+    pub(crate) fn tick_wither_charge(&self, id: i32) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return false;
+        };
+        if mob.wither_invuln_ticks <= 0 {
+            return false;
+        }
+        mob.wither_invuln_ticks -= 1;
+        if mob.age_ticks % 10 == 0 {
+            mob.health = (mob.health + 10.0).min(mob.max_health);
+        }
+        mob.wither_invuln_ticks == 0
     }
 
     pub(crate) fn set_player_created(&self, id: i32) {
@@ -4227,6 +4274,10 @@ impl MobEntityStore {
                 }
                 yaw = steer.yaw;
             }
+            // `WitherDoNothingGoal`: a charging wither does not move.
+            if snapshot.kind == "minecraft:wither" && snapshot.wither_invuln_ticks > 0 {
+                velocity = [0.0; 3];
+            }
             // Witch drinking stands still (SPEED_MODIFIER_DRINKING
             // -0.25 on a 0.25 base); swiftness multiplies by 1.2.
             if snapshot.kind == "minecraft:witch" {
@@ -4484,6 +4535,25 @@ mod tests {
         // Stronger hit applies only the excess over the previous hit.
         let excess = store.hurt(id, 8.0, [0.0; 3]).expect("excess hit");
         assert_eq!(excess.health, 12.0);
+    }
+
+    #[test]
+    fn wither_charge_heals_refuses_hits_and_ends_at_220() {
+        let store = MobEntityStore::default();
+        let id = store.spawn(WITHER, [0.5, 64.0, 0.5], 0.0, 300.0).unwrap();
+        store.make_wither_invulnerable(id);
+        let mob = store.get(id).expect("wither");
+        assert_eq!(mob.health, 100.0);
+        assert_eq!(mob.wither_invuln_ticks, 220);
+        assert!(store.hurt(id, 50.0, [0.0; 3]).is_none());
+        for _ in 0..219 {
+            assert!(!store.tick_wither_charge(id));
+        }
+        assert!(store.tick_wither_charge(id));
+        let mob = store.get(id).expect("wither");
+        assert_eq!(mob.wither_invuln_ticks, 0);
+        assert_eq!(mob.health, 300.0);
+        assert!(store.hurt(id, 50.0, [0.0; 3]).is_some());
     }
 
     #[test]

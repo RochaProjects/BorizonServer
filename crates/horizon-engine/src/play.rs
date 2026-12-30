@@ -1998,6 +1998,7 @@ fn load_runtime_entity_chunk(
                 body_armor,
                 trusted,
                 fox_variant,
+                wither_invuln_ticks,
                 tags,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
@@ -2023,6 +2024,11 @@ fn load_runtime_entity_chunk(
                         }
                         if fox_variant != 0 {
                             stores.mob_entities.set_fox_variant(id, fox_variant);
+                        }
+                        if wither_invuln_ticks > 0 {
+                            stores
+                                .mob_entities
+                                .set_wither_invuln_ticks(id, wither_invuln_ticks);
                         }
                         if matches!(kind.as_str(), "minecraft:llama" | "minecraft:trader_llama") {
                             stores
@@ -9452,6 +9458,9 @@ impl PlayServer {
                 mob.kind.as_str(),
                 "minecraft:wither" | "minecraft:ender_dragon"
             );
+            if mob.kind == "minecraft:wither" && mob.wither_invuln_ticks > 0 {
+                continue;
+            }
             if !trident_drowned
                 && !boss_shooter
                 && !crate::mob_entity::definition(&mob.kind)
@@ -10008,9 +10017,11 @@ impl PlayServer {
                 }
             }
         }
-        // Wither regeneration: 1 health per second.
+        // Wither regeneration: 1 health per second once charged (the
+        // charge itself heals 10 every 10 ticks in its own tick).
         for mob in world.mob_entities.all() {
             if mob.kind == "minecraft:wither"
+                && mob.wither_invuln_ticks == 0
                 && mob.age_ticks % 20 == 0
                 && mob.health < mob.max_health
             {
@@ -10692,6 +10703,7 @@ impl PlayServer {
                             radius,
                             0,
                             projectile.kind == "minecraft:wind_charge",
+                            None,
                             &|cell| {
                                 let level = resident.level();
                                 let pos = BlockPos::new(cell[0], cell[1], cell[2]);
@@ -10754,6 +10766,7 @@ impl PlayServer {
                         radius,
                         0,
                         projectile.kind == "minecraft:wind_charge",
+                        None,
                         &|cell| {
                             let level = resident.level();
                             let pos = BlockPos::new(cell[0], cell[1], cell[2]);
@@ -13975,6 +13988,7 @@ impl PlayServer {
                         explosion.power,
                         doomed.len() as i32,
                         false,
+                        None,
                         &|cell| {
                             let level = runtime
                                 .dimension("minecraft:overworld")
@@ -13995,6 +14009,86 @@ impl PlayServer {
                     )?;
                     explosion_doomed.extend(doomed);
                 }
+            }
+        }
+        // Wither charge (`customServerAiStep`): 220 invulnerable
+        // ticks healing 10 every 10, ending in the power-7 spawn
+        // explosion at eye height (the wither itself is the source
+        // and takes none of it) plus the global spawn sound.
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:wither" || mob.wither_invuln_ticks <= 0 {
+                continue;
+            }
+            if !world.mob_entities.tick_wither_charge(mob.id) {
+                continue;
+            }
+            let mut doomed = Vec::new();
+            if runtime.game_rules().bool("mob_griefing") {
+                let center = [
+                    mob.position[0].floor() as i32,
+                    mob.position[1].floor() as i32,
+                    mob.position[2].floor() as i32,
+                ];
+                let level = runtime
+                    .dimension("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident()
+                    .level();
+                for dx in -7..=7 {
+                    for dy in -7..=7 {
+                        for dz in -7..=7 {
+                            let pos = BlockPos::new(center[0] + dx, center[1] + dy, center[2] + dz);
+                            if !level.is_loaded(pos) {
+                                continue;
+                            }
+                            let dist = ((dx * dx + dy * dy + dz * dz) as f64).sqrt();
+                            let hardness = world
+                                .resources
+                                .behaviours
+                                .facts(level.block_state(pos))
+                                .hardness;
+                            if hardness >= 0.0 && dist <= 7.0 * (1.0 - f64::from(hardness) / 12.0) {
+                                doomed.push(pos);
+                            }
+                        }
+                    }
+                }
+            }
+            let eye = [mob.position[0], mob.position[1] + 2.5, mob.position[2]];
+            explode_at(
+                world,
+                &mob_targets,
+                eye,
+                7.0,
+                doomed.len() as i32,
+                false,
+                Some(mob.id),
+                &|cell| {
+                    let level = runtime
+                        .dimension("minecraft:overworld")
+                        .expect("the PLAY Overworld is registered")
+                        .resident()
+                        .level();
+                    let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                    level.is_loaded(pos)
+                        && world
+                            .resources
+                            .behaviours
+                            .facts(level.block_state(pos))
+                            .flags
+                            & state_flags::FULL_COLLISION
+                            != 0
+                },
+                &mut deferred_mob_loot,
+            )?;
+            explosion_doomed.extend(doomed);
+            if mob.custom_name.is_none() {
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.wither.spawn",
+                    1.0,
+                    1.0,
+                )?;
             }
         }
         if !explosion_doomed.is_empty() {
@@ -39367,9 +39461,10 @@ fn is_hive_block(name: &str) -> bool {
 /// event 2001 each), spawns the mob and queues `summoned_entity` for
 /// every player within reach of its box (5 for golems, 50 for the
 /// wither). Player placement and dispenser head placement both run
-/// this (the dispenser passes no placer). Approximation, declared in
-/// the coverage matrix: the wither spawns at full health without its
-/// invulnerable growth phase.
+/// this (the dispenser passes no placer). A built wither starts its
+/// 220-tick invulnerable charge at a third of its health
+/// (`makeInvulnerable`); the charge tick ends it with the spawn
+/// explosion.
 fn check_pattern_spawn(
     world: &PreparedPlayWorld,
     runtime: &mut LocalWorldRuntime<'static>,
@@ -39591,6 +39686,9 @@ fn check_pattern_spawn(
     world.mob_entities.set_persistent(id);
     if kind == "minecraft:iron_golem" {
         world.mob_entities.set_player_created(id);
+    }
+    if kind == "minecraft:wither" {
+        world.mob_entities.make_wither_invulnerable(id);
     }
     if kind == "minecraft:copper_golem" && weather > 0 {
         world.mob_entities.set_wool_color(id, weather);
@@ -49413,6 +49511,7 @@ fn explode_at(
     radius: f64,
     block_count: i32,
     wind: bool,
+    exclude_mob: Option<i32>,
     is_solid: &dyn Fn([i32; 3]) -> bool,
     deferred_mob_loot: &mut Vec<(String, [f64; 3], f64, Vec<String>, Vec<Stack>)>,
 ) -> Result<(), String> {
@@ -49452,6 +49551,9 @@ fn explode_at(
         }
     }
     for mob in world.mob_entities.all() {
+        if Some(mob.id) == exclude_mob {
+            continue;
+        }
         let distance = (0..3)
             .map(|axis| (mob.position[axis] - position[axis]).powi(2))
             .sum::<f64>()

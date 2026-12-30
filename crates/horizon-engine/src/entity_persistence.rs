@@ -83,6 +83,8 @@ pub(crate) enum RestoredEntity {
         /// Fox `Trusted` UUIDs, slot-folded (`addTrustedEntity`).
         trusted: [Option<u128>; 2],
         fox_variant: u8,
+        /// Wither `Invul` charge ticks remaining.
+        wither_invuln_ticks: i32,
         /// Vanilla entity tags (`Tags` string list).
         tags: Vec<String>,
     },
@@ -594,6 +596,9 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                     }
                     trusted
                 },
+                wither_invuln_ticks: number(tag.get("Invul"))
+                    .map(|value| value.clamp(0, 220) as i32)
+                    .unwrap_or(0),
                 tags: match tag.get("Tags") {
                     Some(Tag::List(entries)) => entries
                         .iter()
@@ -989,6 +994,9 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
         put(&mut tag, "OwnerName", Tag::String(owner.as_str().into()));
         put(&mut tag, "Sitting", Tag::Byte(i8::from(mob.sitting)));
     }
+    if mob.kind == "minecraft:wither" {
+        put(&mut tag, "Invul", Tag::Int(mob.wither_invuln_ticks));
+    }
     if mob.kind == "minecraft:fox" {
         // `Fox.addAdditionalSaveData`: the trusted UUIDs as a list
         // of int arrays (`TRUSTED_LIST_CODEC`); modeled state wins
@@ -1368,6 +1376,7 @@ mod tests {
             peek: 0,
             peek_until: 0,
             anger: 0,
+            wither_invuln_ticks: 0,
             drink_kind: 0,
             drink_until: 0,
             speed_until: 0,

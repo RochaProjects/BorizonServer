@@ -10744,7 +10744,24 @@ impl PlayServer {
                 if !inside {
                     continue;
                 }
-                let damage = if projectile.kind == "minecraft:snowball" {
+                // `WitherBoss.hurtServer`: a powered wither (at or
+                // below half health) refuses arrows and direct wind
+                // charges, and no undead (`#wither_friends`) hurts it.
+                let wither_shielded = mob.kind == "minecraft:wither"
+                    && ((mob.health <= mob.max_health / 2.0
+                        && matches!(
+                            projectile.kind.as_str(),
+                            "minecraft:arrow"
+                                | "minecraft:spectral_arrow"
+                                | "minecraft:wind_charge"
+                        ))
+                        || world
+                            .mob_entities
+                            .get(projectile.owner_id)
+                            .is_some_and(|owner| crate::mob_entity::is_wither_friend(&owner.kind)));
+                let damage = if wither_shielded {
+                    0.0
+                } else if projectile.kind == "minecraft:snowball" {
                     if mob.kind == "minecraft:blaze" {
                         3.0
                     } else {
@@ -14086,6 +14103,82 @@ impl PlayServer {
                 world.publish_named_sound(
                     mob.position,
                     "minecraft:entity.wither.spawn",
+                    1.0,
+                    1.0,
+                )?;
+            }
+        }
+        // Wither block breaking: 20 ticks after an accepted hit it
+        // breaks every non-air, non-`wither_immune` block in its box
+        // (drops on), with the break sound when something solid went.
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:wither" || mob.wither_break_ticks <= 0 {
+                continue;
+            }
+            if !world.mob_entities.tick_wither_break(mob.id) {
+                continue;
+            }
+            if !runtime.game_rules().bool("mob_griefing") {
+                continue;
+            }
+            let width = (mob.width / 2.0 + 1.0).floor() as i32;
+            let height = mob.height.floor() as i32;
+            let base = [
+                mob.position[0].floor() as i32,
+                mob.position[1].floor() as i32,
+                mob.position[2].floor() as i32,
+            ];
+            let mut destroyed = false;
+            for x in base[0] - width..=base[0] + width {
+                for y in base[1]..=base[1] + height {
+                    for z in base[2] - width..=base[2] + width {
+                        let pos = BlockPos::new(x, y, z);
+                        let Some(state) = block_state_at(world, &runtime, pos) else {
+                            continue;
+                        };
+                        if matches!(
+                            state.name.as_str(),
+                            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                        ) || world.resources.loot.in_tag(
+                            "block",
+                            "minecraft:wither_immune",
+                            &state.name,
+                        ) {
+                            continue;
+                        }
+                        // Unbreakable blocks are all `wither_immune`
+                        // in vanilla; never break one even if the tag
+                        // bundle is missing.
+                        let unbreakable = runtime
+                            .dimension("minecraft:overworld")
+                            .map(|dimension| {
+                                let level = dimension.resident().level();
+                                level.is_loaded(pos)
+                                    && world
+                                        .resources
+                                        .behaviours
+                                        .facts(level.block_state(pos))
+                                        .hardness
+                                        < 0.0
+                            })
+                            .unwrap_or(false);
+                        if unbreakable {
+                            continue;
+                        }
+                        let resident_mut = runtime
+                            .dimension_mut("minecraft:overworld")
+                            .expect("the PLAY Overworld is registered")
+                            .resident_mut();
+                        if resident_mut.destroy_block(&world.resources.behaviours, pos, true) {
+                            destroyed = true;
+                        }
+                    }
+                }
+            }
+            if destroyed {
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.wither.break_block",
                     1.0,
                     1.0,
                 )?;

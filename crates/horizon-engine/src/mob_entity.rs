@@ -1422,6 +1422,29 @@ pub(crate) fn definition(kind: &str) -> Option<MobDefinition> {
 /// hungers for 140 ticks per difficulty point (local difficulty is not
 /// modelled yet, so the world difficulty stands in), wither skeleton
 /// withers. Returns (effect name, duration ticks, amplifier).
+/// `#minecraft:wither_friends`: the undead a wither takes no damage
+/// from (`WitherBoss.hurtServer`), other withers included.
+pub(crate) fn is_wither_friend(kind: &str) -> bool {
+    matches!(
+        kind,
+        "minecraft:zombie"
+            | "minecraft:husk"
+            | "minecraft:drowned"
+            | "minecraft:zombie_villager"
+            | "minecraft:skeleton"
+            | "minecraft:stray"
+            | "minecraft:bogged"
+            | "minecraft:parched"
+            | "minecraft:wither_skeleton"
+            | "minecraft:phantom"
+            | "minecraft:zombified_piglin"
+            | "minecraft:zoglin"
+            | "minecraft:wither"
+            | "minecraft:zombie_horse"
+            | "minecraft:skeleton_horse"
+    )
+}
+
 pub(crate) fn melee_signature_effect(
     kind: &str,
     difficulty: i32,
@@ -1937,6 +1960,9 @@ pub(crate) struct MobEntity {
     /// a pattern build, healing 10 every 10 ticks and ending in the
     /// spawn explosion. Persisted.
     pub(crate) wither_invuln_ticks: i32,
+    /// Wither block-breaking clock (`counter2`): an accepted hit arms
+    /// it at 20; at zero it breaks the blocks in its box. Runtime only.
+    pub(crate) wither_break_ticks: i32,
     /// Witch drinking: kind (1 healing, 2 fire resistance,
     /// 3 water breathing) and finish tick. Runtime only.
     pub(crate) drink_kind: u8,
@@ -2448,6 +2474,7 @@ impl MobEntityStore {
                 peek_until: 0,
                 anger: 0,
                 wither_invuln_ticks: 0,
+                wither_break_ticks: 0,
                 drink_kind: 0,
                 drink_until: 0,
                 speed_until: 0,
@@ -2631,6 +2658,7 @@ impl MobEntityStore {
                 peek_until: 0,
                 anger: 0,
                 wither_invuln_ticks: 0,
+                wither_break_ticks: 0,
                 drink_kind: 0,
                 drink_until: 0,
                 speed_until: 0,
@@ -2713,6 +2741,9 @@ impl MobEntityStore {
         // directly and never reach this path).
         if mob.kind == "minecraft:wither" && mob.wither_invuln_ticks > 0 {
             return None;
+        }
+        if mob.kind == "minecraft:wither" && mob.wither_break_ticks <= 0 {
+            mob.wither_break_ticks = 20;
         }
         let applied = if mob.invulnerable_time > 10 {
             if damage <= mob.last_hurt {
@@ -2845,6 +2876,19 @@ impl MobEntityStore {
             mob.health = (mob.health + 10.0).min(mob.max_health);
         }
         mob.wither_invuln_ticks == 0
+    }
+
+    /// One block-breaking clock tick; reports the tick it fires.
+    pub(crate) fn tick_wither_break(&self, id: i32) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return false;
+        };
+        if mob.wither_break_ticks <= 0 {
+            return false;
+        }
+        mob.wither_break_ticks -= 1;
+        mob.wither_break_ticks == 0
     }
 
     pub(crate) fn set_player_created(&self, id: i32) {

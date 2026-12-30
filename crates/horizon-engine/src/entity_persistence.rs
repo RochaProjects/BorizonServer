@@ -1377,6 +1377,7 @@ mod tests {
             peek_until: 0,
             anger: 0,
             wither_invuln_ticks: 0,
+            wither_break_ticks: 0,
             drink_kind: 0,
             drink_until: 0,
             speed_until: 0,

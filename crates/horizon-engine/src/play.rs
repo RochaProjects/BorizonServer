@@ -40706,6 +40706,72 @@ fn smithing_result(
     let template_name = world.resources.item_ids.name(template.item)?;
     let base_name = world.resources.item_ids.name(base.item)?;
     let addition_name = world.resources.item_ids.name(addition.item)?;
+    // Datapack smithing_transform recipes first (template/base/
+    // addition ingredients, item or #tag); the result keeps the
+    // base stack's components, as vanilla does.
+    fn ingredient_matches(
+        world: &PreparedPlayWorld,
+        ingredient: &serde_json::Value,
+        item_name: &str,
+    ) -> bool {
+        match ingredient {
+            serde_json::Value::String(text) => {
+                if let Some(tag) = text.strip_prefix('#') {
+                    let tag = if tag.contains(':') {
+                        tag.to_owned()
+                    } else {
+                        format!("minecraft:{tag}")
+                    };
+                    world.resources.loot.in_tag("item", &tag, item_name)
+                } else {
+                    let wanted = if text.contains(':') {
+                        text.clone()
+                    } else {
+                        format!("minecraft:{text}")
+                    };
+                    wanted == item_name
+                }
+            }
+            serde_json::Value::Array(options) => options
+                .iter()
+                .any(|option| ingredient_matches(world, option, item_name)),
+            serde_json::Value::Object(map) => {
+                if let Some(item) = map.get("item") {
+                    ingredient_matches(world, item, item_name)
+                } else if let Some(tag) = map.get("tag").and_then(|tag| tag.as_str()) {
+                    let tag = if tag.contains(':') {
+                        tag.to_owned()
+                    } else {
+                        format!("minecraft:{tag}")
+                    };
+                    world.resources.loot.in_tag("item", &tag, item_name)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+    for (recipe_id, recipe) in world.resources.loot.smithing_recipes() {
+        if recipe["type"].as_str() != Some("minecraft:smithing_transform") {
+            continue;
+        }
+        if !ingredient_matches(world, &recipe["template"], template_name)
+            || !ingredient_matches(world, &recipe["base"], base_name)
+            || !ingredient_matches(world, &recipe["addition"], addition_name)
+        {
+            continue;
+        }
+        let result_id = recipe["result"]["id"]
+            .as_str()
+            .or_else(|| recipe["result"].as_str())?;
+        let count = recipe["result"]["count"].as_i64().unwrap_or(1) as i32;
+        let mut result = item_stack_by_name(world, result_id, count.max(1))?;
+        result.added = base.added.clone();
+        result.removed = base.removed.clone();
+        result.wire = Default::default();
+        return Some((recipe_id.clone(), result));
+    }
     if template_name != "minecraft:netherite_upgrade_smithing_template" {
         // Trim: template names the pattern, the addition provides the
         // material, the base must be trimmable armor.

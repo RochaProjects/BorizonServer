@@ -228,6 +228,8 @@ pub struct LootData {
     /// positional over the crafting list, and cooking/stonecutting
     /// lookups over that list never matched (it filters crafting_*).
     station: Vec<(String, Value)>,
+    /// Smithing recipes (transform + trim) in identifier order.
+    smithing: Vec<(String, Value)>,
     /// Advancement data used by server triggers (not UI/rendering data).
     advancements: Vec<(String, Value)>,
 }
@@ -1193,6 +1195,17 @@ impl LootData {
                 (id, advancement)
             })
             .collect();
+        let smithing = ids
+            .iter()
+            .filter_map(|id| {
+                let recipe = &recipes[*id];
+                matches!(
+                    recipe["type"].as_str().unwrap_or_default(),
+                    "minecraft:smithing_transform" | "minecraft:smithing_trim"
+                )
+                .then(|| ((*id).clone(), recipe.clone()))
+            })
+            .collect();
         let smelting = ids
             .into_iter()
             .map(|id| &recipes[id])
@@ -1213,6 +1226,7 @@ impl LootData {
             smelting,
             crafting,
             station,
+            smithing,
             advancements,
         })
     }
@@ -1224,6 +1238,10 @@ impl LootData {
     /// recipes for station lookups.
     pub fn station_recipes(&self) -> &[(String, Value)] {
         &self.station
+    }
+    /// Smithing transform/trim recipes from the datapack.
+    pub fn smithing_recipes(&self) -> &[(String, Value)] {
+        &self.smithing
     }
     /// Advancement definitions in deterministic resource-id order.
     pub fn advancements(&self) -> &[(String, Value)] {

@@ -2898,7 +2898,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, me, setworldspawn, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, me, setworldspawn, worldborder, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3836,6 +3836,61 @@ impl PlayServer {
                 }
             }
             "save-all" => "Saved the game".to_string(),
+            "worldborder" => match args.get(1).copied() {
+                Some("get") => {
+                    let border = *world
+                        .world_border
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    format!(
+                        "The world border is currently {} blocks wide (center {}, {})",
+                        border.size, border.center[0], border.center[1]
+                    )
+                }
+                Some("set") => match args.get(2).and_then(|v| v.parse::<f64>().ok()) {
+                    Some(size) if size > 0.0 => {
+                        world
+                            .world_border
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .size = size;
+                        format!("Set the world border to {size} blocks wide")
+                    }
+                    _ => "Unknown or incomplete command: /worldborder".to_string(),
+                },
+                Some("add") => match args.get(2).and_then(|v| v.parse::<f64>().ok()) {
+                    Some(delta) => {
+                        let mut border = world
+                            .world_border
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        border.size = (border.size + delta).max(1.0);
+                        format!("Set the world border to {} blocks wide", border.size)
+                    }
+                    _ => "Unknown or incomplete command: /worldborder".to_string(),
+                },
+                Some("center") => {
+                    let parsed: Option<Vec<f64>> = args
+                        .get(2..4)
+                        .map(|coords| coords.iter().map(|arg| arg.parse().ok()).collect())
+                        .unwrap_or_default();
+                    match parsed {
+                        Some(coords) if coords.len() == 2 => {
+                            world
+                                .world_border
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .center = [coords[0], coords[1]];
+                            format!(
+                                "Set the world border center to {}, {}",
+                                coords[0], coords[1]
+                            )
+                        }
+                        _ => "Unknown or incomplete command: /worldborder".to_string(),
+                    }
+                }
+                _ => "Unknown or incomplete command: /worldborder".to_string(),
+            },
             "me" => {
                 if args.len() >= 2 {
                     let message = format!("* Server {}", args[1..].join(" "));

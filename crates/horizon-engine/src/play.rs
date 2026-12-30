@@ -23324,6 +23324,39 @@ fn parse_block_coords(args: &[&str], origin: [f64; 3]) -> Option<Vec<i32>> {
         .collect()
 }
 
+/// A vanilla block-state argument: `name` or
+/// `name[prop=value,...]`, resolved against the block registry
+/// (unspecified properties keep their default values, as vanilla).
+fn parse_block_state_arg(
+    world: &PreparedPlayWorld,
+    arg: &str,
+) -> Option<horizon_world::registry::BlockStateId> {
+    let (name, properties) = match arg.split_once('[') {
+        Some((name, rest)) => (name, Some(rest.strip_suffix(']')?)),
+        None => (arg, None),
+    };
+    let name = if name.contains(':') {
+        name.to_owned()
+    } else {
+        format!("minecraft:{name}")
+    };
+    let default = world.resources.registry.default_state(&name)?;
+    let Some(properties) = properties else {
+        return Some(default);
+    };
+    let mut state = world.resources.registry.state(default)?.clone();
+    if !properties.is_empty() {
+        for pair in properties.split(',') {
+            let (key, value) = pair.split_once('=')?;
+            if !state.properties.contains_key(key) {
+                return None;
+            }
+            state.properties.insert(key.to_owned(), value.to_owned());
+        }
+    }
+    world.resources.registry.id(&state)
+}
+
 /// Command names this server implements (`handle_chat_command`),
 /// including vanilla aliases. The client command tree is built from
 /// this list so tab-completion offers exactly what runs. Argument
@@ -26155,7 +26188,7 @@ fn handle_chat_command(
             });
             match (permission >= 2, coords, block, world) {
                 (true, Some(coords), Some(block), Some(world)) => {
-                    match world.resources.registry.default_state(&block) {
+                    match parse_block_state_arg(world, &block) {
                         Some(state) => {
                             let pos = BlockPos::new(coords[0], coords[1], coords[2]);
                             let (changed, changes, events) = {
@@ -26215,7 +26248,7 @@ fn handle_chat_command(
                     if volume > 32_768 {
                         "Too many blocks in the specified area".to_string()
                     } else {
-                        match world.resources.registry.default_state(&block) {
+                        match parse_block_state_arg(world, &block) {
                             Some(state) => {
                                 let (changed, changes, events) = {
                                     let mut runtime = world

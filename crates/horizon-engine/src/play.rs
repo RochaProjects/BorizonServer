@@ -31033,49 +31033,121 @@ fn handle_chat_command(
             }
         }
         "rotate" => {
-            // Vanilla /rotate <target> <yaw> <pitch> or facing
-            // [entity] ...: players and mobs (absolute form).
+            // Vanilla /rotate <target> <yaw> <pitch> | facing <x y z>
+            // | facing entity <target> [eyes|feet].
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
-            } else {
-                match (
-                    args.get(1).copied(),
-                    args.get(2).and_then(|v| v.parse::<f32>().ok()),
-                    args.get(3).and_then(|v| v.parse::<f32>().ok()),
-                    world,
-                ) {
-                    (Some(target), Some(yaw), Some(pitch), Some(world)) => {
-                        let pitch = pitch.clamp(-90.0, 90.0);
-                        let players = resolve_player_selector(world, player, target)
-                            .unwrap_or_default();
-                        let mobs = resolve_mob_selector(world, player.position, target);
-                        if players.is_empty() && mobs.is_empty() {
-                            "No entity was found".to_string()
+            } else if let (Some(target), Some(world)) = (args.get(1).copied(), world) {
+                let players =
+                    resolve_player_selector(world, player, target).unwrap_or_default();
+                let mobs = resolve_mob_selector(world, player.position, target);
+                if players.is_empty() && mobs.is_empty() {
+                    "No entity was found".to_string()
+                } else {
+                    // Facing point, if the facing form was used.
+                    let facing_point: Option<Option<[f64; 3]>> =
+                        if args.get(2).copied() == Some("facing") {
+                            if args.get(3).copied() == Some("entity") {
+                                let anchor_eyes =
+                                    args.get(5).copied() != Some("feet");
+                                let point = args.get(4).copied().and_then(|who| {
+                                    let other_players =
+                                        resolve_player_selector(world, player, who)
+                                            .unwrap_or_default();
+                                    if let Some(other) = other_players.first() {
+                                        let mut point = other.position;
+                                        if anchor_eyes {
+                                            point[1] += 1.62;
+                                        }
+                                        Some(point)
+                                    } else {
+                                        resolve_mob_selector(
+                                            world,
+                                            player.position,
+                                            who,
+                                        )
+                                        .first()
+                                        .map(|mob| {
+                                            let mut point = mob.position;
+                                            if anchor_eyes {
+                                                point[1] += 1.0;
+                                            }
+                                            point
+                                        })
+                                    }
+                                });
+                                Some(point)
+                            } else {
+                                let coords: Option<Vec<f64>> = (3..6)
+                                    .map(|index| {
+                                        args.get(index)
+                                            .and_then(|v| v.parse::<f64>().ok())
+                                    })
+                                    .collect();
+                                Some(coords.map(|c| [c[0], c[1], c[2]]))
+                            }
                         } else {
-                            for target_player in &players {
-                                if target_player.entity_id == player.entity_id {
-                                    player.yaw = yaw;
-                                    player.pitch = pitch;
-                                    let position = player.position;
-                                    player.send_correction(writer, position)?;
-                                } else {
-                                    world.player_broadcast.queue_action(
-                                        target_player.entity_id,
-                                        PendingPlayerAction::Rotate(yaw, pitch),
-                                    );
+                            None
+                        };
+                    let absolute = (
+                        args.get(2).and_then(|v| v.parse::<f32>().ok()),
+                        args.get(3).and_then(|v| v.parse::<f32>().ok()),
+                    );
+                    let rotation_for = |from: [f64; 3]| -> Option<(f32, f32)> {
+                        match &facing_point {
+                            Some(Some(point)) => {
+                                let dx = point[0] - from[0];
+                                let dy = point[1] - (from[1] + 1.62);
+                                let dz = point[2] - from[2];
+                                let horizontal = (dx * dx + dz * dz).sqrt();
+                                let yaw =
+                                    (-dx.atan2(dz).to_degrees()) as f32;
+                                let pitch =
+                                    (-dy.atan2(horizontal).to_degrees()) as f32;
+                                Some((yaw, pitch.clamp(-90.0, 90.0)))
+                            }
+                            Some(None) => None,
+                            None => match absolute {
+                                (Some(yaw), Some(pitch)) => {
+                                    Some((yaw, pitch.clamp(-90.0, 90.0)))
                                 }
-                            }
-                            for mob in &mobs {
-                                world.mob_entities.set_rotation(mob.id, yaw, pitch);
-                            }
-                            format!(
-                                "Rotated {} entities to {yaw}, {pitch}",
-                                players.len() + mobs.len()
-                            )
+                                _ => None,
+                            },
+                        }
+                    };
+                    let mut rotated = 0usize;
+                    for target_player in &players {
+                        let Some((yaw, pitch)) = rotation_for(target_player.position)
+                        else {
+                            continue;
+                        };
+                        rotated += 1;
+                        if target_player.entity_id == player.entity_id {
+                            player.yaw = yaw;
+                            player.pitch = pitch;
+                            let position = player.position;
+                            player.send_correction(writer, position)?;
+                        } else {
+                            world.player_broadcast.queue_action(
+                                target_player.entity_id,
+                                PendingPlayerAction::Rotate(yaw, pitch),
+                            );
                         }
                     }
-                    _ => "Unknown or incomplete command: /rotate".to_string(),
+                    for mob in &mobs {
+                        if let Some((yaw, pitch)) = rotation_for(mob.position) {
+                            rotated += 1;
+                            world.mob_entities.set_rotation(mob.id, yaw, pitch);
+                        }
+                    }
+                    if rotated == 0 {
+                        "Unknown or incomplete command: /rotate".to_string()
+                    } else {
+                        format!("Rotated {rotated} entities")
+                    }
                 }
+            } else {
+                "Unknown or incomplete command: /rotate".to_string()
             }
         }
         "trigger" => {

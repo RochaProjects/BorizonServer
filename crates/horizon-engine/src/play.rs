@@ -7819,9 +7819,10 @@ impl PlayServer {
                             }
                         }
                     }
-                    // Panda sit-to-eat: a dropped bamboo within 8
-                    // blocks is picked up and eaten sitting (flag 8)
-                    // for 100 ticks.
+                    // Panda sit-to-eat: dropped food from the
+                    // `panda_eats_from_ground` tag (bamboo, cake)
+                    // within 8 blocks is picked up and eaten
+                    // sitting (flag 8) for 100 ticks.
                     if mob.kind == "minecraft:panda" && !mob.baby {
                         if mob.panda_flags & 8 != 0 {
                             if mob.age_ticks >= mob.panda_rest_until {
@@ -7845,8 +7846,15 @@ impl PlayServer {
                                 .all()
                                 .into_iter()
                                 .filter(|item| {
-                                    world.resources.item_ids.name(item.stack.item)
-                                        == Some("minecraft:bamboo")
+                                    world.resources.item_ids.name(item.stack.item).is_some_and(
+                                        |name| {
+                                            world.resources.loot.in_tag(
+                                                "item",
+                                                "minecraft:panda_eats_from_ground",
+                                                name,
+                                            )
+                                        },
+                                    )
                                 })
                                 .min_by(|a, b| {
                                     let da = (0..3)

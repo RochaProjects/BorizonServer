@@ -24,8 +24,28 @@ pub fn parse<'de, T: Deserialize<'de>>(path: &Path, bytes: &'de [u8]) -> io::Res
 }
 
 /// `path` as JSON; an I/O or parse error names the file.
+///
+/// With `BORIZON_BOOT_DEBUG` set, a read+parse slower than 50ms logs
+/// its path, size and time: boot profiling showed the parallel
+/// behaviours/worldgen loads tied on the critical path, and this
+/// names which prepared files dominate each thread.
 pub fn read<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
-    parse(path, &read_bytes(path)?)
+    if std::env::var_os("BORIZON_BOOT_DEBUG").is_none() {
+        return parse(path, &read_bytes(path)?);
+    }
+    let started = std::time::Instant::now();
+    let bytes = read_bytes(path)?;
+    let parsed = parse(path, &bytes);
+    let elapsed = started.elapsed();
+    if elapsed >= std::time::Duration::from_millis(50) {
+        eprintln!(
+            "boot json {}: {} bytes in {:.3}s",
+            path.display(),
+            bytes.len(),
+            elapsed.as_secs_f64()
+        );
+    }
+    parsed
 }
 
 /// An I/O error whose message starts with the path it happened to.

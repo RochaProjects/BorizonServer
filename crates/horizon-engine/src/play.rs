@@ -2898,7 +2898,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, me, setworldspawn, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3836,6 +3836,41 @@ impl PlayServer {
                 }
             }
             "save-all" => "Saved the game".to_string(),
+            "me" => {
+                if args.len() >= 2 {
+                    let message = format!("* Server {}", args[1..].join(" "));
+                    for other in world.player_broadcast.all() {
+                        world
+                            .player_broadcast
+                            .queue_message(other.entity_id, message.clone());
+                    }
+                    message
+                } else {
+                    "Unknown or incomplete command: /me".to_string()
+                }
+            }
+            "setworldspawn" => {
+                let coords: Option<[i32; 3]> = if args.len() == 4 {
+                    let parsed: Option<Vec<i32>> =
+                        args[1..4].iter().map(|arg| arg.parse().ok()).collect();
+                    parsed.map(|coords| [coords[0], coords[1], coords[2]])
+                } else {
+                    None
+                };
+                match coords {
+                    Some(coords) => {
+                        *world
+                            .world_spawn_override
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner()) = Some(coords);
+                        format!(
+                            "Set the world spawn point to {}, {}, {}",
+                            coords[0], coords[1], coords[2]
+                        )
+                    }
+                    None => "Unknown or incomplete command: /setworldspawn".to_string(),
+                }
+            }
             "defaultgamemode" => {
                 let mode = match args.get(1).copied() {
                     Some("survival" | "0") => Some(0),

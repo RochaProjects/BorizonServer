@@ -18824,6 +18824,29 @@ fn process_player_attack(
     } else {
         [0.0, knockback_vertical, 0.0]
     };
+    // Mace smash: falling more than 1.5 blocks with a mace adds
+    // fall-scaled damage (4/block for 3, 2 for the next 5, 1 after),
+    // cancels the fall and knocks nearby mobs away (below).
+    let held_mace = attacker
+        .inventory
+        .hotbar(attacker.selected_slot)
+        .and_then(|stack| world.resources.item_ids.name(stack.item))
+        == Some("minecraft:mace");
+    let smash_fall = if held_mace && attacker.fall_distance > 1.5 {
+        Some(attacker.fall_distance)
+    } else {
+        None
+    };
+    let damage = damage
+        + smash_fall.map_or(0.0, |fall| {
+            if fall <= 3.0 {
+                4.0 * fall
+            } else if fall <= 8.0 {
+                12.0 + 2.0 * (fall - 3.0)
+            } else {
+                22.0 + fall - 8.0
+            }
+        });
     // Armadillo ball: half the damage past the first point.
     let damage = if mob.kind == "minecraft:shulker" && mob.peek == 0 {
         // Covered shell: +20 armor (CombatRules reduction).
@@ -18891,9 +18914,57 @@ fn process_player_attack(
         entity_kind: Some(mob.kind.clone()),
         dealt: damage as f32,
         blocked: false,
-        tags: Vec::new(),
+        tags: if smash_fall.is_some() {
+            vec!["#minecraft:mace_smash"]
+        } else {
+            Vec::new()
+        },
         direct_kind: Some("minecraft:player".to_owned()),
     });
+    if let Some(fall) = smash_fall {
+        attacker.fall_distance = 0.0;
+        let heavy = fall > 5.0;
+        world.publish_named_sound(
+            mob.position,
+            if mob.on_ground {
+                if heavy {
+                    "minecraft:item.mace.smash_ground_heavy"
+                } else {
+                    "minecraft:item.mace.smash_ground"
+                }
+            } else {
+                "minecraft:item.mace.smash_air"
+            },
+            1.0,
+            1.0,
+        )?;
+        // Knockback radius 3.5 around the target (power 0.7,
+        // doubled past the heavy threshold), sparing the target.
+        for other in world.mob_entities.all() {
+            if other.id == target_id {
+                continue;
+            }
+            let delta = [
+                other.position[0] - mob.position[0],
+                other.position[1] - mob.position[1],
+                other.position[2] - mob.position[2],
+            ];
+            let distance = (delta[0].powi(2) + delta[1].powi(2) + delta[2].powi(2)).sqrt();
+            if distance > 3.5 {
+                continue;
+            }
+            let power = (3.5 - distance) * 0.7 * if heavy { 2.0 } else { 1.0 };
+            if power <= 0.0 {
+                continue;
+            }
+            let (vx, vz) = if distance > 1.0e-5 {
+                (delta[0] / distance * power, delta[2] / distance * power)
+            } else {
+                (0.0, 0.0)
+            };
+            world.mob_entities.add_velocity(other.id, [vx, 0.7, vz]);
+        }
+    }
     world
         .mob_entities
         .record_hurt_by(target_id, attacker.entity_id, next_hurt_seq());

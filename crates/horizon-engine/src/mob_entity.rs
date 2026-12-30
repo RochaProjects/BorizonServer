@@ -3000,6 +3000,16 @@ impl MobEntityStore {
         }
     }
 
+    /// Add velocity outright (`Entity.push` from a fishing hook pull).
+    pub(crate) fn add_velocity(&self, id: i32, delta: [f64; 3]) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            for axis in 0..3 {
+                mob.velocity[axis] += delta[axis];
+            }
+        }
+    }
+
     pub(crate) fn set_custom_name(&self, id: i32, name: String) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {

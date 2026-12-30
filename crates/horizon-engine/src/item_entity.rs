@@ -492,6 +492,21 @@ impl ItemEntityStore {
         picked
     }
 
+    /// Add velocity outright (a fishing hook pulling the item).
+    pub(crate) fn add_velocity(&self, id: i32, delta: [f64; 3]) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        match store.items.get_mut(&id) {
+            Some(item) => {
+                for axis in 0..3 {
+                    item.velocity[axis] += delta[axis];
+                }
+                item.on_ground = false;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub(crate) fn remove(&self, id: i32) -> bool {
         self.store
             .lock()

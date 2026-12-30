@@ -2359,6 +2359,8 @@ enum PendingPlayerAction {
     WindLaunch,
     /// `/enchant` on this player's held item (enchantment id, level).
     EnchantHeld(i32, i32),
+    /// A fishing hook pull on this player (velocity delta).
+    PullVelocity([f64; 3]),
 }
 
 #[derive(Clone, Debug)]
@@ -9461,6 +9463,96 @@ impl PlayServer {
                     10.0,
                     1.0,
                 )?;
+            }
+        }
+        // Fishing bobbers (`FishingHook.tick`): a free bobber hooks
+        // the first mob/item/other player whose box it enters; a
+        // hooked bobber sticks to that entity until retrieved.
+        for projectile in world.projectile_entities.all() {
+            if projectile.kind != "minecraft:fishing_bobber" {
+                continue;
+            }
+            let at = projectile.position;
+            let inside = |pos: [f64; 3], width: f64, height: f64| {
+                (at[0] - pos[0]).abs() <= width / 2.0 + 0.3
+                    && at[1] >= pos[1] - 0.3
+                    && at[1] <= pos[1] + height + 0.3
+                    && (at[2] - pos[2]).abs() <= width / 2.0 + 0.3
+            };
+            match projectile.hooked_id {
+                Some(hooked) => {
+                    let follow = world
+                        .mob_entities
+                        .get(hooked)
+                        .map(|mob| {
+                            [
+                                mob.position[0],
+                                mob.position[1] + mob.height * 0.5,
+                                mob.position[2],
+                            ]
+                        })
+                        .or_else(|| {
+                            world
+                                .item_entities
+                                .all()
+                                .into_iter()
+                                .find(|item| item.id == hooked)
+                                .map(|item| item.position)
+                        })
+                        .or_else(|| {
+                            world
+                                .player_broadcast
+                                .all()
+                                .into_iter()
+                                .find(|candidate| candidate.entity_id == hooked)
+                                .map(|candidate| {
+                                    [
+                                        candidate.position[0],
+                                        candidate.position[1] + 0.9,
+                                        candidate.position[2],
+                                    ]
+                                })
+                        });
+                    match follow {
+                        Some(position) => world
+                            .projectile_entities
+                            .set_position(projectile.id, position),
+                        None => world.projectile_entities.set_hooked(projectile.id, None),
+                    }
+                }
+                None => {
+                    let hooked = world
+                        .mob_entities
+                        .all()
+                        .into_iter()
+                        .find(|mob| inside(mob.position, mob.width, mob.height))
+                        .map(|mob| mob.id)
+                        .or_else(|| {
+                            world
+                                .item_entities
+                                .all()
+                                .into_iter()
+                                .find(|item| inside(item.position, 0.25, 0.25))
+                                .map(|item| item.id)
+                        })
+                        .or_else(|| {
+                            world
+                                .player_broadcast
+                                .all()
+                                .into_iter()
+                                .find(|candidate| {
+                                    candidate.entity_id != projectile.owner_id
+                                        && candidate.game_mode != 3
+                                        && inside(candidate.position, 0.6, 1.8)
+                                })
+                                .map(|candidate| candidate.entity_id)
+                        });
+                    if let Some(hooked) = hooked {
+                        world
+                            .projectile_entities
+                            .set_hooked(projectile.id, Some(hooked));
+                    }
+                }
             }
         }
         // Projectiles: arrow physics on the shared tick, then player hits.
@@ -17475,7 +17567,15 @@ fn drain_advancement_triggers(
                             && advancement_conditions_match(
                                 &criterion["conditions"],
                                 &AdvancementEventContext {
-                                    entity_kind: Some("minecraft:fishing_bobber"),
+                                    // Reel: the bobber, with open water.
+                                    // Retrieve on an entity: that entity.
+                                    entity_kind: Some(
+                                        kind.as_deref()
+                                            .and_then(|encoded| {
+                                                encoded.strip_prefix("hooked=")
+                                            })
+                                            .unwrap_or("minecraft:fishing_bobber"),
+                                    ),
                                     item: item.as_deref(),
                                     fishing_open_water: kind.as_deref().and_then(|encoded| {
                                         encoded
@@ -22363,6 +22463,17 @@ fn apply_pending_player_attacks(
             }
             PendingPlayerAction::WindLaunch => {
                 player.wind_launch_tick = Some(player.server_tick);
+            }
+            PendingPlayerAction::PullVelocity(delta) => {
+                writer
+                    .send(
+                        &play::Clientbound::SetEntityMotion(play::SetEntityMotion {
+                            id: player.entity_id,
+                            velocity: delta,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send fishing hook pull: {error}"))?;
             }
             PendingPlayerAction::EnchantHeld(id, level) => {
                 if player
@@ -31458,7 +31569,52 @@ fn start_food_use(
                 .find(|projectile| projectile.id == bobber_id);
             world.projectile_entities.remove(bobber_id);
             let bobber_in_ground = bobber.as_ref().is_some_and(|bobber| bobber.in_ground);
-            if let Some(bobber) = bobber
+            if let Some(bobber) = bobber.clone()
+                && let Some(hooked) = bobber.hooked_id
+            {
+                // `FishingHook.retrieve` on an entity: pull it a
+                // tenth of the way to the owner; rod damage 3 for an
+                // item entity, 5 for anything else.
+                let delta = [
+                    (player.position[0] - bobber.position[0]) * 0.1,
+                    (player.position[1] - bobber.position[1]) * 0.1,
+                    (player.position[2] - bobber.position[2]) * 0.1,
+                ];
+                let mut hooked_item = false;
+                let mut hooked_kind = None;
+                if let Some(mob) = world.mob_entities.get(hooked) {
+                    world.mob_entities.add_velocity(hooked, delta);
+                    hooked_kind = Some(mob.kind);
+                } else if world.item_entities.add_velocity(hooked, delta) {
+                    hooked_item = true;
+                    hooked_kind = Some("minecraft:item".to_owned());
+                } else if world
+                    .player_broadcast
+                    .all()
+                    .iter()
+                    .any(|candidate| candidate.entity_id == hooked)
+                {
+                    world
+                        .player_broadcast
+                        .queue_action(hooked, PendingPlayerAction::PullVelocity(delta));
+                    hooked_kind = Some("minecraft:player".to_owned());
+                }
+                if let Some(kind) = hooked_kind {
+                    player.pending_advancement_triggers.push((
+                        "minecraft:fishing_rod_hooked",
+                        Some(format!("hooked={kind}")),
+                        None,
+                        false,
+                    ));
+                }
+                damage_fishing_rod(
+                    writer,
+                    player,
+                    world,
+                    packet.hand,
+                    if hooked_item { 3 } else { 5 },
+                )?;
+            } else if let Some(bobber) = bobber
                 && bite.is_some_and(|(start, end)| {
                     bobber.age_ticks >= start && bobber.age_ticks <= end
                 })

@@ -50,6 +50,9 @@ pub(crate) struct ProjectileEntity {
     pub(crate) no_physics: bool,
     /// The return has started (the return sound plays once).
     pub(crate) returning: bool,
+    /// Fishing bobber hooked into an entity (`FishingHook.hookedIn`):
+    /// the entity ID it sticks to until retrieved.
+    pub(crate) hooked_id: Option<i32>,
 }
 
 /// Vanilla arrows despawn after a minute stuck in the ground; flying ones
@@ -146,6 +149,7 @@ impl ProjectileEntityStore {
                 in_ground_time: 0,
                 no_physics: false,
                 returning: false,
+                hooked_id: None,
             },
         );
         Ok(id)
@@ -230,6 +234,28 @@ impl ProjectileEntityStore {
         first
     }
 
+    /// Set/clear a fishing bobber's hooked entity; hooking zeroes
+    /// its velocity, as `FishingHook.onHitEntity` does.
+    pub(crate) fn set_hooked(&self, id: i32, hooked_id: Option<i32>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(projectile) = store.projectiles.get_mut(&id) {
+            projectile.hooked_id = hooked_id;
+            if hooked_id.is_some() {
+                projectile.velocity = [0.0; 3];
+                projectile.in_ground = false;
+            }
+        }
+    }
+
+    /// Move a projectile outright (a hooked bobber follows its entity).
+    pub(crate) fn set_position(&self, id: i32, position: [f64; 3]) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(projectile) = store.projectiles.get_mut(&id) {
+            projectile.previous_position = projectile.position;
+            projectile.position = position;
+        }
+    }
+
     pub(crate) fn remove(&self, id: i32) -> bool {
         self.store
             .lock()
@@ -278,6 +304,16 @@ impl ProjectileEntityStore {
                 if projectile.in_ground_time > 4 {
                     projectile.dealt_damage = true;
                 }
+                continue;
+            }
+            if snapshot.hooked_id.is_some() {
+                // A hooked bobber sticks to its entity; the shared
+                // tick moves it with the entity, no physics here.
+                let projectile = store
+                    .projectiles
+                    .get_mut(&id)
+                    .expect("projectile snapshot remains present");
+                projectile.age_ticks = projectile.age_ticks.saturating_add(1);
                 continue;
             }
             if snapshot.kind == "minecraft:evoker_fangs" {

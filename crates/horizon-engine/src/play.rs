@@ -26784,6 +26784,25 @@ fn command_tree() -> play::Commands {
                 nodes.push(targets_node);
                 nodes[modifier_node as usize].children.push(targets);
             }
+            let on_node = nodes.len() as i32;
+            nodes.push(command_node(1, "on", None, None));
+            nodes[literal as usize].children.push(on_node);
+            for relation in [
+                "vehicle",
+                "passengers",
+                "owner",
+                "target",
+                "attacker",
+                "leasher",
+                "origin",
+                "controller",
+            ] {
+                let relation_node = nodes.len() as i32;
+                let mut node = command_node(1, relation, None, None);
+                node.redirect = Some(literal);
+                nodes.push(node);
+                nodes[on_node as usize].children.push(relation_node);
+            }
             // positioned <pos> / rotated <rotation> / if|unless
             // block <pos> <block>, each redirecting back to chain.
             for (modifier, args) in [
@@ -28160,6 +28179,32 @@ fn handle_chat_command(
                                 }
                             } else {
                                 allowed = false;
+                            }
+                            i += 2;
+                        }
+                        "on" if i + 1 < modifiers.len() => {
+                            // `on vehicle`: execution moves to the
+                            // mob the player rides. Other relations
+                            // (passengers/owner/target/attacker/
+                            // leasher/origin/controller) have no
+                            // match in the single-executor model, so
+                            // the run is skipped, as a fork with no
+                            // entities would.
+                            let relation = modifiers[i + 1];
+                            let vehicle = if relation == "vehicle" {
+                                player.riding.and_then(|id| {
+                                    world.and_then(|world| world.mob_entities.get(id))
+                                })
+                            } else {
+                                None
+                            };
+                            match vehicle {
+                                Some(mob) => {
+                                    position = mob.position;
+                                    yaw = mob.yaw;
+                                    pitch = mob.pitch;
+                                }
+                                None => allowed = false,
                             }
                             i += 2;
                         }

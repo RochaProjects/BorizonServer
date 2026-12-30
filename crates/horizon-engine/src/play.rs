@@ -2898,7 +2898,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3836,6 +3836,39 @@ impl PlayServer {
                 }
             }
             "save-all" => "Saved the game".to_string(),
+            "ban-ip" | "pardon-ip" => match args.get(1).copied() {
+                Some(address) => {
+                    let banning = name == "ban-ip";
+                    let reason = if args.len() >= 3 {
+                        Some(args[2..].join(" "))
+                    } else {
+                        None
+                    };
+                    if let Some(server_root) = world.world_root.parent() {
+                        let mut list = horizon_server_files::user_lists::IpBanList::new(
+                            server_root.join("banned-ips.json"),
+                        );
+                        let _ = list.load();
+                        if banning {
+                            list.add(horizon_server_files::user_lists::BanEntry::new(
+                                address.to_string(),
+                                Some("Server".to_string()),
+                                None,
+                                reason,
+                            ));
+                        } else {
+                            list.remove(&address.to_string());
+                        }
+                        let _ = list.save();
+                    }
+                    if banning {
+                        format!("Banned IP {address}")
+                    } else {
+                        format!("Pardoned IP {address}")
+                    }
+                }
+                None => format!("Unknown or incomplete command: /{name}"),
+            },
             "datapack" => {
                 if args.get(1).copied() == Some("list") {
                     "There is 1 data pack enabled: [vanilla]".to_string()

@@ -19034,15 +19034,24 @@ fn process_player_attack(
     } else {
         None
     };
+    let mace_stack = attacker.inventory.hotbar(attacker.selected_slot);
+    let density_level = mace_stack.map_or(0, |stack| {
+        PlayerInventory::stack_enchantment_level(stack, world.resources.density_enchantment_id)
+    });
+    let wind_burst_level = mace_stack.map_or(0, |stack| {
+        PlayerInventory::stack_enchantment_level(stack, world.resources.wind_burst_enchantment_id)
+    });
     let damage = damage
         + smash_fall.map_or(0.0, |fall| {
-            if fall <= 3.0 {
+            let base = if fall <= 3.0 {
                 4.0 * fall
             } else if fall <= 8.0 {
                 12.0 + 2.0 * (fall - 3.0)
             } else {
                 22.0 + fall - 8.0
-            }
+            };
+            // Density: +0.5 damage per level per block fallen.
+            base + 0.5 * f64::from(density_level) * fall
         });
     // Armadillo ball: half the damage past the first point.
     let damage = if mob.kind == "minecraft:shulker" && mob.peek == 0 {
@@ -19142,6 +19151,20 @@ fn process_player_attack(
     });
     if let Some(fall) = smash_fall {
         attacker.fall_distance = 0.0;
+        if wind_burst_level > 0 {
+            // Wind Burst launches the attacker upward on smash.
+            let launch = 0.5 + 0.35 * f64::from(wind_burst_level);
+            world.player_broadcast.queue_action(
+                attacker.entity_id,
+                PendingPlayerAction::PullVelocity([0.0, launch, 0.0]),
+            );
+            let _ = world.publish_named_sound(
+                attacker.position,
+                "minecraft:item.mace.smash_air",
+                1.0,
+                1.0,
+            );
+        }
         let heavy = fall > 5.0;
         world.publish_named_sound(
             mob.position,

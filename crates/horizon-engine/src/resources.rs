@@ -112,6 +112,8 @@ pub(crate) struct ServerResources {
     pub(crate) quick_charge_enchantment_id: Option<i32>,
     pub(crate) multishot_enchantment_id: Option<i32>,
     pub(crate) channeling_enchantment_id: Option<i32>,
+    pub(crate) density_enchantment_id: Option<i32>,
+    pub(crate) wind_burst_enchantment_id: Option<i32>,
     pub(crate) player_max_health: f32,
     pub(crate) player_attributes: Arc<horizon_world::attributes::entity::Catalog>,
     pub(crate) player_float_ids: horizon_world::player_health::PlayerFloatIds,
@@ -652,6 +654,10 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         dynamic_registries.id("minecraft:enchantment", "minecraft:multishot");
     let channeling_enchantment_id =
         dynamic_registries.id("minecraft:enchantment", "minecraft:channeling");
+    let density_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:density");
+    let wind_burst_enchantment_id =
+        dynamic_registries.id("minecraft:enchantment", "minecraft:wind_burst");
     let saved_item_nbt =
         horizon_protocol::item::SavedNbtContext::new(&builtin_registries, &dynamic_registries);
     let attribute_data: serde_json::Value =
@@ -764,6 +770,8 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         quick_charge_enchantment_id,
         multishot_enchantment_id,
         channeling_enchantment_id,
+        density_enchantment_id,
+        wind_burst_enchantment_id,
         player_max_health,
         player_attributes,
         player_float_ids,

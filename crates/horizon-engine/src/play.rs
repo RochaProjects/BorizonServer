@@ -11475,6 +11475,25 @@ impl PlayServer {
                                 3,
                             );
                         }
+                        if let Some(name) = &mob.custom_name
+                            && let Some(dimension) = runtime.dimension_mut("minecraft:overworld")
+                        {
+                            use horizon_world::nbt::{Compound, JavaString, Tag};
+                            let mut fields = Compound::new();
+                            fields.insert(
+                                JavaString::from("id"),
+                                Tag::String(JavaString::from("minecraft:copper_golem_statue")),
+                            );
+                            fields.insert(JavaString::from("x"), Tag::Int(feet.x));
+                            fields.insert(JavaString::from("y"), Tag::Int(feet.y));
+                            fields.insert(JavaString::from("z"), Tag::Int(feet.z));
+                            fields.insert(
+                                JavaString::from("CustomName"),
+                                Tag::String(JavaString::from(name.as_str())),
+                            );
+                            let _ = dimension
+                                .update_block_entities(feet.chunk(), [(feet, Some(fields))]);
+                        }
                         if let Some(held) = &mob.golem_held {
                             let _ = world.item_entities.spawn(
                                 held.clone(),
@@ -23750,6 +23769,46 @@ fn command_result_value(
     }
 }
 
+/// Vanilla usage line for `/help <command>` (the forms this server
+/// implements).
+fn command_usage(command: &str) -> Option<&'static str> {
+    Some(match command {
+        "give" => "/give <targets> <item> [count]",
+        "clear" => "/clear [targets] [item] [maxCount]",
+        "effect" => {
+            "/effect give <targets> <effect> [seconds] [amplifier] | /effect clear [targets] [effect]"
+        }
+        "enchant" => "/enchant <targets> <enchantment> [level]",
+        "tag" => "/tag <targets> add|remove <name> | /tag <targets> list",
+        "kill" => "/kill [targets]",
+        "tp" | "teleport" => "/tp [targets] <destination> | /tp <x> <y> <z>",
+        "gamemode" => "/gamemode <mode> [targets]",
+        "setblock" => "/setblock <x> <y> <z> <block>",
+        "fill" => "/fill <from> <to> <block>",
+        "clone" => "/clone <begin> <end> <destination>",
+        "summon" => "/summon <entity> [x y z] [nbt]",
+        "data" => "/data get|merge|modify|remove entity|block|storage ...",
+        "execute" => "/execute <modifiers> run <command>",
+        "scoreboard" => "/scoreboard objectives|players ...",
+        "team" => "/team add|remove|list|join|leave|modify ...",
+        "loot" => "/loot give <targets>|spawn <pos>|insert <pos> loot|fish|mine|kill ...",
+        "time" => "/time set|add|query <value>",
+        "weather" => "/weather clear|rain|thunder [duration]",
+        "gamerule" => "/gamerule <rule> [value]",
+        "difficulty" => "/difficulty [level]",
+        "xp" | "experience" => "/xp add|set|query <targets> <amount> [points|levels]",
+        "attribute" => "/attribute <target> <attribute> get|base get|base set ...",
+        "locate" => "/locate biome|structure <id>",
+        "random" => "/random value|roll <range> [sequence] | /random reset <sequence>",
+        "say" => "/say <message>",
+        "msg" | "tell" | "w" => "/msg <target> <message>",
+        "seed" => "/seed",
+        "list" => "/list [uuids]",
+        "help" => "/help [command]",
+        _ => return None,
+    })
+}
+
 /// Command names this server implements (`handle_chat_command`),
 /// including vanilla aliases. The client command tree is built from
 /// this list so tab-completion offers exactly what runs. Argument
@@ -25825,10 +25884,10 @@ fn handle_chat_command(
                 .to_string(),
             Some(command) => {
                 let command = command.trim_start_matches('/');
-                if COMMAND_NAMES.contains(&command) {
-                    format!("/{command}")
-                } else {
-                    format!("Unknown command: {command}")
+                match command_usage(command) {
+                    Some(usage) => usage.to_string(),
+                    None if COMMAND_NAMES.contains(&command) => format!("/{command}"),
+                    None => format!("Unknown command: {command}"),
                 }
             }
         },
@@ -36075,6 +36134,22 @@ fn process_use_item_on(
                     .mob_entities
                     .spawn(definition, at, yaw, definition.max_health)?;
                 world.mob_entities.set_persistent(id);
+                if let Some(name) = runtime
+                    .dimension("minecraft:overworld")
+                    .and_then(|dimension| hive_block_entity(dimension, pos))
+                    .and_then(|fields| {
+                        fields
+                            .get(&horizon_world::nbt::JavaString::from("CustomName"))
+                            .and_then(|tag| match tag {
+                                horizon_world::nbt::Tag::String(value) => {
+                                    Some(value.to_string_lossy())
+                                }
+                                _ => None,
+                            })
+                    })
+                {
+                    world.mob_entities.set_custom_name(id, name);
+                }
             }
             let replacement = horizon_world::chunk::BlockState {
                 name: if waterlogged {

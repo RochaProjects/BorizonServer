@@ -27288,60 +27288,116 @@ fn handle_chat_command(
             }
         }
         "tellraw" => {
-            // Vanilla /tellraw <targets> <json>, operator level 2.
-            // Plain-text extraction from the component (text/extra/
-            // translate keys); styling is not carried yet.
+            // Vanilla /tellraw <targets> <json>, operator level 2:
+            // the component keeps its style (color, bold, extra...).
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
             } else if args.len() >= 3 {
                 let raw = args[2..].join(" ");
-                fn component_text(value: &serde_json::Value) -> String {
+                fn component_tag(value: &serde_json::Value) -> horizon_world::nbt::Tag {
+                    use horizon_world::nbt::{Compound, JavaString, Tag};
                     match value {
-                        serde_json::Value::String(text) => text.clone(),
+                        serde_json::Value::String(text) => {
+                            Tag::String(JavaString::from(text.as_str()))
+                        }
                         serde_json::Value::Array(items) => {
-                            items.iter().map(component_text).collect()
+                            let mut parts = items.iter().map(component_tag);
+                            match parts.next() {
+                                Some(first) => {
+                                    let mut fields = Compound::new();
+                                    fields.insert(JavaString::from("text"), Tag::String("".into()));
+                                    fields.insert(
+                                        JavaString::from("extra"),
+                                        Tag::List(
+                                            std::iter::once(first).chain(parts).collect(),
+                                        ),
+                                    );
+                                    Tag::Compound(fields)
+                                }
+                                None => Tag::String("".into()),
+                            }
                         }
                         serde_json::Value::Object(map) => {
-                            let mut text = map
-                                .get("text")
-                                .and_then(|value| value.as_str())
-                                .unwrap_or_default()
-                                .to_string();
-                            if text.is_empty()
-                                && let Some(translate) =
-                                    map.get("translate").and_then(|value| value.as_str())
-                            {
-                                text = translate.to_string();
+                            let mut fields = Compound::new();
+                            for key in [
+                                "text",
+                                "translate",
+                                "color",
+                                "font",
+                                "insertion",
+                                "keybind",
+                            ] {
+                                if let Some(text) = map.get(key).and_then(|v| v.as_str()) {
+                                    fields.insert(
+                                        JavaString::from(key),
+                                        Tag::String(JavaString::from(text)),
+                                    );
+                                }
                             }
-                            if let Some(extra) = map.get("extra") {
-                                text.push_str(&component_text(extra));
+                            for key in [
+                                "bold",
+                                "italic",
+                                "underlined",
+                                "strikethrough",
+                                "obfuscated",
+                            ] {
+                                if let Some(flag) = map.get(key).and_then(|v| v.as_bool()) {
+                                    fields.insert(
+                                        JavaString::from(key),
+                                        Tag::Byte(i8::from(flag)),
+                                    );
+                                }
                             }
-                            text
+                            if let Some(extra) = map.get("extra").and_then(|v| v.as_array()) {
+                                fields.insert(
+                                    JavaString::from("extra"),
+                                    Tag::List(extra.iter().map(component_tag).collect()),
+                                );
+                            }
+                            if let Some(with) = map.get("with").and_then(|v| v.as_array()) {
+                                fields.insert(
+                                    JavaString::from("with"),
+                                    Tag::List(with.iter().map(component_tag).collect()),
+                                );
+                            }
+                            if fields.is_empty() {
+                                fields.insert(
+                                    JavaString::from("text"),
+                                    Tag::String("".into()),
+                                );
+                            }
+                            Tag::Compound(fields)
                         }
-                        _ => String::new(),
+                        _ => Tag::String("".into()),
                     }
                 }
-                let message = serde_json::from_str::<serde_json::Value>(&raw)
-                    .map(|value| component_text(&value))
-                    .unwrap_or(raw);
+                let component = serde_json::from_str::<serde_json::Value>(&raw)
+                    .map(|value| component_tag(&value))
+                    .unwrap_or_else(|_| {
+                        horizon_world::nbt::Tag::String(raw.as_str().into())
+                    });
                 if let Some(world) = world {
-                    let target = args[1];
-                    for other in world.player_broadcast.all() {
-                        if target == "@a"
-                            || (target == "@s" && other.entity_id == player.entity_id)
-                            || other.name.eq_ignore_ascii_case(target)
-                        {
-                            if other.entity_id == player.entity_id {
-                                // Sender sees it as the command reply.
-                                continue;
-                            }
+                    let targets =
+                        resolve_player_selector(world, player, args[1]).unwrap_or_default();
+                    for target_player in targets {
+                        if target_player.entity_id == player.entity_id {
+                            let _ = writer.send(
+                                &play::Clientbound::SystemChat(play::SystemChat {
+                                    content: component.clone(),
+                                    overlay: false,
+                                })
+                                .encode(),
+                            );
+                        } else {
                             world
                                 .player_broadcast
-                                .queue_message(other.entity_id, message.clone());
+                                .queue_component(target_player.entity_id, component.clone());
                         }
                     }
+                    String::new()
+                } else {
+                    raw
                 }
-                message
             } else {
                 "Unknown or incomplete command: /tellraw".to_string()
             }
@@ -31524,6 +31580,9 @@ fn handle_chat_command(
         "" => "Unknown or incomplete command".to_string(),
         other => format!("Unknown or incomplete command: /{other}"),
     };
+    if content.is_empty() {
+        return Ok(());
+    }
     writer
         .send(
             &play::Clientbound::SystemChat(play::SystemChat {

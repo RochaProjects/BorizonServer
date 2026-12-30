@@ -2898,7 +2898,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3836,6 +3836,88 @@ impl PlayServer {
                 }
             }
             "save-all" => "Saved the game".to_string(),
+            "forceload" => match args.get(1).copied() {
+                Some("query") => {
+                    let forced = world
+                        .forced_chunks
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    match (
+                        args.get(2).and_then(|v| v.parse::<i32>().ok()),
+                        args.get(3).and_then(|v| v.parse::<i32>().ok()),
+                    ) {
+                        (Some(x), Some(z)) => {
+                            let chunk = ChunkPos::new(x.div_euclid(16), z.div_euclid(16));
+                            if forced.contains(&chunk) {
+                                format!("Chunk [{}, {}] is force loaded", chunk.x, chunk.z)
+                            } else {
+                                format!("Chunk [{}, {}] is not force loaded", chunk.x, chunk.z)
+                            }
+                        }
+                        _ if forced.is_empty() => "No chunks are force loaded".to_string(),
+                        _ => {
+                            let mut list: Vec<_> = forced
+                                .iter()
+                                .map(|chunk| format!("[{}, {}]", chunk.x, chunk.z))
+                                .collect();
+                            list.sort();
+                            format!(
+                                "There are {} force loaded chunks: {}",
+                                list.len(),
+                                list.join(", ")
+                            )
+                        }
+                    }
+                }
+                Some(action @ ("add" | "remove")) => {
+                    if action == "remove" && args.get(2).copied() == Some("all") {
+                        world
+                            .forced_chunks
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .clear();
+                        "Removed all force loaded chunks".to_string()
+                    } else {
+                        let coords: Vec<i32> = [2, 3, 5, 6]
+                            .iter()
+                            .filter_map(|index| {
+                                args.get(*index).and_then(|v| v.parse::<i32>().ok())
+                            })
+                            .collect();
+                        if coords.len() < 2 {
+                            "Unknown or incomplete command: /forceload".to_string()
+                        } else {
+                            let (x1, z1) = (coords[0].div_euclid(16), coords[1].div_euclid(16));
+                            let (x2, z2) = if coords.len() >= 4 {
+                                (coords[2].div_euclid(16), coords[3].div_euclid(16))
+                            } else {
+                                (x1, z1)
+                            };
+                            let mut forced = world
+                                .forced_chunks
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            let mut count = 0;
+                            for x in x1.min(x2)..=x1.max(x2) {
+                                for z in z1.min(z2)..=z1.max(z2) {
+                                    if action == "add" {
+                                        forced.insert(ChunkPos::new(x, z));
+                                    } else {
+                                        forced.remove(&ChunkPos::new(x, z));
+                                    }
+                                    count += 1;
+                                }
+                            }
+                            if action == "add" {
+                                format!("Force loaded {count} chunk(s)")
+                            } else {
+                                format!("Removed force load from {count} chunk(s)")
+                            }
+                        }
+                    }
+                }
+                _ => "Unknown or incomplete command: /forceload".to_string(),
+            },
             "tick" => match args.get(1).copied() {
                 Some("query") | None => format!(
                     "Target tick rate: {} per second{}",

@@ -465,29 +465,39 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
     let (behaviours, worldgen, loot, biome_spawns, biome_spawn_costs, structure_spawn_overrides) =
         std::thread::scope(|scope| {
             let behaviours = scope.spawn(|| {
-                Behaviours::load(registry, root)
-                    .map_err(|error| format!("load vanilla block behaviours: {error}"))
+                let loaded = Behaviours::load(registry, root)
+                    .map_err(|error| format!("load vanilla block behaviours: {error}"));
+                crate::status::boot_phase("resources: behaviours thread done");
+                loaded
             });
             let worldgen = scope.spawn(|| {
-                GeneratorData::load(&root.join("worldgen"), registry)
-                    .map_err(|error| format!("load vanilla worldgen resources: {error}"))
+                let loaded = GeneratorData::load(&root.join("worldgen"), registry)
+                    .map_err(|error| format!("load vanilla worldgen resources: {error}"));
+                crate::status::boot_phase("resources: worldgen thread done");
+                loaded
             });
             let loot = scope.spawn(|| {
-                LootData::load(root, &PackOverlay::NONE)
-                    .map_err(|error| format!("load vanilla item defaults and loot data: {error}"))
+                let loaded = LootData::load(root, &PackOverlay::NONE)
+                    .map_err(|error| format!("load vanilla item defaults and loot data: {error}"));
+                crate::status::boot_phase("resources: loot thread done");
+                loaded
             });
             // Spawn tables re-parse worldgen JSON the generator also reads;
             // they are independent, so they ride the same parallel scope
             // instead of adding their parse time after loot.
             let biome_spawns = scope.spawn(|| {
-                horizon_world::json_file::read(&root.join("worldgen/biomes.json"))
+                let loaded = horizon_world::json_file::read(&root.join("worldgen/biomes.json"))
                     .map(|value| parse_biome_spawns(&value))
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                crate::status::boot_phase("resources: biome spawns thread done");
+                loaded
             });
             let structure_spawn_overrides = scope.spawn(|| {
-                horizon_world::json_file::read(&root.join("worldgen/structures.json"))
+                let loaded = horizon_world::json_file::read(&root.join("worldgen/structures.json"))
                     .map(|value| parse_structure_spawn_overrides(&value))
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                crate::status::boot_phase("resources: structure spawns thread done");
+                loaded
             });
             fn join<T>(
                 handle: std::thread::ScopedJoinHandle<'_, Result<T, String>>,

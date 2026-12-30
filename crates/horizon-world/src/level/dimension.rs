@@ -222,6 +222,18 @@ impl<'registry> ResidentDimension<'registry> {
         behaviours.set_block(&mut self.level, &mut self.ticks, pos, state, flags)
     }
 
+    /// `CopperChestBlock.getFromCopperBlock` through the paired owners:
+    /// the copper chest a copper block becomes under a copper golem.
+    pub fn copper_chest_from_block(
+        &mut self,
+        behaviours: &Behaviours,
+        copper: BlockStateId,
+        facing: Direction,
+        pos: BlockPos,
+    ) -> Option<BlockStateId> {
+        behaviours.copper_chest_from_block(&mut self.level, &mut self.ticks, copper, facing, pos)
+    }
+
     /// Destroy one block through the paired level/tick owners
     /// (`Level.destroyBlock(pos, dropResources)`), for explosions and
     /// other non-player destruction.

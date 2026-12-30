@@ -1972,6 +1972,7 @@ fn load_runtime_entity_chunk(
                 max_health,
                 on_ground,
                 persistent,
+                player_created,
                 sheared,
                 owner,
                 sitting,
@@ -2008,6 +2009,9 @@ fn load_runtime_entity_chunk(
                     )
                 }) {
                     Ok(id) => {
+                        if player_created {
+                            stores.mob_entities.set_player_created(id);
+                        }
                         if sheared {
                             stores.mob_entities.set_sheared(id, true);
                         }
@@ -37983,6 +37987,7 @@ fn process_use_item_on(
         },
     );
     let mut placed = false;
+    let mut placed_pos: Option<BlockPos> = None;
     let mut spawned = false;
     if interaction == horizon_world::level::InteractionResult::Pass {
         // `MapItem.useOn`: a filled map used on a banner toggles that
@@ -38139,8 +38144,9 @@ fn process_use_item_on(
                     can_use_game_master_blocks: player.game_mode == 1,
                 },
             );
-            if matches!(outcome, PlaceOutcome::Placed { .. }) {
+            if let PlaceOutcome::Placed { pos: at, .. } = outcome {
                 placed = true;
+                placed_pos = Some(at);
                 player.pending_advancement_triggers.push((
                     "minecraft:placed_block",
                     Some(item.to_owned()),
@@ -38154,6 +38160,11 @@ fn process_use_item_on(
                 }
             }
         }
+    }
+    // CarvedPumpkinBlock.onPlace / WitherSkullBlock.checkSpawn: a head or
+    // skull completing a golem/wither pattern builds the mob.
+    if let Some(at) = placed_pos {
+        check_pattern_spawn(world, &mut runtime, player, at)?;
     }
     let changes = runtime.take_block_changes();
     let events = runtime.take_level_events();
@@ -38631,6 +38642,285 @@ fn block_state_at(
 
 fn is_hive_block(name: &str) -> bool {
     matches!(name, "minecraft:beehive" | "minecraft:bee_nest")
+}
+
+/// `CarvedPumpkinBlock.trySpawnGolem` and `WitherSkullBlock.checkSpawn`
+/// after a player places a block: a carved pumpkin/jack o'lantern
+/// completing a snow, iron or copper golem pattern, or a wither skeleton
+/// skull completing the wither T, clears the pattern blocks (destroy
+/// event 2001 each), spawns the mob and queues `summoned_entity` for
+/// every player within reach of its box (5 for golems, 50 for the
+/// wither). Approximations, declared in the coverage matrix: only player
+/// placement is checked (dispensers do not build yet), and the wither
+/// spawns at full health without its invulnerable growth phase.
+fn check_pattern_spawn(
+    world: &PreparedPlayWorld,
+    runtime: &mut LocalWorldRuntime<'static>,
+    player: &mut PlayerSession,
+    placed: BlockPos,
+) -> Result<(), String> {
+    use crate::block_pattern::{IRON_GOLEM_FULL, SNOW_GOLEM_FULL, WITHER_FULL};
+    let Some(placed_state) = block_state_at(world, runtime, placed) else {
+        return Ok(());
+    };
+    let name_at = |runtime: &LocalWorldRuntime<'static>, p: [i32; 3]| {
+        block_state_at(world, runtime, BlockPos::new(p[0], p[1], p[2])).map(|state| state.name)
+    };
+    let is_air = |name: &Option<String>| {
+        matches!(
+            name.as_deref(),
+            Some("minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
+        )
+    };
+    // (kind, cells to clear, spawn base cell, spawn y offset, yaw, reach,
+    // copper chest cell+state to place after clearing)
+    type Built = (
+        &'static str,
+        Vec<[i32; 3]>,
+        [i32; 3],
+        f64,
+        f32,
+        f64,
+        Option<([i32; 3], horizon_world::registry::BlockStateId)>,
+        u8,
+    );
+    let built: Option<Built> = match placed_state.name.as_str() {
+        "minecraft:carved_pumpkin" | "minecraft:jack_o_lantern" => {
+            let head = [placed.x, placed.y, placed.z];
+            let snow = SNOW_GOLEM_FULL.find(head, |key, p| match key {
+                '^' => matches!(
+                    name_at(runtime, p).as_deref(),
+                    Some("minecraft:carved_pumpkin" | "minecraft:jack_o_lantern")
+                ),
+                _ => name_at(runtime, p).as_deref() == Some("minecraft:snow_block"),
+            });
+            if let Some(found) = snow {
+                Some((
+                    "minecraft:snow_golem",
+                    found.front_cells(),
+                    found.block(0, 2, 0),
+                    0.05,
+                    0.0,
+                    5.0,
+                    None,
+                    0,
+                ))
+            } else if let Some(found) = IRON_GOLEM_FULL.find(head, |key, p| match key {
+                '^' => matches!(
+                    name_at(runtime, p).as_deref(),
+                    Some("minecraft:carved_pumpkin" | "minecraft:jack_o_lantern")
+                ),
+                '#' => name_at(runtime, p).as_deref() == Some("minecraft:iron_block"),
+                _ => is_air(&name_at(runtime, p)),
+            }) {
+                Some((
+                    "minecraft:iron_golem",
+                    found.front_cells(),
+                    found.block(1, 2, 0),
+                    0.05,
+                    0.0,
+                    5.0,
+                    None,
+                    0,
+                ))
+            } else {
+                // Copper golem: a `#minecraft:copper` block under the head
+                // becomes the matching copper chest facing the pumpkin's
+                // way, and the golem takes the block's weathering.
+                let below = BlockPos::new(placed.x, placed.y - 1, placed.z);
+                let copper = block_state_at(world, runtime, below).filter(|state| {
+                    world
+                        .resources
+                        .loot
+                        .in_tag("block", "minecraft:copper", &state.name)
+                });
+                match copper {
+                    Some(copper) => {
+                        let facing = match placed_state.properties.get("facing").map(String::as_str)
+                        {
+                            Some("south") => Direction::South,
+                            Some("west") => Direction::West,
+                            Some("east") => Direction::East,
+                            _ => Direction::North,
+                        };
+                        let base = copper
+                            .name
+                            .trim_start_matches("minecraft:")
+                            .trim_start_matches("waxed_");
+                        let weather = ["exposed", "weathered", "oxidized"]
+                            .iter()
+                            .position(|stage| base.starts_with(stage))
+                            .map_or(0, |index| index as u8 + 1);
+                        let copper_id = runtime
+                            .dimension("minecraft:overworld")
+                            .map(|dimension| dimension.resident().level().block_state(below));
+                        let chest = copper_id.and_then(|copper_id| {
+                            runtime
+                                .dimension_mut("minecraft:overworld")
+                                .and_then(|dimension| {
+                                    dimension.resident_mut().copper_chest_from_block(
+                                        &world.resources.behaviours,
+                                        copper_id,
+                                        facing,
+                                        below,
+                                    )
+                                })
+                        });
+                        Some((
+                            "minecraft:copper_golem",
+                            vec![head, [below.x, below.y, below.z]],
+                            head,
+                            0.05,
+                            0.0,
+                            5.0,
+                            chest.map(|state| ([below.x, below.y, below.z], state)),
+                            weather,
+                        ))
+                    }
+                    None => None,
+                }
+            }
+        }
+        "minecraft:wither_skeleton_skull" | "minecraft:wither_skeleton_wall_skull"
+            if world.difficulty() != 0 =>
+        {
+            let found = WITHER_FULL.find([placed.x, placed.y, placed.z], |key, p| match key {
+                '^' => matches!(
+                    name_at(runtime, p).as_deref(),
+                    Some(
+                        "minecraft:wither_skeleton_skull" | "minecraft:wither_skeleton_wall_skull"
+                    )
+                ),
+                '#' => name_at(runtime, p).is_some_and(|name| {
+                    world.resources.loot.in_tag(
+                        "block",
+                        "minecraft:wither_summon_base_blocks",
+                        &name,
+                    )
+                }),
+                _ => is_air(&name_at(runtime, p)),
+            });
+            found.map(|found| {
+                let yaw = if matches!(found.forwards, Direction::West | Direction::East) {
+                    0.0
+                } else {
+                    90.0
+                };
+                (
+                    "minecraft:wither",
+                    found.front_cells(),
+                    found.block(1, 2, 0),
+                    0.55,
+                    yaw,
+                    50.0,
+                    None,
+                    0,
+                )
+            })
+        }
+        _ => None,
+    };
+    let Some((kind, cells, base, y_offset, yaw, reach, chest, weather)) = built else {
+        return Ok(());
+    };
+    let Some(definition) = crate::mob_entity::definition(kind) else {
+        return Ok(());
+    };
+    // clearPatternBlocks: every pattern cell becomes air (flags 2) with
+    // its destroy event; air cells of the pattern are skipped.
+    let air = world.resources.registry.default_state("minecraft:air");
+    if let Some(air) = air {
+        let mut events = Vec::new();
+        if let Some(dimension) = runtime.dimension_mut("minecraft:overworld") {
+            for cell in &cells {
+                let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                let old = dimension.resident().level().block_state(pos);
+                if old != air
+                    && dimension
+                        .resident_mut()
+                        .set_block(&world.resources.behaviours, pos, air, 2)
+                {
+                    events.push((
+                        "minecraft:overworld".to_owned(),
+                        LevelEvent::LevelEvent {
+                            id: 2001,
+                            pos,
+                            data: old.0 as i32,
+                        },
+                    ));
+                }
+            }
+            if let Some((cell, state)) = chest {
+                let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                dimension
+                    .resident_mut()
+                    .set_block(&world.resources.behaviours, pos, state, 2);
+            }
+        }
+        world.publish_level_events(events)?;
+    }
+    let at = [
+        f64::from(base[0]) + 0.5,
+        f64::from(base[1]) + y_offset,
+        f64::from(base[2]) + 0.5,
+    ];
+    let max_health = world
+        .resources
+        .entity_attribute_default(kind, "minecraft:max_health")
+        .map(|value| value as f32)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(definition.max_health);
+    let id = world.mob_entities.spawn(definition, at, yaw, max_health)?;
+    world.mob_entities.set_persistent(id);
+    if kind == "minecraft:iron_golem" {
+        world.mob_entities.set_player_created(id);
+    }
+    if kind == "minecraft:copper_golem" && weather > 0 {
+        world.mob_entities.set_wool_color(id, weather);
+    }
+    if kind == "minecraft:copper_golem" {
+        world.publish_named_sound(at, "minecraft:entity.copper_golem.spawn", 1.0, 1.0)?;
+    }
+    world
+        .entity_chunks_to_save
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(entity_chunk(at));
+    // SUMMONED_ENTITY for each player whose box is within reach of the
+    // built mob's box (the placer included).
+    let half = definition.width / 2.0;
+    let near = |position: [f64; 3]| {
+        position[0] + 0.3 >= at[0] - half - reach
+            && position[0] - 0.3 <= at[0] + half + reach
+            && position[1] + 1.8 >= at[1] - reach
+            && position[1] <= at[1] + definition.height + reach
+            && position[2] + 0.3 >= at[2] - half - reach
+            && position[2] - 0.3 <= at[2] + half + reach
+    };
+    let mut queued_placer = false;
+    for other in world.player_broadcast.all() {
+        if near(other.position) {
+            if other.entity_id == player.entity_id {
+                queued_placer = true;
+            }
+            world.player_broadcast.queue_trigger(
+                other.entity_id,
+                "minecraft:summoned_entity",
+                Some(kind.to_owned()),
+                None,
+                false,
+            );
+        }
+    }
+    if !queued_placer && near(player.position) {
+        player.pending_advancement_triggers.push((
+            "minecraft:summoned_entity",
+            Some(kind.to_owned()),
+            None,
+            false,
+        ));
+    }
+    Ok(())
 }
 
 /// `CampfireBlock.isSmokeyPos`: a lit campfire up to five blocks

@@ -56,6 +56,7 @@ pub(crate) enum RestoredEntity {
         max_health: f32,
         on_ground: bool,
         persistent: bool,
+        player_created: bool,
         sheared: bool,
         owner: Option<String>,
         sitting: bool,
@@ -391,6 +392,7 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 max_health,
                 on_ground,
                 persistent: number(tag.get("PersistenceRequired")).is_some_and(|value| value != 0),
+                player_created: number(tag.get("PlayerCreated")).is_some_and(|value| value != 0),
                 sheared: number(tag.get("Sheared")).is_some_and(|value| value != 0),
                 owner: match tag.get("OwnerName") {
                     Some(Tag::String(name)) => name.to_string().ok(),
@@ -752,6 +754,13 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
         ("PersistenceRequired", Tag::Byte(i8::from(mob.persistent))),
     ] {
         put(&mut tag, key, value);
+    }
+    if mob.kind == "minecraft:iron_golem" {
+        put(
+            &mut tag,
+            "PlayerCreated",
+            Tag::Byte(i8::from(mob.player_created)),
+        );
     }
     if mob.kind == "minecraft:sheep" {
         put(&mut tag, "Sheared", Tag::Byte(i8::from(mob.sheared)));
@@ -1294,6 +1303,7 @@ mod tests {
             blocked_horizontal: false,
             fire_ticks: 0,
             persistent: true,
+            player_created: false,
             swell: 0,
             path: Vec::new(),
             aggro: false,

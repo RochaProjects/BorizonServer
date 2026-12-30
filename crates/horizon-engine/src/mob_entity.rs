@@ -1814,6 +1814,9 @@ pub(crate) struct MobEntity {
     pub(crate) fire_ticks: i32,
     /// `PersistenceRequired`: spawn-egg/named mobs never despawn.
     pub(crate) persistent: bool,
+    /// `IronGolem.PlayerCreated`: built by a player from blocks; such a
+    /// golem never attacks players (`IronGolem.canAttack`).
+    pub(crate) player_created: bool,
     /// Creeper fuse progress (`swell`); explodes at `CREEPER_MAX_SWELL`.
     pub(crate) swell: i32,
     /// Current pathfinding waypoints (block cells, start first), refreshed
@@ -2292,6 +2295,7 @@ impl MobEntityStore {
                 blocked_horizontal: false,
                 fire_ticks: 0,
                 persistent: false,
+                player_created: false,
                 swell: 0,
                 path: Vec::new(),
                 aggro: false,
@@ -2504,6 +2508,7 @@ impl MobEntityStore {
                 blocked_horizontal: false,
                 fire_ticks: 0,
                 persistent,
+                player_created: false,
                 swell: 0,
                 path: Vec::new(),
                 aggro: false,
@@ -2792,6 +2797,13 @@ impl MobEntityStore {
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.patrol_leader = true;
             mob.persistent = true;
+        }
+    }
+
+    pub(crate) fn set_player_created(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.player_created = true;
         }
     }
 

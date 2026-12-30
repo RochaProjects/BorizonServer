@@ -1943,6 +1943,7 @@ fn load_runtime_entity_chunk(
                 trade_demand,
                 attribute_bases,
                 attribute_modifiers,
+                gossips,
                 saddled,
                 has_chest,
                 chest_items,
@@ -2021,6 +2022,7 @@ fn load_runtime_entity_chunk(
                             attribute_bases,
                             attribute_modifiers,
                         );
+                        stores.mob_entities.set_gossips(id, gossips);
                         if let Some(owner) = owner {
                             stores.mob_entities.set_owner(id, owner);
                             if sitting {
@@ -9390,6 +9392,12 @@ impl PlayServer {
                         1.0,
                     )?;
                     if let Some(nearest) = nearest_target(mob.position, 32.0) {
+                        world
+                            .mob_entities
+                            .add_gossip(villager_id, &nearest.name, 3, 20);
+                        world
+                            .mob_entities
+                            .add_gossip(villager_id, &nearest.name, 2, 25);
                         world.player_broadcast.queue_trigger(
                             nearest.entity_id,
                             "minecraft:cured_zombie_villager",
@@ -18901,6 +18909,28 @@ fn process_player_attack(
             mob.age_ticks,
             mob.age_ticks + 80,
         );
+    }
+    if mob.kind == "minecraft:villager" {
+        if outcome.died {
+            // Murder witnesses remember a major wrong.
+            for witness in world.mob_entities.all() {
+                if witness.kind == "minecraft:villager"
+                    && witness.id != target_id
+                    && (0..3)
+                        .map(|axis| (witness.position[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>()
+                        <= 256.0
+                {
+                    world
+                        .mob_entities
+                        .add_gossip(witness.id, &attacker.name, 0, 25);
+                }
+            }
+        } else {
+            world
+                .mob_entities
+                .add_gossip(target_id, &attacker.name, 1, 25);
+        }
     }
     attacker.pending_damage_triggers.push(DamageTriggerEvent {
         trigger: "minecraft:player_hurt_entity",
@@ -38163,7 +38193,8 @@ fn merchant_offers_packet(
             special_price: hero.map_or(0, |amplifier| {
                 let discount = 0.3 + 0.0625 * f64::from(amplifier);
                 -((discount * f64::from(offer.cost_a.1)).floor() as i32).max(1)
-            }),
+            }) - (villager_reputation(mob, &player.name) as f32 * 0.05).floor()
+                as i32,
             price_multiplier: 0.05,
             demand: mob.trade_demand.get(index).copied().unwrap_or(0),
         });
@@ -38189,11 +38220,29 @@ fn merchant_offers_packet(
 /// `MerchantOffer.getCostA` count: base plus demand markup
 /// (floor(base * demand * priceMultiplier)) plus the hero
 /// special-price diff, at least 1.
+/// `Villager.getPlayerReputation`: weighted gossip sum
+/// (major_negative -5, minor_negative -1, minor_positive 1,
+/// major_positive 5, trading 1).
+fn villager_reputation(mob: &MobEntity, player_name: &str) -> i32 {
+    const WEIGHTS: [i32; 5] = [-5, -1, 1, 5, 1];
+    mob.gossips
+        .iter()
+        .find(|(name, _)| name == player_name)
+        .map_or(0, |(_, values)| {
+            values
+                .iter()
+                .zip(WEIGHTS)
+                .map(|(value, weight)| value * weight)
+                .sum()
+        })
+}
+
 fn adjusted_cost_a(
     mob: &MobEntity,
     index: usize,
     offer: &crate::mob_entity::TradeOffer,
     hero: Option<i32>,
+    reputation: i32,
 ) -> i32 {
     let base = offer.cost_a.1;
     let demand = mob.trade_demand.get(index).copied().unwrap_or(0);
@@ -38201,7 +38250,7 @@ fn adjusted_cost_a(
     let special = hero.map_or(0, |amplifier| {
         let discount = 0.3 + 0.0625 * f64::from(amplifier);
         -((discount * f64::from(base)).floor() as i32).max(1)
-    });
+    }) - (reputation as f32 * 0.05).floor() as i32;
     (base + markup.max(0) + special).max(1)
 }
 
@@ -38210,6 +38259,7 @@ fn merchant_result(
     menu: &OpenMerchant,
     mob: &MobEntity,
     hero: Option<i32>,
+    reputation: i32,
 ) -> Option<(usize, crate::mob_entity::TradeOffer, Stack)> {
     let offers = offers_for_mob(mob);
     let satisfies = |slot: &Option<Stack>, want: Option<(&str, i32)>| match (slot, want) {
@@ -38228,7 +38278,10 @@ fn merchant_result(
         }
         if satisfies(
             &menu.costs[0],
-            Some((offer.cost_a.0, adjusted_cost_a(mob, index, &offer, hero))),
+            Some((
+                offer.cost_a.0,
+                adjusted_cost_a(mob, index, &offer, hero, reputation),
+            )),
         ) && satisfies(&menu.costs[1], offer.cost_b)
             && let Some(result) = merchant_result_stack(world, mob, index, &offer)
         {
@@ -38253,6 +38306,7 @@ fn send_merchant_state(
                 menu,
                 &mob,
                 player_effect_amplifier(player, "minecraft:hero_of_the_village"),
+                villager_reputation(&mob, &player.name),
             )
         })
         .map(|(_, _, result)| result);
@@ -38791,7 +38845,10 @@ fn process_merchant_click(
                     break;
                 };
                 let hero = player_effect_amplifier(player, "minecraft:hero_of_the_village");
-                let Some((index, offer, result)) = merchant_result(world, &menu, &mob, hero) else {
+                let reputation = villager_reputation(&mob, &player.name);
+                let Some((index, offer, result)) =
+                    merchant_result(world, &menu, &mob, hero, reputation)
+                else {
                     break;
                 };
                 if !world
@@ -38800,7 +38857,7 @@ fn process_merchant_click(
                 {
                     break;
                 }
-                let adjusted = adjusted_cost_a(&mob, index, &offer, hero);
+                let adjusted = adjusted_cost_a(&mob, index, &offer, hero, reputation);
                 for (slot, want) in menu
                     .costs
                     .iter_mut()
@@ -38820,6 +38877,11 @@ fn process_merchant_click(
                         player.death_drop_position(),
                         [0.0, 0.1, 0.0],
                     )?;
+                }
+                if mob.kind == "minecraft:villager" {
+                    world
+                        .mob_entities
+                        .add_gossip(menu.villager_id, &player.name, 4, 2);
                 }
                 if world
                     .mob_entities

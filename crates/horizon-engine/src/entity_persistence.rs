@@ -73,6 +73,7 @@ pub(crate) enum RestoredEntity {
         trade_demand: Vec<i32>,
         attribute_bases: Vec<(String, f64)>,
         attribute_modifiers: Vec<(String, String, f64, String)>,
+        gossips: Vec<(String, [i32; 5])>,
         saddled: bool,
         has_chest: bool,
         chest_items: Vec<Option<horizon_protocol::item::Stack>>,
@@ -493,6 +494,41 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                         .collect(),
                     _ => Vec::new(),
                 },
+                gossips: match tag.get("Gossips") {
+                    Some(Tag::List(entries)) => {
+                        const KINDS: [&str; 5] = [
+                            "major_negative",
+                            "minor_negative",
+                            "minor_positive",
+                            "major_positive",
+                            "trading",
+                        ];
+                        let mut by_player: Vec<(String, [i32; 5])> = Vec::new();
+                        for entry in entries {
+                            let (Some(target), Some(kind), Some(value)) = (
+                                text(entry.get("Target")),
+                                text(entry.get("Type")),
+                                number(entry.get("Value")),
+                            ) else {
+                                continue;
+                            };
+                            let Some(index) = KINDS.iter().position(|name| *name == kind) else {
+                                continue;
+                            };
+                            let slot = match by_player.iter_mut().find(|(name, _)| *name == target)
+                            {
+                                Some(slot) => slot,
+                                None => {
+                                    by_player.push((target.clone(), [0; 5]));
+                                    by_player.last_mut().expect("just pushed")
+                                }
+                            };
+                            slot.1[index] = value.clamp(0, 200) as i32;
+                        }
+                        by_player
+                    }
+                    _ => Vec::new(),
+                },
                 saddled: number(tag.get("Saddled")).is_some_and(|value| value != 0),
                 has_chest: number(tag.get("ChestedHorse")).is_some_and(|value| value != 0),
                 // `AbstractChestedHorse` inventory: vanilla `Items`
@@ -852,6 +888,34 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
             })
             .collect();
         put(&mut tag, "attributes", Tag::List(entries));
+    }
+    if !mob.gossips.is_empty() {
+        const KINDS: [&str; 5] = [
+            "major_negative",
+            "minor_negative",
+            "minor_positive",
+            "major_positive",
+            "trading",
+        ];
+        let entries: Vec<Tag> = mob
+            .gossips
+            .iter()
+            .flat_map(|(player, values)| {
+                values
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, value)| **value != 0)
+                    .map(|(index, value)| {
+                        Tag::compound([
+                            ("Target", Tag::String(player.as_str().into())),
+                            ("Type", Tag::String(KINDS[index].into())),
+                            ("Value", Tag::Int(*value)),
+                        ])
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        put(&mut tag, "Gossips", Tag::List(entries));
     }
     if mob.saddled {
         put(&mut tag, "Saddled", Tag::Byte(1));
@@ -1312,6 +1376,7 @@ mod tests {
             trade_demand: Vec::new(),
             attribute_bases: Vec::new(),
             attribute_modifiers: Vec::new(),
+            gossips: Vec::new(),
             trade_restock_day: -1,
             saddled: false,
             has_chest: false,

@@ -1998,6 +1998,9 @@ pub(crate) struct MobEntity {
     /// (attribute, base) and (attribute, id, amount, operation).
     pub(crate) attribute_bases: Vec<(String, f64)>,
     pub(crate) attribute_modifiers: Vec<(String, String, f64, String)>,
+    /// Villager gossip by player name: [major_negative,
+    /// minor_negative, minor_positive, major_positive, trading].
+    pub(crate) gossips: Vec<(String, [i32; 5])>,
     pub(crate) trade_restock_day: i64,
     /// Saddle equipped (mountable families); persisted.
     pub(crate) saddled: bool,
@@ -2358,6 +2361,7 @@ impl MobEntityStore {
                 trade_demand: Vec::new(),
                 attribute_bases: Vec::new(),
                 attribute_modifiers: Vec::new(),
+                gossips: Vec::new(),
                 trade_restock_day: -1,
                 saddled: false,
                 has_chest: false,
@@ -2538,6 +2542,7 @@ impl MobEntityStore {
                 trade_demand: Vec::new(),
                 attribute_bases: Vec::new(),
                 attribute_modifiers: Vec::new(),
+                gossips: Vec::new(),
                 trade_restock_day: -1,
                 saddled: false,
                 has_chest: false,
@@ -3197,6 +3202,39 @@ impl MobEntityStore {
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.attribute_bases = bases;
             mob.attribute_modifiers = modifiers;
+        }
+    }
+
+    /// `GossipContainer.add` with the type maximum and discard
+    /// threshold. Kind indexes: 0 major_negative, 1 minor_negative,
+    /// 2 minor_positive, 3 major_positive, 4 trading.
+    pub(crate) fn add_gossip(&self, id: i32, player: &str, kind: usize, amount: i32) {
+        const MAX: [i32; 5] = [100, 200, 25, 20, 25];
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            let entry = match mob.gossips.iter_mut().find(|(name, _)| name == player) {
+                Some(entry) => entry,
+                None => {
+                    mob.gossips.push((player.to_owned(), [0; 5]));
+                    mob.gossips.last_mut().expect("just pushed")
+                }
+            };
+            let old = entry.1[kind];
+            entry.1[kind] = if old == 0 {
+                amount.min(MAX[kind])
+            } else {
+                (old + amount).min(MAX[kind].max(old))
+            };
+            if entry.1[kind] < 2 {
+                entry.1[kind] = 0;
+            }
+        }
+    }
+
+    pub(crate) fn set_gossips(&self, id: i32, gossips: Vec<(String, [i32; 5])>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.gossips = gossips;
         }
     }
 

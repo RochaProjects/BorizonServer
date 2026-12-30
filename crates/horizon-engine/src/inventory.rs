@@ -1451,18 +1451,6 @@ impl PlayerInventory {
         self.enchantment_level_in_slot(8, enchantment_id)
     }
 
-    /// `/item replace entity @s weapon.mainhand with <item>`.
-    pub(crate) fn replace_held(&mut self, selected: i16, stack: Option<Stack>) -> bool {
-        let Ok(selected) = usize::try_from(selected) else {
-            return false;
-        };
-        if selected >= 9 {
-            return false;
-        }
-        self.slots[36 + selected] = stack;
-        true
-    }
-
     /// Custom name text of the held stack (name tags), if any.
     pub(crate) fn held_custom_name(&self, selected: i16) -> Option<String> {
         let stack = self.hotbar(selected)?;
@@ -1783,6 +1771,57 @@ impl PlayerInventory {
         };
         *target = item.filter(|stack| stack.count > 0);
         true
+    }
+
+    /// Vanilla `Slot` name (`minecraft:item_slot`) to InventoryMenu index:
+    /// weapon.mainhand is the selected hotbar slot, armor.* the armor
+    /// slots, inventory.0-26 the main inventory and hotbar.0-8 the
+    /// hotbar. `armor.body`/`saddle`/`enderchest.*` have no player slot
+    /// here and resolve to None.
+    pub(crate) fn slot_index_by_name(name: &str, selected: i16) -> Option<usize> {
+        match name {
+            "weapon.mainhand" => {
+                let selected = usize::try_from(selected).ok()?;
+                (selected < 9).then_some(36 + selected)
+            }
+            "weapon.offhand" => Some(45),
+            "armor.head" => Some(5),
+            "armor.chest" => Some(6),
+            "armor.legs" => Some(7),
+            "armor.feet" => Some(8),
+            _ => {
+                if let Some(index) = name
+                    .strip_prefix("inventory.")
+                    .and_then(|rest| rest.parse::<usize>().ok())
+                {
+                    return (index < 27).then_some(9 + index);
+                }
+                if let Some(index) = name
+                    .strip_prefix("hotbar.")
+                    .and_then(|rest| rest.parse::<usize>().ok())
+                {
+                    return (index < 9).then_some(36 + index);
+                }
+                None
+            }
+        }
+    }
+
+    pub(crate) fn stack_by_slot_name(&self, name: &str, selected: i16) -> Option<Stack> {
+        let index = Self::slot_index_by_name(name, selected)?;
+        self.slots.get(index).cloned().flatten()
+    }
+
+    pub(crate) fn set_by_slot_name(
+        &mut self,
+        name: &str,
+        selected: i16,
+        stack: Option<Stack>,
+    ) -> bool {
+        let Some(index) = Self::slot_index_by_name(name, selected) else {
+            return false;
+        };
+        self.set_creative_slot(index as i16, stack)
     }
 
     pub(crate) fn consume_hand(&mut self, hand: i32, selected: i16) -> bool {
@@ -2108,11 +2147,27 @@ impl PlayerInventory {
         removed
     }
 
-    /// `/clear <item>`: remove stacks of one item, up to `max_count`
-    /// (0 = all). Returns how many items were removed.
+    /// `/clear <item> [maxCount]`: remove stacks of one item, up to
+    /// `max_count` (negative = all, 0 = count only, vanilla). Returns
+    /// how many items were removed (or counted, for 0).
     pub(crate) fn clear_item(&mut self, item: i32, max_count: i32) -> i32 {
+        if max_count == 0 {
+            let carried = self
+                .carried
+                .as_ref()
+                .filter(|stack| stack.item == item)
+                .map_or(0, |stack| stack.count);
+            return carried
+                + self
+                    .slots
+                    .iter()
+                    .flatten()
+                    .filter(|stack| stack.item == item)
+                    .map(|stack| stack.count)
+                    .sum::<i32>();
+        }
         let mut removed = 0;
-        let mut budget = if max_count <= 0 { i32::MAX } else { max_count };
+        let mut budget = if max_count < 0 { i32::MAX } else { max_count };
         if let Some(stack) = self.carried.as_mut()
             && stack.item == item
         {

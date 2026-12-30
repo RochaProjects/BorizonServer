@@ -2437,6 +2437,9 @@ enum PendingPlayerAction {
     WindLaunch,
     /// `/enchant` on this player's held item (enchantment id, level).
     EnchantHeld(i32, i32),
+    /// `/item replace entity <this player> <slot> ...`: slot name and
+    /// the exact stack to put there (None clears).
+    ReplaceSlot(String, Option<Stack>),
     /// A fishing hook pull on this player (velocity delta).
     PullVelocity([f64; 3]),
     /// `/rotate` on this player (yaw, pitch).
@@ -23401,6 +23404,21 @@ fn apply_pending_player_attacks(
                         .map_err(|error| format!("sync inventory after /enchant: {error}"))?;
                 }
             }
+            PendingPlayerAction::ReplaceSlot(slot, stack) => {
+                if player
+                    .inventory
+                    .set_by_slot_name(&slot, player.selected_slot, stack)
+                {
+                    writer
+                        .send(
+                            &play::Clientbound::ContainerSetContent(
+                                player.inventory.content_packet(),
+                            )
+                            .encode(),
+                        )
+                        .map_err(|error| format!("sync inventory after /item replace: {error}"))?;
+                }
+            }
             PendingPlayerAction::ClearEffects(effect_id) => {
                 let removed: Vec<i32> = match effect_id {
                     Some(id) => {
@@ -24502,6 +24520,7 @@ fn command_usage(command: &str) -> Option<&'static str> {
         "execute" => "/execute <modifiers> run <command>",
         "scoreboard" => "/scoreboard objectives|players ...",
         "team" => "/team add|remove|list|join|leave|modify ...",
+        "item" => "/item replace entity|block <target> <slot> with|from ...",
         "loot" => "/loot give <targets>|spawn <pos>|insert <pos> loot|fish|mine|kill ...",
         "time" => "/time set|add|query <value>",
         "weather" => "/weather clear|rain|thunder [duration]",
@@ -25090,12 +25109,62 @@ const PLAYSOUND_SOURCES: &[CommandSpec] = &[
 /// handler actually runs are offered (so the vanilla
 /// `/loot give <player> loot <table>` form, which rolls for the
 /// caller instead, is not in the tree).
+/// /item replace entity|block ... (item_slot = 34, item_stack = 14).
+const ITEM_SOURCE: &[CommandSpec] = &[
+    CmdLit(
+        "with",
+        &[CmdArg(
+            "item",
+            14,
+            &[],
+            &[CmdArg("count", 3, &[1, 0, 0, 0, 1], &[])],
+        )],
+    ),
+    CmdLit(
+        "from",
+        &[
+            CmdLit(
+                "entity",
+                &[CmdArg("source", 6, &[1], &[CmdArg("slot", 34, &[], &[])])],
+            ),
+            CmdLit(
+                "block",
+                &[CmdArg("sourcePos", 8, &[], &[CmdArg("slot", 34, &[], &[])])],
+            ),
+        ],
+    ),
+];
+const ITEM_TREE: &[CommandSpec] = &[CmdLit(
+    "replace",
+    &[
+        CmdLit(
+            "entity",
+            &[CmdArg(
+                "targets",
+                6,
+                &[2],
+                &[CmdArg("slot", 34, &[], ITEM_SOURCE)],
+            )],
+        ),
+        CmdLit(
+            "block",
+            &[CmdArg(
+                "targetPos",
+                8,
+                &[],
+                &[CmdArg("slot", 34, &[], ITEM_SOURCE)],
+            )],
+        ),
+    ],
+)];
+
 const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
     // /help [command] (brigadier:string), /list [uuids]
     ("help", &[CmdArg("command", 5, &[1], &[])]),
     ("?", &[CmdArg("command", 5, &[1], &[])]),
     ("list", &[CmdLit("uuids", &[])]),
     ("tp", TELEPORT_TREE),
+    ("item", ITEM_TREE),
     ("teleport", TELEPORT_TREE),
     // /attribute <target> <attribute> get [scale]
     (
@@ -27285,7 +27354,7 @@ fn handle_chat_command(
                 let max_count = args
                     .get(3)
                     .and_then(|value| value.parse::<i32>().ok())
-                    .unwrap_or(0);
+                    .unwrap_or(-1);
                 if targets.is_empty() {
                     "No entity was found".to_string()
                 } else if item
@@ -27294,16 +27363,18 @@ fn handle_chat_command(
                 {
                     format!("Unknown item: {}", item.unwrap_or_default())
                 } else {
+                    let mut removed_self = 0;
                     for target in &targets {
                         if target.entity_id == player.entity_id {
                             match &item {
                                 Some(item) => {
                                     if let Some(id) = world.resources.item_ids.id(item) {
-                                        player.inventory.clear_item(id, max_count);
+                                        removed_self =
+                                            player.inventory.clear_item(id, max_count);
                                     }
                                 }
                                 None => {
-                                    player.inventory.clear_all();
+                                    removed_self = player.inventory.clear_all();
                                 }
                             }
                             writer
@@ -27323,7 +27394,19 @@ fn handle_chat_command(
                             );
                         }
                     }
-                    format!("Cleared inventory of {} players", targets.len())
+                    if targets.len() == 1 && targets[0].entity_id == player.entity_id {
+                        if max_count == 0 {
+                            format!(
+                                "Found {removed_self} matching items on player {player_name}"
+                            )
+                        } else {
+                            format!(
+                                "Cleared inventory of 1 players, removing {removed_self} items"
+                            )
+                        }
+                    } else {
+                        format!("Cleared inventory of {} players", targets.len())
+                    }
                 }
             } else if args.len() <= 3 && world.is_some() {
                 // /clear <item> [maxCount] on self.
@@ -27336,7 +27419,7 @@ fn handle_chat_command(
                 let max_count = args
                     .get(2)
                     .and_then(|value| value.parse::<i32>().ok())
-                    .unwrap_or(0);
+                    .unwrap_or(-1);
                 match world.resources.item_ids.id(&item) {
                     Some(id) => {
                         let removed = player.inventory.clear_item(id, max_count);
@@ -27350,7 +27433,11 @@ fn handle_chat_command(
                             .map_err(|error| {
                                 format!("sync inventory after /clear: {error}")
                             })?;
-                        format!("Removed {removed} [{item}] from player {player_name}")
+                        if max_count == 0 {
+                            format!("Found {removed} matching items on player {player_name}")
+                        } else {
+                            format!("Removed {removed} [{item}] from player {player_name}")
+                        }
                     }
                     None => format!("Unknown item: {item}"),
                 }
@@ -30145,61 +30232,12 @@ fn handle_chat_command(
             }
         }
         "item" => {
-            // Vanilla /item replace entity <target> <slot> with <item>
-            // [count]; self mainhand form.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
+            } else if let Some(world) = world {
+                handle_item_command(writer, player, player_name, world, &args)?
             } else {
-                match (
-                    args.get(1).copied(),
-                    args.get(2).copied(),
-                    args.get(3).copied(),
-                    args.get(4).copied(),
-                    args.get(5).copied(),
-                    args.get(6),
-                    world,
-                ) {
-                    (
-                        Some("replace"),
-                        Some("entity"),
-                        Some(target),
-                        Some("weapon.mainhand"),
-                        Some("with"),
-                        Some(item),
-                        Some(world),
-                    ) if target == "@s" || target.eq_ignore_ascii_case(player_name) => {
-                        let item = if item.contains(':') {
-                            item.to_string()
-                        } else {
-                            format!("minecraft:{item}")
-                        };
-                        let count = args
-                            .get(7)
-                            .and_then(|value| value.parse::<i32>().ok())
-                            .unwrap_or(1)
-                            .clamp(1, 64);
-                        match item_stack_by_name(world, &item, count) {
-                            Some(stack) => {
-                                player
-                                    .inventory
-                                    .replace_held(player.selected_slot, Some(stack));
-                                writer
-                                    .send(
-                                        &play::Clientbound::ContainerSetContent(
-                                            player.inventory.content_packet(),
-                                        )
-                                        .encode(),
-                                    )
-                                    .map_err(|error| {
-                                        format!("sync inventory after /item: {error}")
-                                    })?;
-                                format!("Replaced {player_name}'s main hand with [{item}]")
-                            }
-                            None => format!("Unknown item: {item}"),
-                        }
-                    }
-                    _ => "Unknown or incomplete command: /item".to_string(),
-                }
+                "Unknown or incomplete command: /item".to_string()
             }
         }
         "loot" => {
@@ -38638,6 +38676,201 @@ fn block_state_at(
         .registry
         .state(resident.level().block_state(pos))
         .cloned()
+}
+
+/// Vanilla `/item replace ...` for the slots this server models:
+/// entity targets are online players (weapon/armor/inventory/hotbar
+/// slot names, other players via the queued-action path), block
+/// targets are 27-slot containers (`container.0-26`). Sources are
+/// `with <item> [count]` (`minecraft:air` clears) and `from entity
+/// <self> <slot>` / `from block <pos> container.N`. Approximations,
+/// declared in the coverage matrix: no mob/horse/enderchest slots, no
+/// `from` another player's inventory, no item modifiers
+/// (`/item modify`, `fill`/`override` forms).
+fn handle_item_command(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    player_name: &str,
+    world: &PreparedPlayWorld,
+    args: &[&str],
+) -> Result<String, String> {
+    let incomplete = || "Unknown or incomplete command: /item".to_string();
+    if args.get(1).copied() != Some("replace") {
+        return Ok(incomplete());
+    }
+    enum Destination {
+        Players(Vec<BroadcastedPlayer>, String),
+        Container(BlockPos, usize),
+    }
+    let parse_pos = |words: &[&str]| -> Option<BlockPos> {
+        if words.len() < 3 {
+            return None;
+        }
+        let mut coords = [0_i32; 3];
+        for axis in 0..3 {
+            let word = words[axis];
+            coords[axis] = if let Some(rest) = word.strip_prefix('~') {
+                let base = player.position[axis].floor() as i32;
+                if rest.is_empty() {
+                    base
+                } else {
+                    base + rest.parse::<i32>().ok()?
+                }
+            } else {
+                word.parse().ok()?
+            };
+        }
+        Some(BlockPos::new(coords[0], coords[1], coords[2]))
+    };
+    let container_slot = |slot: &str| -> Option<usize> {
+        let index = slot.strip_prefix("container.")?.parse::<usize>().ok()?;
+        (index < 27).then_some(index)
+    };
+    let (destination, source_at) = match args.get(2).copied() {
+        Some("entity") => {
+            let (Some(target), Some(slot)) = (args.get(3).copied(), args.get(4).copied()) else {
+                return Ok(incomplete());
+            };
+            if crate::inventory::PlayerInventory::slot_index_by_name(slot, player.selected_slot)
+                .is_none()
+            {
+                return Ok(format!("Unknown slot: {slot}"));
+            }
+            let targets = resolve_player_selector(world, player, target).unwrap_or_default();
+            if targets.is_empty() {
+                return Ok("No entity was found".to_string());
+            }
+            (Destination::Players(targets, slot.to_owned()), 5)
+        }
+        Some("block") => {
+            let (Some(pos), Some(slot)) =
+                (args.get(3..6).and_then(parse_pos), args.get(6).copied())
+            else {
+                return Ok(incomplete());
+            };
+            let Some(index) = container_slot(slot) else {
+                return Ok(format!("Unknown slot: {slot}"));
+            };
+            (Destination::Container(pos, index), 7)
+        }
+        _ => return Ok(incomplete()),
+    };
+    let stack: Option<Stack> = match args.get(source_at).copied() {
+        Some("with") => {
+            let Some(item) = args.get(source_at + 1).copied() else {
+                return Ok(incomplete());
+            };
+            let item = if item.contains(':') {
+                item.to_string()
+            } else {
+                format!("minecraft:{item}")
+            };
+            if item == "minecraft:air" {
+                None
+            } else {
+                let count = match args.get(source_at + 2) {
+                    None => 1,
+                    Some(value) => match value.parse::<i32>() {
+                        Ok(count) if count > 0 => count,
+                        _ => return Ok(incomplete()),
+                    },
+                };
+                match item_stack_by_name(world, &item, count) {
+                    Some(stack) => Some(stack),
+                    None => return Ok(format!("Unknown item: {item}")),
+                }
+            }
+        }
+        Some("from") => match args.get(source_at + 1).copied() {
+            Some("entity") => {
+                let (Some(source), Some(slot)) = (
+                    args.get(source_at + 2).copied(),
+                    args.get(source_at + 3).copied(),
+                ) else {
+                    return Ok(incomplete());
+                };
+                if source != "@s" && !source.eq_ignore_ascii_case(player_name) {
+                    return Ok("No entity was found".to_string());
+                }
+                if crate::inventory::PlayerInventory::slot_index_by_name(slot, player.selected_slot)
+                    .is_none()
+                {
+                    return Ok(format!("Unknown slot: {slot}"));
+                }
+                player
+                    .inventory
+                    .stack_by_slot_name(slot, player.selected_slot)
+            }
+            Some("block") => {
+                let (Some(pos), Some(slot)) = (
+                    args.get(source_at + 2..source_at + 5).and_then(parse_pos),
+                    args.get(source_at + 5).copied(),
+                ) else {
+                    return Ok(incomplete());
+                };
+                let Some(index) = container_slot(slot) else {
+                    return Ok(format!("Unknown slot: {slot}"));
+                };
+                match load_chest_menu_slots(world, [pos, pos], 1) {
+                    Ok(slots) => slots.into_iter().nth(index).flatten(),
+                    Err(_) => return Ok("That block is not a container".to_string()),
+                }
+            }
+            _ => return Ok(incomplete()),
+        },
+        _ => return Ok(incomplete()),
+    };
+    match destination {
+        Destination::Players(targets, slot) => {
+            let mut names = Vec::new();
+            for target in &targets {
+                names.push(target.name.clone());
+                if target.entity_id == player.entity_id {
+                    player
+                        .inventory
+                        .set_by_slot_name(&slot, player.selected_slot, stack.clone());
+                    writer
+                        .send(
+                            &play::Clientbound::ContainerSetContent(
+                                player.inventory.content_packet(),
+                            )
+                            .encode(),
+                        )
+                        .map_err(|error| format!("sync inventory after /item: {error}"))?;
+                } else {
+                    world.player_broadcast.queue_action(
+                        target.entity_id,
+                        PendingPlayerAction::ReplaceSlot(slot.clone(), stack.clone()),
+                    );
+                }
+            }
+            Ok(format!(
+                "Replaced slot {slot} of {} with {}",
+                names.join(", "),
+                stack
+                    .as_ref()
+                    .and_then(|stack| world.resources.item_ids.name(stack.item))
+                    .map(|name| format!("[{name}]"))
+                    .unwrap_or_else(|| "air".to_string())
+            ))
+        }
+        Destination::Container(pos, index) => {
+            let Ok(mut slots) = load_chest_menu_slots(world, [pos, pos], 1) else {
+                return Ok("That block is not a container".to_string());
+            };
+            if index >= slots.len() {
+                return Ok(format!("Unknown slot: container.{index}"));
+            }
+            slots[index] = stack;
+            match save_chest_menu_slots(world, [pos, pos], 1, &slots) {
+                Ok(()) => Ok(format!(
+                    "Replaced slot container.{index} of the block at {}, {}, {}",
+                    pos.x, pos.y, pos.z
+                )),
+                Err(error) => Ok(format!("Could not replace container slot: {error}")),
+            }
+        }
+    }
 }
 
 fn is_hive_block(name: &str) -> bool {

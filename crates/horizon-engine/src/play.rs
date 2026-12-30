@@ -26416,11 +26416,23 @@ fn handle_chat_command(
                             if modifiers.get(i + 1) == Some(&"entity")
                                 && i + 3 < modifiers.len() =>
                         {
-                            // Only @s / the caller's own name resolve
-                            // to a modelled entity position here.
                             let target_name = modifiers[i + 2];
-                            if target_name == "@s" || target_name == player.name {
-                                let mut target = player.position;
+                            let resolved = if target_name == "@s" || target_name == player.name {
+                                Some(player.position)
+                            } else {
+                                world.and_then(|world| {
+                                    resolve_player_selector(world, player, target_name)
+                                        .unwrap_or_default()
+                                        .first()
+                                        .map(|other| other.position)
+                                        .or_else(|| {
+                                            resolve_mob_selector(world, position, target_name)
+                                                .first()
+                                                .map(|mob| mob.position)
+                                        })
+                                })
+                            };
+                            if let Some(mut target) = resolved {
                                 if modifiers[i + 3] == "eyes" {
                                     target[1] += player.eye_height();
                                 }
@@ -26473,7 +26485,9 @@ fn handle_chat_command(
                         {
                             let negate = modifiers[i] == "unless";
                             let target = modifiers[i + 3];
-                            let exists = target == "@s"
+                            let path = modifiers.get(i + 4).copied();
+                            let has_path = path.is_some_and(|path| path != "run");
+                            let entity_exists = target == "@s"
                                 || target == player.name
                                 || world.is_some_and(|world| {
                                     !resolve_mob_selector(world, position, target).is_empty()
@@ -26481,10 +26495,30 @@ fn handle_chat_command(
                                             .unwrap_or_default()
                                             .is_empty()
                                 });
+                            // Modelled entity NBT roots; a path
+                            // outside them does not exist here.
+                            let exists = entity_exists
+                                && (!has_path
+                                    || matches!(
+                                        path,
+                                        Some(
+                                            "Health"
+                                                | "Pos"
+                                                | "Rotation"
+                                                | "Motion"
+                                                | "OnGround"
+                                                | "Air"
+                                                | "Fire"
+                                                | "id"
+                                                | "Tags"
+                                                | "CustomName"
+                                                | "UUID"
+                                        )
+                                    ));
                             if exists == negate {
                                 allowed = false;
                             }
-                            i += 4;
+                            i += if has_path { 5 } else { 4 };
                         }
                         "if" | "unless"
                             if modifiers.get(i + 1) == Some(&"data")
@@ -26498,6 +26532,8 @@ fn handle_chat_command(
                                     .map(|value| value.floor() as i32)
                                     .unwrap_or(0);
                             }
+                            let path = modifiers.get(i + 6).copied();
+                            let has_path = path.is_some_and(|path| path != "run");
                             let exists = world.is_some_and(|world| {
                                 let runtime = world
                                     .runtime
@@ -26505,18 +26541,29 @@ fn handle_chat_command(
                                     .unwrap_or_else(|error| error.into_inner());
                                 runtime
                                     .dimension("minecraft:overworld")
-                                    .is_some_and(|dimension| {
+                                    .and_then(|dimension| {
                                         hive_block_entity(
                                             dimension,
                                             BlockPos::new(at[0], at[1], at[2]),
                                         )
-                                        .is_some()
+                                    })
+                                    .is_some_and(|entity| {
+                                        !has_path
+                                            || path.is_some_and(|path| {
+                                                let root =
+                                                    path.split(['.', '[']).next().unwrap_or(path);
+                                                entity
+                                                    .get(&horizon_world::nbt::JavaString::from(
+                                                        root,
+                                                    ))
+                                                    .is_some()
+                                            })
                                     })
                             });
                             if exists == negate {
                                 allowed = false;
                             }
-                            i += 6;
+                            i += if has_path { 7 } else { 6 };
                         }
                         "as" | "at" => i += 2,
                         _ => i += 1,

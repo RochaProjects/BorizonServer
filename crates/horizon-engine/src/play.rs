@@ -2844,7 +2844,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, list, say, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, stop".to_string()
+                "Console commands: op, deop, give, gamemode, list, say, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3207,6 +3207,91 @@ impl PlayServer {
                         )
                     }
                     _ => "Unknown or incomplete command: /xp".to_string(),
+                }
+            }
+            "effect" => {
+                // Console form: effect give|clear <player> [effect]
+                // [seconds] [amplifier].
+                let targets: Vec<BroadcastedPlayer> = match args.get(2).copied() {
+                    Some("@a") => world.player_broadcast.all(),
+                    Some(target) => find(target).into_iter().collect(),
+                    None => Vec::new(),
+                };
+                if targets.is_empty() {
+                    "No entity was found".to_string()
+                } else if args.get(1).copied() == Some("clear") {
+                    let effect_id = args.get(3).and_then(|effect| {
+                        let name = if effect.contains(':') {
+                            effect.to_string()
+                        } else {
+                            format!("minecraft:{effect}")
+                        };
+                        world.resources.mob_effect_ids.id(&name)
+                    });
+                    for target in &targets {
+                        world.player_broadcast.queue_action(
+                            target.entity_id,
+                            PendingPlayerAction::ClearEffects(effect_id),
+                        );
+                    }
+                    format!("Cleared effects from {} players", targets.len())
+                } else if args.get(1).copied() == Some("give")
+                    && let Some(effect) = args.get(3).copied()
+                {
+                    let name = if effect.contains(':') {
+                        effect.to_string()
+                    } else {
+                        format!("minecraft:{effect}")
+                    };
+                    let seconds = args
+                        .get(4)
+                        .and_then(|value| value.parse::<i32>().ok())
+                        .unwrap_or(30);
+                    let amplifier = args
+                        .get(5)
+                        .and_then(|value| value.parse::<i32>().ok())
+                        .unwrap_or(0);
+                    for target in &targets {
+                        world.player_broadcast.queue_effect(
+                            target.entity_id,
+                            &name,
+                            seconds.saturating_mul(20),
+                            amplifier,
+                            0,
+                        );
+                    }
+                    format!("Applied effect {name} to {} players", targets.len())
+                } else {
+                    "Unknown or incomplete command: /effect".to_string()
+                }
+            }
+            "enchant" => {
+                // Console form: enchant <player> <enchantment> [level].
+                let target = args.get(1).copied().and_then(find);
+                let enchantment = args.get(2).and_then(|name| {
+                    let name = if name.contains(':') {
+                        name.to_string()
+                    } else {
+                        format!("minecraft:{name}")
+                    };
+                    world
+                        .resources
+                        .dynamic_registries
+                        .id("minecraft:enchantment", &name)
+                });
+                match (target, enchantment) {
+                    (Some(target), Some(enchantment)) => {
+                        let level = args
+                            .get(3)
+                            .and_then(|value| value.parse::<i32>().ok())
+                            .unwrap_or(1);
+                        world.player_broadcast.queue_action(
+                            target.entity_id,
+                            PendingPlayerAction::EnchantHeld(enchantment, level),
+                        );
+                        format!("Enchanted {}'s held item", target.name)
+                    }
+                    _ => "Unknown or incomplete command: /enchant".to_string(),
                 }
             }
             _ => format!("Unknown command: {line}"),

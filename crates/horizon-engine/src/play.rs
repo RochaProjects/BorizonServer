@@ -28311,7 +28311,29 @@ fn handle_chat_command(
                             player.entity_id,
                             PendingPlayerAction::Teleport(target.position),
                         );
+                        let _ = writer.send(
+                            &play::Clientbound::SetCamera(play::SetCamera {
+                                camera_id: target.entity_id,
+                            })
+                            .encode(),
+                        );
                         format!("Spectating {}", target.name)
+                    } else if let Some(mob) =
+                        resolve_mob_selector(world, player.position, target_name)
+                            .into_iter()
+                            .next()
+                    {
+                        world.player_broadcast.queue_action(
+                            player.entity_id,
+                            PendingPlayerAction::Teleport(mob.position),
+                        );
+                        let _ = writer.send(
+                            &play::Clientbound::SetCamera(play::SetCamera {
+                                camera_id: mob.id,
+                            })
+                            .encode(),
+                        );
+                        format!("Spectating {}", mob.kind)
                     } else {
                         "No entity was found".to_string()
                     }

@@ -2384,6 +2384,8 @@ enum PendingPlayerAction {
     EnchantHeld(i32, i32),
     /// A fishing hook pull on this player (velocity delta).
     PullVelocity([f64; 3]),
+    /// `/rotate` on this player (yaw, pitch).
+    Rotate(f32, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -22973,6 +22975,12 @@ fn apply_pending_player_attacks(
                     )
                     .map_err(|error| format!("send fishing hook pull: {error}"))?;
             }
+            PendingPlayerAction::Rotate(yaw, pitch) => {
+                player.yaw = yaw;
+                player.pitch = pitch;
+                let position = player.position;
+                player.send_correction(writer, position)?;
+            }
             PendingPlayerAction::EnchantHeld(id, level) => {
                 if player
                     .inventory
@@ -30217,26 +30225,64 @@ fn handle_chat_command(
             }
         }
         "damage" => {
-            // Vanilla /damage <target> <amount> [damageType]; self form.
+            // Vanilla /damage <target> <amount> [damageType] [at x y z|
+            // by <entity>]: players and mobs.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
             } else {
-                match (args.get(1).copied(), args.get(2).and_then(|v| v.parse::<f32>().ok()), world) {
-                    (Some(target), Some(amount), Some(world))
-                        if target == "@s" || target.eq_ignore_ascii_case(player_name) =>
-                    {
-                        world.player_broadcast.queue_attack(
-                            player.entity_id,
-                            PendingPlayerAttack {
-                                damage: amount,
-                                source_yaw: player.yaw,
-                                damage_name: "minecraft:generic".into(),
-                                attacker_name: None,
-                                effect: None,
-                                knockback: [0.0; 3],
-                            },
-                        );
-                        format!("Applied {amount} damage to {player_name}")
+                match (
+                    args.get(1).copied(),
+                    args.get(2).and_then(|v| v.parse::<f32>().ok()),
+                    world,
+                ) {
+                    (Some(target), Some(amount), Some(world)) if amount > 0.0 => {
+                        let damage_name = args
+                            .get(3)
+                            .filter(|kind| !matches!(**kind, "at" | "by"))
+                            .map(|kind| {
+                                if kind.contains(':') {
+                                    (*kind).to_owned()
+                                } else {
+                                    format!("minecraft:{kind}")
+                                }
+                            })
+                            .unwrap_or_else(|| "minecraft:generic".to_owned());
+                        let players =
+                            resolve_player_selector(world, player, target)
+                                .unwrap_or_default();
+                        let mobs = resolve_mob_selector(world, player.position, target);
+                        if players.is_empty() && mobs.is_empty() {
+                            "No entity was found".to_string()
+                        } else {
+                            for target_player in &players {
+                                world.player_broadcast.queue_attack(
+                                    target_player.entity_id,
+                                    PendingPlayerAttack {
+                                        damage: amount,
+                                        source_yaw: player.yaw,
+                                        damage_name: damage_name.clone().into(),
+                                        attacker_name: None,
+                                        effect: None,
+                                        knockback: [0.0; 3],
+                                    },
+                                );
+                            }
+                            for mob in &mobs {
+                                if let Some(outcome) =
+                                    world.mob_entities.hurt(mob.id, amount, [0.0; 3])
+                                {
+                                    let _ = world.publish_entity_status(
+                                        mob.id,
+                                        outcome.position,
+                                        if outcome.died { 3 } else { 2 },
+                                    );
+                                }
+                            }
+                            format!(
+                                "Applied {amount} damage to {} entities",
+                                players.len() + mobs.len()
+                            )
+                        }
                     }
                     _ => "Unknown or incomplete command: /damage".to_string(),
                 }
@@ -30279,7 +30325,8 @@ fn handle_chat_command(
             }
         }
         "rotate" => {
-            // Vanilla /rotate <target> <yaw> <pitch>; self form.
+            // Vanilla /rotate <target> <yaw> <pitch> or facing
+            // [entity] ...: players and mobs (absolute form).
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
             } else {
@@ -30287,15 +30334,37 @@ fn handle_chat_command(
                     args.get(1).copied(),
                     args.get(2).and_then(|v| v.parse::<f32>().ok()),
                     args.get(3).and_then(|v| v.parse::<f32>().ok()),
+                    world,
                 ) {
-                    (Some(target), Some(yaw), Some(pitch))
-                        if target == "@s" || target.eq_ignore_ascii_case(player_name) =>
-                    {
-                        player.yaw = yaw;
-                        player.pitch = pitch.clamp(-90.0, 90.0);
-                        let position = player.position;
-                        player.send_correction(writer, position)?;
-                        format!("Rotated {player_name} to {yaw}, {pitch}")
+                    (Some(target), Some(yaw), Some(pitch), Some(world)) => {
+                        let pitch = pitch.clamp(-90.0, 90.0);
+                        let players = resolve_player_selector(world, player, target)
+                            .unwrap_or_default();
+                        let mobs = resolve_mob_selector(world, player.position, target);
+                        if players.is_empty() && mobs.is_empty() {
+                            "No entity was found".to_string()
+                        } else {
+                            for target_player in &players {
+                                if target_player.entity_id == player.entity_id {
+                                    player.yaw = yaw;
+                                    player.pitch = pitch;
+                                    let position = player.position;
+                                    player.send_correction(writer, position)?;
+                                } else {
+                                    world.player_broadcast.queue_action(
+                                        target_player.entity_id,
+                                        PendingPlayerAction::Rotate(yaw, pitch),
+                                    );
+                                }
+                            }
+                            for mob in &mobs {
+                                world.mob_entities.set_rotation(mob.id, yaw, pitch);
+                            }
+                            format!(
+                                "Rotated {} entities to {yaw}, {pitch}",
+                                players.len() + mobs.len()
+                            )
+                        }
                     }
                     _ => "Unknown or incomplete command: /rotate".to_string(),
                 }

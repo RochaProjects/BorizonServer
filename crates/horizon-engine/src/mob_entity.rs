@@ -3463,6 +3463,14 @@ impl MobEntityStore {
         }
     }
 
+    pub(crate) fn set_rotation(&self, id: i32, yaw: f32, pitch: f32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.yaw = yaw;
+            mob.pitch = pitch;
+        }
+    }
+
     pub(crate) fn set_sleep_cooldown(&self, id: i32, until: u64) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {

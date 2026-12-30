@@ -33,6 +33,8 @@ pub(crate) struct ItemFrameEntity {
     pub(crate) invisible: bool,
     /// Ticks since the last survives check (`checkInterval`).
     pub(crate) check_interval: u32,
+    /// Name from the placed frame item / saved `CustomName`.
+    pub(crate) custom_name: Option<String>,
 }
 
 impl ItemFrameEntity {
@@ -137,9 +139,16 @@ impl FrameEntityStore {
                 fixed: false,
                 invisible: false,
                 check_interval: 0,
+                custom_name: None,
             },
         );
         Ok(id)
+    }
+
+    pub(crate) fn set_custom_name(&self, id: i32, name: Option<String>) {
+        if let Some(frame) = self.lock().frames.get_mut(&id) {
+            frame.custom_name = name;
+        }
     }
 
     /// A frame read back from its entity chunk; the saved UUID is kept.
@@ -155,6 +164,7 @@ impl FrameEntityStore {
         drop_chance: f32,
         fixed: bool,
         invisible: bool,
+        custom_name: Option<String>,
     ) -> Result<i32, String> {
         let mut store = self.lock();
         if store.frames.values().any(|frame| frame.uuid == uuid) {
@@ -175,6 +185,7 @@ impl FrameEntityStore {
                 fixed,
                 invisible,
                 check_interval: 0,
+                custom_name,
             },
         );
         Ok(id)
@@ -304,7 +315,7 @@ mod tests {
     fn restore_keeps_uuid_and_refuses_a_duplicate() {
         let store = FrameEntityStore::default();
         let id = store
-            .restore(42, [1, 64, 1], 5, false, None, -3, 0.5, true, true)
+            .restore(42, [1, 64, 1], 5, false, None, -3, 0.5, true, true, None)
             .unwrap();
         let frame = store.get(id).unwrap();
         assert_eq!(frame.uuid, 42);
@@ -312,7 +323,7 @@ mod tests {
         assert!(frame.fixed && frame.invisible);
         assert!(
             store
-                .restore(42, [2, 64, 2], 5, false, None, 0, 1.0, false, false)
+                .restore(42, [2, 64, 2], 5, false, None, 0, 1.0, false, false, None)
                 .is_err()
         );
         store.remove_chunks(&HashSet::from([(0, 0)]));

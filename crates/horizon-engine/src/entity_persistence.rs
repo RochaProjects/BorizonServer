@@ -41,6 +41,7 @@ pub(crate) enum RestoredEntity {
         drop_chance: f32,
         fixed: bool,
         invisible: bool,
+        custom_name: Option<String>,
     },
     /// A living kind with a definition in `mob_entity`; every other living
     /// kind stays an opaque preserved compound until its slice lands.
@@ -357,6 +358,17 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 drop_chance: float_value(tag.get("ItemDropChance")).unwrap_or(1.0),
                 fixed: number(tag.get("Fixed")).is_some_and(|value| value != 0),
                 invisible: number(tag.get("Invisible")).is_some_and(|value| value != 0),
+                custom_name: match tag.get("CustomName") {
+                    Some(Tag::String(name)) => {
+                        let text = name.to_string_lossy();
+                        // Saved as a JSON component or plain text.
+                        serde_json::from_str::<serde_json::Value>(&text)
+                            .ok()
+                            .and_then(|value| value["text"].as_str().map(str::to_owned))
+                            .or(Some(text))
+                    }
+                    _ => None,
+                },
             })
         }
         _ => {
@@ -700,6 +712,12 @@ pub(crate) fn encode_frame(
     }
     if let Tag::Compound(fields) = &mut tag {
         fields.remove(&"Item".into());
+    }
+    if let Tag::Compound(fields) = &mut tag {
+        fields.remove(&"CustomName".into());
+    }
+    if let Some(name) = &frame.custom_name {
+        put(&mut tag, "CustomName", Tag::String(name.as_str().into()));
     }
     if let Some(item) = &frame.item {
         let stack = nbt
@@ -1501,6 +1519,7 @@ mod tests {
             fixed: true,
             invisible: true,
             check_interval: 0,
+            custom_name: Some("Quadro".to_owned()),
         };
         let saved = encode_frame(&frame, None, &nbt).expect("encode frame");
         assert_eq!(
@@ -1523,6 +1542,7 @@ mod tests {
             drop_chance,
             fixed,
             invisible,
+            custom_name,
         }) = decode(&saved, &nbt)
         else {
             panic!("expected a restored item frame");
@@ -1538,6 +1558,7 @@ mod tests {
             Some(&horizon_protocol::item::Component::Int(0))
         );
         assert_eq!(rotation, -3);
+        assert_eq!(custom_name.as_deref(), Some("Quadro"));
         assert_eq!(drop_chance, 0.5);
         // A summoned frame with no block_pos sits at its Pos block, and a
         // Facing byte wraps like Direction.from3DDataValue (-1 -> up).

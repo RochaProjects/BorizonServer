@@ -2062,6 +2062,7 @@ fn load_runtime_entity_chunk(
                 drop_chance,
                 fixed,
                 invisible,
+                custom_name,
             }) => match stores.frame_entities.restore(
                 uuid,
                 pos,
@@ -2072,6 +2073,7 @@ fn load_runtime_entity_chunk(
                 drop_chance,
                 fixed,
                 invisible,
+                custom_name,
             ) {
                 Ok(_) => {
                     stores
@@ -37535,9 +37537,13 @@ fn process_use_item_on(
                     fixed: false,
                     invisible: false,
                     check_interval: 0,
+                    custom_name: None,
                 };
                 if frame_survives(world, level, &candidate) {
                     let id = world.frame_entities.spawn(frame_pos, face as u8, glow)?;
+                    if let Some(name) = player.inventory.held_custom_name(player.selected_slot) {
+                        world.frame_entities.set_custom_name(id, Some(name));
+                    }
                     if let Some(frame) = world.frame_entities.get(id) {
                         world.publish_named_sound(
                             frame.center(),
@@ -48095,6 +48101,23 @@ fn sync_frame_entities(
                     EntityDataValue::Int(i32::from(frame.rotation)),
                 ));
             }
+            if previous.custom_name != frame.custom_name {
+                values.push((
+                    2,
+                    entity_data::serializer::OPTIONAL_COMPONENT,
+                    EntityDataValue::OptText(frame.custom_name.as_ref().map(|name| {
+                        horizon_world::nbt::Tag::compound([(
+                            "text",
+                            horizon_world::nbt::Tag::String(name.as_str().into()),
+                        )])
+                    })),
+                ));
+                values.push((
+                    3,
+                    entity_data::serializer::BOOLEAN,
+                    EntityDataValue::Bool(frame.custom_name.is_some()),
+                ));
+            }
             if !values.is_empty() {
                 writer
                     .send(
@@ -48163,6 +48186,21 @@ fn sync_frame_entities(
                 10,
                 entity_data::serializer::INT,
                 EntityDataValue::Int(i32::from(frame.rotation)),
+            ));
+        }
+        if let Some(name) = &frame.custom_name {
+            values.push((
+                2,
+                entity_data::serializer::OPTIONAL_COMPONENT,
+                EntityDataValue::OptText(Some(horizon_world::nbt::Tag::compound([(
+                    "text",
+                    horizon_world::nbt::Tag::String(name.as_str().into()),
+                )]))),
+            ));
+            values.push((
+                3,
+                entity_data::serializer::BOOLEAN,
+                EntityDataValue::Bool(true),
             ));
         }
         if !values.is_empty() {

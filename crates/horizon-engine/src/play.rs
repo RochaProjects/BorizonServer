@@ -2331,6 +2331,8 @@ struct PlayerBroadcast {
     /// (trigger, entity kind, item).
     pending_triggers:
         Mutex<HashMap<i32, VecDeque<(&'static str, Option<String>, Option<String>, bool)>>>,
+    /// Damage triggers queued by shared ticks (projectile hits).
+    pending_damage_triggers: Mutex<HashMap<i32, VecDeque<DamageTriggerEvent>>>,
     /// `crafter_recipe_crafted` events queued by the shared crafter
     /// tick for nearby players: (recipe id, ingredient item ids).
     pending_crafter_crafted: Mutex<HashMap<i32, VecDeque<(String, Vec<String>)>>>,
@@ -2342,6 +2344,18 @@ struct PlayerBroadcast {
     /// to (victim entity ID, hurt sequence, when), kept 100 ticks.
     /// `OwnerHurtTargetGoal` reads the owner's entry.
     last_hurt: Mutex<HashMap<i32, (i32, u64, std::time::Instant)>>,
+}
+
+/// One `player_hurt_entity` / `entity_hurt_player` event with the
+/// damage facts its predicate reads.
+#[derive(Clone, Debug)]
+struct DamageTriggerEvent {
+    trigger: &'static str,
+    entity_kind: Option<String>,
+    dealt: f32,
+    blocked: bool,
+    tags: Vec<&'static str>,
+    direct_kind: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -2622,6 +2636,24 @@ impl PlayerBroadcast {
         entity_id: i32,
     ) -> Vec<(&'static str, Option<String>, Option<String>, bool)> {
         self.pending_triggers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&entity_id)
+            .map(VecDeque::into)
+            .unwrap_or_default()
+    }
+
+    fn queue_damage_trigger(&self, entity_id: i32, event: DamageTriggerEvent) {
+        self.pending_damage_triggers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(entity_id)
+            .or_default()
+            .push_back(event);
+    }
+
+    fn take_damage_triggers(&self, entity_id: i32) -> Vec<DamageTriggerEvent> {
+        self.pending_damage_triggers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&entity_id)
@@ -10255,6 +10287,17 @@ impl PlayServer {
                             let _ = world.mob_entities.hurt(mob.id, 5.0, [0.0; 3]);
                         }
                     }
+                    world.player_broadcast.queue_damage_trigger(
+                        projectile.owner_id,
+                        DamageTriggerEvent {
+                            trigger: "minecraft:player_hurt_entity",
+                            entity_kind: Some(mob.kind.clone()),
+                            dealt: damage,
+                            blocked: false,
+                            tags: vec!["#minecraft:is_projectile"],
+                            direct_kind: Some(projectile.kind.clone()),
+                        },
+                    );
                     if outcome.died {
                         // Projectile kill credit for the shooter.
                         world.player_broadcast.queue_trigger(
@@ -15637,6 +15680,7 @@ struct PlayerSession {
     advancements_done: std::collections::HashMap<String, Vec<String>>,
     /// Queued advancement trigger events: (trigger, entity kind, item).
     pending_advancement_triggers: Vec<(&'static str, Option<String>, Option<String>, bool)>,
+    pending_damage_triggers: Vec<DamageTriggerEvent>,
     /// Queued `recipe_crafted` events: (recipe id, ingredient item ids
     /// per grid slot, `minecraft:air` for an empty slot).
     pending_recipe_crafted: Vec<(String, Vec<String>)>,
@@ -16081,6 +16125,7 @@ impl PlayerSession {
             known_recipes: BTreeSet::new(),
             advancements_done: std::collections::HashMap::new(),
             pending_advancement_triggers: Vec::new(),
+            pending_damage_triggers: Vec::new(),
             pending_recipe_crafted: Vec::new(),
             pending_crafter_crafted: Vec::new(),
             recipes_to_display: BTreeSet::new(),
@@ -16918,6 +16963,12 @@ struct AdvancementEventContext<'a> {
     entity_baby: bool,
     /// A fishing hook's `in_open_water` (None: not a fishing event).
     fishing_open_water: Option<bool>,
+    /// Damage facts for `player_hurt_entity`/`entity_hurt_player`
+    /// predicates (None/false/empty: not a damage event).
+    damage_dealt: Option<f32>,
+    damage_blocked: bool,
+    damage_tags: &'a [&'static str],
+    direct_kind: Option<&'a str>,
 }
 
 /// Structure ids containing `pos`, the vanilla way: the player
@@ -17241,6 +17292,64 @@ fn advancement_conditions_match(
                         .is_some_and(|fields| fields.keys().all(|key| key == "blocks"))
             }
             "player" => player_condition_matches(value, context, loot),
+            // DamagePredicate: dealt/taken ranges, blocked, and the
+            // damage type's tags and direct entity.
+            "damage" => {
+                let Some(damage) = value.as_object() else {
+                    return false;
+                };
+                damage.iter().all(|(field, want)| match field.as_str() {
+                    "dealt" | "taken" => context
+                        .damage_dealt
+                        .is_some_and(|dealt| range_matches(want, f64::from(dealt))),
+                    "blocked" => want.as_bool() == Some(context.damage_blocked),
+                    "type" => want.as_object().is_some_and(|kind| {
+                        kind.iter().all(|(part, want)| match part.as_str() {
+                            "tags" => want.as_array().is_some_and(|tags| {
+                                tags.iter().all(|tag| {
+                                    let id = tag["id"].as_str().unwrap_or_default();
+                                    let expected = tag["expected"].as_bool().unwrap_or(true);
+                                    context.damage_tags.contains(&id) == expected
+                                })
+                            }),
+                            "direct_entity" | "source_entity" => {
+                                want.as_object().is_some_and(|predicate| {
+                                    predicate.iter().all(|(name, want)| match name.as_str() {
+                                        "minecraft:entity_type" => {
+                                            context.direct_kind.is_some_and(|kind| {
+                                                holder_set_matches(want, "entity_type", kind, loot)
+                                            })
+                                        }
+                                        "minecraft:equipment" => {
+                                            want.as_object().is_some_and(|slots| {
+                                                slots.iter().all(|(slot, item_predicate)| {
+                                                    let equipped = context
+                                                        .equipment
+                                                        .iter()
+                                                        .find(|(name, _)| name == slot)
+                                                        .and_then(|(_, item)| item.as_deref());
+                                                    item_predicate["items"].is_null()
+                                                        || equipped.is_some_and(|item| {
+                                                            holder_set_matches(
+                                                                &item_predicate["items"],
+                                                                "item",
+                                                                item,
+                                                                loot,
+                                                            )
+                                                        })
+                                                })
+                                            })
+                                        }
+                                        _ => false,
+                                    })
+                                })
+                            }
+                            _ => false,
+                        })
+                    }),
+                    _ => false,
+                })
+            }
             _ => false,
         };
         if !matched {
@@ -17324,6 +17433,11 @@ fn drain_advancement_triggers(
     player
         .pending_advancement_triggers
         .extend(world.player_broadcast.take_triggers(player.entity_id));
+    player.pending_damage_triggers.extend(
+        world
+            .player_broadcast
+            .take_damage_triggers(player.entity_id),
+    );
     player.pending_crafter_crafted.extend(
         world
             .player_broadcast
@@ -17332,6 +17446,7 @@ fn drain_advancement_triggers(
     // Vanilla `LocationTrigger` fires every 20 ticks.
     let location_due = player.server_tick.is_multiple_of(20);
     if player.pending_advancement_triggers.is_empty()
+        && player.pending_damage_triggers.is_empty()
         && player.pending_recipe_crafted.is_empty()
         && player.pending_crafter_crafted.is_empty()
         && !location_due
@@ -17339,6 +17454,7 @@ fn drain_advancement_triggers(
         return Ok(());
     }
     let events = std::mem::take(&mut player.pending_advancement_triggers);
+    let damage_events = std::mem::take(&mut player.pending_damage_triggers);
     let crafted = std::mem::take(&mut player.pending_recipe_crafted);
     let crafter_crafted = std::mem::take(&mut player.pending_crafter_crafted);
     let biome =
@@ -17509,6 +17625,10 @@ fn drain_advancement_triggers(
                 stepping_on: stepping_on.as_deref(),
                 entity_baby: false,
                 fishing_open_water: None,
+                damage_dealt: None,
+                damage_blocked: false,
+                damage_tags: &[],
+                direct_kind: None,
             };
             let matched = match trigger {
                 "minecraft:recipe_crafted" => crafted.iter().any(|(recipe_id, ingredients)| {
@@ -17868,6 +17988,23 @@ fn drain_advancement_triggers(
                                             .strip_prefix("open_water=")
                                             .and_then(|value| value.parse::<bool>().ok())
                                     }),
+                                    ..context
+                                },
+                                loot,
+                            )
+                    })
+                }
+                "minecraft:player_hurt_entity" | "minecraft:entity_hurt_player" => {
+                    damage_events.iter().any(|event| {
+                        event.trigger == trigger
+                            && advancement_conditions_match(
+                                &criterion["conditions"],
+                                &AdvancementEventContext {
+                                    entity_kind: event.entity_kind.as_deref(),
+                                    damage_dealt: Some(event.dealt),
+                                    damage_blocked: event.blocked,
+                                    damage_tags: &event.tags,
+                                    direct_kind: event.direct_kind.as_deref(),
                                     ..context
                                 },
                                 loot,
@@ -18749,6 +18886,14 @@ fn process_player_attack(
             mob.age_ticks + 80,
         );
     }
+    attacker.pending_damage_triggers.push(DamageTriggerEvent {
+        trigger: "minecraft:player_hurt_entity",
+        entity_kind: Some(mob.kind.clone()),
+        dealt: damage as f32,
+        blocked: false,
+        tags: Vec::new(),
+        direct_kind: Some("minecraft:player".to_owned()),
+    });
     world
         .mob_entities
         .record_hurt_by(target_id, attacker.entity_id, next_hurt_seq());
@@ -22818,9 +22963,39 @@ fn apply_pending_player_attacks(
             && shield_blocks(player.yaw, attack.source_yaw)
         {
             world.publish_named_sound(player.position, "minecraft:item.shield.block", 1.0, 1.0)?;
+            player.pending_damage_triggers.push(DamageTriggerEvent {
+                trigger: "minecraft:entity_hurt_player",
+                entity_kind: None,
+                dealt: attack.damage,
+                blocked: true,
+                tags: if matches!(
+                    attack.damage_name.as_ref(),
+                    "minecraft:arrow" | "minecraft:trident"
+                ) {
+                    vec!["#minecraft:is_projectile"]
+                } else {
+                    Vec::new()
+                },
+                direct_kind: None,
+            });
             continue;
         }
         let health_before = player.health;
+        player.pending_damage_triggers.push(DamageTriggerEvent {
+            trigger: "minecraft:entity_hurt_player",
+            entity_kind: None,
+            dealt: attack.damage,
+            blocked: false,
+            tags: if matches!(
+                attack.damage_name.as_ref(),
+                "minecraft:arrow" | "minecraft:trident"
+            ) {
+                vec!["#minecraft:is_projectile"]
+            } else {
+                Vec::new()
+            },
+            direct_kind: None,
+        });
         hurt_player_environmentally(
             player,
             world,
@@ -50283,6 +50458,10 @@ mod tests {
             stepping_on: None,
             entity_baby: false,
             fishing_open_water: None,
+            damage_dealt: None,
+            damage_blocked: false,
+            damage_tags: &[],
+            direct_kind: None,
         }
     }
 
@@ -51856,6 +52035,25 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn damage_predicates_match_dealt_blocked_and_tags() {
+        let loot = advancement_test_loot();
+        let mut context = advancement_context(Some("minecraft:pig"), None, [0.0; 3], None);
+        context.damage_dealt = Some(12.0);
+        context.damage_tags = &["#minecraft:is_projectile"];
+        context.direct_kind = Some("minecraft:arrow");
+        let dealt = serde_json::json!({"damage": {"dealt": {"min": 10.0}}});
+        assert!(advancement_conditions_match(&dealt, &context, &loot));
+        let too_much = serde_json::json!({"damage": {"dealt": {"min": 100.0}}});
+        assert!(!advancement_conditions_match(&too_much, &context, &loot));
+        let blocked = serde_json::json!({"damage": {"blocked": true, "type": {"tags": [{"id": "#minecraft:is_projectile", "expected": true}]}}});
+        assert!(!advancement_conditions_match(&blocked, &context, &loot));
+        context.damage_blocked = true;
+        assert!(advancement_conditions_match(&blocked, &context, &loot));
+        let direct = serde_json::json!({"damage": {"type": {"direct_entity": {"minecraft:entity_type": "minecraft:arrow"}}}});
+        assert!(advancement_conditions_match(&direct, &context, &loot));
     }
 
     #[test]

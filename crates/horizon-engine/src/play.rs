@@ -23585,6 +23585,94 @@ fn format_snbt(tag: &horizon_world::nbt::Tag) -> String {
     }
 }
 
+/// The numeric result a command reports to `execute store result`
+/// for the query commands modelled so far; other completed commands
+/// report 1 (their success count approximation).
+fn command_result_value(
+    world: Option<&PreparedPlayWorld>,
+    player: &PlayerSession,
+    inner: &[&str],
+) -> i32 {
+    let Some(world) = world else {
+        return 1;
+    };
+    match inner {
+        ["scoreboard", "players", "get", target, objective] => {
+            let owner = if *target == "@s" {
+                player.name.as_str()
+            } else {
+                target
+            };
+            world
+                .scoreboard_scores
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&(owner.to_owned(), (*objective).to_owned()))
+                .copied()
+                .unwrap_or(0)
+        }
+        ["time", "query", kind] => {
+            let runtime = world
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let day_time = runtime
+                .dimension("minecraft:overworld")
+                .map_or(0, |dimension| dimension.day_time());
+            match *kind {
+                "daytime" => (day_time.rem_euclid(24_000)) as i32,
+                "day" => day_time.div_euclid(24_000) as i32,
+                "gametime" => runtime.game_time() as i32,
+                _ => 1,
+            }
+        }
+        ["list", ..] => world.player_broadcast.all().len().max(1) as i32,
+        ["data", "get", "storage", id, rest @ ..] => {
+            let storage = world
+                .command_storage
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let path = rest.first().copied().unwrap_or_default();
+            storage
+                .get(*id)
+                .and_then(|root| {
+                    parse_nbt_path(path).and_then(|segments| nbt_get_path(root, &segments))
+                })
+                .map_or(0, |tag| match tag {
+                    horizon_world::nbt::Tag::Byte(value) => i32::from(*value),
+                    horizon_world::nbt::Tag::Short(value) => i32::from(*value),
+                    horizon_world::nbt::Tag::Int(value) => *value,
+                    horizon_world::nbt::Tag::Long(value) => *value as i32,
+                    horizon_world::nbt::Tag::Float(value) => f32::from_bits(*value) as i32,
+                    horizon_world::nbt::Tag::Double(value) => f64::from_bits(*value) as i32,
+                    horizon_world::nbt::Tag::List(items) => items.len() as i32,
+                    horizon_world::nbt::Tag::Compound(fields) => fields.len() as i32,
+                    horizon_world::nbt::Tag::String(value) => value.to_string_lossy().len() as i32,
+                    _ => 0,
+                })
+        }
+        ["xp", "query", target, kind] => {
+            if *target == "@s" || target.eq_ignore_ascii_case(&player.name) {
+                match *kind {
+                    "levels" => player.experience_level,
+                    _ => player.experience_total,
+                }
+            } else {
+                0
+            }
+        }
+        ["gamerule", rule] => {
+            let runtime = world
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let rules = runtime.game_rules();
+            if rules.bool(rule) { 1 } else { rules.int(rule) }
+        }
+        _ => 1,
+    }
+}
+
 /// Command names this server implements (`handle_chat_command`),
 /// including vanilla aliases. The client command tree is built from
 /// this list so tab-completion offers exactly what runs. Argument
@@ -25083,7 +25171,7 @@ fn handle_chat_command(
                 let mut yaw = player.yaw;
                 let mut pitch = player.pitch;
                 let mut allowed = true;
-                let mut stores: Vec<(String, String)> = Vec::new();
+                let mut stores: Vec<(bool, Vec<String>)> = Vec::new();
                 let parse_coord = |word: &str, origin: f64| -> Option<f64> {
                     if let Some(rest) = word.strip_prefix('~') {
                         if rest.is_empty() {
@@ -25372,9 +25460,25 @@ fn handle_chat_command(
                             }
                             i += 6;
                         }
-                        "store" if i + 4 < modifiers.len() && modifiers[i + 2] == "score" => {
-                            stores.push((modifiers[i + 3].to_owned(), modifiers[i + 4].to_owned()));
-                            i += 5;
+                        "store" if matches!(modifiers.get(i + 1), Some(&"result" | &"success")) => {
+                            let is_result = modifiers[i + 1] == "result";
+                            let width = match modifiers.get(i + 2).copied() {
+                                Some("score" | "bossbar") => 5,
+                                Some("storage") => 7,
+                                _ => 0,
+                            };
+                            if width > 0 && i + width <= modifiers.len() {
+                                stores.push((
+                                    is_result,
+                                    modifiers[i + 2..i + width]
+                                        .iter()
+                                        .map(|word| (*word).to_owned())
+                                        .collect(),
+                                ));
+                                i += width;
+                            } else {
+                                i += 1;
+                            }
                         }
                         "if" | "unless"
                             if modifiers.get(i + 1) == Some(&"blocks")
@@ -25546,24 +25650,72 @@ fn handle_chat_command(
                     }
                 }
                 let caller_name = player.name.clone();
-                let apply_stores = |value: i32| {
+                let apply_stores = |result: i32, success: i32| {
                     if let Some(world) = world {
-                        let mut scores = world
-                            .scoreboard_scores
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
-                        for (target, objective) in &stores {
-                            let owner = if target == "@s" {
-                                caller_name.clone()
-                            } else {
-                                target.clone()
-                            };
-                            scores.insert((owner, objective.clone()), value);
+                        for (is_result, target) in &stores {
+                            let value = if *is_result { result } else { success };
+                            match target.first().map(String::as_str) {
+                                Some("score") if target.len() == 3 => {
+                                    let owner = if target[1] == "@s" {
+                                        caller_name.clone()
+                                    } else {
+                                        target[1].clone()
+                                    };
+                                    world
+                                        .scoreboard_scores
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner())
+                                        .insert((owner, target[2].clone()), value);
+                                }
+                                Some("storage") if target.len() == 5 => {
+                                    let scale: f64 = target[4].parse().unwrap_or(1.0);
+                                    let scaled = f64::from(value) * scale;
+                                    let tag = match target[3].as_str() {
+                                        "byte" => horizon_world::nbt::Tag::Byte(scaled as i8),
+                                        "short" => horizon_world::nbt::Tag::Short(scaled as i16),
+                                        "long" => horizon_world::nbt::Tag::Long(scaled as i64),
+                                        "float" => horizon_world::nbt::Tag::Float(
+                                            (scaled as f32).to_bits(),
+                                        ),
+                                        "double" => {
+                                            horizon_world::nbt::Tag::Double(scaled.to_bits())
+                                        }
+                                        _ => horizon_world::nbt::Tag::Int(scaled as i32),
+                                    };
+                                    if let Some(segments) = parse_nbt_path(&target[2]) {
+                                        let mut storage = world
+                                            .command_storage
+                                            .lock()
+                                            .unwrap_or_else(|error| error.into_inner());
+                                        let root =
+                                            storage.entry(target[1].clone()).or_insert_with(|| {
+                                                horizon_world::nbt::Tag::Compound(
+                                                    horizon_world::nbt::Compound::new(),
+                                                )
+                                            });
+                                        nbt_set_path(root, &segments, tag);
+                                    }
+                                }
+                                Some("bossbar") if target.len() == 3 => {
+                                    let mut bars = world
+                                        .bossbars
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    if let Some(bar) = bars.get_mut(&target[1]) {
+                                        match target[2].as_str() {
+                                            "value" => bar.value = value,
+                                            "max" => bar.max = value.max(1),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 };
                 if !allowed {
-                    apply_stores(0);
+                    apply_stores(0, 0);
                     return Ok(());
                 }
                 let saved = (player.position, player.yaw, player.pitch);
@@ -25571,10 +25723,13 @@ fn handle_chat_command(
                 player.yaw = yaw;
                 player.pitch = pitch;
                 let result = handle_chat_command(writer, &inner.join(" "), player, world);
-                // Result value is not captured from the inner
-                // command yet; success and result both store 1 on a
-                // completed run, 0 when a condition gated it.
-                apply_stores(i32::from(result.is_ok()));
+                let success = i32::from(result.is_ok());
+                let value = if result.is_ok() {
+                    command_result_value(world, player, &inner)
+                } else {
+                    0
+                };
+                apply_stores(value, success);
                 player.position = saved.0;
                 player.yaw = saved.1;
                 player.pitch = saved.2;

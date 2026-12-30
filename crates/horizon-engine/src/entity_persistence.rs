@@ -71,6 +71,8 @@ pub(crate) enum RestoredEntity {
         villager_xp: i32,
         trade_uses: Vec<i32>,
         trade_demand: Vec<i32>,
+        attribute_bases: Vec<(String, f64)>,
+        attribute_modifiers: Vec<(String, String, f64, String)>,
         saddled: bool,
         has_chest: bool,
         chest_items: Vec<Option<horizon_protocol::item::Stack>>,
@@ -91,6 +93,25 @@ fn number(tag: Option<&Tag>) -> Option<i64> {
         Tag::Long(value) => Some(*value),
         Tag::Float(value) => Some(f32::from_bits(*value).floor() as i64),
         Tag::Double(value) => Some(f64::from_bits(*value).floor() as i64),
+        _ => None,
+    }
+}
+
+fn text(tag: Option<&Tag>) -> Option<String> {
+    match tag? {
+        Tag::String(value) => Some(value.to_string_lossy()),
+        _ => None,
+    }
+}
+
+fn real_number(tag: Option<&Tag>) -> Option<f64> {
+    match tag? {
+        Tag::Byte(value) => Some(f64::from(*value)),
+        Tag::Short(value) => Some(f64::from(*value)),
+        Tag::Int(value) => Some(f64::from(*value)),
+        Tag::Long(value) => Some(*value as f64),
+        Tag::Float(value) => Some(f64::from(f32::from_bits(*value))),
+        Tag::Double(value) => Some(f64::from_bits(*value)),
         _ => None,
     }
 }
@@ -437,6 +458,41 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                         .collect(),
                     _ => Vec::new(),
                 },
+                attribute_bases: match tag.get("attributes") {
+                    Some(Tag::List(entries)) => entries
+                        .iter()
+                        .filter_map(|entry| {
+                            let id = text(entry.get("id"))?;
+                            let base = real_number(entry.get("base"))?;
+                            Some((id, base))
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                },
+                attribute_modifiers: match tag.get("attributes") {
+                    Some(Tag::List(entries)) => entries
+                        .iter()
+                        .flat_map(|entry| {
+                            let attribute = text(entry.get("id")).unwrap_or_default();
+                            match entry.get("modifiers") {
+                                Some(Tag::List(modifiers)) => modifiers
+                                    .iter()
+                                    .filter_map(|modifier| {
+                                        Some((
+                                            attribute.clone(),
+                                            text(modifier.get("id"))?,
+                                            real_number(modifier.get("amount"))?,
+                                            text(modifier.get("operation"))
+                                                .unwrap_or_else(|| "add_value".to_owned()),
+                                        ))
+                                    })
+                                    .collect::<Vec<_>>(),
+                                _ => Vec::new(),
+                            }
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                },
                 saddled: number(tag.get("Saddled")).is_some_and(|value| value != 0),
                 has_chest: number(tag.get("ChestedHorse")).is_some_and(|value| value != 0),
                 // `AbstractChestedHorse` inventory: vanilla `Items`
@@ -754,6 +810,48 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
             "Offers",
             Tag::compound([("Recipes", Tag::List(recipes))]),
         );
+    }
+    if !mob.attribute_bases.is_empty() || !mob.attribute_modifiers.is_empty() {
+        let mut attributes: Vec<String> = mob
+            .attribute_bases
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        for (name, _, _, _) in &mob.attribute_modifiers {
+            if !attributes.contains(name) {
+                attributes.push(name.clone());
+            }
+        }
+        let entries = attributes
+            .iter()
+            .map(|attribute| {
+                let mut fields = vec![("id", Tag::String(attribute.as_str().into()))];
+                if let Some((_, base)) = mob
+                    .attribute_bases
+                    .iter()
+                    .find(|(name, _)| name == attribute)
+                {
+                    fields.push(("base", Tag::Double(base.to_bits())));
+                }
+                let modifiers: Vec<Tag> = mob
+                    .attribute_modifiers
+                    .iter()
+                    .filter(|(name, _, _, _)| name == attribute)
+                    .map(|(_, id, amount, operation)| {
+                        Tag::compound([
+                            ("id", Tag::String(id.as_str().into())),
+                            ("amount", Tag::Double(amount.to_bits())),
+                            ("operation", Tag::String(operation.as_str().into())),
+                        ])
+                    })
+                    .collect();
+                if !modifiers.is_empty() {
+                    fields.push(("modifiers", Tag::List(modifiers)));
+                }
+                Tag::compound(fields)
+            })
+            .collect();
+        put(&mut tag, "attributes", Tag::List(entries));
     }
     if mob.saddled {
         put(&mut tag, "Saddled", Tag::Byte(1));
@@ -1211,6 +1309,8 @@ mod tests {
             villager_xp: 0,
             trade_uses: Vec::new(),
             trade_demand: Vec::new(),
+            attribute_bases: Vec::new(),
+            attribute_modifiers: Vec::new(),
             trade_restock_day: -1,
             saddled: false,
             has_chest: false,

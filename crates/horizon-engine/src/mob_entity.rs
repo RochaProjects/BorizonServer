@@ -1992,6 +1992,10 @@ pub(crate) struct MobEntity {
     /// the world day of the last restock; uses reset on a new day.
     pub(crate) trade_uses: Vec<i32>,
     pub(crate) trade_demand: Vec<i32>,
+    /// `/attribute` base overrides and modifiers:
+    /// (attribute, base) and (attribute, id, amount, operation).
+    pub(crate) attribute_bases: Vec<(String, f64)>,
+    pub(crate) attribute_modifiers: Vec<(String, String, f64, String)>,
     pub(crate) trade_restock_day: i64,
     /// Saddle equipped (mountable families); persisted.
     pub(crate) saddled: bool,
@@ -2349,6 +2353,8 @@ impl MobEntityStore {
                 villager_xp: 0,
                 trade_uses: Vec::new(),
                 trade_demand: Vec::new(),
+                attribute_bases: Vec::new(),
+                attribute_modifiers: Vec::new(),
                 trade_restock_day: -1,
                 saddled: false,
                 has_chest: false,
@@ -2526,6 +2532,8 @@ impl MobEntityStore {
                 villager_xp: 0,
                 trade_uses: Vec::new(),
                 trade_demand: Vec::new(),
+                attribute_bases: Vec::new(),
+                attribute_modifiers: Vec::new(),
                 trade_restock_day: -1,
                 saddled: false,
                 has_chest: false,
@@ -3121,6 +3129,71 @@ impl MobEntityStore {
         }
         mob.trade_uses[index] += 1;
         true
+    }
+
+    pub(crate) fn set_attribute_base(&self, id: i32, attribute: &str, value: f64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.attribute_bases.retain(|(name, _)| name != attribute);
+            mob.attribute_bases.push((attribute.to_owned(), value));
+        }
+    }
+
+    pub(crate) fn add_attribute_modifier(
+        &self,
+        id: i32,
+        attribute: &str,
+        modifier_id: &str,
+        amount: f64,
+        operation: &str,
+    ) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return false;
+        };
+        if mob
+            .attribute_modifiers
+            .iter()
+            .any(|(attr, mid, _, _)| attr == attribute && mid == modifier_id)
+        {
+            return false;
+        }
+        mob.attribute_modifiers.push((
+            attribute.to_owned(),
+            modifier_id.to_owned(),
+            amount,
+            operation.to_owned(),
+        ));
+        true
+    }
+
+    pub(crate) fn remove_attribute_modifier(
+        &self,
+        id: i32,
+        attribute: &str,
+        modifier_id: &str,
+    ) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return false;
+        };
+        let before = mob.attribute_modifiers.len();
+        mob.attribute_modifiers
+            .retain(|(attr, mid, _, _)| !(attr == attribute && mid == modifier_id));
+        mob.attribute_modifiers.len() != before
+    }
+
+    pub(crate) fn set_attribute_state(
+        &self,
+        id: i32,
+        bases: Vec<(String, f64)>,
+        modifiers: Vec<(String, String, f64, String)>,
+    ) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.attribute_bases = bases;
+            mob.attribute_modifiers = modifiers;
+        }
     }
 
     pub(crate) fn set_has_chest(&self, id: i32, has_chest: bool) {

@@ -1941,6 +1941,8 @@ fn load_runtime_entity_chunk(
                 villager_xp,
                 trade_uses,
                 trade_demand,
+                attribute_bases,
+                attribute_modifiers,
                 saddled,
                 has_chest,
                 chest_items,
@@ -2014,6 +2016,11 @@ fn load_runtime_entity_chunk(
                         );
                         stores.mob_entities.set_trade_uses(id, trade_uses);
                         stores.mob_entities.set_trade_demand(id, trade_demand);
+                        stores.mob_entities.set_attribute_state(
+                            id,
+                            attribute_bases,
+                            attribute_modifiers,
+                        );
                         if let Some(owner) = owner {
                             stores.mob_entities.set_owner(id, owner);
                             if sitting {
@@ -5575,11 +5582,10 @@ impl PlayServer {
                             });
                         }
                         if following {
-                            let speed = world
-                                .resources
-                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
-                                .unwrap_or(0.3)
-                                / 1.5;
+                            let speed =
+                                mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                    .unwrap_or(0.3)
+                                    / 1.5;
                             return Some(crate::mob_entity::MobSteer {
                                 velocity: [dx / horizontal * speed, dz / horizontal * speed],
                                 jump_velocity: mob.blocked_horizontal.then_some(0.42),
@@ -5642,9 +5648,7 @@ impl PlayServer {
                                 vertical_velocity: None,
                             });
                         }
-                        let speed = world
-                            .resources
-                            .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                        let speed = mob_attribute_value(world, &mob, "minecraft:movement_speed")
                             .unwrap_or(0.25)
                             / 2.0;
                         return Some(crate::mob_entity::MobSteer {
@@ -5994,12 +5998,11 @@ impl PlayServer {
                             } else {
                                 0.75
                             };
-                            let speed = world
-                                .resources
-                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
-                                .unwrap_or(0.5)
-                                / 2.0
-                                * modifier;
+                            let speed =
+                                mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                    .unwrap_or(0.5)
+                                    / 2.0
+                                    * modifier;
                             return Some(crate::mob_entity::MobSteer {
                                 velocity: [dx / horizontal * speed, dz / horizontal * speed],
                                 vertical_velocity: mob.in_water.then_some(0.04),
@@ -6039,9 +6042,7 @@ impl PlayServer {
                         let dx = mob.position[0] - player.position[0];
                         let dz = mob.position[2] - player.position[2];
                         let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
-                        let speed = world
-                            .resources
-                            .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                        let speed = mob_attribute_value(world, &mob, "minecraft:movement_speed")
                             .unwrap_or(0.25)
                             / 2.0;
                         return Some(crate::mob_entity::MobSteer {
@@ -6078,11 +6079,10 @@ impl PlayServer {
                                     );
                                 }
                             } else if horizontal > 2.0 {
-                                let speed = world
-                                    .resources
-                                    .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
-                                    .unwrap_or(0.25)
-                                    / 1.8;
+                                let speed =
+                                    mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                        .unwrap_or(0.25)
+                                        / 1.8;
                                 return Some(crate::mob_entity::MobSteer {
                                     velocity: [dx / horizontal * speed, dz / horizontal * speed],
                                     vertical_velocity: None,
@@ -6229,11 +6229,10 @@ impl PlayServer {
                         let dz = player.position[2] - mob.position[2];
                         let horizontal = (dx * dx + dz * dz).sqrt();
                         if horizontal > 2.5 && horizontal < 10.0 {
-                            let speed = world
-                                .resources
-                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
-                                .unwrap_or(0.25)
-                                / 2.5;
+                            let speed =
+                                mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                    .unwrap_or(0.25)
+                                    / 2.5;
                             return Some(crate::mob_entity::MobSteer {
                                 velocity: [dx / horizontal * speed, dz / horizontal * speed],
                                 vertical_velocity: None,
@@ -6267,10 +6266,9 @@ impl PlayServer {
                     // without a path it falls back to straight-line
                     // fleeing with a jump when blocked.
                     if let Some((threat_position, goal)) = avoid_threat(mob) {
-                        let movement_speed = world
-                            .resources
-                            .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
-                            .unwrap_or(0.3);
+                        let movement_speed =
+                            mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                .unwrap_or(0.3);
                         let waypoint = mob
                             .path
                             .iter()
@@ -6410,9 +6408,7 @@ impl PlayServer {
                                 world.mob_entities.set_fox_stalk(mob.id, false, false, 0, 0);
                             }
                         }
-                        let speed = world
-                            .resources
-                            .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                        let speed = mob_attribute_value(world, &mob, "minecraft:movement_speed")
                             .unwrap_or(0.3)
                             / 2.0
                             * hunt_speed_modifier(&mob.kind, &prey_kind, distance_squared);
@@ -6483,11 +6479,10 @@ impl PlayServer {
                         let dz = parent.1[2] - mob.position[2];
                         let horizontal = (dx * dx + dz * dz).sqrt();
                         if horizontal > 3.0 && horizontal < 16.0 {
-                            let speed = world
-                                .resources
-                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
-                                .unwrap_or(0.25)
-                                / 2.0;
+                            let speed =
+                                mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                    .unwrap_or(0.25)
+                                    / 2.0;
                             return Some(crate::mob_entity::MobSteer {
                                 velocity: [dx / horizontal * speed, dz / horizontal * speed],
                                 vertical_velocity: None,
@@ -6587,11 +6582,10 @@ impl PlayServer {
                                     });
                                 }
                                 let horizontal = distance_squared.sqrt().max(0.001);
-                                let speed = world
-                                    .resources
-                                    .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
-                                    .unwrap_or(0.3)
-                                    / 1.5;
+                                let speed =
+                                    mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                        .unwrap_or(0.3)
+                                        / 1.5;
                                 return Some(crate::mob_entity::MobSteer {
                                     velocity: [dx / horizontal * speed, dz / horizontal * speed],
                                     vertical_velocity: None,
@@ -6674,11 +6668,10 @@ impl PlayServer {
                             let dx = f64::from(pos[0]) + 0.5 - mob.position[0];
                             let dz = f64::from(pos[2]) + 0.5 - mob.position[2];
                             let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
-                            let speed = world
-                                .resources
-                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
-                                .unwrap_or(0.3)
-                                / 2.0;
+                            let speed =
+                                mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                    .unwrap_or(0.3)
+                                    / 2.0;
                             return Some(crate::mob_entity::MobSteer {
                                 velocity: [dx / horizontal * speed, dz / horizontal * speed],
                                 vertical_velocity: None,
@@ -6860,11 +6853,10 @@ impl PlayServer {
                                 });
                             }
                             let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
-                            let speed = world
-                                .resources
-                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
-                                .unwrap_or(0.3)
-                                / 2.0;
+                            let speed =
+                                mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                    .unwrap_or(0.3)
+                                    / 2.0;
                             return Some(crate::mob_entity::MobSteer {
                                 velocity: [dx / horizontal * speed, dz / horizontal * speed],
                                 vertical_velocity: Some(dy.clamp(-0.1, 0.1)),
@@ -8106,9 +8098,7 @@ impl PlayServer {
                         });
                     }
                     let angle = (hash % 628) as f64 / 100.0;
-                    let speed = world
-                        .resources
-                        .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                    let speed = mob_attribute_value(world, &mob, "minecraft:movement_speed")
                         .unwrap_or(0.2)
                         / 4.0;
                     return Some(crate::mob_entity::MobSteer {
@@ -8137,10 +8127,9 @@ impl PlayServer {
                 // priority above the ranged/melee attack goals in
                 // vanilla, so it steers even with a player target.
                 if let Some((threat_position, goal)) = avoid_threat(mob) {
-                    let movement_speed = world
-                        .resources
-                        .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
-                        .unwrap_or(0.25);
+                    let movement_speed =
+                        mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                            .unwrap_or(0.25);
                     let waypoint = mob
                         .path
                         .iter()
@@ -8229,9 +8218,7 @@ impl PlayServer {
                             yaw: mob.yaw,
                         });
                     }
-                    let speed = world
-                        .resources
-                        .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                    let speed = mob_attribute_value(world, &mob, "minecraft:movement_speed")
                         .unwrap_or(0.23)
                         / 2.0;
                     Some(crate::mob_entity::MobSteer {
@@ -8279,9 +8266,7 @@ impl PlayServer {
                 if mob.kind == "minecraft:evoker" {
                     // CastingSpell stands still; AvoidEntity backs away
                     // inside 8 blocks; otherwise hold casting range.
-                    let speed = world
-                        .resources
-                        .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                    let speed = mob_attribute_value(world, &mob, "minecraft:movement_speed")
                         .unwrap_or(0.5)
                         / 2.0;
                     let velocity = if mob.spell_id != 0 || horizontal >= 8.0 {
@@ -8358,9 +8343,7 @@ impl PlayServer {
                 if definition.ranged && horizontal <= 16.0 {
                     // Ranged hostiles hold a firing band: back away inside
                     // 8 blocks, stand and shoot out to 16.
-                    let speed = world
-                        .resources
-                        .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                    let speed = mob_attribute_value(world, &mob, "minecraft:movement_speed")
                         .unwrap_or(0.25)
                         / 2.0;
                     let velocity = if horizontal < 8.0 && horizontal > 0.001 {
@@ -8432,9 +8415,7 @@ impl PlayServer {
                 // movement_speed is an attribute scale, not blocks/tick;
                 // half of it matches the zombie's vanilla chase pace until
                 // the living travel kernel is ported per mob.
-                let speed = world
-                    .resources
-                    .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
+                let speed = mob_attribute_value(world, &mob, "minecraft:movement_speed")
                     .unwrap_or(0.23)
                     / 2.0
                     * if mob.baby && mob.kind.contains("zombie") {
@@ -23407,6 +23388,61 @@ fn parse_selector(arg: &str) -> Option<Selector> {
 /// Resolve an `@e[...]` selector against live mobs with the
 /// modelled filters (type, name, tag, distance around x/y/z or the
 /// executor, sort nearest/furthest, limit).
+/// A mob's attribute value with `/attribute` base overrides and
+/// modifiers applied (add_value, then add_multiplied_base on the
+/// base, then add_multiplied_total), as vanilla computes it.
+fn mob_attribute_value(
+    world: &PreparedPlayWorld,
+    mob: &crate::mob_entity::MobEntity,
+    attribute: &str,
+) -> Option<f64> {
+    let base = mob
+        .attribute_bases
+        .iter()
+        .find(|(name, _)| name == attribute)
+        .map(|(_, value)| *value)
+        .or_else(|| {
+            if attribute == "minecraft:max_health" {
+                Some(f64::from(mob.max_health))
+            } else {
+                world
+                    .resources
+                    .entity_attribute_default(&mob.kind, attribute)
+            }
+        })?;
+    let mut value = base;
+    for (_, _, amount, operation) in mob
+        .attribute_modifiers
+        .iter()
+        .filter(|(name, _, _, _)| name == attribute)
+    {
+        if operation == "add_value" {
+            value += amount;
+        }
+    }
+    let mut multiplied_base = value;
+    for (_, _, amount, operation) in mob
+        .attribute_modifiers
+        .iter()
+        .filter(|(name, _, _, _)| name == attribute)
+    {
+        if operation == "add_multiplied_base" {
+            multiplied_base += base * amount;
+        }
+    }
+    value = multiplied_base;
+    for (_, _, amount, operation) in mob
+        .attribute_modifiers
+        .iter()
+        .filter(|(name, _, _, _)| name == attribute)
+    {
+        if operation == "add_multiplied_total" {
+            value *= 1.0 + amount;
+        }
+    }
+    Some(value)
+}
+
 fn resolve_mob_selector(
     world: &PreparedPlayWorld,
     executor_position: [f64; 3],
@@ -28006,40 +28042,15 @@ fn handle_chat_command(
             }
         }
         "attribute" => {
-            // Vanilla /attribute <target> <attribute> get [scale].
+            // Vanilla /attribute <target> <attribute> get|base
+            // get|set|modifier add|remove|value get.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
             } else {
                 match (args.get(1).copied(), args.get(2).copied(), args.get(3).copied(), world) {
-                    (Some(target), Some(attribute), Some("get"), Some(world)) => {
-                        let attribute = if attribute.contains(':') {
-                            attribute.to_string()
-                        } else {
-                            format!("minecraft:{attribute}")
-                        };
-                        let kind = if target == "@s" || target.eq_ignore_ascii_case(&player_name) {
-                            Some("minecraft:player".to_string())
-                        } else if target.starts_with("@e") {
-                            resolve_mob_selector(world, player.position, target)
-                                .into_iter()
-                                .next()
-                                .map(|mob| mob.kind)
-                        } else {
-                            None
-                        };
-                        match kind.and_then(|kind| {
-                            world
-                                .resources
-                                .entity_attribute_default(&kind, &attribute)
-                                .map(|value| (kind, value))
-                        }) {
-                            Some((kind, value)) => {
-                                format!("Base value of attribute {attribute} for {kind} is {value}")
-                            }
-                            None => "No entity was found or unknown attribute".to_string(),
-                        }
-                    }
-                    (Some(target), Some(attribute), Some("base"), Some(world)) => {
+                    (Some(target), Some(attribute), Some(action), Some(world))
+                        if matches!(action, "get" | "base" | "modifier") =>
+                    {
                         let attribute = if attribute.contains(':') {
                             attribute.to_string()
                         } else {
@@ -28048,35 +28059,198 @@ fn handle_chat_command(
                         let mob = resolve_mob_selector(world, player.position, target)
                             .into_iter()
                             .next();
-                        match (args.get(4).copied(), mob) {
-                            (Some("get"), Some(mob))
-                                if attribute == "minecraft:max_health" =>
-                            {
-                                format!(
-                                    "Base value of attribute {attribute} for {} is {}",
-                                    mob.kind, mob.max_health
-                                )
-                            }
-                            (Some("set"), Some(mob))
-                                if attribute == "minecraft:max_health" =>
-                            {
-                                match args
-                                    .get(5)
-                                    .and_then(|value| value.parse::<f32>().ok())
-                                    .filter(|value| value.is_finite() && *value > 0.0)
-                                {
+                        match (action, mob) {
+                            ("get", Some(mob)) => {
+                                match mob_attribute_value(world, &mob, &attribute) {
                                     Some(value) => {
-                                        world.mob_entities.set_max_health(mob.id, value);
+                                        let scale = args
+                                            .get(4)
+                                            .and_then(|value| value.parse::<f64>().ok())
+                                            .unwrap_or(1.0);
                                         format!(
-                                            "Set base value of attribute {attribute} for {} to {value}",
-                                            mob.kind
+                                            "Value of attribute {attribute} for {} is {}",
+                                            mob.kind,
+                                            value * scale
                                         )
                                     }
                                     None => {
-                                        "Unknown or incomplete command: /attribute".to_string()
+                                        "No entity was found or unknown attribute".to_string()
                                     }
                                 }
                             }
+                            ("get", None)
+                                if target == "@s"
+                                    || target.eq_ignore_ascii_case(&player_name) =>
+                            {
+                                match world
+                                    .resources
+                                    .entity_attribute_default("minecraft:player", &attribute)
+                                {
+                                    Some(value) => format!(
+                                        "Value of attribute {attribute} for minecraft:player is {value}"
+                                    ),
+                                    None => {
+                                        "No entity was found or unknown attribute".to_string()
+                                    }
+                                }
+                            }
+                            ("base", Some(mob)) => match args.get(4).copied() {
+                                Some("get") => {
+                                    let base = mob
+                                        .attribute_bases
+                                        .iter()
+                                        .find(|(name, _)| name == &attribute)
+                                        .map(|(_, value)| *value)
+                                        .or_else(|| {
+                                            if attribute == "minecraft:max_health" {
+                                                Some(f64::from(mob.max_health))
+                                            } else {
+                                                world.resources.entity_attribute_default(
+                                                    &mob.kind,
+                                                    &attribute,
+                                                )
+                                            }
+                                        });
+                                    match base {
+                                        Some(value) => format!(
+                                            "Base value of attribute {attribute} for {} is {value}",
+                                            mob.kind
+                                        ),
+                                        None => {
+                                            "No entity was found or unknown attribute"
+                                                .to_string()
+                                        }
+                                    }
+                                }
+                                Some("set") => {
+                                    match args
+                                        .get(5)
+                                        .and_then(|value| value.parse::<f64>().ok())
+                                        .filter(|value| value.is_finite())
+                                    {
+                                        Some(value) => {
+                                            if attribute == "minecraft:max_health"
+                                                && value > 0.0
+                                            {
+                                                world
+                                                    .mob_entities
+                                                    .set_max_health(mob.id, value as f32);
+                                            }
+                                            world.mob_entities.set_attribute_base(
+                                                mob.id,
+                                                &attribute,
+                                                value,
+                                            );
+                                            format!(
+                                                "Set base value of attribute {attribute} for {} to {value}",
+                                                mob.kind
+                                            )
+                                        }
+                                        None => {
+                                            "Unknown or incomplete command: /attribute"
+                                                .to_string()
+                                        }
+                                    }
+                                }
+                                _ => "Unknown or incomplete command: /attribute".to_string(),
+                            },
+                            ("modifier", Some(mob)) => match args.get(4).copied() {
+                                Some("add") => {
+                                    let parsed = (
+                                        args.get(5).copied(),
+                                        args.get(6)
+                                            .and_then(|value| value.parse::<f64>().ok()),
+                                        args.get(7).copied(),
+                                    );
+                                    match parsed {
+                                        (
+                                            Some(id),
+                                            Some(amount),
+                                            Some(
+                                                operation @ ("add_value"
+                                                | "add_multiplied_base"
+                                                | "add_multiplied_total"),
+                                            ),
+                                        ) if amount.is_finite() => {
+                                            if world.mob_entities.add_attribute_modifier(
+                                                mob.id,
+                                                &attribute,
+                                                id,
+                                                amount,
+                                                operation,
+                                            ) {
+                                                format!(
+                                                    "Added modifier {id} to attribute {attribute} for {}",
+                                                    mob.kind
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Modifier {id} already exists on attribute {attribute}"
+                                                )
+                                            }
+                                        }
+                                        _ => {
+                                            "Unknown or incomplete command: /attribute"
+                                                .to_string()
+                                        }
+                                    }
+                                }
+                                Some("remove") => match args.get(5).copied() {
+                                    Some(id) => {
+                                        if world.mob_entities.remove_attribute_modifier(
+                                            mob.id,
+                                            &attribute,
+                                            id,
+                                        ) {
+                                            format!(
+                                                "Removed modifier {id} from attribute {attribute} for {}",
+                                                mob.kind
+                                            )
+                                        } else {
+                                            format!(
+                                                "No modifier {id} on attribute {attribute}"
+                                            )
+                                        }
+                                    }
+                                    None => {
+                                        "Unknown or incomplete command: /attribute"
+                                            .to_string()
+                                    }
+                                },
+                                Some("value") => match (
+                                    args.get(5).copied(),
+                                    args.get(6).copied(),
+                                ) {
+                                    (Some("get"), Some(id)) => {
+                                        match mob.attribute_modifiers.iter().find(
+                                            |(name, mid, _, _)| {
+                                                name == &attribute && mid == id
+                                            },
+                                        ) {
+                                            Some((_, _, amount, _)) => {
+                                                let scale = args
+                                                    .get(7)
+                                                    .and_then(|value| {
+                                                        value.parse::<f64>().ok()
+                                                    })
+                                                    .unwrap_or(1.0);
+                                                format!(
+                                                    "Value of modifier {id} on attribute {attribute} is {}",
+                                                    amount * scale
+                                                )
+                                            }
+                                            None => format!(
+                                                "No modifier {id} on attribute {attribute}"
+                                            ),
+                                        }
+                                    }
+                                    _ => {
+                                        "Unknown or incomplete command: /attribute"
+                                            .to_string()
+                                    }
+                                },
+                                _ => "Unknown or incomplete command: /attribute".to_string(),
+                            },
                             _ => "No entity was found or unknown attribute".to_string(),
                         }
                     }
@@ -31265,10 +31439,9 @@ fn process_play_packet(
                             // 1.2 in water / 0.5 on land, 40-tick
                             // cooldown, saddled only.
                             if mob.saddled && mob.age_ticks >= mob.dash_cooldown_until {
-                                let speed = world
-                                    .resources
-                                    .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
-                                    .unwrap_or(1.0);
+                                let speed =
+                                    mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                        .unwrap_or(1.0);
                                 if world.mob_entities.nautilus_dash(
                                     vehicle,
                                     amount,
@@ -31298,10 +31471,9 @@ fn process_play_packet(
                             "minecraft:camel" | "minecraft:camel_husk"
                         ) {
                             // Camel.executeRidersJump: dash, not jump.
-                            let speed = world
-                                .resources
-                                .entity_attribute_default(&mob.kind, "minecraft:movement_speed")
-                                .unwrap_or(0.09);
+                            let speed =
+                                mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                    .unwrap_or(0.09);
                             if world.mob_entities.camel_dash(vehicle, amount, speed) {
                                 world.publish_named_sound(
                                     mob.position,

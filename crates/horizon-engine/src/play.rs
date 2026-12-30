@@ -2888,7 +2888,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, list, say, tell, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, list, say, tell, kick, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -2930,6 +2930,25 @@ impl PlayServer {
                         );
                     }
                     format!("You whisper to {}: {message}", targets[0].name)
+                }
+            }
+            "kick" => {
+                // Vanilla console kick <player> [reason], mirroring the
+                // in-game form and its default reason.
+                match args.get(1).copied().and_then(find) {
+                    Some(target) => {
+                        let reason = if args.len() >= 3 {
+                            args[2..].join(" ")
+                        } else {
+                            "Kicked by an operator".to_string()
+                        };
+                        if world.player_broadcast.queue_kick(target.entity_id, reason) {
+                            format!("Kicked {}", target.name)
+                        } else {
+                            "Could not kick that player".to_string()
+                        }
+                    }
+                    None => "No player was found".to_string(),
                 }
             }
             "op" | "deop" => {

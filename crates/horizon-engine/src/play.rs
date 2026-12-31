@@ -2081,6 +2081,7 @@ fn load_runtime_entity_chunk(
                 attribute_modifiers,
                 gossips,
                 villager_inventory,
+                villager_food_level,
                 saddled,
                 has_chest,
                 chest_items,
@@ -2172,6 +2173,9 @@ fn load_runtime_entity_chunk(
                         stores
                             .mob_entities
                             .set_villager_inventory(id, villager_inventory);
+                        stores
+                            .mob_entities
+                            .set_villager_food_level(id, villager_food_level);
                         if let Some(owner) = owner {
                             stores.mob_entities.set_owner(id, owner);
                             if sitting {
@@ -3164,6 +3168,10 @@ impl PlayServer {
                                 Some("id") => format!(
                                     "{} has the following entity data: \"{}\"",
                                     mob.kind, mob.kind
+                                ),
+                                Some("FoodLevel") => format!(
+                                    "{} has the following entity data: {}b",
+                                    mob.kind, mob.villager_food_level
                                 ),
                                 Some("Inventory") => format!(
                                     "{} has the following entity data: [{}]",
@@ -10601,6 +10609,67 @@ impl PlayServer {
                                     yaw: (-dx).atan2(dz).to_degrees() as f32,
                                 });
                             }
+                        }
+                    }
+                    // Villager food sharing (`TradeWithVillager`):
+                    // excess food (>= 24 points in inventory) goes
+                    // to a nearby hungry villager as a thrown half
+                    // stack; farmers hand it to anyone. Thrown-item
+                    // arc is approximated by a spawn at the
+                    // neighbour with a small toss velocity.
+                    if mob.kind == "minecraft:villager"
+                        && !mob.baby
+                        && !mob.sleeping
+                        && mob.age_ticks % 20 == 0
+                        && crate::mob_entity::villager_food_in_inventory(mob) >= 24
+                    {
+                        let farmer = mob.villager_profession.as_deref() == Some("minecraft:farmer");
+                        let neighbour = world
+                            .mob_entities
+                            .all()
+                            .into_iter()
+                            .filter(|other| {
+                                other.id != mob.id
+                                    && other.kind == "minecraft:villager"
+                                    && !other.baby
+                                    && (farmer
+                                        || crate::mob_entity::villager_food_in_inventory(other)
+                                            < 12)
+                                    && (0..3)
+                                        .map(|axis| {
+                                            (other.position[axis] - mob.position[axis]).powi(2)
+                                        })
+                                        .sum::<f64>()
+                                        <= 16.0
+                            })
+                            .min_by(|a, b| {
+                                let da = (0..3)
+                                    .map(|axis| (a.position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                let db = (0..3)
+                                    .map(|axis| (b.position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                da.total_cmp(&db)
+                            });
+                        if let Some(neighbour) = neighbour
+                            && let Some((item, count)) =
+                                world.mob_entities.villager_take_half_food(mob.id)
+                            && let Some(stack) = item_stack_by_name(world, &item, count)
+                        {
+                            let _ = world.item_entities.spawn(
+                                stack,
+                                [
+                                    neighbour.position[0],
+                                    neighbour.position[1] + 0.5,
+                                    neighbour.position[2],
+                                ],
+                                [0.0, 0.1, 0.0],
+                            );
+                            world
+                                .entity_chunks_to_save
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .insert(entity_chunk(mob.position));
                         }
                     }
                     // Villager pickup (`wantsToPickUp`): food for
@@ -35878,6 +35947,10 @@ fn handle_chat_command(
                                     Some("id") => format!(
                                         "{} has the following entity data: \"{}\"",
                                         mob.kind, mob.kind
+                                    ),
+                                    Some("FoodLevel") => format!(
+                                        "{} has the following entity data: {}b",
+                                        mob.kind, mob.villager_food_level
                                     ),
                                     Some("Inventory") => format!(
                                         "{} has the following entity data: [{}]",

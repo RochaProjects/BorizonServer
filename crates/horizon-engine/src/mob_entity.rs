@@ -2044,6 +2044,8 @@ pub(crate) struct MobEntity {
     /// (item id, count) stacks in slot order, persisted as the
     /// vanilla `Inventory` list. Components are not modelled.
     pub(crate) villager_inventory: Vec<(String, i32)>,
+    /// `Villager.foodLevel`: eaten but not yet digested points.
+    pub(crate) villager_food_level: i32,
     pub(crate) trade_restock_day: i64,
     /// Saddle equipped (mountable families); persisted.
     pub(crate) saddled: bool,
@@ -2407,6 +2409,7 @@ impl MobEntityStore {
                 attribute_modifiers: Vec::new(),
                 gossips: Vec::new(),
                 villager_inventory: Vec::new(),
+                villager_food_level: 0,
                 trade_restock_day: -1,
                 saddled: false,
                 has_chest: false,
@@ -2594,6 +2597,7 @@ impl MobEntityStore {
                 attribute_modifiers: Vec::new(),
                 gossips: Vec::new(),
                 villager_inventory: Vec::new(),
+                villager_food_level: 0,
                 trade_restock_day: -1,
                 saddled: false,
                 has_chest: false,
@@ -3394,6 +3398,62 @@ impl MobEntityStore {
         }
     }
 
+    pub(crate) fn set_villager_food_level(&self, id: i32, level: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.villager_food_level = level;
+        }
+    }
+    /// `Villager.eatAndDigestFood`: eat until foodLevel reaches
+    /// 12, then digest 12 points.
+    pub(crate) fn villager_eat_and_digest(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return;
+        };
+        let mut slot = 0;
+        while slot < mob.villager_inventory.len() && mob.villager_food_level < 12 {
+            let points = villager_food_points(&mob.villager_inventory[slot].0);
+            if points > 0 {
+                while mob.villager_inventory[slot].1 > 0 && mob.villager_food_level < 12 {
+                    mob.villager_food_level += points;
+                    mob.villager_inventory[slot].1 -= 1;
+                }
+                if mob.villager_inventory[slot].1 == 0 {
+                    mob.villager_inventory.remove(slot);
+                    continue;
+                }
+            }
+            slot += 1;
+        }
+        mob.villager_food_level -= 12;
+    }
+    /// `takeHalfStack` for food sharing: half when over half a
+    /// stack, the surplus over 24 otherwise; None when neither.
+    pub(crate) fn villager_take_half_food(&self, id: i32) -> Option<(String, i32)> {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let mob = store.mobs.get_mut(&id)?;
+        for index in 0..mob.villager_inventory.len() {
+            let (item, count) = &mob.villager_inventory[index];
+            if *count == 0 || villager_food_points(item) == 0 {
+                continue;
+            }
+            let taken = if *count > 32 {
+                *count / 2
+            } else if *count > 24 {
+                *count - 24
+            } else {
+                continue;
+            };
+            let item = (*item).to_owned();
+            mob.villager_inventory[index].1 -= taken;
+            if mob.villager_inventory[index].1 == 0 {
+                mob.villager_inventory.remove(index);
+            }
+            return Some((item, taken));
+        }
+        None
+    }
     pub(crate) fn set_villager_inventory(&self, id: i32, inventory: Vec<(String, i32)>) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
@@ -5013,6 +5073,43 @@ mod tests {
     }
 
     #[test]
+    fn villager_eat_digest_and_share_half_food() {
+        let store = MobEntityStore::default();
+        let villager = definition("minecraft:villager").expect("villager definition");
+        let id = store.spawn(villager, [0.5, 64.0, 0.5], 0.0, 20.0).unwrap();
+        // 10 bread = 40 points: excess (>= 24), half stack shared.
+        assert_eq!(store.villager_add_item(id, "minecraft:bread", 10), 0);
+        let mob = store.get(id).unwrap();
+        assert_eq!(villager_food_in_inventory(&mob), 40);
+        assert_eq!(
+            store.villager_take_half_food(id),
+            None,
+            "10 bread is under the takeHalfStack threshold"
+        );
+        assert_eq!(store.villager_add_item(id, "minecraft:bread", 30), 0);
+        assert_eq!(
+            store.villager_take_half_food(id),
+            Some(("minecraft:bread".to_owned(), 20))
+        );
+        // Eat until 12 (3 bread), then digest 12: level back to 0,
+        // 17 bread left.
+        store.villager_eat_and_digest(id);
+        let mob = store.get(id).unwrap();
+        assert_eq!(mob.villager_food_level, 0);
+        assert_eq!(
+            mob.villager_inventory,
+            vec![("minecraft:bread".to_owned(), 17)]
+        );
+        // Hungry with only carrots: eats all 5, digests to -7.
+        let id2 = store.spawn(villager, [2.5, 64.0, 0.5], 0.0, 20.0).unwrap();
+        assert_eq!(store.villager_add_item(id2, "minecraft:carrot", 5), 0);
+        store.villager_eat_and_digest(id2);
+        let mob = store.get(id2).unwrap();
+        assert_eq!(mob.villager_food_level, -7);
+        assert!(mob.villager_inventory.is_empty());
+    }
+
+    #[test]
     fn rider_seat_is_single_and_clears_on_disconnect() {
         let store = MobEntityStore::default();
         let horse = definition("minecraft:horse").expect("horse definition");
@@ -5039,4 +5136,21 @@ mod tests {
         assert!(store.mount_jump(camel_id, 100, 0.5));
         assert_eq!(store.get(camel_id).unwrap().velocity[1], 0.5);
     }
+}
+
+/// `VillagerFood` nutrition: bread 4, potato/carrot/beetroot 1.
+pub(crate) fn villager_food_points(item: &str) -> i32 {
+    match item {
+        "minecraft:bread" => 4,
+        "minecraft:potato" | "minecraft:carrot" | "minecraft:beetroot" => 1,
+        _ => 0,
+    }
+}
+
+/// `countFoodPointsInInventory` for a villager snapshot.
+pub(crate) fn villager_food_in_inventory(mob: &MobEntity) -> i32 {
+    mob.villager_inventory
+        .iter()
+        .map(|(item, count)| villager_food_points(item) * count)
+        .sum()
 }

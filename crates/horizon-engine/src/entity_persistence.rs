@@ -106,6 +106,7 @@ pub(crate) enum RestoredEntity {
         attribute_modifiers: Vec<(String, String, f64, String)>,
         gossips: Vec<(String, [i32; 5])>,
         villager_inventory: Vec<(String, i32)>,
+        villager_food_level: i32,
         saddled: bool,
         has_chest: bool,
         chest_items: Vec<Option<horizon_protocol::item::Stack>>,
@@ -665,6 +666,9 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                         .collect(),
                     _ => Vec::new(),
                 },
+                villager_food_level: number(tag.get("FoodLevel"))
+                    .map(|value| value.clamp(-128, 127) as i32)
+                    .unwrap_or(0),
                 saddled: number(tag.get("Saddled")).is_some_and(|value| value != 0),
                 has_chest: number(tag.get("ChestedHorse")).is_some_and(|value| value != 0),
                 // `AbstractChestedHorse` inventory: vanilla `Items`
@@ -1088,6 +1092,11 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
             ]),
         );
         put(&mut tag, "Xp", Tag::Int(mob.villager_xp.clamp(0, 250)));
+        put(
+            &mut tag,
+            "FoodLevel",
+            Tag::Byte(mob.villager_food_level.clamp(-128, 127) as i8),
+        );
         if !mob.villager_inventory.is_empty() {
             let entries = mob
                 .villager_inventory
@@ -1669,6 +1678,7 @@ mod tests {
             attribute_modifiers: Vec::new(),
             gossips: Vec::new(),
             villager_inventory: Vec::new(),
+            villager_food_level: 0,
             trade_restock_day: -1,
             saddled: false,
             has_chest: false,

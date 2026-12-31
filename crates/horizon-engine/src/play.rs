@@ -3105,7 +3105,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, execute, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -4890,6 +4890,817 @@ impl PlayServer {
                     }
                     None => "Unknown or incomplete command: /defaultgamemode".to_string(),
                 }
+            }
+            "execute" => {
+                // Console /execute: same modifier grammar as in
+                // game, applied in order over fork contexts that
+                // start at the world spawn with no executor (the
+                // vanilla server source). The inner command runs
+                // through the console dispatch once per surviving
+                // fork, with `@s` bound to the fork executor and
+                // `~` coordinates resolved against the fork
+                // position. Approximations: `if items entity` has
+                // no console inventory to test, `on <relation>`
+                // matches nothing, anchored eyes adds the player
+                // eye height, and the stored result is modelled
+                // for data/scoreboard/time/list inners only.
+                type Executor = (u128, String, [f64; 3], f32, f32);
+                type Context = (Option<Executor>, [f64; 3], f32, f32);
+                let Some(run_index) = args.iter().position(|word| *word == "run") else {
+                    return "Unknown or incomplete command: /execute".to_string();
+                };
+                let modifiers = &args[1..run_index];
+                let inner = &args[run_index + 1..];
+                if inner.is_empty() {
+                    return "Unknown or incomplete command: /execute".to_string();
+                }
+                let mut contexts: Vec<Context> = vec![(None, world.spawn, 0.0, 0.0)];
+                let mut stores: Vec<(bool, Vec<String>)> = Vec::new();
+                let resolve_targets =
+                    |selector: &str, origin: [f64; 3]| -> Vec<Executor> {
+                        let mut targets: Vec<Executor> = Vec::new();
+                        // Players: plain name, or @a/@p/@r/@e with
+                        // the common selector arguments.
+                        if let Some(parsed) = parse_selector(selector) {
+                            if matches!(parsed.base, 'a' | 'p' | 'r' | 'e')
+                                && parsed.type_filter.as_deref().is_none_or(|kind| {
+                                    if parsed.type_negated {
+                                        kind != "minecraft:player"
+                                    } else {
+                                        kind == "minecraft:player"
+                                    }
+                                })
+                            {
+                                for other in world.player_broadcast.all() {
+                                    if parsed
+                                        .name_filter
+                                        .as_deref()
+                                        .is_some_and(|name| !other.name.eq_ignore_ascii_case(name))
+                                        || parsed
+                                            .gamemode_filter
+                                            .is_some_and(|mode| other.game_mode != mode)
+                                    {
+                                        continue;
+                                    }
+                                    let center = [
+                                        parsed.center[0].unwrap_or(origin[0]),
+                                        parsed.center[1].unwrap_or(origin[1]),
+                                        parsed.center[2].unwrap_or(origin[2]),
+                                    ];
+                                    let distance = (0..3)
+                                        .map(|axis| (other.position[axis] - center[axis]).powi(2))
+                                        .sum::<f64>()
+                                        .sqrt();
+                                    if parsed.distance_min.is_some_and(|min| distance < min)
+                                        || parsed.distance_max.is_some_and(|max| distance > max)
+                                    {
+                                        continue;
+                                    }
+                                    targets.push((
+                                        other.uuid,
+                                        other.name.clone(),
+                                        other.position,
+                                        other.yaw,
+                                        other.pitch,
+                                    ));
+                                }
+                            }
+                        } else if let Some(other) = find(selector) {
+                            targets.push((
+                                other.uuid,
+                                other.name.clone(),
+                                other.position,
+                                other.yaw,
+                                other.pitch,
+                            ));
+                        }
+                        for mob in resolve_mob_selector(world, origin, selector) {
+                            targets.push((
+                                mob.uuid,
+                                format_uuid(mob.uuid),
+                                mob.position,
+                                mob.yaw,
+                                mob.pitch,
+                            ));
+                        }
+                        for aux in resolve_aux_selector(world, origin, selector) {
+                            targets
+                                .push((aux.uuid, format_uuid(aux.uuid), aux.position, 0.0, 0.0));
+                        }
+                        if let Some(parsed) = parse_selector(selector) {
+                            let distance = |target: &Executor| {
+                                (0..3)
+                                    .map(|axis| (target.2[axis] - origin[axis]).powi(2))
+                                    .sum::<f64>()
+                            };
+                            match parsed.sort {
+                                "nearest" => {
+                                    targets.sort_by(|a, b| distance(a).total_cmp(&distance(b)))
+                                }
+                                "furthest" => {
+                                    targets.sort_by(|a, b| distance(b).total_cmp(&distance(a)))
+                                }
+                                _ => {}
+                            }
+                            if let Some(limit) = parsed.limit {
+                                targets.truncate(limit);
+                            }
+                        }
+                        targets
+                    };
+                let resolve_one = |selector: &str,
+                                   executor: &Option<Executor>,
+                                   origin: [f64; 3]|
+                 -> Option<Executor> {
+                    if selector == "@s" {
+                        executor.clone()
+                    } else {
+                        resolve_targets(selector, origin).into_iter().next()
+                    }
+                };
+                let parse_coord = |word: &str, origin: f64| -> Option<f64> {
+                    if let Some(rest) = word.strip_prefix('~') {
+                        if rest.is_empty() {
+                            Some(origin)
+                        } else {
+                            rest.parse::<f64>().ok().map(|delta| origin + delta)
+                        }
+                    } else {
+                        word.parse().ok()
+                    }
+                };
+                let mut i = 0;
+                while i < modifiers.len() {
+                    match modifiers[i] {
+                        "as" if i + 1 < modifiers.len() => {
+                            let selector = modifiers[i + 1];
+                            let mut next: Vec<Context> = Vec::new();
+                            for (executor, position, yaw, pitch) in &contexts {
+                                if selector == "@s" {
+                                    if executor.is_some() {
+                                        next.push((executor.clone(), *position, *yaw, *pitch));
+                                    }
+                                } else {
+                                    for target in resolve_targets(selector, *position) {
+                                        next.push((Some(target), *position, *yaw, *pitch));
+                                    }
+                                }
+                            }
+                            contexts = next;
+                            i += 2;
+                        }
+                        "at" if i + 1 < modifiers.len() => {
+                            let selector = modifiers[i + 1];
+                            let mut next: Vec<Context> = Vec::new();
+                            for (executor, position, _, _) in &contexts {
+                                if selector == "@s" {
+                                    if let Some(target) = executor {
+                                        next.push((
+                                            Some(target.clone()),
+                                            target.2,
+                                            target.3,
+                                            target.4,
+                                        ));
+                                    }
+                                } else {
+                                    for target in resolve_targets(selector, *position) {
+                                        next.push((
+                                            executor.clone(),
+                                            target.2,
+                                            target.3,
+                                            target.4,
+                                        ));
+                                    }
+                                }
+                            }
+                            contexts = next;
+                            i += 2;
+                        }
+                        "positioned"
+                            if modifiers.get(i + 1) == Some(&"as") && i + 2 < modifiers.len() =>
+                        {
+                            let selector = modifiers[i + 2];
+                            contexts.retain_mut(|(executor, position, _, _)| {
+                                match resolve_one(selector, executor, *position) {
+                                    Some(target) => {
+                                        *position = target.2;
+                                        true
+                                    }
+                                    None => false,
+                                }
+                            });
+                            i += 3;
+                        }
+                        "rotated"
+                            if modifiers.get(i + 1) == Some(&"as") && i + 2 < modifiers.len() =>
+                        {
+                            let selector = modifiers[i + 2];
+                            contexts.retain_mut(|(executor, position, yaw, pitch)| {
+                                match resolve_one(selector, executor, *position) {
+                                    Some(target) => {
+                                        *yaw = target.3;
+                                        *pitch = target.4;
+                                        true
+                                    }
+                                    None => false,
+                                }
+                            });
+                            i += 3;
+                        }
+                        "positioned" if i + 3 < modifiers.len() => {
+                            for (_, position, _, _) in &mut contexts {
+                                for axis in 0..3 {
+                                    if let Some(value) =
+                                        parse_coord(modifiers[i + 1 + axis], position[axis])
+                                    {
+                                        position[axis] = value;
+                                    }
+                                }
+                            }
+                            i += 4;
+                        }
+                        "rotated" if i + 2 < modifiers.len() => {
+                            for (_, _, yaw, pitch) in &mut contexts {
+                                if let Ok(value) = modifiers[i + 1].parse::<f32>() {
+                                    *yaw = value;
+                                }
+                                if let Ok(value) = modifiers[i + 2].parse::<f32>() {
+                                    *pitch = value;
+                                }
+                            }
+                            i += 3;
+                        }
+                        "align" if i + 1 < modifiers.len() => {
+                            let axes = modifiers[i + 1];
+                            for (_, position, _, _) in &mut contexts {
+                                for (axis, letter) in [(0, 'x'), (1, 'y'), (2, 'z')] {
+                                    if axes.contains(letter) {
+                                        position[axis] = position[axis].floor();
+                                    }
+                                }
+                            }
+                            i += 2;
+                        }
+                        "anchored" if i + 1 < modifiers.len() => {
+                            let anchor = modifiers[i + 1];
+                            for (executor, position, _, _) in &mut contexts {
+                                let base = executor
+                                    .as_ref()
+                                    .map(|target| target.2)
+                                    .unwrap_or(world.spawn);
+                                if anchor == "eyes" {
+                                    position[1] = base[1] + 1.62;
+                                } else if anchor == "feet" {
+                                    position[1] = base[1];
+                                }
+                            }
+                            i += 2;
+                        }
+                        "facing"
+                            if modifiers.get(i + 1) == Some(&"entity")
+                                && i + 3 < modifiers.len() =>
+                        {
+                            let selector = modifiers[i + 2];
+                            let eyes = modifiers[i + 3] == "eyes";
+                            contexts.retain_mut(|(executor, position, yaw, pitch)| {
+                                match resolve_one(selector, executor, *position) {
+                                    Some(target) => {
+                                        let mut target = target.2;
+                                        if eyes {
+                                            target[1] += 1.62;
+                                        }
+                                        let dx = target[0] - position[0];
+                                        let dy = target[1] - position[1];
+                                        let dz = target[2] - position[2];
+                                        let horizontal = (dx * dx + dz * dz).sqrt();
+                                        if horizontal > 0.001 || dy.abs() > 0.001 {
+                                            *yaw = (-dx.atan2(dz).to_degrees()) as f32;
+                                            *pitch =
+                                                (-dy.atan2(horizontal).to_degrees()) as f32;
+                                        }
+                                        true
+                                    }
+                                    None => false,
+                                }
+                            });
+                            i += 4;
+                        }
+                        "facing" if i + 3 < modifiers.len() => {
+                            let coords: Vec<&str> = modifiers[i + 1..i + 4].to_vec();
+                            for (_, position, yaw, pitch) in &mut contexts {
+                                let mut target = *position;
+                                for axis in 0..3 {
+                                    if let Some(value) =
+                                        parse_coord(coords[axis], position[axis])
+                                    {
+                                        target[axis] = value;
+                                    }
+                                }
+                                let dx = target[0] - position[0];
+                                let dy = target[1] - position[1];
+                                let dz = target[2] - position[2];
+                                let horizontal = (dx * dx + dz * dz).sqrt();
+                                *yaw = (-dx.atan2(dz).to_degrees()) as f32;
+                                *pitch = (-dy.atan2(horizontal).to_degrees()) as f32;
+                            }
+                            i += 4;
+                        }
+                        "in" if i + 1 < modifiers.len() => {
+                            if !matches!(modifiers[i + 1], "minecraft:overworld" | "overworld") {
+                                contexts.clear();
+                            }
+                            i += 2;
+                        }
+                        "summon" if i + 1 < modifiers.len() => {
+                            let kind = if modifiers[i + 1].contains(':') {
+                                modifiers[i + 1].to_owned()
+                            } else {
+                                format!("minecraft:{}", modifiers[i + 1])
+                            };
+                            match crate::mob_entity::definition(&kind) {
+                                Some(definition) => {
+                                    for (_, position, yaw, _) in &contexts {
+                                        let _ = world.mob_entities.spawn(
+                                            definition,
+                                            *position,
+                                            *yaw,
+                                            definition.max_health,
+                                        );
+                                    }
+                                }
+                                None => contexts.clear(),
+                            }
+                            i += 2;
+                        }
+                        "on" if i + 1 < modifiers.len() => {
+                            // No relation is modelled for the
+                            // console source; forks die, as a fork
+                            // with no entities would.
+                            contexts.clear();
+                            i += 2;
+                        }
+                        "store" if matches!(modifiers.get(i + 1), Some(&"result" | &"success")) => {
+                            let is_result = modifiers[i + 1] == "result";
+                            let width = match modifiers.get(i + 2).copied() {
+                                Some("score" | "bossbar") => 5,
+                                Some("storage") => 7,
+                                _ => 0,
+                            };
+                            if width > 0 && i + width <= modifiers.len() {
+                                stores.push((
+                                    is_result,
+                                    modifiers[i + 2..i + width]
+                                        .iter()
+                                        .map(|word| (*word).to_owned())
+                                        .collect(),
+                                ));
+                                i += width;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"block")
+                                && i + 5 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let want = modifiers[i + 5];
+                            let want = if want.contains(':') {
+                                want.to_owned()
+                            } else {
+                                format!("minecraft:{want}")
+                            };
+                            let (want_name, want_props) = match want.split_once('[') {
+                                Some((name, rest)) => (
+                                    name.to_owned(),
+                                    rest.strip_suffix(']')
+                                        .unwrap_or(rest)
+                                        .split(',')
+                                        .filter_map(|pair| pair.split_once('='))
+                                        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                                        .collect::<Vec<_>>(),
+                                ),
+                                None => (want.clone(), Vec::new()),
+                            };
+                            let coords: Vec<&str> = modifiers[i + 2..i + 5].to_vec();
+                            contexts.retain(|(_, position, _, _)| {
+                                let mut at = [0i32; 3];
+                                for axis in 0..3 {
+                                    at[axis] = parse_coord(coords[axis], position[axis])
+                                        .map(|value| value.floor() as i32)
+                                        .unwrap_or(0);
+                                }
+                                let runtime = world
+                                    .runtime
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let matches_block = runtime
+                                    .dimension("minecraft:overworld")
+                                    .is_some_and(|dimension| {
+                                        let state = dimension
+                                            .resident()
+                                            .level()
+                                            .block_state(BlockPos::new(at[0], at[1], at[2]));
+                                        world.resources.registry.state(state).is_some_and(
+                                            |block| {
+                                                block.name == want_name
+                                                    && want_props.iter().all(|(key, value)| {
+                                                        block.properties.get(key) == Some(value)
+                                                    })
+                                            },
+                                        )
+                                    });
+                                matches_block != negate
+                            });
+                            i += 6;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"score")
+                                && i + 5 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let score_of = |target: &str,
+                                            objective: &str,
+                                            executor: &Option<Executor>|
+                             -> Option<i32> {
+                                let owner = if target == "@s" {
+                                    executor.as_ref().map(|target| target.1.as_str())?
+                                } else {
+                                    target
+                                };
+                                world
+                                    .scoreboard_scores
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .get(&(owner.to_owned(), objective.to_owned()))
+                                    .copied()
+                            };
+                            let consumed = if modifiers[i + 4] == "matches" {
+                                6
+                            } else if i + 6 < modifiers.len() {
+                                7
+                            } else {
+                                6
+                            };
+                            let words: Vec<&str> = modifiers[i..i + consumed].to_vec();
+                            contexts.retain(|(executor, _, _, _)| {
+                                let value = score_of(words[2], words[3], executor);
+                                let condition = if words[4] == "matches" {
+                                    let range = words[5];
+                                    value.is_some_and(|value| {
+                                        if let Some((low, high)) = range.split_once("..") {
+                                            let low_ok = low.is_empty()
+                                                || low
+                                                    .parse::<i32>()
+                                                    .is_ok_and(|low| value >= low);
+                                            let high_ok = high.is_empty()
+                                                || high
+                                                    .parse::<i32>()
+                                                    .is_ok_and(|high| value <= high);
+                                            low_ok && high_ok
+                                        } else {
+                                            range
+                                                .parse::<i32>()
+                                                .is_ok_and(|exact| value == exact)
+                                        }
+                                    })
+                                } else if words.len() > 6 {
+                                    let other = score_of(words[5], words[6], executor);
+                                    match (value, other) {
+                                        (Some(value), Some(other)) => match words[4] {
+                                            "<" => value < other,
+                                            "<=" => value <= other,
+                                            "=" => value == other,
+                                            ">=" => value >= other,
+                                            ">" => value > other,
+                                            _ => false,
+                                        },
+                                        _ => false,
+                                    }
+                                } else {
+                                    false
+                                };
+                                condition != negate
+                            });
+                            i += consumed;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"entity")
+                                && i + 2 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let selector = modifiers[i + 2];
+                            contexts.retain(|(executor, position, _, _)| {
+                                let exists = if selector == "@s" {
+                                    executor.is_some()
+                                } else if let Some(args) = selector.strip_prefix("@s[") {
+                                    executor.as_ref().is_some_and(|target| {
+                                        let bound = format!(
+                                            "@e[uuid={},{}",
+                                            format_uuid(target.0),
+                                            args
+                                        );
+                                        !resolve_targets(&bound, *position).is_empty()
+                                    })
+                                } else {
+                                    !resolve_targets(selector, *position).is_empty()
+                                };
+                                exists != negate
+                            });
+                            i += 3;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"loaded")
+                                && i + 4 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let coords: Vec<&str> = modifiers[i + 2..i + 5].to_vec();
+                            contexts.retain(|(_, position, _, _)| {
+                                let mut at = [0i32; 3];
+                                for axis in 0..3 {
+                                    at[axis] = parse_coord(coords[axis], position[axis])
+                                        .map(|value| value.floor() as i32)
+                                        .unwrap_or(0);
+                                }
+                                let runtime = world
+                                    .runtime
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let loaded = runtime
+                                    .dimension("minecraft:overworld")
+                                    .is_some_and(|dimension| {
+                                        dimension
+                                            .resident()
+                                            .level()
+                                            .is_loaded(BlockPos::new(at[0], at[1], at[2]))
+                                    });
+                                loaded != negate
+                            });
+                            i += 5;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"dimension")
+                                && i + 2 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            if (modifiers[i + 2] == "minecraft:overworld") == negate {
+                                contexts.clear();
+                            }
+                            i += 3;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"biome")
+                                && i + 5 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let want = modifiers[i + 5];
+                            let want = if want.contains(':') {
+                                want.to_owned()
+                            } else {
+                                format!("minecraft:{want}")
+                            };
+                            let coords: Vec<&str> = modifiers[i + 2..i + 5].to_vec();
+                            contexts.retain(|(_, position, _, _)| {
+                                let mut at = [0i32; 3];
+                                for axis in 0..3 {
+                                    at[axis] = parse_coord(coords[axis], position[axis])
+                                        .map(|value| value.floor() as i32)
+                                        .unwrap_or(0);
+                                }
+                                let runtime = world
+                                    .runtime
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let matches_biome = biome_name_at(
+                                    runtime.dimension("minecraft:overworld"),
+                                    BlockPos::new(at[0], at[1], at[2]),
+                                ) == want;
+                                matches_biome != negate
+                            });
+                            i += 6;
+                        }
+                        "if" | "unless"
+                            if modifiers.get(i + 1) == Some(&"data")
+                                && modifiers.get(i + 2) == Some(&"storage")
+                                && i + 3 < modifiers.len() =>
+                        {
+                            let negate = modifiers[i] == "unless";
+                            let id = modifiers[i + 3];
+                            let path = modifiers.get(i + 4).copied().unwrap_or_default();
+                            let exists = {
+                                let storage = world
+                                    .command_storage
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                storage.get(id).is_some_and(|root| {
+                                    path.is_empty()
+                                        || parse_nbt_path(path).is_some_and(|segments| {
+                                            nbt_get_path(root, &segments).is_some()
+                                        })
+                                })
+                            };
+                            if exists == negate {
+                                contexts.clear();
+                            }
+                            i += if path.is_empty() { 4 } else { 5 };
+                        }
+                        _ => i += 1,
+                    }
+                }
+                let apply_stores = |result: i32, success: i32, owner: Option<&str>| {
+                    for (is_result, target) in &stores {
+                        let value = if *is_result { result } else { success };
+                        match target.first().map(String::as_str) {
+                            Some("score") if target.len() == 3 => {
+                                let owner = if target[1] == "@s" {
+                                    match owner {
+                                        Some(owner) => owner.to_owned(),
+                                        None => continue,
+                                    }
+                                } else {
+                                    target[1].clone()
+                                };
+                                world
+                                    .scoreboard_scores
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .insert((owner, target[2].clone()), value);
+                            }
+                            Some("storage") if target.len() == 5 => {
+                                let scale: f64 = target[4].parse().unwrap_or(1.0);
+                                let scaled = f64::from(value) * scale;
+                                let tag = match target[3].as_str() {
+                                    "byte" => horizon_world::nbt::Tag::Byte(scaled as i8),
+                                    "short" => horizon_world::nbt::Tag::Short(scaled as i16),
+                                    "long" => horizon_world::nbt::Tag::Long(scaled as i64),
+                                    "float" => {
+                                        horizon_world::nbt::Tag::Float((scaled as f32).to_bits())
+                                    }
+                                    "double" => {
+                                        horizon_world::nbt::Tag::Double(scaled.to_bits())
+                                    }
+                                    _ => horizon_world::nbt::Tag::Int(scaled as i32),
+                                };
+                                if let Some(segments) = parse_nbt_path(&target[2]) {
+                                    let mut storage = world
+                                        .command_storage
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    let root =
+                                        storage.entry(target[1].clone()).or_insert_with(|| {
+                                            horizon_world::nbt::Tag::Compound(
+                                                horizon_world::nbt::Compound::new(),
+                                            )
+                                        });
+                                    nbt_set_path(root, &segments, tag);
+                                }
+                            }
+                            Some("bossbar") if target.len() == 3 => {
+                                let mut bars = world
+                                    .bossbars
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                if let Some(bar) = bars.get_mut(&target[1]) {
+                                    match target[2].as_str() {
+                                        "value" => bar.value = value,
+                                        "max" => bar.max = value.max(1),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+                if contexts.is_empty() {
+                    apply_stores(0, 0, None);
+                    return String::new();
+                }
+                contexts.truncate(65_536);
+                let mut responses: Vec<String> = Vec::new();
+                for (executor, position, _, _) in &contexts {
+                    // Bind @s to the executor and resolve `~`
+                    // coordinates against the fork position: a run
+                    // of coordinate tokens cycles x/y/z.
+                    let mut words: Vec<String> = Vec::new();
+                    let mut coord_run = 0usize;
+                    for word in inner {
+                        if *word == "@s" {
+                            coord_run = 0;
+                            match executor {
+                                Some(target) => {
+                                    words.push(format!("@e[uuid={}]", format_uuid(target.0)))
+                                }
+                                None => words.push("@s".to_string()),
+                            }
+                        } else if let Some(args) = word.strip_prefix("@s[") {
+                            coord_run = 0;
+                            match executor {
+                                Some(target) => words.push(format!(
+                                    "@e[uuid={},{}",
+                                    format_uuid(target.0),
+                                    args
+                                )),
+                                None => words.push((*word).to_string()),
+                            }
+                        } else if word.starts_with('~')
+                            || word.parse::<f64>().is_ok()
+                        {
+                            if word.starts_with('~') {
+                                let axis = coord_run % 3;
+                                let value = parse_coord(word, position[axis])
+                                    .unwrap_or(position[axis]);
+                                // Block-position commands take block
+                                // coordinates (floored), entity ones
+                                // keep the fractional position.
+                                if matches!(
+                                    inner.first().copied(),
+                                    Some(
+                                        "setblock"
+                                            | "fill"
+                                            | "clone"
+                                            | "forceload"
+                                            | "setworldspawn"
+                                    )
+                                ) {
+                                    words.push(format!("{}", value.floor() as i32));
+                                } else {
+                                    words.push(format!("{value}"));
+                                }
+                            } else {
+                                words.push((*word).to_string());
+                            }
+                            coord_run += 1;
+                        } else {
+                            coord_run = 0;
+                            words.push((*word).to_string());
+                        }
+                    }
+                    let response = self.console_command(&words.join(" "));
+                    let success = i32::from(
+                        !response.starts_with("Unknown")
+                            && !response.starts_with("No entity")
+                            && !response.starts_with("No player"),
+                    );
+                    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+                    let result = match refs.as_slice() {
+                        ["data", "get", "entity", target, rest @ ..] => {
+                            let path = rest.first().copied().unwrap_or_default();
+                            resolve_mob_selector(world, *position, target)
+                                .into_iter()
+                                .next()
+                                .map_or(0, |mob| match path {
+                                    "Health" => mob.health as i32,
+                                    "Air" => i32::from(mob.air),
+                                    "Fire" => i32::from(mob.fire_ticks),
+                                    "OnGround" => i32::from(mob.on_ground),
+                                    _ => 1,
+                                })
+                        }
+                        ["scoreboard", "players", "get", target, objective] => {
+                            let owner = if *target == "@s" {
+                                executor.as_ref().map(|target| target.1.as_str())
+                            } else {
+                                Some(*target)
+                            };
+                            owner.map_or(0, |owner| {
+                                world
+                                    .scoreboard_scores
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .get(&(owner.to_owned(), (*objective).to_owned()))
+                                    .copied()
+                                    .unwrap_or(0)
+                            })
+                        }
+                        ["time", "query", kind] => {
+                            let runtime = world
+                                .runtime
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            let day_time = runtime
+                                .dimension("minecraft:overworld")
+                                .map_or(0, |dimension| dimension.day_time());
+                            match *kind {
+                                "daytime" => (day_time.rem_euclid(24_000)) as i32,
+                                "day" => day_time.div_euclid(24_000) as i32,
+                                "gametime" => runtime.game_time() as i32,
+                                _ => 1,
+                            }
+                        }
+                        ["list", ..] => world.player_broadcast.all().len().max(1) as i32,
+                        _ => success,
+                    };
+                    apply_stores(
+                        result,
+                        success,
+                        executor.as_ref().map(|target| target.1.as_str()),
+                    );
+                    if !response.is_empty() {
+                        responses.push(response);
+                    }
+                }
+                responses.join("\n")
             }
             _ => format!("Unknown command: {line}"),
         }

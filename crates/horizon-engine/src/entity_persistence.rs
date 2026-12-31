@@ -105,6 +105,7 @@ pub(crate) enum RestoredEntity {
         attribute_bases: Vec<(String, f64)>,
         attribute_modifiers: Vec<(String, String, f64, String)>,
         gossips: Vec<(String, [i32; 5])>,
+        villager_inventory: Vec<(String, i32)>,
         saddled: bool,
         has_chest: bool,
         chest_items: Vec<Option<horizon_protocol::item::Stack>>,
@@ -652,6 +653,18 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                     }
                     _ => Vec::new(),
                 },
+                villager_inventory: match tag.get("Inventory") {
+                    Some(Tag::List(entries)) => entries
+                        .iter()
+                        .filter_map(|entry| {
+                            let item = text(entry.get("id"))?;
+                            let count = number(entry.get("count"))?.clamp(1, 64) as i32;
+                            Some((item, count))
+                        })
+                        .take(8)
+                        .collect(),
+                    _ => Vec::new(),
+                },
                 saddled: number(tag.get("Saddled")).is_some_and(|value| value != 0),
                 has_chest: number(tag.get("ChestedHorse")).is_some_and(|value| value != 0),
                 // `AbstractChestedHorse` inventory: vanilla `Items`
@@ -1075,6 +1088,19 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
             ]),
         );
         put(&mut tag, "Xp", Tag::Int(mob.villager_xp.clamp(0, 250)));
+        if !mob.villager_inventory.is_empty() {
+            let entries = mob
+                .villager_inventory
+                .iter()
+                .map(|(item, count)| {
+                    Tag::compound([
+                        ("id", Tag::String(item.as_str().into())),
+                        ("count", Tag::Int((*count).clamp(1, 64))),
+                    ])
+                })
+                .collect();
+            put(&mut tag, "Inventory", Tag::List(entries));
+        }
     }
     if matches!(
         mob.kind.as_str(),
@@ -1642,6 +1668,7 @@ mod tests {
             attribute_bases: Vec::new(),
             attribute_modifiers: Vec::new(),
             gossips: Vec::new(),
+            villager_inventory: Vec::new(),
             trade_restock_day: -1,
             saddled: false,
             has_chest: false,

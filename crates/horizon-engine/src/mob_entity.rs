@@ -2040,6 +2040,10 @@ pub(crate) struct MobEntity {
     /// Villager gossip by player name: [major_negative,
     /// minor_negative, minor_positive, major_positive, trading].
     pub(crate) gossips: Vec<(String, [i32; 5])>,
+    /// Villager eight-slot inventory (`InventoryCarrier`):
+    /// (item id, count) stacks in slot order, persisted as the
+    /// vanilla `Inventory` list. Components are not modelled.
+    pub(crate) villager_inventory: Vec<(String, i32)>,
     pub(crate) trade_restock_day: i64,
     /// Saddle equipped (mountable families); persisted.
     pub(crate) saddled: bool,
@@ -2402,6 +2406,7 @@ impl MobEntityStore {
                 attribute_bases: Vec::new(),
                 attribute_modifiers: Vec::new(),
                 gossips: Vec::new(),
+                villager_inventory: Vec::new(),
                 trade_restock_day: -1,
                 saddled: false,
                 has_chest: false,
@@ -2588,6 +2593,7 @@ impl MobEntityStore {
                 attribute_bases: Vec::new(),
                 attribute_modifiers: Vec::new(),
                 gossips: Vec::new(),
+                villager_inventory: Vec::new(),
                 trade_restock_day: -1,
                 saddled: false,
                 has_chest: false,
@@ -3386,6 +3392,60 @@ impl MobEntityStore {
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.gossips = gossips;
         }
+    }
+
+    pub(crate) fn set_villager_inventory(&self, id: i32, inventory: Vec<(String, i32)>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.villager_inventory = inventory;
+        }
+    }
+
+    /// `SimpleContainer.addItem` over the villager's eight slots:
+    /// fill same-item stacks below 64, then free slots; returns
+    /// the count that did not fit.
+    pub(crate) fn villager_add_item(&self, id: i32, item: &str, mut count: i32) -> i32 {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return count;
+        };
+        for (name, held) in &mut mob.villager_inventory {
+            if count <= 0 {
+                break;
+            }
+            if name == item && *held < 64 {
+                let moved = (64 - *held).min(count);
+                *held += moved;
+                count -= moved;
+            }
+        }
+        while count > 0 && mob.villager_inventory.len() < 8 {
+            let moved = count.min(64);
+            mob.villager_inventory.push((item.to_owned(), moved));
+            count -= moved;
+        }
+        count
+    }
+
+    /// Take one of `item` from the villager inventory (sowing a
+    /// seed); false when it holds none.
+    pub(crate) fn villager_consume_item(&self, id: i32, item: &str) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return false;
+        };
+        let Some(index) = mob
+            .villager_inventory
+            .iter()
+            .position(|(name, count)| name == item && *count > 0)
+        else {
+            return false;
+        };
+        mob.villager_inventory[index].1 -= 1;
+        if mob.villager_inventory[index].1 <= 0 {
+            mob.villager_inventory.remove(index);
+        }
+        true
     }
 
     pub(crate) fn set_has_chest(&self, id: i32, has_chest: bool) {
@@ -4927,6 +4987,29 @@ mod tests {
             vec![1],
             "same day: no restock"
         );
+    }
+
+    #[test]
+    fn villager_inventory_eight_slots_add_and_consume() {
+        let store = MobEntityStore::default();
+        let villager = definition("minecraft:villager").expect("villager definition");
+        let id = store.spawn(villager, [0.5, 64.0, 0.5], 0.0, 20.0).unwrap();
+        assert_eq!(store.villager_add_item(id, "minecraft:wheat", 70), 0);
+        assert_eq!(
+            store.get(id).unwrap().villager_inventory,
+            vec![
+                ("minecraft:wheat".to_owned(), 64),
+                ("minecraft:wheat".to_owned(), 6)
+            ]
+        );
+        // Six free slots left: 6*64 fits, the rest is leftover.
+        assert_eq!(
+            store.villager_add_item(id, "minecraft:bread", 500),
+            500 - 6 * 64
+        );
+        assert_eq!(store.get(id).unwrap().villager_inventory.len(), 8);
+        assert!(store.villager_consume_item(id, "minecraft:wheat"));
+        assert!(!store.villager_consume_item(id, "minecraft:carrot"));
     }
 
     #[test]

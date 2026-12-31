@@ -88,6 +88,13 @@ pub(crate) struct PreparedPlayWorld {
     world_seed: i64,
     resources: Arc<ServerResources>,
     dimension_type: i32,
+    /// Overworld vertical bounds, cached at prepare time: block
+    /// change publishing runs inside the shared tick, which already
+    /// holds the runtime lock, so it must not lock it again to
+    /// learn these (that deadlocked the tick on the first
+    /// pre-pass block change).
+    overworld_min_y: i32,
+    overworld_height: i32,
     spawn: [f64; 3],
     chunk_packets: Vec<Vec<u8>>,
     chunk_packet_cache: Mutex<HashMap<ChunkPos, Vec<u8>>>,
@@ -2073,6 +2080,7 @@ fn load_runtime_entity_chunk(
                 attribute_bases,
                 attribute_modifiers,
                 gossips,
+                villager_inventory,
                 saddled,
                 has_chest,
                 chest_items,
@@ -2161,6 +2169,9 @@ fn load_runtime_entity_chunk(
                             attribute_modifiers,
                         );
                         stores.mob_entities.set_gossips(id, gossips);
+                        stores
+                            .mob_entities
+                            .set_villager_inventory(id, villager_inventory);
                         if let Some(owner) = owner {
                             stores.mob_entities.set_owner(id, owner);
                             if sitting {
@@ -3145,6 +3156,17 @@ impl PlayServer {
                                 Some("id") => format!(
                                     "{} has the following entity data: \"{}\"",
                                     mob.kind, mob.kind
+                                ),
+                                Some("Inventory") => format!(
+                                    "{} has the following entity data: [{}]",
+                                    mob.kind,
+                                    mob.villager_inventory
+                                        .iter()
+                                        .map(|(item, count)| format!(
+                                            "{{id: \"{item}\", count: {count}}}"
+                                        ))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
                                 ),
                                 _ => format!(
                                     "{} has the following entity data: {{Health: {}f, Pos: [{}, {}, {}]}}",
@@ -7286,6 +7308,191 @@ impl PlayServer {
                         }
                     }
                 }
+                if mob.kind == "minecraft:villager"
+                    && !mob.baby
+                    && !mob.sleeping
+                    && mob.age_ticks >= mob.frightened_until
+                    && mob.age_ticks % 20 == 0
+                    && mob.villager_profession.as_deref() == Some("minecraft:farmer")
+                    && (2_000..9_000).contains(
+                        &runtime
+                            .dimension("minecraft:overworld")
+                            .map_or(0, |dimension| dimension.day_time()),
+                    )
+                {
+                    // Farmer harvest action (`HarvestFarmland.tick`):
+                    // the steering walks the farmer to the field;
+                    // here, before the resident borrow, a ripe crop
+                    // or bare farmland beside the farmer is
+                    // harvested/sown, one per second. Drops go to
+                    // the eight-slot inventory, overflow drops on
+                    // the ground; a held seed of the same crop is
+                    // replanted. Drop counts are the simplified
+                    // table below, not the crop loot table.
+                    let seed_crop = |item: &str| -> Option<&'static str> {
+                        match item {
+                            "minecraft:wheat_seeds" => Some("minecraft:wheat"),
+                            "minecraft:beetroot_seeds" => Some("minecraft:beetroots"),
+                            "minecraft:carrot" => Some("minecraft:carrots"),
+                            "minecraft:potato" => Some("minecraft:potatoes"),
+                            _ => None,
+                        }
+                    };
+                    let held_seed = mob
+                        .villager_inventory
+                        .iter()
+                        .find(|(name, count)| *count > 0 && seed_crop(name).is_some())
+                        .map(|(name, _)| name.clone());
+                    let mut action: Option<(BlockPos, String, bool)> = None;
+                    'scan: for dx in -2..=2 {
+                        for dz in -2..=2 {
+                            for dy in -2..=2 {
+                                let pos = BlockPos::new(feet.x + dx, feet.y + dy, feet.z + dz);
+                                let resident = runtime
+                                    .dimension("minecraft:overworld")
+                                    .expect("the PLAY Overworld is registered")
+                                    .resident();
+                                if !resident.level().is_loaded(pos) {
+                                    continue;
+                                }
+                                let Some(state) = world
+                                    .resources
+                                    .registry
+                                    .state(resident.level().block_state(pos))
+                                else {
+                                    continue;
+                                };
+                                let ripe = matches!(
+                                    state.name.as_str(),
+                                    "minecraft:wheat"
+                                        | "minecraft:carrots"
+                                        | "minecraft:potatoes"
+                                        | "minecraft:beetroots"
+                                ) && state
+                                    .properties
+                                    .get("age")
+                                    .and_then(|age| age.parse::<i32>().ok())
+                                    .is_some_and(|age| {
+                                        age >= if state.name == "minecraft:beetroots" {
+                                            3
+                                        } else {
+                                            7
+                                        }
+                                    });
+                                let bare = held_seed.is_some()
+                                    && (state.name == "minecraft:air"
+                                        || state.name == "minecraft:cave_air")
+                                    && world
+                                        .resources
+                                        .registry
+                                        .state(resident.level().block_state(BlockPos::new(
+                                            pos.x,
+                                            pos.y - 1,
+                                            pos.z,
+                                        )))
+                                        .is_some_and(|below| below.name == "minecraft:farmland");
+                                let center_distance = ((f64::from(pos.x) + 0.5 - mob.position[0])
+                                    .powi(2)
+                                    + (f64::from(pos.z) + 0.5 - mob.position[2]).powi(2))
+                                .sqrt();
+                                if (ripe || bare) && center_distance <= 2.2 {
+                                    action = Some((pos, state.name.clone(), ripe));
+                                    break 'scan;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((pos, crop, ripe)) = action {
+                        let center = [
+                            f64::from(pos.x) + 0.5,
+                            f64::from(pos.y),
+                            f64::from(pos.z) + 0.5,
+                        ];
+                        let mut sow: Option<(&'static str, &'static str)> = None;
+                        if ripe {
+                            if let Some(air) =
+                                world.resources.registry.default_state("minecraft:air")
+                            {
+                                runtime
+                                    .dimension_mut("minecraft:overworld")
+                                    .expect("the PLAY Overworld is registered")
+                                    .resident_mut()
+                                    .set_block(&world.resources.behaviours, pos, air, 3);
+                                changes_made = true;
+                            }
+                            let drops: &[(&str, i32)] = match crop.as_str() {
+                                "minecraft:wheat" => {
+                                    &[("minecraft:wheat", 1), ("minecraft:wheat_seeds", 1)]
+                                }
+                                "minecraft:beetroots" => {
+                                    &[("minecraft:beetroot", 1), ("minecraft:beetroot_seeds", 1)]
+                                }
+                                "minecraft:carrots" => &[("minecraft:carrot", 3)],
+                                _ => &[("minecraft:potato", 3)],
+                            };
+                            for (item, count) in drops {
+                                let leftover =
+                                    world.mob_entities.villager_add_item(mob.id, item, *count);
+                                if leftover > 0
+                                    && let Some(item_id) = world.resources.item_ids.id(item)
+                                {
+                                    let _ = world.item_entities.spawn_with_pickup_delay(
+                                        Stack::new(item_id, leftover),
+                                        center,
+                                        [0.0, 0.1, 0.0],
+                                        10,
+                                    );
+                                }
+                            }
+                            sow = match crop.as_str() {
+                                "minecraft:wheat" => {
+                                    Some(("minecraft:wheat_seeds", "minecraft:wheat"))
+                                }
+                                "minecraft:beetroots" => {
+                                    Some(("minecraft:beetroot_seeds", "minecraft:beetroots"))
+                                }
+                                "minecraft:carrots" => {
+                                    Some(("minecraft:carrot", "minecraft:carrots"))
+                                }
+                                _ => Some(("minecraft:potato", "minecraft:potatoes")),
+                            };
+                        } else if let Some(seed) = &held_seed {
+                            sow = seed_crop(seed).map(|crop_block| {
+                                (
+                                    match seed.as_str() {
+                                        "minecraft:wheat_seeds" => "minecraft:wheat_seeds",
+                                        "minecraft:beetroot_seeds" => "minecraft:beetroot_seeds",
+                                        "minecraft:carrot" => "minecraft:carrot",
+                                        _ => "minecraft:potato",
+                                    },
+                                    crop_block,
+                                )
+                            });
+                        }
+                        if let Some((seed, crop_block)) = sow
+                            && world.mob_entities.villager_consume_item(mob.id, seed)
+                            && let Some(state) = world.resources.registry.default_state(crop_block)
+                        {
+                            runtime
+                                .dimension_mut("minecraft:overworld")
+                                .expect("the PLAY Overworld is registered")
+                                .resident_mut()
+                                .set_block(&world.resources.behaviours, pos, state, 3);
+                            changes_made = true;
+                            let _ = world.publish_named_sound(
+                                center,
+                                "minecraft:item.crop.plant",
+                                1.0,
+                                1.0,
+                            );
+                        }
+                        world
+                            .entity_chunks_to_save
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(entity_chunk(mob.position));
+                    }
+                }
                 if mob.kind == "minecraft:zombie"
                     && world.difficulty() == 3
                     && mob.blocked_horizontal
@@ -9297,6 +9504,198 @@ impl PlayServer {
                                     yaw: (-dx).atan2(dz).to_degrees() as f32,
                                 });
                             }
+                        }
+                    }
+                    // Villager pickup (`wantsToPickUp`): food for
+                    // every villager, plus the farmer's requested
+                    // items, into the eight-slot inventory when the
+                    // whole stack fits.
+                    if mob.kind == "minecraft:villager"
+                        && !mob.baby
+                        && !mob.sleeping
+                        && mob.age_ticks % 10 == 0
+                    {
+                        let farmer = mob.villager_profession.as_deref() == Some("minecraft:farmer");
+                        for dropped in world.item_entities.all() {
+                            let distance = (0..3)
+                                .map(|axis| (dropped.position[axis] - mob.position[axis]).powi(2))
+                                .sum::<f64>();
+                            if distance > 2.56 {
+                                continue;
+                            }
+                            let Some(item) = world.resources.item_ids.name(dropped.stack.item)
+                            else {
+                                continue;
+                            };
+                            let wanted = matches!(
+                                item,
+                                "minecraft:bread"
+                                    | "minecraft:potato"
+                                    | "minecraft:carrot"
+                                    | "minecraft:beetroot"
+                            ) || (farmer
+                                && matches!(
+                                    item,
+                                    "minecraft:wheat"
+                                        | "minecraft:wheat_seeds"
+                                        | "minecraft:beetroot_seeds"
+                                        | "minecraft:bone_meal"
+                                ));
+                            if !wanted {
+                                continue;
+                            }
+                            let capacity: i32 = mob
+                                .villager_inventory
+                                .iter()
+                                .filter(|(name, _)| name == item)
+                                .map(|(_, held)| 64 - held)
+                                .sum::<i32>()
+                                + (8 - mob.villager_inventory.len().min(8)) as i32 * 64;
+                            if capacity >= dropped.stack.count
+                                && world.mob_entities.villager_add_item(
+                                    mob.id,
+                                    item,
+                                    dropped.stack.count,
+                                ) == 0
+                            {
+                                world.item_entities.remove(dropped.id);
+                                world
+                                    .entity_chunks_to_save
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .insert(entity_chunk(mob.position));
+                            }
+                        }
+                    }
+                    // Farmer harvest (`HarvestFarmland`) during WORK:
+                    // walk to the nearest ripe crop or bare farmland
+                    // within 8 blocks, harvest into the inventory
+                    // (overflow drops), and sow a held seed.
+                    // Approximations: no POI/farmland memory (block
+                    // scan), crop drops are the simplified table in
+                    // the match below instead of the loot table, and
+                    // bonemeal use is not modelled.
+                    if mob.kind == "minecraft:villager"
+                        && !mob.baby
+                        && !mob.sleeping
+                        && mob.age_ticks >= mob.frightened_until
+                        && mob.villager_profession.as_deref() == Some("minecraft:farmer")
+                        && (2_000..9_000).contains(&day_time)
+                    {
+                        let seed_crop = |item: &str| -> Option<&'static str> {
+                            match item {
+                                "minecraft:wheat_seeds" => Some("minecraft:wheat"),
+                                "minecraft:beetroot_seeds" => Some("minecraft:beetroots"),
+                                "minecraft:carrot" => Some("minecraft:carrots"),
+                                "minecraft:potato" => Some("minecraft:potatoes"),
+                                _ => None,
+                            }
+                        };
+                        let held_seed = mob
+                            .villager_inventory
+                            .iter()
+                            .find(|(name, count)| *count > 0 && seed_crop(name).is_some())
+                            .map(|(name, _)| name.clone());
+                        let feet = [
+                            mob.position[0].floor() as i32,
+                            mob.position[1].floor() as i32,
+                            mob.position[2].floor() as i32,
+                        ];
+                        let mut best: Option<(i32, [i32; 3], String, bool)> = None;
+                        for dx in -8..=8 {
+                            for dz in -8..=8 {
+                                for dy in -2..=2 {
+                                    let pos =
+                                        BlockPos::new(feet[0] + dx, feet[1] + dy, feet[2] + dz);
+                                    if !resident.level().is_loaded(pos) {
+                                        continue;
+                                    }
+                                    let Some(state) = world
+                                        .resources
+                                        .registry
+                                        .state(resident.level().block_state(pos))
+                                    else {
+                                        continue;
+                                    };
+                                    let ripe = matches!(
+                                        state.name.as_str(),
+                                        "minecraft:wheat"
+                                            | "minecraft:carrots"
+                                            | "minecraft:potatoes"
+                                            | "minecraft:beetroots"
+                                    ) && state
+                                        .properties
+                                        .get("age")
+                                        .and_then(|age| age.parse::<i32>().ok())
+                                        .is_some_and(|age| {
+                                            age >= if state.name == "minecraft:beetroots" {
+                                                3
+                                            } else {
+                                                7
+                                            }
+                                        });
+                                    let bare = held_seed.is_some()
+                                        && (state.name == "minecraft:air"
+                                            || state.name == "minecraft:cave_air")
+                                        && world
+                                            .resources
+                                            .registry
+                                            .state(resident.level().block_state(BlockPos::new(
+                                                pos.x,
+                                                pos.y - 1,
+                                                pos.z,
+                                            )))
+                                            .is_some_and(|below| {
+                                                below.name == "minecraft:farmland"
+                                            });
+                                    if !ripe && !bare {
+                                        continue;
+                                    }
+                                    let distance = dx * dx + dz * dz;
+                                    if best.as_ref().is_none_or(|(best_distance, _, _, _)| {
+                                        distance < *best_distance
+                                    }) {
+                                        best = Some((
+                                            distance,
+                                            [pos.x, pos.y, pos.z],
+                                            state.name.clone(),
+                                            ripe,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((_, target, crop, ripe)) = best {
+                            let center = [
+                                f64::from(target[0]) + 0.5,
+                                f64::from(target[1]),
+                                f64::from(target[2]) + 0.5,
+                            ];
+                            let dx = center[0] - mob.position[0];
+                            let dz = center[2] - mob.position[2];
+                            let horizontal = (dx * dx + dz * dz).sqrt();
+                            if horizontal > 1.6 {
+                                let speed =
+                                    mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                        .unwrap_or(0.5)
+                                        / 2.0
+                                        * 0.5;
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [
+                                        dx / horizontal.max(0.001) * speed,
+                                        dz / horizontal.max(0.001) * speed,
+                                    ],
+                                    vertical_velocity: mob.in_water.then_some(0.04),
+                                    jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
                         }
                     }
                     // Villager work/meet schedule (brain WORK
@@ -17450,7 +17849,16 @@ impl PreparedPlayWorld {
         let chunk_generation =
             ChunkGeneration::start(generator.clone(), resources.clone(), initial_terrain)?;
         let entity_ids = EntityIdAllocator::default();
+        let (overworld_min_y, overworld_height) = runtime
+            .dimension("minecraft:overworld")
+            .map(|dimension| {
+                let level = dimension.resident().level();
+                (level.min_y(), level.max_y() - level.min_y())
+            })
+            .unwrap_or((-64, 384));
         let mut prepared = Self {
+            overworld_min_y,
+            overworld_height,
             world_root: world_root.to_owned(),
             world_seed: seed,
             resources,
@@ -18743,19 +19151,7 @@ impl PreparedPlayWorld {
         pos: BlockPos,
         state: horizon_world::registry::BlockStateId,
     ) -> Result<(), String> {
-        let (min_y, height) = {
-            let runtime = self
-                .runtime
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let level = runtime
-                .dimension("minecraft:overworld")
-                .expect("the Play Overworld is registered")
-                .resident()
-                .level();
-            let min_y = level.min_y();
-            (min_y, level.max_y() - min_y)
-        };
+        let (min_y, height) = (self.overworld_min_y, self.overworld_height);
         let chunk = pos.chunk();
         let mut cache = self
             .chunk_packet_cache
@@ -18798,18 +19194,7 @@ impl PreparedPlayWorld {
         if chunks.is_empty() {
             return Ok(());
         }
-        let (min_y, height) = {
-            let runtime = self
-                .runtime
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let level = runtime
-                .dimension("minecraft:overworld")
-                .expect("the Play Overworld is registered")
-                .resident()
-                .level();
-            (level.min_y(), level.max_y() - level.min_y())
-        };
+        let (min_y, height) = (self.overworld_min_y, self.overworld_height);
         {
             let mut cache = self
                 .chunk_packet_cache
@@ -31778,6 +32163,31 @@ fn handle_chat_command(
                                                 [0.0; 3],
                                             );
                                         }
+                                        if let Some(profession) = nbt
+                                            .split("profession:")
+                                            .nth(1)
+                                            .map(|rest| {
+                                                rest.trim_start()
+                                                    .trim_start_matches('"')
+                                                    .split(|c: char| {
+                                                        !(c.is_ascii_alphanumeric()
+                                                            || c == ':'
+                                                            || c == '_')
+                                                    })
+                                                    .next()
+                                                    .unwrap_or_default()
+                                            })
+                                            .filter(|name| !name.is_empty())
+                                        {
+                                            let profession = if profession.contains(':') {
+                                                profession.to_owned()
+                                            } else {
+                                                format!("minecraft:{profession}")
+                                            };
+                                            world
+                                                .mob_entities
+                                                .set_villager_profession(id, &profession);
+                                        }
                                         if nbt.contains("PersistenceRequired:1")
                                             || nbt.contains("PersistenceRequired:true")
                                         {
@@ -34284,6 +34694,17 @@ fn handle_chat_command(
                                     Some("id") => format!(
                                         "{} has the following entity data: \"{}\"",
                                         mob.kind, mob.kind
+                                    ),
+                                    Some("Inventory") => format!(
+                                        "{} has the following entity data: [{}]",
+                                        mob.kind,
+                                        mob.villager_inventory
+                                            .iter()
+                                            .map(|(item, count)| format!(
+                                                "{{id: \"{item}\", count: {count}}}"
+                                            ))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
                                     ),
                                     Some("Tags") => format!(
                                         "{} has the following entity data: [{}]",
@@ -61005,6 +61426,8 @@ mod tests {
             world_seed: 0,
             resources,
             dimension_type: 0,
+            overworld_min_y: -64,
+            overworld_height: 384,
             spawn,
             chunk_packets: Vec::new(),
             chunk_packet_cache: Mutex::new(HashMap::new()),

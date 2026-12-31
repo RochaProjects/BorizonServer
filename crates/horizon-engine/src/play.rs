@@ -10831,7 +10831,7 @@ impl PlayServer {
                                 }
                             }
                         }
-                        if let Some((_, target, crop, ripe)) = best {
+                        if let Some((_, target, _crop, _ripe)) = best {
                             let center = [
                                 f64::from(target[0]) + 0.5,
                                 f64::from(target[1]),
@@ -46657,18 +46657,6 @@ fn save_chest_menu_slots(
             .map_err(|error| format!("store chest inventory in chunk NBT: {error}"))?;
     }
     Ok(())
-}
-
-/// World day number (for villager restock).
-fn world_day(world: &PreparedPlayWorld) -> i64 {
-    let runtime = world
-        .runtime
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    runtime
-        .dimension("minecraft:overworld")
-        .map_or(0, |dimension| dimension.day_time())
-        .div_euclid(24_000)
 }
 
 fn offers_for_mob(mob: &MobEntity) -> Vec<crate::mob_entity::TradeOffer> {

@@ -32606,7 +32606,123 @@ fn handle_chat_command(
                                         mob.position[2]
                                     ),
                                 },
-                                None => "No entity was found".to_string(),
+                                None => match resolve_aux_selector(
+                                    world,
+                                    player.position,
+                                    target,
+                                )
+                                .into_iter()
+                                .next()
+                                {
+                                    // Hanging entities answer their own
+                                    // saved fields (variant/facing for a
+                                    // painting, Facing/ItemRotation for
+                                    // a frame) plus id/Pos/CustomName.
+                                    Some(aux) if aux.kind == AuxEntityKind::Painting => {
+                                        match world.painting_entities.get(aux.id) {
+                                            Some(painting) => match path {
+                                                Some("variant") => format!(
+                                                    "minecraft:painting has the following entity data: \"{}\"",
+                                                    painting.variant
+                                                ),
+                                                Some("facing") => format!(
+                                                    "minecraft:painting has the following entity data: {}b",
+                                                    painting.facing
+                                                ),
+                                                Some("block_pos") => format!(
+                                                    "minecraft:painting has the following entity data: {{x: {}, y: {}, z: {}}}",
+                                                    painting.pos[0],
+                                                    painting.pos[1],
+                                                    painting.pos[2]
+                                                ),
+                                                Some("CustomName") => {
+                                                    match &painting.custom_name {
+                                                        Some(name) => format!(
+                                                            "minecraft:painting has the following entity data: \"{name}\""
+                                                        ),
+                                                        None => "Found no elements matching the path"
+                                                            .to_string(),
+                                                    }
+                                                }
+                                                Some("Pos") => format!(
+                                                    "minecraft:painting has the following entity data: [{}, {}, {}]",
+                                                    aux.position[0],
+                                                    aux.position[1],
+                                                    aux.position[2]
+                                                ),
+                                                Some("id") => "minecraft:painting has the following entity data: \"minecraft:painting\""
+                                                    .to_string(),
+                                                _ => format!(
+                                                    "minecraft:painting has the following entity data: {{variant: \"{}\", facing: {}b, block_pos: {{x: {}, y: {}, z: {}}}}}",
+                                                    painting.variant,
+                                                    painting.facing,
+                                                    painting.pos[0],
+                                                    painting.pos[1],
+                                                    painting.pos[2]
+                                                ),
+                                            },
+                                            None => "No entity was found".to_string(),
+                                        }
+                                    }
+                                    Some(aux) if aux.kind == AuxEntityKind::Frame => {
+                                        match world.frame_entities.get(aux.id) {
+                                            Some(frame) => match path {
+                                                Some("Facing") => format!(
+                                                    "{} has the following entity data: {}b",
+                                                    frame.kind(),
+                                                    frame.facing
+                                                ),
+                                                Some("ItemRotation") => format!(
+                                                    "{} has the following entity data: {}b",
+                                                    frame.kind(),
+                                                    frame.rotation
+                                                ),
+                                                Some("Fixed") => format!(
+                                                    "{} has the following entity data: {}b",
+                                                    frame.kind(),
+                                                    i32::from(frame.fixed)
+                                                ),
+                                                Some("Invisible") => format!(
+                                                    "{} has the following entity data: {}b",
+                                                    frame.kind(),
+                                                    i32::from(frame.invisible)
+                                                ),
+                                                Some("CustomName") => {
+                                                    match &frame.custom_name {
+                                                        Some(name) => format!(
+                                                            "{} has the following entity data: \"{name}\"",
+                                                            frame.kind()
+                                                        ),
+                                                        None => "Found no elements matching the path"
+                                                            .to_string(),
+                                                    }
+                                                }
+                                                Some("Pos") => format!(
+                                                    "{} has the following entity data: [{}, {}, {}]",
+                                                    frame.kind(),
+                                                    aux.position[0],
+                                                    aux.position[1],
+                                                    aux.position[2]
+                                                ),
+                                                Some("id") => format!(
+                                                    "{} has the following entity data: \"{}\"",
+                                                    frame.kind(),
+                                                    frame.kind()
+                                                ),
+                                                _ => format!(
+                                                    "{} has the following entity data: {{Facing: {}b, ItemRotation: {}b, Fixed: {}b, Invisible: {}b}}",
+                                                    frame.kind(),
+                                                    frame.facing,
+                                                    frame.rotation,
+                                                    i32::from(frame.fixed),
+                                                    i32::from(frame.invisible)
+                                                ),
+                                            },
+                                            None => "No entity was found".to_string(),
+                                        }
+                                    }
+                                    _ => "No entity was found".to_string(),
+                                },
                             }
                         } else {
                             "No entity was found".to_string()

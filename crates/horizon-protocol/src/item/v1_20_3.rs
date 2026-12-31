@@ -146,6 +146,7 @@ const KINDS: &[(&str, i32)] = &[
     ("bees", 79),
     ("lock", 81),
     ("container_loot", 82),
+    ("painting/variant", 109),
 ];
 pub(super) fn reading() -> bool {
     matches!(ids::active(),Some((ids,ids::Way::Up)) if ids.quirks.legacy_item_nbt)
@@ -431,6 +432,7 @@ fn from_tag(saved: &Tag, known: Option<(i32, i32)>) -> Result<Stack> {
                 Component::Raw(w.data)
             }
             79 => bees(value)?,
+            109 => Component::PaintingVariant(id_tag("minecraft:painting_variant", Some(value))?),
             _ => continue,
         };
         stack.added.push((kind, value));
@@ -500,6 +502,24 @@ pub(super) fn to_saved_nbt(stack: &Stack) -> Result<Tag> {
         DATA_VERSION_BEFORE_COMPONENTIZATION,
         datafix::CURRENT,
     );
+    // `painting/variant` has no legacy `tag` field for the DataFixer
+    // bridge to carry (a broken painting drops it); write the current
+    // components form directly, as vanilla saves it.
+    if let Some(Component::PaintingVariant(id)) =
+        stack.component(super::component::PAINTING_VARIANT)
+    {
+        let name = registry_name("minecraft:painting_variant", *id)?;
+        let mut components = match saved.get("components") {
+            Some(Tag::Compound(map)) => Tag::Compound(map.clone()),
+            _ => d::empty_map(),
+        };
+        d::set(
+            &mut components,
+            "minecraft:painting/variant",
+            d::string(&name),
+        );
+        d::set(&mut saved, "components", components);
+    }
 
     fn canonical(mut stack: Stack) -> Stack {
         stack.added.sort_by_key(|(kind, _)| *kind);

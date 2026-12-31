@@ -25491,6 +25491,29 @@ struct Selector {
     level_max: Option<i32>,
     x_rotation: (Option<f32>, Option<f32>),
     y_rotation: (Option<f32>, Option<f32>),
+    /// Exact entity UUID. Not a vanilla selector argument: it is how
+    /// `execute as` binds `@s` to the forked executor when the inner
+    /// command runs (the substitution is internal, but the argument
+    /// is accepted wherever selectors parse).
+    uuid_filter: Option<u128>,
+}
+
+/// `UUID.toString` form, for scoreboard owners and the internal
+/// `@e[uuid=...]` executor binding.
+fn format_uuid(uuid: u128) -> String {
+    let hex = format!("{uuid:032x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+fn parse_uuid(text: &str) -> Option<u128> {
+    u128::from_str_radix(&text.replace('-', ""), 16).ok()
 }
 
 fn parse_float_range(value: &str) -> Option<(Option<f32>, Option<f32>)> {
@@ -25545,6 +25568,7 @@ fn parse_selector(arg: &str) -> Option<Selector> {
         level_max: None,
         x_rotation: (None, None),
         y_rotation: (None, None),
+        uuid_filter: None,
     };
     if tail.is_empty() {
         return Some(selector);
@@ -25678,6 +25702,9 @@ fn parse_selector(arg: &str) -> Option<Selector> {
             "y_rotation" => {
                 selector.y_rotation = parse_float_range(value)?;
             }
+            "uuid" => {
+                selector.uuid_filter = Some(parse_uuid(value)?);
+            }
             _ => return None,
         }
     }
@@ -25766,10 +25793,11 @@ fn resolve_mob_selector(
         .all()
         .into_iter()
         .filter(|mob| {
-            selector
-                .type_filter
-                .as_deref()
-                .is_none_or(|kind| (kind == mob.kind) != selector.type_negated)
+            selector.uuid_filter.is_none_or(|uuid| uuid == mob.uuid)
+                && selector
+                    .type_filter
+                    .as_deref()
+                    .is_none_or(|kind| (kind == mob.kind) != selector.type_negated)
                 && selector
                     .name_filter
                     .as_deref()
@@ -25834,6 +25862,7 @@ enum AuxEntityKind {
 struct AuxEntityRef {
     id: i32,
     kind: AuxEntityKind,
+    uuid: u128,
     position: [f64; 3],
 }
 
@@ -25860,12 +25889,13 @@ fn resolve_aux_selector(
             .unwrap_or_else(|error| error.into_inner())
             .clone()
     });
-    let mut candidates: Vec<(i32, AuxEntityKind, String, [f64; 3])> = Vec::new();
+    let mut candidates: Vec<(i32, AuxEntityKind, String, u128, [f64; 3])> = Vec::new();
     for projectile in world.projectile_entities.all() {
         candidates.push((
             projectile.id,
             AuxEntityKind::Projectile,
             projectile.kind,
+            projectile.uuid,
             projectile.position,
         ));
     }
@@ -25874,6 +25904,7 @@ fn resolve_aux_selector(
             item.id,
             AuxEntityKind::Item,
             "minecraft:item".to_string(),
+            item.uuid,
             item.position,
         ));
     }
@@ -25882,6 +25913,7 @@ fn resolve_aux_selector(
             orb.id,
             AuxEntityKind::Orb,
             "minecraft:experience_orb".to_string(),
+            orb.uuid,
             orb.position,
         ));
     }
@@ -25894,6 +25926,7 @@ fn resolve_aux_selector(
             } else {
                 "minecraft:item_frame".to_string()
             },
+            frame.uuid,
             [
                 f64::from(frame.pos[0]) + 0.5,
                 f64::from(frame.pos[1]) + 0.5,
@@ -25906,16 +25939,18 @@ fn resolve_aux_selector(
             painting.id,
             AuxEntityKind::Painting,
             "minecraft:painting".to_string(),
+            painting.uuid,
             painting.center(),
         ));
     }
     let mut matched: Vec<AuxEntityRef> = candidates
         .into_iter()
-        .filter(|(id, _, kind, position)| {
-            selector
-                .type_filter
-                .as_deref()
-                .is_none_or(|want| (want == kind) != selector.type_negated)
+        .filter(|(id, _, kind, uuid, position)| {
+            selector.uuid_filter.is_none_or(|want| want == *uuid)
+                && selector
+                    .type_filter
+                    .as_deref()
+                    .is_none_or(|want| (want == kind) != selector.type_negated)
                 && selector.tag_filter.as_deref().is_none_or(|tag| {
                     tags.as_ref().is_some_and(|tags| {
                         tags.get(id)
@@ -25931,7 +25966,12 @@ fn resolve_aux_selector(
                         && selector.distance_max.is_none_or(|max| distance <= max)
                 }
         })
-        .map(|(id, kind, _, position)| AuxEntityRef { id, kind, position })
+        .map(|(id, kind, _, uuid, position)| AuxEntityRef {
+            id,
+            kind,
+            uuid,
+            position,
+        })
         .collect();
     match selector.sort {
         "nearest" => matched.sort_by(|a, b| {
@@ -26006,6 +26046,9 @@ fn resolve_player_selector(
             .collect(),
         _ => all,
     };
+    if let Some(uuid) = selector.uuid_filter {
+        candidates.retain(|candidate| candidate.uuid == uuid);
+    }
     if let Some(name) = &selector.name_filter {
         candidates.retain(|candidate| candidate.name.eq_ignore_ascii_case(name));
     }
@@ -28751,10 +28794,12 @@ fn handle_chat_command(
             return Ok(());
         }
     }
-    // /execute modifiers run <command>: as/at keep the caller's
-    // identity (not modelled), positioned/rotated swap the execution
-    // position/rotation for the inner command, if/unless block gate
-    // it on the block at a position.
+    // /execute modifiers run <command>: `as`/`at` fork per matched
+    // entity (the inner command's `@s` binds to each fork's
+    // executor), positioned/rotated swap the execution
+    // position/rotation, if/unless gate it. Fork contexts expand
+    // after the modifier scan, so conditions evaluate once at the
+    // caller's context; `at @s` still follows each executor.
     {
         let trimmed = command.trim_start_matches('/');
         let mut parts = trimmed.splitn(2, char::is_whitespace);
@@ -28771,6 +28816,14 @@ fn handle_chat_command(
                 let mut pitch = player.pitch;
                 let mut allowed = true;
                 let mut stores: Vec<(bool, Vec<String>)> = Vec::new();
+                // `as`/`at` fork the execution (vanilla): collected
+                // during the scan and expanded into contexts after
+                // it, so the other modifiers evaluate once at the
+                // caller's context (declared approximation: an
+                // `if` after `as` does not re-evaluate per fork,
+                // except `at @s`, which follows each executor).
+                let mut as_selectors: Vec<String> = Vec::new();
+                let mut at_selectors: Vec<String> = Vec::new();
                 let parse_coord = |word: &str, origin: f64| -> Option<f64> {
                     if let Some(rest) = word.strip_prefix('~') {
                         if rest.is_empty() {
@@ -29510,39 +29563,7 @@ fn handle_chat_command(
                             i += if has_path { 7 } else { 6 };
                         }
                         "at" if i + 1 < modifiers.len() => {
-                            // `at <targets>`: execution position and
-                            // rotation move to the first match; no
-                            // match forks nothing, so the run is
-                            // skipped. (`as` still keeps the executor
-                            // identity: single-executor model.)
-                            let selector = modifiers[i + 1];
-                            if selector == "@s" || selector == player.name {
-                                position = player.position;
-                                yaw = player.yaw;
-                                pitch = player.pitch;
-                            } else if let Some(world) = world {
-                                if let Some(mob) = resolve_mob_selector(world, position, selector)
-                                    .into_iter()
-                                    .next()
-                                {
-                                    position = mob.position;
-                                    yaw = mob.yaw;
-                                    pitch = mob.pitch;
-                                } else if let Some(other) =
-                                    resolve_player_selector(world, player, selector)
-                                        .unwrap_or_default()
-                                        .into_iter()
-                                        .next()
-                                {
-                                    position = other.position;
-                                    yaw = other.yaw;
-                                    pitch = other.pitch;
-                                } else {
-                                    allowed = false;
-                                }
-                            } else {
-                                allowed = false;
-                            }
+                            at_selectors.push(modifiers[i + 1].to_owned());
                             i += 2;
                         }
                         "on" if i + 1 < modifiers.len() => {
@@ -29571,19 +29592,22 @@ fn handle_chat_command(
                             }
                             i += 2;
                         }
-                        "as" => i += 2,
+                        "as" if i + 1 < modifiers.len() => {
+                            as_selectors.push(modifiers[i + 1].to_owned());
+                            i += 2;
+                        }
                         _ => i += 1,
                     }
                 }
                 let caller_name = player.name.clone();
-                let apply_stores = |result: i32, success: i32| {
+                let apply_stores = |result: i32, success: i32, executor_owner: &str| {
                     if let Some(world) = world {
                         for (is_result, target) in &stores {
                             let value = if *is_result { result } else { success };
                             match target.first().map(String::as_str) {
                                 Some("score") if target.len() == 3 => {
                                     let owner = if target[1] == "@s" {
-                                        caller_name.clone()
+                                        executor_owner.to_owned()
                                     } else {
                                         target[1].clone()
                                     };
@@ -29641,21 +29665,152 @@ fn handle_chat_command(
                     }
                 };
                 if !allowed {
-                    apply_stores(0, 0);
+                    apply_stores(0, 0, &caller_name);
                     return Ok(());
                 }
-                let saved = (player.position, player.yaw, player.pitch);
-                player.position = position;
-                player.yaw = yaw;
-                player.pitch = pitch;
-                let result = handle_chat_command(writer, &inner.join(" "), player, world);
-                let success = i32::from(result.is_ok());
-                let value = if result.is_ok() {
-                    command_result_value(world, player, &inner)
-                } else {
-                    0
+                // Expand the `as`/`at` forks. An executor is
+                // (uuid, scoreboard owner, position, yaw, pitch);
+                // `@s` in the inner command binds to it through the
+                // internal `@e[uuid=...]` selector argument, so
+                // kill/tp/effect/data/scoreboard resolution all see
+                // the forked entity. The caller's session (inventory,
+                // permission, health) stays the caller's, as the
+                // command source keeps its permission level.
+                type Executor = (u128, String, [f64; 3], f32, f32);
+                let resolve_targets = |selector: &str, player: &PlayerSession| -> Vec<Executor> {
+                    let Some(world) = world else {
+                        return Vec::new();
+                    };
+                    let mut targets: Vec<Executor> = Vec::new();
+                    for other in
+                        resolve_player_selector(world, player, selector).unwrap_or_default()
+                    {
+                        targets.push((
+                            other.uuid,
+                            other.name.clone(),
+                            other.position,
+                            other.yaw,
+                            other.pitch,
+                        ));
+                    }
+                    for mob in resolve_mob_selector(world, position, selector) {
+                        targets.push((
+                            mob.uuid,
+                            format_uuid(mob.uuid),
+                            mob.position,
+                            mob.yaw,
+                            mob.pitch,
+                        ));
+                    }
+                    for aux in resolve_aux_selector(world, position, selector) {
+                        targets.push((aux.uuid, format_uuid(aux.uuid), aux.position, 0.0, 0.0));
+                    }
+                    if let Some(parsed) = parse_selector(selector) {
+                        let distance = |target: &Executor| {
+                            (0..3)
+                                .map(|axis| (target.2[axis] - position[axis]).powi(2))
+                                .sum::<f64>()
+                        };
+                        match parsed.sort {
+                            "nearest" => {
+                                targets.sort_by(|a, b| distance(a).total_cmp(&distance(b)))
+                            }
+                            "furthest" => {
+                                targets.sort_by(|a, b| distance(b).total_cmp(&distance(a)))
+                            }
+                            _ => {}
+                        }
+                        if let Some(limit) = parsed.limit {
+                            targets.truncate(limit);
+                        }
+                    }
+                    targets
                 };
-                apply_stores(value, success);
+                // (executor, position, yaw, pitch) per fork.
+                let mut contexts: Vec<(Option<Executor>, [f64; 3], f32, f32)> =
+                    vec![(None, position, yaw, pitch)];
+                for selector in &as_selectors {
+                    let targets = resolve_targets(selector, player);
+                    let mut next = Vec::new();
+                    for (_, pos, y, p) in &contexts {
+                        for target in &targets {
+                            next.push((Some(target.clone()), *pos, *y, *p));
+                        }
+                    }
+                    contexts = next;
+                    if contexts.is_empty() {
+                        break;
+                    }
+                }
+                for selector in &at_selectors {
+                    let mut next = Vec::new();
+                    if selector == "@s" {
+                        for (executor, pos, y, p) in &contexts {
+                            match executor {
+                                Some(target) => {
+                                    next.push((Some(target.clone()), target.2, target.3, target.4))
+                                }
+                                None => {
+                                    next.push((None, player.position, player.yaw, player.pitch))
+                                }
+                            }
+                            let _ = (pos, y, p);
+                        }
+                    } else {
+                        let targets = resolve_targets(selector, player);
+                        for (executor, _, _, _) in &contexts {
+                            for target in &targets {
+                                next.push((executor.clone(), target.2, target.3, target.4));
+                            }
+                        }
+                    }
+                    contexts = next;
+                    if contexts.is_empty() {
+                        break;
+                    }
+                }
+                if contexts.is_empty() {
+                    // A fork with no entities runs nothing.
+                    apply_stores(0, 0, &caller_name);
+                    return Ok(());
+                }
+                contexts.truncate(65_536);
+                let saved = (player.position, player.yaw, player.pitch);
+                let mut result = Ok(());
+                for (executor, pos, y, p) in &contexts {
+                    player.position = *pos;
+                    player.yaw = *y;
+                    player.pitch = *p;
+                    let inner_words: Vec<String> = match executor {
+                        Some(target) => inner
+                            .iter()
+                            .map(|word| {
+                                if *word == "@s" {
+                                    format!("@e[uuid={}]", format_uuid(target.0))
+                                } else if let Some(args) = word.strip_prefix("@s[") {
+                                    format!("@e[uuid={},{}", format_uuid(target.0), args)
+                                } else {
+                                    (*word).to_owned()
+                                }
+                            })
+                            .collect(),
+                        None => inner.iter().map(|word| (*word).to_owned()).collect(),
+                    };
+                    result = handle_chat_command(writer, &inner_words.join(" "), player, world);
+                    let success = i32::from(result.is_ok());
+                    let value = if result.is_ok() {
+                        let inner_refs: Vec<&str> =
+                            inner_words.iter().map(String::as_str).collect();
+                        command_result_value(world, player, &inner_refs)
+                    } else {
+                        0
+                    };
+                    let owner = executor
+                        .as_ref()
+                        .map(|target| target.1.as_str())
+                        .unwrap_or(&caller_name);
+                    apply_stores(value, success, owner);
+                }
                 player.position = saved.0;
                 player.yaw = saved.1;
                 player.pitch = saved.2;
@@ -29852,7 +30007,8 @@ fn handle_chat_command(
                                 .all()
                                 .into_iter()
                                 .filter(|mob| {
-                                    selector.type_filter.as_deref().is_none_or(|kind| {
+                                    selector.uuid_filter.is_none_or(|uuid| uuid == mob.uuid)
+                                        && selector.type_filter.as_deref().is_none_or(|kind| {
                                         if selector.type_negated {
                                             kind != mob.kind
                                         } else {

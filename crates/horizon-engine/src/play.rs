@@ -2683,6 +2683,9 @@ enum PendingPlayerAction {
     /// `/advancement grant|revoke` from the console: (advancement
     /// id, criteria) pairs, grant flag.
     AdvancementGrant(Vec<(String, Vec<String>)>, bool),
+    /// `/ride <this player> mount|dismount` from the console: the
+    /// vehicle mob id, or None to dismount.
+    Ride(Option<i32>),
 }
 
 #[derive(Clone, Debug)]
@@ -3124,7 +3127,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, execute, tag, damage, random, locate, spawnpoint, rotate, tellraw, playsound, stopsound, particle, attribute, spreadplayers, loot, recipe, advancement, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, execute, tag, damage, random, locate, spawnpoint, rotate, tellraw, playsound, stopsound, particle, attribute, spreadplayers, loot, recipe, advancement, ride, jukebox, place, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -7301,6 +7304,100 @@ impl PlayServer {
                     _ => "Unknown or incomplete command: /advancement".to_string(),
                 }
             }
+            "ride" => {
+                // Console form mirrors in-game /ride <target>
+                // mount|dismount [vehicle] for player targets,
+                // applied in the session.
+                match (args.get(1).copied(), args.get(2).copied()) {
+                    (Some(target), Some(action @ ("mount" | "dismount"))) => {
+                        let targets: Vec<BroadcastedPlayer> = match target {
+                            "@a" | "@p" | "@r" => world.player_broadcast.all(),
+                            name if !name.starts_with('@') => find(name).into_iter().collect(),
+                            _ => Vec::new(),
+                        };
+                        if targets.is_empty() {
+                            "No entity was found".to_string()
+                        } else if action == "dismount" {
+                            for target_player in &targets {
+                                world.player_broadcast.queue_action(
+                                    target_player.entity_id,
+                                    PendingPlayerAction::Ride(None),
+                                );
+                            }
+                            format!("Dismounted {} players", targets.len())
+                        } else {
+                            let vehicle = args.get(3).copied().unwrap_or("@e");
+                            let mob = resolve_mob_selector(world, world.spawn, vehicle)
+                                .into_iter()
+                                .next();
+                            match mob {
+                                Some(mob) => {
+                                    for target_player in &targets {
+                                        world.player_broadcast.queue_action(
+                                            target_player.entity_id,
+                                            PendingPlayerAction::Ride(Some(mob.id)),
+                                        );
+                                    }
+                                    format!(
+                                        "Mounted {} players on {}",
+                                        targets.len(),
+                                        mob.kind
+                                    )
+                                }
+                                None => "No entity was found".to_string(),
+                            }
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /ride".to_string(),
+                }
+            }
+            "jukebox" => {
+                // Console form mirrors in-game /jukebox play|stop
+                // <song> [pos]; position defaults to the spawn.
+                match (args.get(1).copied(), args.get(2).copied()) {
+                    (Some(action), Some(song)) => {
+                        let position = if args.len() >= 6 {
+                            parse_block_coords(&args[3..6], world.spawn)
+                                .map(|coords| {
+                                    [
+                                        f64::from(coords[0]) + 0.5,
+                                        f64::from(coords[1]) + 0.5,
+                                        f64::from(coords[2]) + 0.5,
+                                    ]
+                                })
+                                .unwrap_or(world.spawn)
+                        } else {
+                            world.spawn
+                        };
+                        let name = song
+                            .strip_prefix("minecraft:")
+                            .unwrap_or(song)
+                            .trim_start_matches("music_disc.");
+                        if action == "play" {
+                            let _ = world.publish_named_sound(
+                                position,
+                                &format!("minecraft:music_disc.{name}"),
+                                4.0,
+                                1.0,
+                            );
+                            format!("Playing {name}")
+                        } else if action == "stop" {
+                            for other in world.player_broadcast.all() {
+                                let _ = world.publish_stop_sound(
+                                    other.entity_id,
+                                    Some(2),
+                                    Some(format!("minecraft:music_disc.{name}")),
+                                );
+                            }
+                            format!("Stopped {name}")
+                        } else {
+                            "Unknown or incomplete command: /jukebox".to_string()
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /jukebox".to_string(),
+                }
+            }
+            "place" => "Feature placement is not available yet".to_string(),
             _ => format!("Unknown command: {line}"),
         }
     }
@@ -28464,6 +28561,34 @@ fn apply_pending_player_attacks(
                     )
                     .encode(),
                 );
+            }
+            PendingPlayerAction::Ride(vehicle) => {
+                if let Some(old) = player.riding.take() {
+                    world.mob_entities.remove_passenger(old, player.entity_id);
+                }
+                if let Some(vehicle) = vehicle
+                    && world.mob_entities.add_passenger(vehicle, player.entity_id)
+                {
+                    player.riding = Some(vehicle);
+                    if let Some(mob) = world
+                        .mob_entities
+                        .all()
+                        .into_iter()
+                        .find(|mob| mob.id == vehicle)
+                    {
+                        player.position = [
+                            mob.position[0],
+                            mob.position[1] + mob.height * 0.75,
+                            mob.position[2],
+                        ];
+                        player.pending_advancement_triggers.push((
+                            "minecraft:started_riding",
+                            Some(mob.kind.clone()),
+                            None,
+                            false,
+                        ));
+                    }
+                }
             }
             PendingPlayerAction::EnchantHeld(id, level) => {
                 if player

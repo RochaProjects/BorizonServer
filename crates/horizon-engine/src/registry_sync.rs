@@ -173,6 +173,47 @@ impl RegistryBundle {
             .and_then(|index| i32::try_from(index).ok())
     }
 
+    /// The `painting_variant` registry as the painting entity needs
+    /// it: each entry's size from its synchronized data and whether
+    /// the `#minecraft:placeable` tag lists it. Entries without
+    /// readable width/height default to 1x1, as the reference loader
+    /// does.
+    pub fn painting_variants(&self) -> Vec<crate::painting_entity::PaintingVariant> {
+        let placeable: std::collections::HashSet<i32> = self
+            .tag_ids("minecraft:painting_variant", "minecraft:placeable")
+            .map(|ids| ids.iter().copied().collect())
+            .unwrap_or_default();
+        let Some(registry) = self
+            .registries
+            .iter()
+            .find(|candidate| candidate.registry == "minecraft:painting_variant")
+        else {
+            return Vec::new();
+        };
+        registry
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let dimension = |key: &str| match entry.data.as_ref().and_then(|data| data.get(key))
+                {
+                    Some(Tag::Int(value)) => (*value).max(1),
+                    Some(Tag::Byte(value)) => i32::from(*value).max(1),
+                    Some(Tag::Short(value)) => i32::from(*value).max(1),
+                    Some(Tag::Long(value)) => i32::try_from(*value).unwrap_or(1).max(1),
+                    _ => 1,
+                };
+                crate::painting_entity::PaintingVariant {
+                    registry_id: index as i32,
+                    id: entry.id.clone(),
+                    width: dimension("width"),
+                    height: dimension("height"),
+                    placeable: placeable.contains(&(index as i32)),
+                }
+            })
+            .collect()
+    }
+
     pub fn entry_count(&self) -> usize {
         self.registries
             .iter()

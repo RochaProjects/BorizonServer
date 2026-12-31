@@ -122,6 +122,7 @@ pub(crate) struct ServerResources {
     pub(crate) loot: LootData,
     pub(crate) light_occlusion: crate::light::LightOcclusion,
     pub(crate) light_tables: crate::light::LightTables,
+    pub(crate) painting_variants: Vec<crate::painting_entity::PaintingVariant>,
     /// Exact vanilla natural-spawn lists per biome/category from
     /// `worldgen/biomes.json` (`natural_mob_spawns` attribute); empty
     /// when the bundle predates the attribute, and callers fall back
@@ -809,6 +810,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
 
     crate::status::boot_phase("resources: loot/suffocation/spawns");
     let light_tables = crate::light::LightTables::build(registry, &behaviours);
+    let painting_variants = synchronized_registries.painting_variants();
     Ok(ServerResources {
         registry,
         behaviours,
@@ -849,6 +851,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         loot,
         light_occlusion,
         light_tables,
+        painting_variants,
         biome_spawns,
         biome_spawn_costs,
         structure_spawn_overrides,

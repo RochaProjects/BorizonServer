@@ -15,6 +15,7 @@ use crate::{
     item_entity::{DroppedItem, ItemEntityStore},
     login::ConfiguredConnection,
     mob_entity::{MobEntity, MobEntityStore},
+    painting_entity::{PaintingEntity, PaintingEntityStore},
     play_chunk,
     projectile_entity::{ProjectileEntity, ProjectileEntityStore},
     resources::ServerResources,
@@ -112,6 +113,7 @@ pub(crate) struct PreparedPlayWorld {
     mob_entities: MobEntityStore,
     projectile_entities: ProjectileEntityStore,
     frame_entities: FrameEntityStore,
+    painting_entities: PaintingEntityStore,
     loaded_entity_chunks: Mutex<HashSet<ChunkPos>>,
     entity_chunks_to_save: Mutex<HashSet<ChunkPos>>,
     preserved_entities: Mutex<HashMap<ChunkPos, Vec<Tag>>>,
@@ -357,6 +359,8 @@ struct PlayEntityChunkStores<'a> {
     experience_orbs: &'a ExperienceOrbStore,
     mob_entities: &'a MobEntityStore,
     frame_entities: &'a FrameEntityStore,
+    painting_entities: &'a PaintingEntityStore,
+    painting_variants: &'a [crate::painting_entity::PaintingVariant],
     projectile_entities: &'a ProjectileEntityStore,
     /// Owner UUID resolution at save time (player owners).
     player_broadcast: &'a PlayerBroadcast,
@@ -1737,6 +1741,7 @@ fn save_runtime_entity_chunks_for(
     let all_orbs = stores.experience_orbs.all();
     let all_mobs = stores.mob_entities.all();
     let all_frames = stores.frame_entities.all();
+    let all_paintings = stores.painting_entities.all();
     let all_projectiles: Vec<_> = stores
         .projectile_entities
         .all()
@@ -1749,6 +1754,7 @@ fn save_runtime_entity_chunks_for(
         .chain(all_orbs.iter().map(|orb| orb.uuid))
         .chain(all_mobs.iter().map(|mob| mob.uuid))
         .chain(all_frames.iter().map(|frame| frame.uuid))
+        .chain(all_paintings.iter().map(|painting| painting.uuid))
         .chain(all_projectiles.iter().map(|projectile| projectile.uuid))
         .collect::<HashSet<_>>();
     let items = all_items
@@ -1773,6 +1779,12 @@ fn save_runtime_entity_chunks_for(
         .iter()
         .filter(|frame| {
             selected_chunks.is_none_or(|chunks| chunks.contains(&entity_chunk(frame.center())))
+        })
+        .collect::<Vec<_>>();
+    let paintings = all_paintings
+        .iter()
+        .filter(|painting| {
+            selected_chunks.is_none_or(|chunks| chunks.contains(&entity_chunk(painting.center())))
         })
         .collect::<Vec<_>>();
     let projectiles = all_projectiles
@@ -1825,6 +1837,16 @@ fn save_runtime_entity_chunks_for(
                 raw.get(&frame.uuid),
                 &stores.saved_item_nbt,
             )?);
+    }
+    for painting in &paintings {
+        let chunk = entity_chunk(painting.center());
+        by_chunk
+            .entry(chunk)
+            .or_default()
+            .push(entity_persistence::encode_painting(
+                painting,
+                raw.get(&painting.uuid),
+            ));
     }
     for projectile in &projectiles {
         let chunk = entity_chunk(projectile.position);
@@ -2188,6 +2210,47 @@ fn load_runtime_entity_chunk(
                 }
                 Err(_) => preserved.push(tag),
             },
+            Some(RestoredEntity::Painting {
+                uuid,
+                pos,
+                facing,
+                variant,
+                custom_name,
+            }) => {
+                // An absent/unknown variant falls back to the
+                // registry's first entry (`VariantUtils.getAny`).
+                let resolved = variant
+                    .as_deref()
+                    .and_then(|id| {
+                        stores
+                            .painting_variants
+                            .iter()
+                            .find(|candidate| candidate.id == id)
+                    })
+                    .or_else(|| stores.painting_variants.first());
+                match resolved {
+                    Some(resolved) => match stores.painting_entities.restore(
+                        uuid,
+                        pos,
+                        facing,
+                        resolved.id.clone(),
+                        resolved.width,
+                        resolved.height,
+                        custom_name,
+                    ) {
+                        Ok(_) => {
+                            stores
+                                .raw_entity_tags
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .insert(uuid, tag);
+                            has_saved_entities = true;
+                        }
+                        Err(_) => preserved.push(tag),
+                    },
+                    None => preserved.push(tag),
+                }
+            }
             Some(RestoredEntity::Projectile {
                 kind,
                 uuid,
@@ -2400,6 +2463,7 @@ fn unload_parked_entity_chunks(stores: &PlayEntityChunkStores<'_>, chunks: &Hash
     stores.experience_orbs.remove_chunks(&coordinates);
     stores.mob_entities.remove_chunks(&coordinates);
     stores.frame_entities.remove_chunks(&coordinates);
+    stores.painting_entities.remove_chunks(&coordinates);
     stores.projectile_entities.remove_chunks(&coordinates);
     stores
         .loaded_entity_chunks
@@ -2429,6 +2493,13 @@ fn unload_parked_entity_chunks(stores: &PlayEntityChunkStores<'_>, chunks: &Hash
                 .all()
                 .into_iter()
                 .map(|frame| frame.uuid),
+        )
+        .chain(
+            stores
+                .painting_entities
+                .all()
+                .into_iter()
+                .map(|painting| painting.uuid),
         )
         .chain(
             stores
@@ -6009,6 +6080,31 @@ impl PlayServer {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .insert(entity_chunk(frame.center()));
+            }
+        }
+        // Paintings share the frames' survives check cadence.
+        {
+            let entity_drops = runtime.game_rules().bool("entity_drops");
+            for painting in world.painting_entities.due_survives_checks() {
+                if !entity_ticking.entity_ticking_at(painting.pos[0], painting.pos[2]) {
+                    continue;
+                }
+                if painting_survives(world, resident.level(), &painting) {
+                    continue;
+                }
+                world.painting_entities.remove(painting.id);
+                world.publish_named_sound(
+                    painting.center(),
+                    "minecraft:entity.painting.break",
+                    1.0,
+                    1.0,
+                )?;
+                drop_painting_item(world, &painting, false, false, entity_drops)?;
+                world
+                    .entity_chunks_to_save
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(entity_chunk(painting.center()));
             }
         }
         // Mob deaths inside this tick defer their loot until the runtime
@@ -15445,6 +15541,8 @@ impl PreparedPlayWorld {
             experience_orbs: &self.experience_orbs,
             mob_entities: &self.mob_entities,
             frame_entities: &self.frame_entities,
+            painting_entities: &self.painting_entities,
+            painting_variants: &self.resources.painting_variants,
             projectile_entities: &self.projectile_entities,
             player_broadcast: &self.player_broadcast,
             loyalty_enchantment_id: self.resources.loyalty_enchantment_id,
@@ -15635,7 +15733,8 @@ impl PreparedPlayWorld {
             experience_orbs: ExperienceOrbStore::with_allocator(entity_ids.clone()),
             mob_entities: MobEntityStore::with_allocator(entity_ids.clone()),
             projectile_entities: ProjectileEntityStore::with_allocator(entity_ids.clone()),
-            frame_entities: FrameEntityStore::with_allocator(entity_ids),
+            frame_entities: FrameEntityStore::with_allocator(entity_ids.clone()),
+            painting_entities: PaintingEntityStore::with_allocator(entity_ids),
             loaded_entity_chunks: Mutex::new(HashSet::new()),
             entity_chunks_to_save: Mutex::new(HashSet::new()),
             preserved_entities: Mutex::new(HashMap::new()),
@@ -17733,6 +17832,7 @@ struct PlayerSession {
     known_mob_entities: HashMap<i32, MobEntity>,
     known_projectile_entities: HashMap<i32, ProjectileEntity>,
     known_frame_entities: HashMap<i32, ItemFrameEntity>,
+    known_painting_entities: HashMap<i32, PaintingEntity>,
     /// entity_id → last-seen snapshot for other players; used to send diffs.
     known_players: HashMap<i32, BroadcastedPlayer>,
     /// Last scoreboard/team state this session was sent (display diff).
@@ -18180,6 +18280,7 @@ impl PlayerSession {
             known_mob_entities: HashMap::new(),
             known_projectile_entities: HashMap::new(),
             known_frame_entities: HashMap::new(),
+            known_painting_entities: HashMap::new(),
             known_players: HashMap::new(),
             known_objectives: HashSet::new(),
             known_scores: HashMap::new(),
@@ -18774,6 +18875,7 @@ fn run_play_session(
                 sync_mob_entities(writer, player, world)?;
                 sync_projectile_entities(writer, player, world)?;
                 sync_frame_entities(writer, player, world)?;
+                sync_painting_entities(writer, player, world)?;
                 sync_other_players(writer, player, world)?;
                 sync_scoreboard(writer, player, world)?;
                 sync_world_border(writer, player, world)?;
@@ -20749,6 +20851,35 @@ fn process_player_attack(
         return Ok(());
     };
     if !attacker.loaded || attacker.game_mode == 3 || attacker.health <= 0.0 {
+        return Ok(());
+    }
+    // `Painting.hurtServer`: any hit breaks it and drops the painting
+    // item (creative drops nothing). Creative may attack paintings.
+    if let Some(painting) = world.painting_entities.get(target_id) {
+        let creative = attacker.game_mode == 1;
+        let Some((attack_range, _, _)) = attacker_melee_attributes(attacker, world)? else {
+            return Ok(());
+        };
+        let center = painting.center();
+        let (lo, hi) = painting.bounds();
+        if !melee_in_range(
+            attacker,
+            [center[0], lo[1], center[2]],
+            (hi[0] - lo[0]).max(hi[2] - lo[2]) / 2.0,
+            hi[1] - lo[1],
+            attack_range,
+        ) {
+            return Ok(());
+        }
+        let entity_drops = entity_drops_rule(world);
+        world.painting_entities.remove(target_id);
+        world.publish_named_sound(center, "minecraft:entity.painting.break", 1.0, 1.0)?;
+        drop_painting_item(world, &painting, true, creative, entity_drops)?;
+        world
+            .entity_chunks_to_save
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(entity_chunk(center));
         return Ok(());
     }
     // `ItemFrame.hurtServer`: a filled frame gives its item up first, an
@@ -25697,6 +25828,7 @@ enum AuxEntityKind {
     Item,
     Orb,
     Frame,
+    Painting,
 }
 
 struct AuxEntityRef {
@@ -25769,6 +25901,14 @@ fn resolve_aux_selector(
             ],
         ));
     }
+    for painting in world.painting_entities.all() {
+        candidates.push((
+            painting.id,
+            AuxEntityKind::Painting,
+            "minecraft:painting".to_string(),
+            painting.center(),
+        ));
+    }
     let mut matched: Vec<AuxEntityRef> = candidates
         .into_iter()
         .filter(|(id, _, kind, position)| {
@@ -25832,6 +25972,7 @@ fn remove_aux_entity(world: &PreparedPlayWorld, entity: &AuxEntityRef) -> bool {
         AuxEntityKind::Item => world.item_entities.remove(entity.id),
         AuxEntityKind::Orb => world.experience_orbs.remove(entity.id),
         AuxEntityKind::Frame => world.frame_entities.remove(entity.id).is_some(),
+        AuxEntityKind::Painting => world.painting_entities.remove(entity.id).is_some(),
     }
 }
 
@@ -40903,6 +41044,110 @@ fn process_use_item_on(
                     }
                 }
             }
+        } else if held_item.as_deref() == Some("minecraft:painting") {
+            // `HangingEntityItem.useOn` + `Painting.create`: never on a
+            // floor/ceiling face; the largest placeable variants that
+            // survive there, one at random; the stack's
+            // `painting/variant` component replaces the pick and must
+            // itself survive. Nothing fitting is a CONSUME: nothing
+            // is placed or spent.
+            let normal = face.normal();
+            let facing = match normal {
+                [0, 0, 1] => Some(0_u8),
+                [-1, 0, 0] => Some(1),
+                [0, 0, -1] => Some(2),
+                [1, 0, 0] => Some(3),
+                _ => None,
+            };
+            if let Some(facing) = facing {
+                let painting_pos = [pos.x + normal[0], pos.y, pos.z + normal[2]];
+                let level = dimension.resident().level();
+                if (level.min_y()..level.max_y()).contains(&painting_pos[1]) {
+                    let candidate =
+                        |variant: &crate::painting_entity::PaintingVariant| PaintingEntity {
+                            id: -1,
+                            uuid: 0,
+                            pos: painting_pos,
+                            facing,
+                            variant: variant.id.clone(),
+                            width: variant.width,
+                            height: variant.height,
+                            check_interval: 0,
+                            custom_name: None,
+                        };
+                    let mut fitting: Vec<&crate::painting_entity::PaintingVariant> = world
+                        .resources
+                        .painting_variants
+                        .iter()
+                        .filter(|variant| variant.placeable)
+                        .filter(|variant| painting_survives(world, level, &candidate(variant)))
+                        .collect();
+                    if let Some(largest) = fitting
+                        .iter()
+                        .map(|variant| variant.width * variant.height)
+                        .max()
+                    {
+                        fitting.retain(|variant| variant.width * variant.height >= largest);
+                        let pick = {
+                            let mut random = world
+                                .loot_random
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            random.next_int_bound(fitting.len() as i32).unwrap_or(0) as usize
+                        };
+                        let mut chosen = fitting[pick.min(fitting.len() - 1)];
+                        // The stack's painting/variant replaces the
+                        // random pick (`applyImplicitComponents`).
+                        if let Some(registry_id) = player
+                            .inventory
+                            .hand(action.hand, player.selected_slot)
+                            .and_then(|stack| {
+                                stack.component(horizon_protocol::item::component::PAINTING_VARIANT)
+                            })
+                            .and_then(|component| match component {
+                                ItemComponent::PaintingVariant(id) => Some(*id),
+                                _ => None,
+                            })
+                            && let Some(variant) = world
+                                .resources
+                                .painting_variants
+                                .iter()
+                                .find(|variant| variant.registry_id == registry_id)
+                        {
+                            chosen = variant;
+                        }
+                        if painting_survives(world, level, &candidate(chosen)) {
+                            let id = world
+                                .painting_entities
+                                .spawn(painting_pos, facing, chosen)?;
+                            if let Some(name) =
+                                player.inventory.held_custom_name(player.selected_slot)
+                            {
+                                world.painting_entities.set_custom_name(id, Some(name));
+                            }
+                            if let Some(painting) = world.painting_entities.get(id) {
+                                world.publish_named_sound(
+                                    painting.center(),
+                                    "minecraft:entity.painting.place",
+                                    1.0,
+                                    1.0,
+                                )?;
+                                world
+                                    .entity_chunks_to_save
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .insert(entity_chunk(painting.center()));
+                            }
+                            spawned = true;
+                            if player.game_mode != 1 {
+                                player
+                                    .inventory
+                                    .consume_hand(action.hand, player.selected_slot);
+                            }
+                        }
+                    }
+                }
+            }
         } else if let Some(kind) = held_item.as_deref().filter(|item| {
             crate::mob_entity::is_boat(item) && crate::mob_entity::definition(item).is_some()
         }) {
@@ -47001,22 +47246,18 @@ fn frame_sound(frame: &ItemFrameEntity, what: &str) -> String {
     format!("minecraft:entity.{prefix}.{what}")
 }
 
-/// `ItemFrame.survives` (not fixed): no block collision inside the frame's
-/// box, a solid block behind it (or a diode for wall frames), and no other
-/// hanging entity facing the same way in the same block (`canCoexist`).
-/// Paintings do not exist on this line yet, so only frames can clash.
-fn frame_survives(
+fn hanging_bounds_overlap(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> bool {
+    (0..3).all(|i| a.0[i] < b.1[i] && b.0[i] < a.1[i])
+}
+
+/// `Level.isUnobstructed` for a hanging entity's box: no block
+/// collision shape inside it.
+fn hanging_unobstructed(
     world: &PreparedPlayWorld,
     level: &dyn LevelAccess,
-    frame: &ItemFrameEntity,
+    lo: [f64; 3],
+    hi: [f64; 3],
 ) -> bool {
-    if frame.fixed {
-        return true;
-    }
-    let (lo, hi) = frame.bounds();
-    // Level.isUnobstructed: the collision shapes of the blocks the box
-    // touches (its own block, and the support only at the shared face,
-    // which does not intersect).
     for x in lo[0].floor() as i32..hi[0].floor() as i32 {
         for y in lo[1].floor() as i32..hi[1].floor() as i32 {
             for z in lo[2].floor() as i32..hi[2].floor() as i32 {
@@ -47042,6 +47283,25 @@ fn frame_survives(
             }
         }
     }
+    true
+}
+
+/// `ItemFrame.survives` (not fixed): no block collision inside the
+/// frame's box, a solid block behind it (or a diode for wall
+/// frames), and no other hanging entity facing the same way
+/// overlapping it (`canCoexist(true)`).
+fn frame_survives(
+    world: &PreparedPlayWorld,
+    level: &dyn LevelAccess,
+    frame: &ItemFrameEntity,
+) -> bool {
+    if frame.fixed {
+        return true;
+    }
+    let (lo, hi) = frame.bounds();
+    if !hanging_unobstructed(world, level, lo, hi) {
+        return false;
+    }
     let step = frame.step();
     let behind_pos = BlockPos::new(
         frame.pos[0] - step[0],
@@ -47062,8 +47322,107 @@ fn frame_survives(
         || (step[1] == 0 && matches!(behind_name, "minecraft:repeater" | "minecraft:comparator"));
     supported
         && !world.frame_entities.all().iter().any(|other| {
-            other.id != frame.id && other.pos == frame.pos && other.facing == frame.facing
+            other.id != frame.id
+                && other.facing == frame.facing
+                && hanging_bounds_overlap(other.bounds(), frame.bounds())
         })
+        && !world.painting_entities.all().iter().any(|other| {
+            other.step() == frame.step() && hanging_bounds_overlap(other.bounds(), frame.bounds())
+        })
+}
+
+/// `Painting.survives` (`HangingEntity.survives` with
+/// `canCoexist(false)`): no block collision in the box, solid blocks
+/// (or diodes) behind the whole covered area, and no conflicting
+/// hanging entity overlapping it.
+fn painting_survives(
+    world: &PreparedPlayWorld,
+    level: &dyn LevelAccess,
+    painting: &PaintingEntity,
+) -> bool {
+    let (lo, hi) = painting.bounds();
+    if !hanging_unobstructed(world, level, lo, hi) {
+        return false;
+    }
+    // calculateSupportBox: the box moved half a block into the wall,
+    // deflated; every block it touches must support the painting.
+    let step = painting.step().map(f64::from);
+    let slo: [f64; 3] = std::array::from_fn(|i| lo[i] - step[i] * 0.5 + 1.0e-7);
+    let shi: [f64; 3] = std::array::from_fn(|i| hi[i] - step[i] * 0.5 - 1.0e-7);
+    for x in slo[0].floor() as i32..=shi[0].floor() as i32 {
+        for y in slo[1].floor() as i32..=shi[1].floor() as i32 {
+            for z in slo[2].floor() as i32..=shi[2].floor() as i32 {
+                let pos = BlockPos::new(x, y, z);
+                if !level.is_loaded(pos) {
+                    return false;
+                }
+                let behind = level.block_state(pos);
+                let behind_name = world
+                    .resources
+                    .registry
+                    .state(behind)
+                    .map(|state| state.name.as_str())
+                    .unwrap_or_default();
+                if !(world.resources.behaviours.is_solid(behind)
+                    || matches!(behind_name, "minecraft:repeater" | "minecraft:comparator"))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    !world.painting_entities.all().iter().any(|other| {
+        other.id != painting.id && hanging_bounds_overlap(other.bounds(), painting.bounds())
+    }) && !world.frame_entities.all().iter().any(|other| {
+        other.step() == painting.step() && hanging_bounds_overlap(other.bounds(), painting.bounds())
+    })
+}
+
+/// `Painting.dropItem`: the painting item 0.15 out from the wall,
+/// subject to `entity_drops`; a creative player's break drops
+/// nothing. The dropped stack carries the variant component, as
+/// `Painting.getPickResult`/drop does in vanilla.
+fn drop_painting_item(
+    world: &PreparedPlayWorld,
+    painting: &PaintingEntity,
+    by_player: bool,
+    creative: bool,
+    entity_drops: bool,
+) -> Result<(), String> {
+    if !entity_drops || (by_player && creative) {
+        return Ok(());
+    }
+    let step = painting.step().map(f64::from);
+    let center = painting.center();
+    let at = [
+        center[0] + step[0] * 0.15,
+        center[1],
+        center[2] + step[2] * 0.15,
+    ];
+    if let Some(mut stack) = item_stack_by_name(world, "minecraft:painting", 1) {
+        if let Some(variant) = world
+            .resources
+            .painting_variants
+            .iter()
+            .find(|candidate| candidate.id == painting.variant)
+        {
+            stack.added.push((
+                horizon_protocol::item::component::PAINTING_VARIANT,
+                ItemComponent::PaintingVariant(variant.registry_id),
+            ));
+        }
+        if let Some(name) = &painting.custom_name {
+            stack.added.push((
+                horizon_protocol::item::component::CUSTOM_NAME,
+                ItemComponent::Text(horizon_world::nbt::Tag::compound([(
+                    "text",
+                    horizon_world::nbt::Tag::String(name.as_str().into()),
+                )])),
+            ));
+        }
+        world.item_entities.spawn(stack, at, [0.0; 3])?;
+    }
+    Ok(())
 }
 
 /// `ItemFrame.removeFramedMap`: the map the frame holds forgets the frame.
@@ -52305,6 +52664,168 @@ fn sync_frame_entities(
             .map_err(|error| format!("remove stale item frames: {error}"))?;
         for id in stale {
             player.known_frame_entities.remove(&id);
+        }
+    }
+    Ok(())
+}
+
+fn sync_painting_entities(
+    writer: &mut horizon_protocol::connection::ConnWriter,
+    player: &mut PlayerSession,
+    world: &PreparedPlayWorld,
+) -> Result<(), String> {
+    if !player.loaded {
+        return Ok(());
+    }
+    let mut visible = HashSet::new();
+    for painting in world.painting_entities.all() {
+        if !player
+            .sent_chunks
+            .contains(&entity_chunk(painting.center()))
+        {
+            continue;
+        }
+        let Some(entity_kind) = world
+            .resources
+            .builtin_registries
+            .get("minecraft:entity_type")
+            .and_then(|ids| ids.id("minecraft:painting"))
+        else {
+            continue;
+        };
+        visible.insert(painting.id);
+        if let Some(previous) = player.known_painting_entities.get(&painting.id) {
+            let mut values = Vec::new();
+            if previous.variant != painting.variant
+                && let Some(variant) = world
+                    .resources
+                    .painting_variants
+                    .iter()
+                    .find(|candidate| candidate.id == painting.variant)
+            {
+                // Painting.DATA_PAINTING_VARIANT_ID: a registry holder.
+                values.push((
+                    9,
+                    entity_data::serializer::PAINTING_VARIANT,
+                    EntityDataValue::Id(variant.registry_id + 1),
+                ));
+            }
+            if previous.custom_name != painting.custom_name {
+                values.push((
+                    2,
+                    entity_data::serializer::OPTIONAL_COMPONENT,
+                    EntityDataValue::OptText(painting.custom_name.as_ref().map(|name| {
+                        horizon_world::nbt::Tag::compound([(
+                            "text",
+                            horizon_world::nbt::Tag::String(name.as_str().into()),
+                        )])
+                    })),
+                ));
+                values.push((
+                    3,
+                    entity_data::serializer::BOOLEAN,
+                    EntityDataValue::Bool(painting.custom_name.is_some()),
+                ));
+            }
+            if !values.is_empty() {
+                writer
+                    .send(
+                        &play::Clientbound::SetEntityData(play::SetEntityData {
+                            id: painting.id,
+                            values,
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("sync painting metadata: {error}"))?;
+            }
+            player.known_painting_entities.insert(painting.id, painting);
+            continue;
+        }
+        // Painting.getAddEntityPacket: position is the block it hangs
+        // in, data is the direction's 3D value; yaw follows the 2D
+        // facing (south 0, west 1, north 2, east 3, 90 degrees each).
+        let direction_3d = [3, 4, 2, 5][usize::from(painting.facing & 3)];
+        let yaw = f32::from(painting.facing & 3) * 90.0;
+        writer
+            .send(
+                &play::Clientbound::AddEntity(play::AddEntity {
+                    id: painting.id,
+                    uuid: painting.uuid,
+                    kind: entity_kind,
+                    position: painting.pos.map(f64::from),
+                    velocity: [0.0; 3],
+                    pitch: 0,
+                    yaw: (yaw * 256.0 / 360.0) as i8,
+                    head_yaw: (yaw * 256.0 / 360.0) as i8,
+                    data: direction_3d,
+                })
+                .encode(),
+            )
+            .map_err(|error| format!("send painting spawn: {error}"))?;
+        let mut values = Vec::new();
+        // HangingEntity.DATA_DIRECTION, south by default.
+        if direction_3d != 3 {
+            values.push((
+                8,
+                entity_data::serializer::DIRECTION,
+                EntityDataValue::Id(direction_3d),
+            ));
+        }
+        if let Some(variant) = world
+            .resources
+            .painting_variants
+            .iter()
+            .find(|candidate| candidate.id == painting.variant)
+        {
+            values.push((
+                9,
+                entity_data::serializer::PAINTING_VARIANT,
+                EntityDataValue::Id(variant.registry_id + 1),
+            ));
+        }
+        if let Some(name) = &painting.custom_name {
+            values.push((
+                2,
+                entity_data::serializer::OPTIONAL_COMPONENT,
+                EntityDataValue::OptText(Some(horizon_world::nbt::Tag::compound([(
+                    "text",
+                    horizon_world::nbt::Tag::String(name.as_str().into()),
+                )]))),
+            ));
+            values.push((
+                3,
+                entity_data::serializer::BOOLEAN,
+                EntityDataValue::Bool(true),
+            ));
+        }
+        if !values.is_empty() {
+            writer
+                .send(
+                    &play::Clientbound::SetEntityData(play::SetEntityData {
+                        id: painting.id,
+                        values,
+                    })
+                    .encode(),
+                )
+                .map_err(|error| format!("send painting metadata: {error}"))?;
+        }
+        player.known_painting_entities.insert(painting.id, painting);
+    }
+    let stale: Vec<i32> = player
+        .known_painting_entities
+        .keys()
+        .copied()
+        .filter(|id| !visible.contains(id))
+        .collect();
+    if !stale.is_empty() {
+        writer
+            .send(
+                &play::Clientbound::RemoveEntities(play::RemoveEntities { ids: stale.clone() })
+                    .encode(),
+            )
+            .map_err(|error| format!("remove stale paintings: {error}"))?;
+        for id in stale {
+            player.known_painting_entities.remove(&id);
         }
     }
     Ok(())
@@ -57776,6 +58297,7 @@ mod tests {
         ]));
         let mobs = MobEntityStore::default();
         let frames = FrameEntityStore::default();
+        let paintings = PaintingEntityStore::default();
         let projectiles = ProjectileEntityStore::default();
         let broadcast = PlayerBroadcast::default();
         let stores = PlayEntityChunkStores {
@@ -57784,6 +58306,8 @@ mod tests {
             experience_orbs: &orbs,
             mob_entities: &mobs,
             frame_entities: &frames,
+            painting_entities: &paintings,
+            painting_variants: &[],
             projectile_entities: &projectiles,
             player_broadcast: &broadcast,
             loyalty_enchantment_id: None,
@@ -58274,7 +58798,8 @@ mod tests {
             experience_orbs: ExperienceOrbStore::with_allocator(entity_ids.clone()),
             mob_entities: MobEntityStore::with_allocator(entity_ids.clone()),
             projectile_entities: ProjectileEntityStore::with_allocator(entity_ids.clone()),
-            frame_entities: FrameEntityStore::with_allocator(entity_ids),
+            frame_entities: FrameEntityStore::with_allocator(entity_ids.clone()),
+            painting_entities: PaintingEntityStore::with_allocator(entity_ids),
             loaded_entity_chunks: Mutex::new(HashSet::new()),
             entity_chunks_to_save: Mutex::new(HashSet::new()),
             preserved_entities: Mutex::new(HashMap::new()),

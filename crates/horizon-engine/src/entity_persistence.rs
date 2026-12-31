@@ -6,7 +6,7 @@
 
 use crate::{
     experience_orb::ExperienceOrb, frame_entity::ItemFrameEntity, item_entity::DroppedItem,
-    mob_entity::MobEntity, projectile_entity::ProjectileEntity,
+    mob_entity::MobEntity, painting_entity::PaintingEntity, projectile_entity::ProjectileEntity,
 };
 use horizon_protocol::item::SavedNbtContext;
 use horizon_world::nbt::Tag;
@@ -41,6 +41,15 @@ pub(crate) enum RestoredEntity {
         drop_chance: f32,
         fixed: bool,
         invisible: bool,
+        custom_name: Option<String>,
+    },
+    /// A painting (`Painting`): 2D facing and variant id; the size
+    /// is resolved from the variant registry by the caller.
+    Painting {
+        uuid: u128,
+        pos: [i32; 3],
+        facing: u8,
+        variant: Option<String>,
         custom_name: Option<String>,
     },
     /// A simulated projectile (`AbstractArrow` / thrown / hurting
@@ -385,6 +394,41 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                     Some(Tag::String(name)) => {
                         let text = name.to_string_lossy();
                         // Saved as a JSON component or plain text.
+                        serde_json::from_str::<serde_json::Value>(&text)
+                            .ok()
+                            .and_then(|value| value["text"].as_str().map(str::to_owned))
+                            .or(Some(text))
+                    }
+                    _ => None,
+                },
+            })
+        }
+        "minecraft:painting" => {
+            // Same attached-block rule as the frame; `facing` is a
+            // 2D direction wrapping as abs(byte % 4).
+            let here = position.map(|v| v.floor() as i32);
+            let stored = match tag.get("block_pos") {
+                Some(Tag::IntArray(values)) if values.len() == 3 => {
+                    Some([values[0], values[1], values[2]])
+                }
+                _ => None,
+            };
+            let pos = stored
+                .filter(|stored| {
+                    (0..3)
+                        .map(|i| (f64::from(stored[i]) - f64::from(here[i])).powi(2))
+                        .sum::<f64>()
+                        < 256.0
+                })
+                .unwrap_or(here);
+            Some(RestoredEntity::Painting {
+                uuid,
+                pos,
+                facing: (number(tag.get("facing")).unwrap_or(0) as i8 % 4).unsigned_abs(),
+                variant: text(tag.get("variant")),
+                custom_name: match tag.get("CustomName") {
+                    Some(Tag::String(name)) => {
+                        let text = name.to_string_lossy();
                         serde_json::from_str::<serde_json::Value>(&text)
                             .ok()
                             .and_then(|value| value["text"].as_str().map(str::to_owned))
@@ -796,6 +840,41 @@ pub(crate) fn encode_frame(
         put(&mut tag, "Item", stack);
     }
     Ok(tag)
+}
+
+/// `Painting.addAdditionalSaveData` over `Entity.saveWithoutId`:
+/// Pos is the bounds centre, rotation yaw follows the 2D facing,
+/// Motion/OnGround keep whatever the raw compound carried
+/// (BlockAttachedEntity.tick never moves the painting).
+pub(crate) fn encode_painting(painting: &PaintingEntity, raw: Option<&Tag>) -> Tag {
+    let velocity = raw
+        .and_then(|raw| doubles(raw.get("Motion")))
+        .unwrap_or([0.0; 3]);
+    let on_ground = raw
+        .and_then(|raw| number(raw.get("OnGround")))
+        .is_some_and(|value| value != 0);
+    let mut tag = base_tag(
+        "minecraft:painting",
+        painting.uuid,
+        painting.center(),
+        velocity,
+        on_ground,
+        raw,
+    );
+    for (key, value) in [
+        ("facing", Tag::Byte(painting.facing as i8)),
+        ("variant", Tag::String(painting.variant.as_str().into())),
+        ("block_pos", Tag::IntArray(painting.pos.to_vec())),
+    ] {
+        put(&mut tag, key, value);
+    }
+    if let Tag::Compound(fields) = &mut tag {
+        fields.remove(&"CustomName".into());
+    }
+    if let Some(name) = &painting.custom_name {
+        put(&mut tag, "CustomName", Tag::String(name.as_str().into()));
+    }
+    tag
 }
 
 /// Whether the save sweep writes this projectile kind (the decode

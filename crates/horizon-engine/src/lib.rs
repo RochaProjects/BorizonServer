@@ -356,7 +356,7 @@ fn probe_chunk_packet(directory: &Path, seed: i64) -> Result<String, String> {
     let light_chunks = resources.light_occlusion.light_region(
         &region,
         resources.registry,
-        &resources.behaviours,
+        &resources.light_tables,
         true,
     )?;
     let proto = region
@@ -408,7 +408,7 @@ fn probe_chunk_packet(directory: &Path, seed: i64) -> Result<String, String> {
             x: 0,
             z: 0,
             chunk: payload.clone(),
-            light: light_chunks[4].clone(),
+            light: light_chunks,
         })
         .encode();
     let mut reader = Reader::new(&light_packet);

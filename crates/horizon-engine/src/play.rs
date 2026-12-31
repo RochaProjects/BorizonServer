@@ -753,13 +753,13 @@ impl ChunkGeneration {
                                             .light_region_refs(
                                                 &refs,
                                                 resources.registry,
-                                                &resources.behaviours,
+                                                &resources.light_tables,
                                                 true,
                                             )
-                                            .and_then(|lights| {
+                                            .and_then(|light| {
                                                 encode_center_chunk(
                                                     &region[4],
-                                                    lights[4].clone(),
+                                                    light,
                                                     &resources,
                                                 )
                                             });

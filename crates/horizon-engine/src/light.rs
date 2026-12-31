@@ -22,6 +22,36 @@ pub(crate) struct LightOcclusion {
     state_faces: Vec<[u32; 6]>,
 }
 
+/// Per-state dampening/opacity/emission, built once with the resources.
+/// Rebuilding these over the whole registry on every chunk light job
+/// (measured 2026-12-31) was pure overhead: the inputs never change
+/// while the server runs.
+#[derive(Clone, Debug)]
+pub(crate) struct LightTables {
+    dampening: Vec<u8>,
+    opacity: Vec<u8>,
+    emission: Vec<u8>,
+}
+
+impl LightTables {
+    pub(crate) fn build(registry: &BlockRegistry, behaviours: &Behaviours) -> Self {
+        let mut dampening = Vec::with_capacity(registry.len());
+        let mut opacity = Vec::with_capacity(registry.len());
+        let mut emission = Vec::with_capacity(registry.len());
+        for index in 0..registry.len() {
+            let facts = behaviours.facts(BlockStateId(index as u32));
+            dampening.push(facts.dampening);
+            opacity.push(facts.dampening.max(1));
+            emission.push(facts.emission.min(15));
+        }
+        Self {
+            dampening,
+            opacity,
+            emission,
+        }
+    }
+}
+
 impl LightOcclusion {
     pub(crate) fn load(root: &Path) -> Result<Self, String> {
         let path = root.join("light-occlusion.json");
@@ -124,11 +154,11 @@ impl LightOcclusion {
         &self,
         chunks: &[ProtoChunk; 9],
         registry: &BlockRegistry,
-        behaviours: &Behaviours,
+        tables: &LightTables,
         has_skylight: bool,
-    ) -> Result<[LightData; 9], String> {
+    ) -> Result<LightData, String> {
         let refs: [&ProtoChunk; 9] = std::array::from_fn(|index| &chunks[index]);
-        self.light_region_refs(&refs, registry, behaviours, has_skylight)
+        self.light_region_refs(&refs, registry, tables, has_skylight)
     }
 
     /// Shared-proto form used by the server status pipeline: lighting reads
@@ -137,9 +167,9 @@ impl LightOcclusion {
         &self,
         chunks: &[&ProtoChunk; 9],
         registry: &BlockRegistry,
-        behaviours: &Behaviours,
+        tables: &LightTables,
         has_skylight: bool,
-    ) -> Result<[LightData; 9], String> {
+    ) -> Result<LightData, String> {
         if self.state_count() != registry.len() {
             return Err("light table and block registry state counts differ".into());
         }
@@ -171,32 +201,27 @@ impl LightOcclusion {
             .checked_mul(REGION_SIDE)
             .and_then(|area| area.checked_mul(height))
             .ok_or("dimension light volume overflows address space")?;
+        // Fill in grid order (y, z, x) so writes are sequential; the
+        // per-chunk order wrote with a full-plane stride per cell.
         let mut states = vec![0_u32; grid_volume];
-        for chunk_z in 0..3 {
-            for chunk_x in 0..3 {
-                let chunk = &chunks[chunk_z * 3 + chunk_x];
-                for y in min_y..max_y {
-                    for z in 0..16 {
-                        for x in 0..16 {
-                            let gx = chunk_x * 16 + x;
-                            let gz = chunk_z * 16 + z;
-                            states[grid_index(gx, (y - min_y) as usize, gz)] =
-                                chunk.block(x as i32, y, z as i32).0;
-                        }
-                    }
+        for y in min_y..max_y {
+            for gz in 0..REGION_SIDE {
+                let chunk = &chunks[(gz / 16) * 3];
+                let row = grid_index(0, (y - min_y) as usize, gz);
+                for gx in 0..REGION_SIDE {
+                    let chunk = if gx < 16 {
+                        chunk
+                    } else {
+                        &chunks[(gz / 16) * 3 + gx / 16]
+                    };
+                    states[row + gx] = chunk.block((gx % 16) as i32, y, (gz % 16) as i32).0;
                 }
             }
         }
 
-        let mut dampening = Vec::with_capacity(registry.len());
-        let mut opacity = Vec::with_capacity(registry.len());
-        let mut emission = Vec::with_capacity(registry.len());
-        for index in 0..registry.len() {
-            let facts = behaviours.facts(BlockStateId(index as u32));
-            dampening.push(facts.dampening);
-            opacity.push(facts.dampening.max(1));
-            emission.push(facts.emission.min(15));
-        }
+        let dampening = &tables.dampening;
+        let opacity = &tables.opacity;
+        let emission = &tables.emission;
         if let Some(state) = states
             .iter()
             .find(|&&state| state as usize >= registry.len())
@@ -212,17 +237,10 @@ impl LightOcclusion {
             let value = emission[state as usize];
             if value != 0 {
                 block[index] = value;
-                block_queue.push_back(index);
+                block_queue.push_back(queue_entry(index));
             }
         }
-        propagate(
-            &states,
-            &opacity,
-            &mut block,
-            &mut block_queue,
-            self,
-            height,
-        );
+        propagate(&states, opacity, &mut block, &mut block_queue, self, height);
 
         let air = registry
             .default_state("minecraft:air")
@@ -248,17 +266,57 @@ impl LightOcclusion {
                             break;
                         }
                         sky[index] = incoming;
-                        sky_queue.push_back(index);
                         above = state;
                     }
                 }
             }
-            propagate(&states, &opacity, &mut sky, &mut sky_queue, self, height);
+            // Queue only cells that can still improve a neighbor. The
+            // vertical scan leaves most open-air cells at 15 with
+            // neighbors already at their reachable level; queueing all
+            // of them (the old behavior) made propagation pop nearly
+            // the whole grid. A neighbor whose current level already
+            // reaches this cell's best possible contribution can never
+            // be improved by it, since levels only rise.
+            for y in 0..height {
+                for z in 0..REGION_SIDE {
+                    for x in 0..REGION_SIDE {
+                        let index = grid_index(x, y, z);
+                        let value = sky[index];
+                        if value <= 1 {
+                            continue;
+                        }
+                        let improves = NEIGHBOR_STEPS.iter().any(|&(dx, dy, dz, _)| {
+                            let nx = x as i32 + dx;
+                            let ny = y as i32 + dy;
+                            let nz = z as i32 + dz;
+                            if !(0..REGION_SIDE as i32).contains(&nx)
+                                || !(0..height as i32).contains(&ny)
+                                || !(0..REGION_SIDE as i32).contains(&nz)
+                            {
+                                return false;
+                            }
+                            let target = grid_index(nx as usize, ny as usize, nz as usize);
+                            value.saturating_sub(opacity[states[target] as usize]) > sky[target]
+                        });
+                        if improves {
+                            sky_queue.push_back((index, x as u8, y as u16, z as u8));
+                        }
+                    }
+                }
+            }
+            propagate(&states, opacity, &mut sky, &mut sky_queue, self, height);
         }
 
-        Ok(std::array::from_fn(|index| {
-            encode_region_light(&sky, &block, index % 3, index / 3, height, has_skylight)
-        }))
+        // Both callers only ever use the center chunk; encoding the
+        // other eight was wasted work on every light job.
+        Ok(encode_region_light(
+            &sky,
+            &block,
+            1,
+            1,
+            height,
+            has_skylight,
+        ))
     }
 }
 
@@ -280,35 +338,47 @@ fn grid_index(x: usize, y: usize, z: usize) -> usize {
     (y * REGION_SIDE + z) * REGION_SIDE + x
 }
 
+const NEIGHBOR_STEPS: [(i32, i32, i32, Direction); 6] = [
+    (0, -1, 0, Direction::Down),
+    (0, 1, 0, Direction::Up),
+    (0, 0, -1, Direction::North),
+    (0, 0, 1, Direction::South),
+    (-1, 0, 0, Direction::West),
+    (1, 0, 0, Direction::East),
+];
+
+/// Queue entries carry their coordinates so propagation does no
+/// division/modulo per pop (the old form divided by the region side
+/// three times for every cell visited).
+type LightQueue = VecDeque<(usize, u8, u16, u8)>;
+
+fn queue_entry(index: usize) -> (usize, u8, u16, u8) {
+    (
+        index,
+        (index % REGION_SIDE) as u8,
+        (index / (REGION_SIDE * REGION_SIDE)) as u16,
+        ((index / REGION_SIDE) % REGION_SIDE) as u8,
+    )
+}
+
 fn propagate(
     states: &[u32],
     opacity: &[u8],
     light: &mut [u8],
-    queue: &mut VecDeque<usize>,
+    queue: &mut LightQueue,
     occlusion: &LightOcclusion,
     height: usize,
 ) {
-    const NEIGHBORS: [(i32, i32, i32, Direction); 6] = [
-        (0, -1, 0, Direction::Down),
-        (0, 1, 0, Direction::Up),
-        (0, 0, -1, Direction::North),
-        (0, 0, 1, Direction::South),
-        (-1, 0, 0, Direction::West),
-        (1, 0, 0, Direction::East),
-    ];
-    while let Some(index) = queue.pop_front() {
+    while let Some((index, x, y, z)) = queue.pop_front() {
         let current = light[index];
         if current <= 1 {
             continue;
         }
-        let x = index % REGION_SIDE;
-        let z = (index / REGION_SIDE) % REGION_SIDE;
-        let y = index / (REGION_SIDE * REGION_SIDE);
         let source = states[index];
-        for (dx, dy, dz, direction) in NEIGHBORS {
-            let nx = x as i32 + dx;
-            let ny = y as i32 + dy;
-            let nz = z as i32 + dz;
+        for (dx, dy, dz, direction) in NEIGHBOR_STEPS {
+            let nx = i32::from(x) + dx;
+            let ny = i32::from(y) + dy;
+            let nz = i32::from(z) + dz;
             if !(0..REGION_SIDE as i32).contains(&nx)
                 || !(0..height as i32).contains(&ny)
                 || !(0..REGION_SIDE as i32).contains(&nz)
@@ -323,7 +393,7 @@ fn propagate(
             let value = current.saturating_sub(opacity[state as usize]);
             if value > light[target] {
                 light[target] = value;
-                queue.push_back(target);
+                queue.push_back((target, nx as u8, ny as u16, nz as u8));
             }
         }
     }
@@ -407,8 +477,12 @@ fn pack_region_layer(light: &[u8], section: usize, chunk_x: usize, chunk_z: usiz
 
 #[cfg(test)]
 mod tests {
-    use super::{LightOcclusion, direct_sky_step};
+    use super::{
+        LightOcclusion, LightQueue, NEIGHBOR_STEPS, REGION_SIDE, direct_sky_step, grid_index,
+        propagate, queue_entry,
+    };
     use horizon_core::geometry::Direction;
+    use std::collections::VecDeque;
 
     fn table() -> LightOcclusion {
         let empty = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -428,6 +502,95 @@ mod tests {
         assert!(table.occludes(2, 3, Direction::East));
         assert!(!table.occludes(2, 2, Direction::East));
         assert_eq!(table.state_count(), 4);
+    }
+
+    /// The sky queue pruning in `light_region_refs` must not change the
+    /// propagated result: queueing only cells that can improve a
+    /// neighbor reaches the same fixpoint as queueing every lit cell.
+    #[test]
+    fn pruned_sky_queue_matches_full_queue() {
+        let occlusion = table();
+        let height = 32;
+        let volume = REGION_SIDE * REGION_SIDE * height;
+        // Deterministic pseudo-random states (0 air, 1 opaque, 2/3
+        // partial faces) and opacity per state.
+        let mut seed = 0x1234_5678_u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 16
+        };
+        let states: Vec<u32> = (0..volume).map(|_| next() % 4).collect();
+        let opacity = [1_u8, 15, 2, 1];
+        // Sky-like seed: columns lit from the top until an opaque cell.
+        let mut initial = vec![0_u8; volume];
+        for z in 0..REGION_SIDE {
+            for x in 0..REGION_SIDE {
+                let mut incoming = 15_u8;
+                for y in (0..height).rev() {
+                    let index = grid_index(x, y, z);
+                    if states[index] == 1 {
+                        break;
+                    }
+                    incoming = incoming.saturating_sub(if states[index] == 0 { 0 } else { 1 });
+                    if incoming == 0 {
+                        break;
+                    }
+                    initial[index] = incoming;
+                }
+            }
+        }
+        let mut full_light = initial.clone();
+        let mut full_queue: LightQueue = (0..volume)
+            .filter(|&index| initial[index] > 1)
+            .map(queue_entry)
+            .collect();
+        propagate(
+            &states,
+            &opacity,
+            &mut full_light,
+            &mut full_queue,
+            &occlusion,
+            height,
+        );
+        let mut pruned_light = initial.clone();
+        let mut pruned_queue: LightQueue = VecDeque::new();
+        for y in 0..height {
+            for z in 0..REGION_SIDE {
+                for x in 0..REGION_SIDE {
+                    let index = grid_index(x, y, z);
+                    let value = initial[index];
+                    if value <= 1 {
+                        continue;
+                    }
+                    let improves = NEIGHBOR_STEPS.iter().any(|&(dx, dy, dz, _)| {
+                        let nx = x as i32 + dx;
+                        let ny = y as i32 + dy;
+                        let nz = z as i32 + dz;
+                        if !(0..REGION_SIDE as i32).contains(&nx)
+                            || !(0..height as i32).contains(&ny)
+                            || !(0..REGION_SIDE as i32).contains(&nz)
+                        {
+                            return false;
+                        }
+                        let target = grid_index(nx as usize, ny as usize, nz as usize);
+                        value.saturating_sub(opacity[states[target] as usize]) > initial[target]
+                    });
+                    if improves {
+                        pruned_queue.push_back((index, x as u8, y as u16, z as u8));
+                    }
+                }
+            }
+        }
+        assert!(pruned_queue.len() < volume / 4);
+        propagate(
+            &states,
+            &opacity,
+            &mut pruned_light,
+            &mut pruned_queue,
+            &occlusion,
+            height,
+        );
+        assert_eq!(full_light, pruned_light);
     }
 
     #[test]

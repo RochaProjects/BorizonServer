@@ -7641,6 +7641,9 @@ impl PlayServer {
                             dist(&a.1).total_cmp(&dist(&b.1))
                         })
                     {
+                        if mob.sleeping {
+                            world.mob_entities.set_sleeping(mob.id, false);
+                        }
                         let dx = mob.position[0] - hostile[0];
                         let dz = mob.position[2] - hostile[2];
                         let horizontal = (dx * dx + dz * dz).sqrt();
@@ -7664,6 +7667,113 @@ impl PlayServer {
                                 jump_velocity: mob.blocked_horizontal.then_some(0.42),
                                 yaw: (-dx).atan2(dz).to_degrees() as f32,
                             });
+                        }
+                    }
+                    // Villager sleep (brain schedule: SLEEP activity
+                    // from 12000): claim the nearest unoccupied bed
+                    // within 16 blocks, walk to it and lie down
+                    // (pose SLEEPING); wake at dawn, when hurt, or
+                    // when the bed is gone. Panic above wakes first.
+                    // Approximations: no POI ticket/claim persistence
+                    // (bed re-found nightly), no work/meet schedule,
+                    // bed search is a block scan, not POI memory.
+                    if mob.kind == "minecraft:villager" && !mob.baby {
+                        let night = day_time >= 12_000;
+                        let bed_name_at = |pos: BlockPos| -> bool {
+                            resident.level().is_loaded(pos)
+                                && world
+                                    .resources
+                                    .registry
+                                    .state(resident.level().block_state(pos))
+                                    .is_some_and(|state| state.name.ends_with("_bed"))
+                        };
+                        if mob.sleeping
+                            && (!night
+                                || mob.age_ticks < mob.frightened_until
+                                || mob.bed_pos.is_none_or(|bed| {
+                                    !bed_name_at(BlockPos::new(bed[0], bed[1], bed[2]))
+                                }))
+                        {
+                            world.mob_entities.set_sleeping(mob.id, false);
+                        } else if night && mob.age_ticks >= mob.frightened_until {
+                            let mut bed = mob
+                                .bed_pos
+                                .filter(|bed| bed_name_at(BlockPos::new(bed[0], bed[1], bed[2])));
+                            if bed.is_none() && mob.age_ticks % 20 == 0 {
+                                let feet = [
+                                    mob.position[0].floor() as i32,
+                                    mob.position[1].floor() as i32,
+                                    mob.position[2].floor() as i32,
+                                ];
+                                let mut best: Option<(i32, [i32; 3])> = None;
+                                for dx in -16..=16 {
+                                    for dz in -16..=16 {
+                                        for dy in -4..=4 {
+                                            let pos = BlockPos::new(
+                                                feet[0] + dx,
+                                                feet[1] + dy,
+                                                feet[2] + dz,
+                                            );
+                                            if !bed_name_at(pos) {
+                                                continue;
+                                            }
+                                            let candidate = [pos.x, pos.y, pos.z];
+                                            let occupied = villager_snapshot.iter().any(|other| {
+                                                other.id != mob.id
+                                                    && other.bed_pos == Some(candidate)
+                                            });
+                                            if occupied {
+                                                continue;
+                                            }
+                                            let distance = dx * dx + dz * dz;
+                                            if best.is_none_or(|(bd, _)| distance < bd) {
+                                                best = Some((distance, candidate));
+                                            }
+                                        }
+                                    }
+                                }
+                                bed = best.map(|(_, candidate)| candidate);
+                                world.mob_entities.set_bed_pos(mob.id, bed);
+                            }
+                            if let Some(bed) = bed {
+                                let target = [
+                                    f64::from(bed[0]) + 0.5,
+                                    f64::from(bed[1]) + 0.5625,
+                                    f64::from(bed[2]) + 0.5,
+                                ];
+                                let dx = target[0] - mob.position[0];
+                                let dz = target[2] - mob.position[2];
+                                let horizontal = (dx * dx + dz * dz).sqrt();
+                                if horizontal <= 1.5 && (target[1] - mob.position[1]).abs() <= 1.5 {
+                                    if !mob.sleeping {
+                                        world.mob_entities.teleport(mob.id, target);
+                                        world.mob_entities.set_sleeping(mob.id, true);
+                                    }
+                                    return Some(crate::mob_entity::MobSteer {
+                                        velocity: [0.0, 0.0],
+                                        vertical_velocity: None,
+                                        jump_velocity: None,
+                                        yaw: mob.yaw,
+                                    });
+                                }
+                                if mob.sleeping {
+                                    world.mob_entities.set_sleeping(mob.id, false);
+                                }
+                                let speed =
+                                    mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                        .unwrap_or(0.5)
+                                        / 2.0
+                                        * 0.5;
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [
+                                        dx / horizontal.max(0.001) * speed,
+                                        dz / horizontal.max(0.001) * speed,
+                                    ],
+                                    vertical_velocity: mob.in_water.then_some(0.04),
+                                    jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
                         }
                     }
                     // Goat ram: a provoked goat charges the nearest
@@ -53076,6 +53186,16 @@ fn send_mob_metadata(
             17,
             entity_data::serializer::BYTE,
             EntityDataValue::Byte(mob.spell_id as i8),
+        ));
+    }
+    if mob.kind == "minecraft:villager"
+        && previous.map_or(mob.sleeping, |prev| prev.sleeping != mob.sleeping)
+    {
+        // Entity.DATA_POSE: SLEEPING (2) in bed, STANDING (0) awake.
+        values.push((
+            6,
+            entity_data::serializer::POSE,
+            EntityDataValue::Id(if mob.sleeping { 2 } else { 0 }),
         ));
     }
     if mob.kind == "minecraft:blaze" {

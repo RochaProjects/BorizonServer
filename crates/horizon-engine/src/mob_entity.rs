@@ -1935,6 +1935,9 @@ pub(crate) struct MobEntity {
     /// Turtle home beach, carried egg, digging to lay it and when
     /// digging started. Runtime only.
     pub(crate) home_pos: Option<[i32; 3]>,
+    /// Villager claimed bed (brain `HOME` memory). Runtime only;
+    /// re-found each night, not persisted.
+    pub(crate) bed_pos: Option<[i32; 3]>,
     /// Dolphin `gotFish`: fed a fish, leads to its treasure
     /// (`home_pos` holds `treasurePos`). Runtime only.
     pub(crate) got_fish: bool,
@@ -2460,6 +2463,7 @@ impl MobEntityStore {
                 dash_cooldown_until: 0,
                 pose_change_age: 0,
                 home_pos: None,
+                bed_pos: None,
                 got_fish: false,
                 has_egg: false,
                 laying_egg: false,
@@ -2644,6 +2648,7 @@ impl MobEntityStore {
                 dash_cooldown_until: 0,
                 pose_change_age: 0,
                 home_pos: None,
+                bed_pos: None,
                 got_fish: false,
                 has_egg: false,
                 laying_egg: false,
@@ -3631,6 +3636,13 @@ impl MobEntityStore {
             if wake_at == 0 || mob.wake_at == 0 {
                 mob.wake_at = wake_at;
             }
+        }
+    }
+
+    pub(crate) fn set_bed_pos(&self, id: i32, bed_pos: Option<[i32; 3]>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.bed_pos = bed_pos;
         }
     }
 

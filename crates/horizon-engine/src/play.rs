@@ -2678,6 +2678,11 @@ enum PendingPlayerAction {
     /// `/title <targets> ...` for another player: kind, text JSON
     /// (empty for clear/reset/times packed as kind), times.
     Title(String, String, [i32; 3]),
+    /// `/recipe give|take` from the console: recipe ids, give flag.
+    RecipeGrant(Vec<String>, bool),
+    /// `/advancement grant|revoke` from the console: (advancement
+    /// id, criteria) pairs, grant flag.
+    AdvancementGrant(Vec<(String, Vec<String>)>, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -3119,7 +3124,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, execute, tag, damage, random, locate, spawnpoint, rotate, tellraw, playsound, stopsound, particle, attribute, spreadplayers, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, execute, tag, damage, random, locate, spawnpoint, rotate, tellraw, playsound, stopsound, particle, attribute, spreadplayers, loot, recipe, advancement, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -6824,6 +6829,476 @@ impl PlayServer {
                         }
                     }
                     _ => "Unknown or incomplete command: /spreadplayers".to_string(),
+                }
+            }
+            "loot" => {
+                // Console form mirrors in-game /loot: give <targets>,
+                // spawn <pos>, insert <pos> with loot/fish/mine/kill
+                // sources; relative coords resolve at the spawn.
+                let parse_pos = |words: &[&str]| -> Option<[f64; 3]> {
+                    if words.len() < 3 {
+                        return None;
+                    }
+                    let origin = world.spawn;
+                    let mut coords = [0.0; 3];
+                    for axis in 0..3 {
+                        let word = words[axis];
+                        coords[axis] = if let Some(rest) = word.strip_prefix('~') {
+                            if rest.is_empty() {
+                                origin[axis]
+                            } else {
+                                origin[axis] + rest.parse::<f64>().ok()?
+                            }
+                        } else {
+                            word.parse().ok()?
+                        };
+                    }
+                    Some(coords)
+                };
+                let namespaced = |table: &str| {
+                    if table.contains(':') {
+                        table.to_string()
+                    } else {
+                        format!("minecraft:{table}")
+                    }
+                };
+                // (mode, position, give targets)
+                let (mode, position, give_targets, source_at) = match args.get(1).copied() {
+                    Some("give") => {
+                        let targets: Vec<BroadcastedPlayer> = match args.get(2).copied() {
+                            Some("@a" | "@p" | "@r") => world.player_broadcast.all(),
+                            Some(name) if !name.starts_with('@') => {
+                                find(name).into_iter().collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                        (0u8, world.spawn, targets, 3usize)
+                    }
+                    Some("spawn") => match args.get(2..5).and_then(parse_pos) {
+                        Some(position) => (1, position, Vec::new(), 5),
+                        None => (0, world.spawn, Vec::new(), usize::MAX),
+                    },
+                    Some("insert") => match args.get(2..5).and_then(parse_pos) {
+                        Some(position) => (2, position, Vec::new(), 5),
+                        None => (0, world.spawn, Vec::new(), usize::MAX),
+                    },
+                    Some("fish" | "mine" | "kill") => (1, world.spawn, Vec::new(), 1),
+                    _ => (0, world.spawn, Vec::new(), usize::MAX),
+                };
+                let parsed: Option<(String, Option<[f64; 3]>, [f64; 3])> =
+                    if source_at == usize::MAX {
+                        None
+                    } else {
+                        match args.get(source_at).copied() {
+                            Some("loot") => args
+                                .get(source_at + 1)
+                                .map(|table| (namespaced(table), None, position)),
+                            Some("fish") => match (
+                                args.get(source_at + 1),
+                                args.get(source_at + 2..source_at + 5).and_then(parse_pos),
+                            ) {
+                                (Some(table), Some(_)) => {
+                                    Some((namespaced(table), None, position))
+                                }
+                                _ if source_at == 1 => Some((
+                                    "minecraft:gameplay/fishing".to_owned(),
+                                    None,
+                                    position,
+                                )),
+                                _ => None,
+                            },
+                            Some("mine") => args
+                                .get(source_at + 1..source_at + 4)
+                                .and_then(parse_pos)
+                                .map(|mine_pos| {
+                                    let position = if source_at == 1 {
+                                        mine_pos
+                                    } else {
+                                        position
+                                    };
+                                    (String::new(), Some(mine_pos), position)
+                                }),
+                            Some("kill") => args.get(source_at + 1).and_then(|target| {
+                                resolve_mob_selector(world, world.spawn, target)
+                                    .into_iter()
+                                    .next()
+                                    .map(|mob| {
+                                        let position = if source_at == 1 {
+                                            mob.position
+                                        } else {
+                                            position
+                                        };
+                                        (
+                                            format!(
+                                                "minecraft:entities/{}",
+                                                mob.kind.trim_start_matches("minecraft:")
+                                            ),
+                                            None,
+                                            position,
+                                        )
+                                    })
+                            }),
+                            _ => None,
+                        }
+                    };
+                match parsed {
+                    Some((table, mine_pos, position)) => {
+                        let drops = if let Some(mine_pos) = mine_pos {
+                            let pos = BlockPos::new(
+                                mine_pos[0].floor() as i32,
+                                mine_pos[1].floor() as i32,
+                                mine_pos[2].floor() as i32,
+                            );
+                            let state = {
+                                let runtime = world
+                                    .runtime
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                block_state_at(world, &runtime, pos)
+                            };
+                            match state {
+                                Some(state) => {
+                                    let table = format!(
+                                        "minecraft:blocks/{}",
+                                        state.name.trim_start_matches("minecraft:")
+                                    );
+                                    let context = BlockLootContext {
+                                        block: state.name.clone(),
+                                        properties: state
+                                            .properties
+                                            .iter()
+                                            .map(|(k, v)| (k.clone(), v.clone()))
+                                            .collect(),
+                                        this_entity: true,
+                                        ..BlockLootContext::default()
+                                    };
+                                    let mut random = world
+                                        .loot_random
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    world.resources.loot.roll_block(
+                                        &table,
+                                        &mut *random,
+                                        &context,
+                                    )
+                                }
+                                None => Vec::new(),
+                            }
+                        } else {
+                            let mut random = world
+                                .loot_random
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            world.resources.loot.roll(&table, &mut *random, 0.0, None, None)
+                        };
+                        let mut given = 0;
+                        for drop in drops {
+                            if drop.count <= 0 {
+                                continue;
+                            }
+                            let Ok(stack) = block_loot_stack(&drop, world, position) else {
+                                continue;
+                            };
+                            given += stack.count;
+                            if mode == 2 {
+                                let pos = BlockPos::new(
+                                    position[0].floor() as i32,
+                                    position[1].floor() as i32,
+                                    position[2].floor() as i32,
+                                );
+                                if let Ok((positions, part_count)) =
+                                    chest_menu_positions(world, pos)
+                                    && let Ok(mut slots) =
+                                        load_chest_menu_slots(world, positions, part_count)
+                                {
+                                    let mut rest = stack.clone();
+                                    for slot in slots.iter_mut() {
+                                        if rest.count <= 0 {
+                                            break;
+                                        }
+                                        match slot {
+                                            None => {
+                                                *slot = Some(rest.clone());
+                                                rest.count = 0;
+                                            }
+                                            Some(there) if there.item == rest.item => {
+                                                let max = world
+                                                    .resources
+                                                    .item_ids
+                                                    .name(rest.item)
+                                                    .map(|name| {
+                                                        world.resources.loot.max_stack(name)
+                                                    })
+                                                    .unwrap_or(64);
+                                                let moved =
+                                                    (max - there.count).min(rest.count).max(0);
+                                                there.count += moved;
+                                                rest.count -= moved;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    let _ = save_chest_menu_slots(
+                                        world,
+                                        positions,
+                                        part_count,
+                                        &slots,
+                                    );
+                                    if rest.count > 0 {
+                                        let _ = world
+                                            .item_entities
+                                            .spawn(rest, position, [0.0, 0.1, 0.0]);
+                                    }
+                                }
+                            } else if mode == 0 {
+                                if let Some(name) =
+                                    world.resources.item_ids.name(stack.item)
+                                {
+                                    for target in &give_targets {
+                                        world.player_broadcast.queue_action(
+                                            target.entity_id,
+                                            PendingPlayerAction::GiveItem(
+                                                name.to_string(),
+                                                stack.count,
+                                            ),
+                                        );
+                                    }
+                                }
+                            } else {
+                                let _ = world
+                                    .item_entities
+                                    .spawn(stack, position, [0.0, 0.1, 0.0]);
+                            }
+                        }
+                        if mode == 0 {
+                            format!(
+                                "Gave {given} items from loot table [{table}] to {} players",
+                                give_targets.len()
+                            )
+                        } else {
+                            format!(
+                                "{} {given} items from loot table [{table}]",
+                                if mode == 2 { "Inserted" } else { "Spawned" }
+                            )
+                        }
+                    }
+                    None => "Unknown or incomplete command: /loot".to_string(),
+                }
+            }
+            "recipe" => {
+                // Console form mirrors in-game /recipe give|take
+                // <targets> <recipe>|*; applied in each session.
+                match (args.get(1).copied(), args.get(2).copied(), args.get(3)) {
+                    (Some(action @ ("give" | "take")), Some(target), Some(recipe)) => {
+                        let targets: Vec<BroadcastedPlayer> = match target {
+                            "@a" | "@p" | "@r" => world.player_broadcast.all(),
+                            name if !name.starts_with('@') => find(name).into_iter().collect(),
+                            _ => Vec::new(),
+                        };
+                        if targets.is_empty() {
+                            "No entity was found".to_string()
+                        } else {
+                            let all: Vec<String> = world
+                                .resources
+                                .loot
+                                .crafting_recipes()
+                                .iter()
+                                .map(|(id, _)| id.clone())
+                                .collect();
+                            let wanted: Vec<String> = if *recipe == "*" {
+                                all.clone()
+                            } else {
+                                let id = if recipe.contains(':') {
+                                    recipe.to_string()
+                                } else {
+                                    format!("minecraft:{recipe}")
+                                };
+                                if all.contains(&id) { vec![id] } else { Vec::new() }
+                            };
+                            if wanted.is_empty() {
+                                format!("Unknown recipe: {recipe}")
+                            } else {
+                                for target_player in &targets {
+                                    world.player_broadcast.queue_action(
+                                        target_player.entity_id,
+                                        PendingPlayerAction::RecipeGrant(
+                                            wanted.clone(),
+                                            action == "give",
+                                        ),
+                                    );
+                                }
+                                format!(
+                                    "{} {} recipe(s) for {} players",
+                                    if action == "give" { "Gave" } else { "Took" },
+                                    wanted.len(),
+                                    targets.len()
+                                )
+                            }
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /recipe".to_string(),
+                }
+            }
+            "advancement" => {
+                // Console form mirrors in-game /advancement
+                // grant|revoke <targets> everything | only <id>
+                // [criterion] | from|through|until <id>; applied in
+                // each session.
+                match (args.get(1).copied(), args.get(2).copied()) {
+                    (Some(action @ ("grant" | "revoke")), Some(target)) => {
+                        let targets: Vec<BroadcastedPlayer> = match target {
+                            "@a" | "@p" | "@r" => world.player_broadcast.all(),
+                            name if !name.starts_with('@') => find(name).into_iter().collect(),
+                            _ => Vec::new(),
+                        };
+                        if targets.is_empty() {
+                            "No entity was found".to_string()
+                        } else {
+                            let definitions = world.resources.loot.advancements();
+                            let resolve = |raw: &str| -> Option<String> {
+                                let id = if raw.contains(':') {
+                                    raw.to_string()
+                                } else {
+                                    format!("minecraft:{raw}")
+                                };
+                                definitions
+                                    .iter()
+                                    .any(|(candidate, _)| *candidate == id)
+                                    .then_some(id)
+                            };
+                            let parent_of = |id: &str| -> Option<String> {
+                                definitions
+                                    .iter()
+                                    .find(|(candidate, _)| candidate == id)
+                                    .and_then(|(_, value)| value["parent"].as_str())
+                                    .map(str::to_string)
+                            };
+                            let ancestors = |id: &str| -> Vec<String> {
+                                let mut chain = Vec::new();
+                                let mut current = parent_of(id);
+                                while let Some(parent) = current {
+                                    if chain.contains(&parent) {
+                                        break;
+                                    }
+                                    current = parent_of(&parent);
+                                    chain.push(parent);
+                                }
+                                chain
+                            };
+                            let descendants = |id: &str| -> Vec<String> {
+                                let mut found: Vec<String> = Vec::new();
+                                let mut frontier = vec![id.to_string()];
+                                while let Some(current) = frontier.pop() {
+                                    for (candidate, _) in definitions.iter() {
+                                        if parent_of(candidate).as_deref() == Some(&current)
+                                            && !found.contains(candidate)
+                                        {
+                                            found.push(candidate.clone());
+                                            frontier.push(candidate.clone());
+                                        }
+                                    }
+                                }
+                                found
+                            };
+                            let criterion: Option<&str> = match args.get(3).copied() {
+                                Some("only") => args.get(5).copied(),
+                                _ => None,
+                            };
+                            let ids: Vec<String> = match args.get(3).copied() {
+                                Some("everything") => {
+                                    definitions.iter().map(|(id, _)| id.clone()).collect()
+                                }
+                                Some(mode @ ("only" | "from" | "through" | "until")) => {
+                                    match args.get(4).and_then(|raw| resolve(raw)) {
+                                        Some(id) => match mode {
+                                            "only" => vec![id],
+                                            "from" => {
+                                                let mut ids = vec![id.clone()];
+                                                ids.extend(descendants(&id));
+                                                ids
+                                            }
+                                            "until" => {
+                                                let mut ids = ancestors(&id);
+                                                ids.push(id);
+                                                ids
+                                            }
+                                            _ => {
+                                                let mut ids = ancestors(&id);
+                                                ids.push(id.clone());
+                                                ids.extend(descendants(&id));
+                                                ids
+                                            }
+                                        },
+                                        None => Vec::new(),
+                                    }
+                                }
+                                _ => Vec::new(),
+                            };
+                            if ids.is_empty() {
+                                "Unknown advancement".to_string()
+                            } else {
+                                let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
+                                let mut unknown_criterion = false;
+                                for id in &ids {
+                                    let criteria: Vec<String> = definitions
+                                        .iter()
+                                        .find(|(candidate, _)| candidate == id)
+                                        .and_then(|(_, value)| {
+                                            value["requirements"].as_array()
+                                        })
+                                        .map(|groups| {
+                                            groups
+                                                .iter()
+                                                .filter_map(|group| group.as_array())
+                                                .flatten()
+                                                .filter_map(|name| {
+                                                    name.as_str().map(str::to_string)
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    match criterion {
+                                        Some(criterion) => {
+                                            if criteria.iter().any(|name| name == criterion) {
+                                                pairs.push((
+                                                    id.clone(),
+                                                    vec![criterion.to_string()],
+                                                ));
+                                            } else {
+                                                unknown_criterion = true;
+                                                break;
+                                            }
+                                        }
+                                        None => pairs.push((id.clone(), criteria)),
+                                    }
+                                }
+                                if unknown_criterion {
+                                    "Unknown criterion".to_string()
+                                } else {
+                                    for target_player in &targets {
+                                        world.player_broadcast.queue_action(
+                                            target_player.entity_id,
+                                            PendingPlayerAction::AdvancementGrant(
+                                                pairs.clone(),
+                                                action == "grant",
+                                            ),
+                                        );
+                                    }
+                                    format!(
+                                        "{} {} advancement(s) for {} players",
+                                        if action == "grant" {
+                                            "Granted"
+                                        } else {
+                                            "Revoked"
+                                        },
+                                        ids.len(),
+                                        targets.len()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /advancement".to_string(),
                 }
             }
             _ => format!("Unknown command: {line}"),
@@ -27910,6 +28385,85 @@ fn apply_pending_player_attacks(
                     pitch: 0.0,
                     forced: true,
                 });
+            }
+            PendingPlayerAction::RecipeGrant(ids, give) => {
+                if give {
+                    let additions: BTreeSet<String> = ids
+                        .iter()
+                        .filter(|id| !player.known_recipes.contains(*id))
+                        .cloned()
+                        .collect();
+                    player.known_recipes.extend(additions.iter().cloned());
+                    player.recipes_to_display.extend(additions);
+                } else {
+                    for id in &ids {
+                        player.known_recipes.remove(id);
+                        player.recipes_to_display.remove(id);
+                    }
+                }
+                let entries = crate::crafting::recipe_book_entries(
+                    world.resources.loot.crafting_recipes(),
+                    &world.resources.item_ids,
+                    &world.resources.builtin_registries,
+                    &player.known_recipes,
+                    &player.recipes_to_display,
+                );
+                let _ = writer.send(
+                    &play::Clientbound::RecipeBookAdd(
+                        horizon_protocol::packets::recipes::RecipeBookAdd {
+                            entries,
+                            replace: true,
+                        },
+                    )
+                    .encode(),
+                );
+            }
+            PendingPlayerAction::AdvancementGrant(pairs, grant) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_millis() as i64)
+                    .unwrap_or(0);
+                let mut progress = Vec::new();
+                for (id, criteria) in &pairs {
+                    if grant {
+                        let entry = player.advancements_done.entry(id.clone()).or_default();
+                        for name in criteria {
+                            if !entry.contains(name) {
+                                entry.push(name.clone());
+                            }
+                        }
+                        progress.push((
+                            id.clone(),
+                            criteria
+                                .iter()
+                                .map(|name| (name.clone(), Some(now)))
+                                .collect(),
+                        ));
+                    } else {
+                        if let Some(entry) = player.advancements_done.get_mut(id) {
+                            entry.retain(|name| !criteria.contains(name));
+                            if entry.is_empty() {
+                                player.advancements_done.remove(id);
+                            }
+                        }
+                        progress.push((
+                            id.clone(),
+                            criteria.iter().map(|name| (name.clone(), None)).collect(),
+                        ));
+                    }
+                }
+                let _ = writer.send(
+                    &play::Clientbound::UpdateAdvancements(
+                        horizon_protocol::packets::play::UpdateAdvancements {
+                            reset: false,
+                            added: Vec::new(),
+                            removed: Vec::new(),
+                            progress,
+                            show: true,
+                        },
+                    )
+                    .encode(),
+                );
             }
             PendingPlayerAction::EnchantHeld(id, level) => {
                 if player

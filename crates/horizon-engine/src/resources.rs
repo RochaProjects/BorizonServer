@@ -82,7 +82,7 @@ pub(crate) struct StatusEffectSpec {
 /// the dedicated engine loads this once during startup and retains it until exit.
 pub(crate) struct ServerResources {
     pub(crate) registry: &'static BlockRegistry,
-    pub(crate) behaviours: Behaviours,
+    pub(crate) behaviours: Arc<Behaviours>,
     pub(crate) landing: BlockLandingRegistry,
     pub(crate) collisions: Arc<BlockCollisionRegistry<'static>>,
     pub(crate) suffocation: SuffocationRegistry<'static>,
@@ -445,7 +445,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
         ));
     }
 
-    let registry = Box::leak(Box::new(
+    let registry: &'static BlockRegistry = Box::leak(Box::new(
         load_registry(root).map_err(|error| format!("load block registry: {error}"))?,
     ));
     crate::status::boot_phase("resources: block registry");
@@ -464,15 +464,26 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
     // boot. Each only reads the bundle and the leaked registry.
     let (behaviours, worldgen, loot, biome_spawns, biome_spawn_costs, structure_spawn_overrides) =
         std::thread::scope(|scope| {
-            let behaviours = scope.spawn(|| {
+            // One behaviours load for both consumers: worldgen used to load
+            // its own copy, parsing gameplay-facts.json twice in parallel
+            // (~3s each, measured 2026-12-30). The behaviours thread sends
+            // the shared Arc over; worldgen's other reads run meanwhile.
+            let (behaviours_tx, behaviours_rx) = std::sync::mpsc::channel();
+            let behaviours = scope.spawn(move || {
                 let loaded = Behaviours::load(registry, root)
+                    .map(Arc::new)
                     .map_err(|error| format!("load vanilla block behaviours: {error}"));
+                let _ = behaviours_tx.send(loaded.as_ref().ok().cloned());
                 crate::status::boot_phase("resources: behaviours thread done");
                 loaded
             });
-            let worldgen = scope.spawn(|| {
-                let loaded = GeneratorData::load(&root.join("worldgen"), registry)
-                    .map_err(|error| format!("load vanilla worldgen resources: {error}"));
+            let worldgen = scope.spawn(move || {
+                let loaded = GeneratorData::load_with_shared_behaviours(
+                    &root.join("worldgen"),
+                    registry,
+                    behaviours_rx,
+                )
+                .map_err(|error| format!("load vanilla worldgen resources: {error}"));
                 crate::status::boot_phase("resources: worldgen thread done");
                 loaded
             });

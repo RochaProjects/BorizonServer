@@ -366,6 +366,26 @@ impl GeneratorData {
         registry: &'static BlockRegistry,
         ov: &WorldgenOverrides,
     ) -> Result<Arc<Self>, GeneratorError> {
+        Self::load_impl(dir, registry, ov, None)
+    }
+    /// `load` taking the block behaviours from `shared` instead of loading
+    /// its own copy: the caller loads `Behaviours` once (the gameplay-facts
+    /// parse dominates boot) and sends the same `Arc` here, so the bundle is
+    /// parsed once per process, not once per loader. `None` over the channel
+    /// (or a dropped sender) means no behaviours, as a failed own load did.
+    pub fn load_with_shared_behaviours(
+        dir: &Path,
+        registry: &'static BlockRegistry,
+        shared: std::sync::mpsc::Receiver<Option<Arc<crate::level::Behaviours>>>,
+    ) -> Result<Arc<Self>, GeneratorError> {
+        Self::load_impl(dir, registry, &WorldgenOverrides::default(), Some(shared))
+    }
+    fn load_impl(
+        dir: &Path,
+        registry: &'static BlockRegistry,
+        ov: &WorldgenOverrides,
+        shared_behaviours: Option<std::sync::mpsc::Receiver<Option<Arc<crate::level::Behaviours>>>>,
+    ) -> Result<Arc<Self>, GeneratorError> {
         let mut warnings = Vec::new();
         let flags: Vec<(bool, bool)> =
             serde_json::from_str(&fs::read_to_string(dir.join("block_flags.json"))?)?;
@@ -420,10 +440,14 @@ impl GeneratorData {
         })?;
         let behaviours = loading({
             let root = dir.parent().map(Path::to_owned);
-            move || {
-                root.filter(|root| root.join("block-behaviours.json").exists())
+            move || match shared_behaviours {
+                // Wait for the caller's single load; everything else in this
+                // loader keeps running on its own threads meanwhile.
+                Some(shared) => shared.recv().ok().flatten(),
+                None => root
+                    .filter(|root| root.join("block-behaviours.json").exists())
                     .and_then(|root| crate::level::Behaviours::load(registry, &root).ok())
-                    .map(Arc::new)
+                    .map(Arc::new),
             }
         })?;
         let tag_set = |name: &str| -> Result<BTreeSet<&str>, GeneratorError> {

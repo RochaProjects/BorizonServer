@@ -219,6 +219,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
             .map_err(|e| format!("login probe listener: {e}"))
         }
         Command::PlayListen(address, directory, seed, world_root) => {
+            enable_resource_cache();
             let resources = std::sync::Arc::new(resources::load(&directory)?);
             let mut entropy = horizon_server_files::properties::SystemEntropy::default();
             let properties = horizon_server_files::properties::ServerProperties::from_file(
@@ -257,6 +258,17 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
     }
 }
 
+/// Point the resolved-table snapshots at the server root's own cache
+/// folder: the first start resolves the bundle (the gameplay-facts parse
+/// dominates boot) and stores a versioned snapshot keyed by the bundle
+/// contents and the resolving build; later starts of the same build
+/// restore it. Disposable by design — a missing, stale or corrupt
+/// snapshot falls back to the source loaders. Only real server runs
+/// enable it, so tools and tests never write a cache into their cwd.
+fn enable_resource_cache() {
+    horizon_world::level::Behaviours::set_cache_dir(PathBuf::from(".horizon-cache"));
+}
+
 fn run_default_server() -> Result<String, String> {
     println!("{}", preflight(Path::new("."))?);
     let mut entropy = horizon_server_files::properties::SystemEntropy::default();
@@ -283,6 +295,7 @@ fn run_default_server() -> Result<String, String> {
     let resources_dir = std::env::var_os("BORIZON_RESOURCES")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("resources"));
+    enable_resource_cache();
     let resources = std::sync::Arc::new(resources::load(&resources_dir)?);
     status::boot_phase("resources loaded");
     let world_root = PathBuf::from(&properties.level_name);

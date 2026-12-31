@@ -8947,10 +8947,10 @@ impl PlayServer {
         // same lock, so calling it here would deadlock the tick.
         let mut deferred_mob_loot: Vec<(String, [f64; 3], f64, Vec<String>, Vec<Stack>)> =
             Vec::new();
-        let day_time = runtime
+        let total_day_time = runtime
             .dimension("minecraft:overworld")
-            .map_or(0, |dimension| dimension.day_time())
-            .rem_euclid(24_000);
+            .map_or(0, |dimension| dimension.day_time());
+        let day_time = total_day_time.rem_euclid(24_000);
         // Mob AI (first slice): hostile mobs steer toward the nearest
         // survival/adventure player inside their follow range and melee
         // when close. Pathfinding, senses and goals are the E3 extraction;
@@ -10949,6 +10949,27 @@ impl PlayServer {
                                 let dz = center[2] - mob.position[2];
                                 let horizontal = (dx * dx + dz * dz).sqrt();
                                 if horizontal <= 2.0 {
+                                    // `WorkAtPoi.start` restock at
+                                    // the job site (WORK only, not
+                                    // the MEET bell).
+                                    if day_time < 9_000 && mob.age_ticks % 20 == 0 {
+                                        let max_uses: Vec<i32> = offers_for_mob(mob)
+                                            .iter()
+                                            .map(|offer| offer.max_uses)
+                                            .collect();
+                                        if world.mob_entities.restock_if_due(
+                                            mob.id,
+                                            total_day_time,
+                                            total_day_time.div_euclid(24_000),
+                                            &max_uses,
+                                        ) {
+                                            world
+                                                .entity_chunks_to_save
+                                                .lock()
+                                                .unwrap_or_else(|error| error.into_inner())
+                                                .insert(entity_chunk(mob.position));
+                                        }
+                                    }
                                     return Some(crate::mob_entity::MobSteer {
                                         velocity: [0.0, 0.0],
                                         vertical_velocity: None,
@@ -47213,15 +47234,6 @@ fn open_merchant_menu(
     }
     if player.merchant.is_some() {
         close_merchant_menu(writer, player, Some(world), true)?;
-    }
-    if mob.kind == "minecraft:villager" {
-        let max_uses: Vec<i32> = offers_for_mob(mob)
-            .iter()
-            .map(|offer| offer.max_uses)
-            .collect();
-        world
-            .mob_entities
-            .restock_trades(mob.id, world_day(world), &max_uses);
     }
     let Some(mob) = world.mob_entities.get(mob.id) else {
         return Ok(());

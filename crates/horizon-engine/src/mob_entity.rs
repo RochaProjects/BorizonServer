@@ -2046,7 +2046,12 @@ pub(crate) struct MobEntity {
     pub(crate) villager_inventory: Vec<(String, i32)>,
     /// `Villager.foodLevel`: eaten but not yet digested points.
     pub(crate) villager_food_level: i32,
+    /// `lastRestockCheckDay` for `Villager.shouldRestock`.
     pub(crate) trade_restock_day: i64,
+    /// `lastRestockGameTime`.
+    pub(crate) last_restock_game_time: i64,
+    /// `numberOfRestocksToday`.
+    pub(crate) restocks_today: i32,
     /// Saddle equipped (mountable families); persisted.
     pub(crate) saddled: bool,
     /// Chest equipped (`AbstractChestedHorse.hasChest`: donkey, mule,
@@ -2410,7 +2415,9 @@ impl MobEntityStore {
                 gossips: Vec::new(),
                 villager_inventory: Vec::new(),
                 villager_food_level: 0,
-                trade_restock_day: -1,
+                trade_restock_day: 0,
+                last_restock_game_time: 0,
+                restocks_today: 0,
                 saddled: false,
                 has_chest: false,
                 chest_items: Vec::new(),
@@ -2598,7 +2605,9 @@ impl MobEntityStore {
                 gossips: Vec::new(),
                 villager_inventory: Vec::new(),
                 villager_food_level: 0,
-                trade_restock_day: -1,
+                trade_restock_day: 0,
+                last_restock_game_time: 0,
+                restocks_today: 0,
                 saddled: false,
                 has_chest: false,
                 chest_items: Vec::new(),
@@ -3227,12 +3236,24 @@ impl MobEntityStore {
     /// uses), floored at 0). Vanilla restocks at the job site up to
     /// twice a day; the day boundary is this slice's stand-in until
     /// POI scheduling lands.
-    pub(crate) fn restock_trades(&self, id: i32, day: i64, max_uses: &[i32]) {
+    /// `Villager.shouldRestock` + `Villager.restock` at the job
+    /// site (`WorkAtPoi.start`): a new day resets the count (and
+    /// catches demand up for missed restocks, gossip decays once
+    /// a day); restocking needs a used offer, at most twice a
+    /// day and 2400 ticks after the first. Returns true when a
+    /// restock happened.
+    pub(crate) fn restock_if_due(
+        &self,
+        id: i32,
+        game_time: i64,
+        day: i64,
+        max_uses: &[i32],
+    ) -> bool {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(mob) = store.mobs.get_mut(&id)
-            && mob.trade_restock_day != day
-        {
-            mob.trade_restock_day = day;
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return false;
+        };
+        let update_demand = |mob: &mut MobEntity| {
             if mob.trade_demand.len() < mob.trade_uses.len() {
                 mob.trade_demand.resize(mob.trade_uses.len(), 0);
             }
@@ -3243,7 +3264,20 @@ impl MobEntityStore {
                         (mob.trade_demand[index] + uses - (max - uses)).max(0);
                 }
             }
-            mob.trade_uses.clear();
+        };
+        let mut new_day = game_time > mob.last_restock_game_time + 12_000;
+        new_day |= mob.trade_restock_day > 0 && day > mob.trade_restock_day;
+        mob.trade_restock_day = day;
+        if new_day {
+            mob.last_restock_game_time = game_time;
+            let missed = 2 - mob.restocks_today;
+            if missed > 0 {
+                mob.trade_uses.clear();
+            }
+            for _ in 0..missed {
+                update_demand(mob);
+            }
+            mob.restocks_today = 0;
             // GossipContainer.decay once per day.
             const DECAY: [i32; 5] = [10, 20, 1, 0, 2];
             for (_, values) in mob.gossips.iter_mut() {
@@ -3256,6 +3290,17 @@ impl MobEntityStore {
             }
             mob.gossips
                 .retain(|(_, values)| values.iter().any(|v| *v != 0));
+        }
+        let allowed = mob.restocks_today == 0
+            || (mob.restocks_today < 2 && game_time > mob.last_restock_game_time + 2_400);
+        if allowed && mob.trade_uses.iter().any(|uses| *uses > 0) {
+            update_demand(mob);
+            mob.trade_uses.clear();
+            mob.last_restock_game_time = game_time;
+            mob.restocks_today += 1;
+            true
+        } else {
+            false
         }
     }
 
@@ -5033,7 +5078,7 @@ mod tests {
         assert!(store.record_trade(id, 0, 2));
         assert!(store.record_trade(id, 0, 2));
         assert!(!store.record_trade(id, 0, 2), "out of stock");
-        store.restock_trades(id, 4, &[2]);
+        assert!(store.restock_if_due(id, 3_000, 0, &[2]));
         assert!(store.get(id).unwrap().trade_uses.is_empty());
         assert_eq!(
             store.get(id).unwrap().trade_demand,
@@ -5041,11 +5086,11 @@ mod tests {
             "sold out: demand rises by uses"
         );
         assert!(store.record_trade(id, 0, 2));
-        store.restock_trades(id, 4, &[2]);
+        assert!(!store.restock_if_due(id, 4_000, 0, &[2]));
         assert_eq!(
             store.get(id).unwrap().trade_uses,
             vec![1],
-            "same day: no restock"
+            "second restock needs 2400 ticks"
         );
     }
 
@@ -5107,6 +5152,29 @@ mod tests {
         let mob = store.get(id2).unwrap();
         assert_eq!(mob.villager_food_level, -7);
         assert!(mob.villager_inventory.is_empty());
+    }
+
+    #[test]
+    fn villager_restock_twice_a_day_at_job_site() {
+        let store = MobEntityStore::default();
+        let villager = definition("minecraft:villager").expect("villager definition");
+        let id = store.spawn(villager, [0.5, 64.0, 0.5], 0.0, 20.0).unwrap();
+        let max_uses = [16, 16];
+        // Nothing used: no restock.
+        assert!(!store.restock_if_due(id, 2_000, 0, &max_uses));
+        assert!(store.record_trade(id, 0, 16));
+        // First restock of the day at the site.
+        assert!(store.restock_if_due(id, 3_000, 0, &max_uses));
+        assert!(store.get(id).unwrap().trade_uses.iter().all(|u| *u == 0));
+        // Second needs 2400 ticks after the first.
+        assert!(store.record_trade(id, 0, 16));
+        assert!(!store.restock_if_due(id, 4_000, 0, &max_uses));
+        assert!(store.restock_if_due(id, 5_401, 0, &max_uses));
+        // Third the same day: refused.
+        assert!(store.record_trade(id, 0, 16));
+        assert!(!store.restock_if_due(id, 9_000, 0, &max_uses));
+        // Next day: count resets (new day via check day).
+        assert!(store.restock_if_due(id, 26_000, 1, &max_uses));
     }
 
     #[test]

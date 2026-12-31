@@ -3119,7 +3119,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, execute, tag, damage, random, locate, spawnpoint, rotate, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, execute, tag, damage, random, locate, spawnpoint, rotate, tellraw, playsound, stopsound, particle, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -6299,6 +6299,229 @@ impl PlayServer {
                         }
                     }
                     None => "Unknown or incomplete command: /rotate".to_string(),
+                }
+            }
+            "tellraw" => {
+                // Console form mirrors in-game /tellraw <targets>
+                // <json>: component queued to each target session.
+                if args.len() >= 3 {
+                    let raw = args[2..].join(" ");
+                    let component = serde_json::from_str::<serde_json::Value>(&raw)
+                        .map(|value| text_component_tag(&value))
+                        .unwrap_or_else(|_| horizon_world::nbt::Tag::String(raw.as_str().into()));
+                    let targets: Vec<BroadcastedPlayer> = match args[1] {
+                        "@a" | "@p" | "@r" => world.player_broadcast.all(),
+                        name if name.starts_with('@') => Vec::new(),
+                        name => find(name).into_iter().collect(),
+                    };
+                    if targets.is_empty() {
+                        "No player was found".to_string()
+                    } else {
+                        for target in &targets {
+                            world
+                                .player_broadcast
+                                .queue_component(target.entity_id, component.clone());
+                        }
+                        String::new()
+                    }
+                } else {
+                    "Unknown or incomplete command: /tellraw".to_string()
+                }
+            }
+            "playsound" => {
+                // Console form mirrors in-game /playsound <sound>
+                // <source> [targets] [pos] [volume] [pitch]
+                // [minVolume]; no position means the spawn.
+                match args.get(1).copied() {
+                    Some(sound) => {
+                        const SOURCES: [&str; 11] = [
+                            "master", "music", "record", "weather", "block", "hostile",
+                            "neutral", "player", "ambient", "voice", "ui",
+                        ];
+                        let name = if sound.contains(':') {
+                            sound.to_string()
+                        } else {
+                            format!("minecraft:{sound}")
+                        };
+                        let sound_id = world
+                            .resources
+                            .builtin_registries
+                            .get("minecraft:sound_event")
+                            .and_then(|ids| ids.id(&name));
+                        let source = match args.get(2) {
+                            None => Some(0),
+                            Some(word) => SOURCES
+                                .iter()
+                                .position(|candidate| candidate == word)
+                                .map(|index| index as i32),
+                        };
+                        let targets: Option<Option<Vec<i32>>> = match args.get(3).copied() {
+                            None | Some("@a") => Some(None),
+                            Some(word) if !word.starts_with('@') => find(word)
+                                .map(|candidate| Some(vec![candidate.entity_id])),
+                            Some(_) => None,
+                        };
+                        let position: Option<[f64; 3]> = if args.len() <= 4 {
+                            Some(world.spawn)
+                        } else if args.len() >= 7 {
+                            let parsed: Option<Vec<f64>> = args[4..7]
+                                .iter()
+                                .enumerate()
+                                .map(|(axis, arg)| {
+                                    if let Some(rest) = arg.strip_prefix('~') {
+                                        if rest.is_empty() {
+                                            Some(world.spawn[axis])
+                                        } else {
+                                            rest.parse::<f64>()
+                                                .ok()
+                                                .map(|delta| world.spawn[axis] + delta)
+                                        }
+                                    } else {
+                                        arg.parse().ok()
+                                    }
+                                })
+                                .collect();
+                            parsed
+                                .filter(|coords| coords.iter().all(|value| value.is_finite()))
+                                .map(|coords| [coords[0], coords[1], coords[2]])
+                        } else {
+                            None
+                        };
+                        let float_arg = |index: usize, default: f32, max: f32| -> Option<f32> {
+                            match args.get(index) {
+                                None => Some(default),
+                                Some(word) => word
+                                    .parse::<f32>()
+                                    .ok()
+                                    .filter(|value| value.is_finite() && (0.0..=max).contains(value)),
+                            }
+                        };
+                        match (
+                            sound_id,
+                            source,
+                            targets,
+                            position,
+                            float_arg(7, 1.0, f32::MAX),
+                            float_arg(8, 1.0, 2.0),
+                            float_arg(9, 0.0, 1.0),
+                        ) {
+                            (
+                                Some(id),
+                                Some(source),
+                                Some(recipients),
+                                Some(position),
+                                Some(volume),
+                                Some(pitch),
+                                Some(min_volume),
+                            ) if args.len() <= 10 => {
+                                match world.publish_targeted_sound(
+                                    position,
+                                    crate::resources::SoundEventRef::Registry(id),
+                                    volume,
+                                    pitch,
+                                    source,
+                                    min_volume,
+                                    recipients,
+                                ) {
+                                    Ok(()) => format!("Played sound {name}"),
+                                    Err(error) => error,
+                                }
+                            }
+                            (None, ..) => format!("Unknown sound: {name}"),
+                            _ => "Unknown or incomplete command: /playsound".to_string(),
+                        }
+                    }
+                    None => "Unknown or incomplete command: /playsound".to_string(),
+                }
+            }
+            "stopsound" => {
+                // Console form mirrors in-game /stopsound <targets>
+                // [source] [sound].
+                match args.get(1).copied() {
+                    Some(target) => {
+                        let source = match args.get(2).copied() {
+                            Some("master") => Some(0),
+                            Some("music") => Some(1),
+                            Some("record") => Some(2),
+                            Some("weather") => Some(3),
+                            Some("block") => Some(4),
+                            Some("hostile") => Some(5),
+                            Some("neutral") => Some(6),
+                            Some("player") => Some(7),
+                            Some("ambient") => Some(8),
+                            Some("voice") => Some(9),
+                            Some("*") | None => None,
+                            Some(_) => None,
+                        };
+                        let sound = args.get(3).map(|value| {
+                            if value.contains(':') {
+                                value.to_string()
+                            } else {
+                                format!("minecraft:{value}")
+                            }
+                        });
+                        let targets: Vec<BroadcastedPlayer> = match target {
+                            "@a" | "@p" | "@r" => world.player_broadcast.all(),
+                            name if name.starts_with('@') => Vec::new(),
+                            name => find(name).into_iter().collect(),
+                        };
+                        for recipient in &targets {
+                            let _ = world.publish_stop_sound(
+                                recipient.entity_id,
+                                source,
+                                sound.clone(),
+                            );
+                        }
+                        format!("Stopped sound for {} players", targets.len())
+                    }
+                    None => "Unknown or incomplete command: /stopsound".to_string(),
+                }
+            }
+            "particle" => {
+                // Console form mirrors in-game /particle <name>
+                // [pos] [delta] [speed] [count]; no position means
+                // above the spawn.
+                match args.get(1).copied() {
+                    Some(raw_name) => {
+                        let name = if raw_name.contains(':') {
+                            raw_name.to_string()
+                        } else {
+                            format!("minecraft:{raw_name}")
+                        };
+                        let known = world
+                            .resources
+                            .builtin_registries
+                            .get("minecraft:particle_type")
+                            .is_some_and(|ids| ids.id(&name).is_some());
+                        if !known {
+                            format!("Unknown particle: {name}")
+                        } else {
+                            let parse = |index: usize, fallback: f64| {
+                                args.get(index)
+                                    .and_then(|value| value.parse::<f64>().ok())
+                                    .unwrap_or(fallback)
+                            };
+                            let position = [
+                                parse(2, world.spawn[0]),
+                                parse(3, world.spawn[1] + 1.0),
+                                parse(4, world.spawn[2]),
+                            ];
+                            let delta = [
+                                parse(5, 0.0) as f32,
+                                parse(6, 0.0) as f32,
+                                parse(7, 0.0) as f32,
+                            ];
+                            let speed = parse(8, 0.0) as f32;
+                            let count = args
+                                .get(9)
+                                .and_then(|value| value.parse::<i32>().ok())
+                                .unwrap_or(1);
+                            let _ =
+                                world.publish_particle(name.clone(), position, delta, speed, count);
+                            format!("Displaying particle {name}")
+                        }
+                    }
+                    None => "Unknown or incomplete command: /particle".to_string(),
                 }
             }
             _ => format!("Unknown command: {line}"),
@@ -28966,6 +29189,63 @@ fn format_snbt(tag: &horizon_world::nbt::Tag) -> String {
 /// The numeric result a command reports to `execute store result`
 /// for the query commands modelled so far; other completed commands
 /// report 1 (their success count approximation).
+fn text_component_tag(value: &serde_json::Value) -> horizon_world::nbt::Tag {
+    use horizon_world::nbt::{Compound, JavaString, Tag};
+    match value {
+        serde_json::Value::String(text) => Tag::String(JavaString::from(text.as_str())),
+        serde_json::Value::Array(items) => {
+            let mut parts = items.iter().map(text_component_tag);
+            match parts.next() {
+                Some(first) => {
+                    let mut fields = Compound::new();
+                    fields.insert(JavaString::from("text"), Tag::String("".into()));
+                    fields.insert(
+                        JavaString::from("extra"),
+                        Tag::List(std::iter::once(first).chain(parts).collect()),
+                    );
+                    Tag::Compound(fields)
+                }
+                None => Tag::String("".into()),
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let mut fields = Compound::new();
+            for key in ["text", "translate", "color", "font", "insertion", "keybind"] {
+                if let Some(text) = map.get(key).and_then(|v| v.as_str()) {
+                    fields.insert(JavaString::from(key), Tag::String(JavaString::from(text)));
+                }
+            }
+            for key in [
+                "bold",
+                "italic",
+                "underlined",
+                "strikethrough",
+                "obfuscated",
+            ] {
+                if let Some(flag) = map.get(key).and_then(|v| v.as_bool()) {
+                    fields.insert(JavaString::from(key), Tag::Byte(i8::from(flag)));
+                }
+            }
+            if let Some(extra) = map.get("extra").and_then(|v| v.as_array()) {
+                fields.insert(
+                    JavaString::from("extra"),
+                    Tag::List(extra.iter().map(text_component_tag).collect()),
+                );
+            }
+            if let Some(with) = map.get("with").and_then(|v| v.as_array()) {
+                fields.insert(
+                    JavaString::from("with"),
+                    Tag::List(with.iter().map(text_component_tag).collect()),
+                );
+            }
+            if fields.is_empty() {
+                fields.insert(JavaString::from("text"), Tag::String("".into()));
+            }
+            Tag::Compound(fields)
+        }
+        _ => Tag::String("".into()),
+    }
+}
 fn command_result_value(
     world: Option<&PreparedPlayWorld>,
     player: &PlayerSession,
@@ -33228,85 +33508,8 @@ fn handle_chat_command(
                 "You do not have permission to use this command".to_string()
             } else if args.len() >= 3 {
                 let raw = args[2..].join(" ");
-                fn component_tag(value: &serde_json::Value) -> horizon_world::nbt::Tag {
-                    use horizon_world::nbt::{Compound, JavaString, Tag};
-                    match value {
-                        serde_json::Value::String(text) => {
-                            Tag::String(JavaString::from(text.as_str()))
-                        }
-                        serde_json::Value::Array(items) => {
-                            let mut parts = items.iter().map(component_tag);
-                            match parts.next() {
-                                Some(first) => {
-                                    let mut fields = Compound::new();
-                                    fields.insert(JavaString::from("text"), Tag::String("".into()));
-                                    fields.insert(
-                                        JavaString::from("extra"),
-                                        Tag::List(
-                                            std::iter::once(first).chain(parts).collect(),
-                                        ),
-                                    );
-                                    Tag::Compound(fields)
-                                }
-                                None => Tag::String("".into()),
-                            }
-                        }
-                        serde_json::Value::Object(map) => {
-                            let mut fields = Compound::new();
-                            for key in [
-                                "text",
-                                "translate",
-                                "color",
-                                "font",
-                                "insertion",
-                                "keybind",
-                            ] {
-                                if let Some(text) = map.get(key).and_then(|v| v.as_str()) {
-                                    fields.insert(
-                                        JavaString::from(key),
-                                        Tag::String(JavaString::from(text)),
-                                    );
-                                }
-                            }
-                            for key in [
-                                "bold",
-                                "italic",
-                                "underlined",
-                                "strikethrough",
-                                "obfuscated",
-                            ] {
-                                if let Some(flag) = map.get(key).and_then(|v| v.as_bool()) {
-                                    fields.insert(
-                                        JavaString::from(key),
-                                        Tag::Byte(i8::from(flag)),
-                                    );
-                                }
-                            }
-                            if let Some(extra) = map.get("extra").and_then(|v| v.as_array()) {
-                                fields.insert(
-                                    JavaString::from("extra"),
-                                    Tag::List(extra.iter().map(component_tag).collect()),
-                                );
-                            }
-                            if let Some(with) = map.get("with").and_then(|v| v.as_array()) {
-                                fields.insert(
-                                    JavaString::from("with"),
-                                    Tag::List(with.iter().map(component_tag).collect()),
-                                );
-                            }
-                            if fields.is_empty() {
-                                fields.insert(
-                                    JavaString::from("text"),
-                                    Tag::String("".into()),
-                                );
-                            }
-                            Tag::Compound(fields)
-                        }
-                        _ => Tag::String("".into()),
-                    }
-                }
                 let component = serde_json::from_str::<serde_json::Value>(&raw)
-                    .map(|value| component_tag(&value))
+                    .map(|value| text_component_tag(&value))
                     .unwrap_or_else(|_| {
                         horizon_world::nbt::Tag::String(raw.as_str().into())
                     });

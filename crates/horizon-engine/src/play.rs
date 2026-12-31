@@ -7776,6 +7776,115 @@ impl PlayServer {
                             }
                         }
                     }
+                    // Villager work/meet schedule (brain WORK
+                    // 2000-9000 at the job site, MEET 9000-11000 at
+                    // the bell): walk to the nearest own workstation
+                    // / bell within 16 blocks and stay by it. Panic
+                    // and sleep above win. Approximations: no POI
+                    // claim/ticket or persistence (target re-found
+                    // by block scan), no work behaviours (harvest,
+                    // restock timing) at the site.
+                    if mob.kind == "minecraft:villager"
+                        && !mob.baby
+                        && !mob.sleeping
+                        && mob.age_ticks >= mob.frightened_until
+                        && (2_000..11_000).contains(&day_time)
+                    {
+                        let want_block: Option<&str> = if day_time < 9_000 {
+                            match mob.villager_profession.as_deref() {
+                                Some("minecraft:farmer") => Some("minecraft:composter"),
+                                Some("minecraft:librarian") => Some("minecraft:lectern"),
+                                Some("minecraft:cleric") => Some("minecraft:brewing_stand"),
+                                Some("minecraft:armorer") => Some("minecraft:blast_furnace"),
+                                Some("minecraft:butcher") => Some("minecraft:smoker"),
+                                Some("minecraft:fisherman") => Some("minecraft:barrel"),
+                                Some("minecraft:fletcher") => Some("minecraft:fletching_table"),
+                                Some("minecraft:leatherworker") => Some("minecraft:cauldron"),
+                                Some("minecraft:mason") => Some("minecraft:stonecutter"),
+                                Some("minecraft:shepherd") => Some("minecraft:loom"),
+                                Some("minecraft:toolsmith") => Some("minecraft:smithing_table"),
+                                Some("minecraft:weaponsmith") => Some("minecraft:grindstone"),
+                                Some("minecraft:cartographer") => {
+                                    Some("minecraft:cartography_table")
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            Some("minecraft:bell")
+                        };
+                        if let Some(want_block) = want_block {
+                            let name_at = |pos: BlockPos| -> bool {
+                                resident.level().is_loaded(pos)
+                                    && world
+                                        .resources
+                                        .registry
+                                        .state(resident.level().block_state(pos))
+                                        .is_some_and(|state| state.name == want_block)
+                            };
+                            let mut target = mob
+                                .work_pos
+                                .filter(|pos| name_at(BlockPos::new(pos[0], pos[1], pos[2])));
+                            if target.is_none() && mob.age_ticks % 20 == 0 {
+                                let feet = [
+                                    mob.position[0].floor() as i32,
+                                    mob.position[1].floor() as i32,
+                                    mob.position[2].floor() as i32,
+                                ];
+                                let mut best: Option<(i32, [i32; 3])> = None;
+                                for dx in -16..=16 {
+                                    for dz in -16..=16 {
+                                        for dy in -4..=4 {
+                                            let pos = BlockPos::new(
+                                                feet[0] + dx,
+                                                feet[1] + dy,
+                                                feet[2] + dz,
+                                            );
+                                            if name_at(pos) {
+                                                let distance = dx * dx + dz * dz;
+                                                if best.is_none_or(|(bd, _)| distance < bd) {
+                                                    best = Some((distance, [pos.x, pos.y, pos.z]));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                target = best.map(|(_, pos)| pos);
+                                world.mob_entities.set_work_pos(mob.id, target);
+                            }
+                            if let Some(target) = target {
+                                let center = [
+                                    f64::from(target[0]) + 0.5,
+                                    f64::from(target[1]),
+                                    f64::from(target[2]) + 0.5,
+                                ];
+                                let dx = center[0] - mob.position[0];
+                                let dz = center[2] - mob.position[2];
+                                let horizontal = (dx * dx + dz * dz).sqrt();
+                                if horizontal <= 2.0 {
+                                    return Some(crate::mob_entity::MobSteer {
+                                        velocity: [0.0, 0.0],
+                                        vertical_velocity: None,
+                                        jump_velocity: None,
+                                        yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                    });
+                                }
+                                let speed =
+                                    mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                        .unwrap_or(0.5)
+                                        / 2.0
+                                        * 0.5;
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [
+                                        dx / horizontal.max(0.001) * speed,
+                                        dz / horizontal.max(0.001) * speed,
+                                    ],
+                                    vertical_velocity: mob.in_water.then_some(0.04),
+                                    jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
+                        }
+                    }
                     // Goat ram: a provoked goat charges the nearest
                     // player in bursts (knockback lands in melee).
                     if mob.kind == "minecraft:goat"

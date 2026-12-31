@@ -1938,6 +1938,9 @@ pub(crate) struct MobEntity {
     /// Villager claimed bed (brain `HOME` memory). Runtime only;
     /// re-found each night, not persisted.
     pub(crate) bed_pos: Option<[i32; 3]>,
+    /// Villager workstation / meeting bell target (brain JOB_SITE /
+    /// MEETING_POINT memories). Runtime only.
+    pub(crate) work_pos: Option<[i32; 3]>,
     /// Dolphin `gotFish`: fed a fish, leads to its treasure
     /// (`home_pos` holds `treasurePos`). Runtime only.
     pub(crate) got_fish: bool,
@@ -2464,6 +2467,7 @@ impl MobEntityStore {
                 pose_change_age: 0,
                 home_pos: None,
                 bed_pos: None,
+                work_pos: None,
                 got_fish: false,
                 has_egg: false,
                 laying_egg: false,
@@ -2649,6 +2653,7 @@ impl MobEntityStore {
                 pose_change_age: 0,
                 home_pos: None,
                 bed_pos: None,
+                work_pos: None,
                 got_fish: false,
                 has_egg: false,
                 laying_egg: false,
@@ -3643,6 +3648,13 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.bed_pos = bed_pos;
+        }
+    }
+
+    pub(crate) fn set_work_pos(&self, id: i32, work_pos: Option<[i32; 3]>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.work_pos = work_pos;
         }
     }
 

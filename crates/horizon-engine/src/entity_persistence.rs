@@ -1589,6 +1589,7 @@ mod tests {
             pose_change_age: 0,
             home_pos: None,
             bed_pos: None,
+            work_pos: None,
             got_fish: false,
             has_egg: false,
             laying_egg: false,

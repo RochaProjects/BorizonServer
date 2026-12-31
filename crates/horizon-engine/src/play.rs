@@ -3105,7 +3105,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -3116,6 +3116,92 @@ impl PlayServer {
                     self.world.max_players,
                     names.join(", ")
                 )
+            }
+            "data" => {
+                // Console form: data get entity <target> [path],
+                // mirroring the in-game answers for mobs and hanging
+                // entities (selectors resolve from world spawn).
+                match (args.get(1).copied(), args.get(2).copied(), args.get(3).copied()) {
+                    (Some("get"), Some("entity"), Some(target)) => {
+                        let path = args.get(4).copied();
+                        if let Some(mob) =
+                            resolve_mob_selector(world, world.spawn, target)
+                                .into_iter()
+                                .next()
+                        {
+                            match path {
+                                Some("Health") => format!(
+                                    "{} has the following entity data: {}f",
+                                    mob.kind, mob.health
+                                ),
+                                Some("Pos") => format!(
+                                    "{} has the following entity data: [{}, {}, {}]",
+                                    mob.kind, mob.position[0], mob.position[1],
+                                    mob.position[2]
+                                ),
+                                Some("id") => format!(
+                                    "{} has the following entity data: \"{}\"",
+                                    mob.kind, mob.kind
+                                ),
+                                _ => format!(
+                                    "{} has the following entity data: {{Health: {}f, Pos: [{}, {}, {}]}}",
+                                    mob.kind, mob.health, mob.position[0],
+                                    mob.position[1], mob.position[2]
+                                ),
+                            }
+                        } else if let Some(aux) =
+                            resolve_aux_selector(world, world.spawn, target)
+                                .into_iter()
+                                .next()
+                        {
+                            match aux.kind {
+                                AuxEntityKind::Painting => {
+                                    match world.painting_entities.get(aux.id) {
+                                        Some(painting) => match path {
+                                            Some("variant") => format!(
+                                                "minecraft:painting has the following entity data: \"{}\"",
+                                                painting.variant
+                                            ),
+                                            Some("facing") => format!(
+                                                "minecraft:painting has the following entity data: {}b",
+                                                painting.facing
+                                            ),
+                                            _ => format!(
+                                                "minecraft:painting has the following entity data: {{variant: \"{}\", facing: {}b, block_pos: {{x: {}, y: {}, z: {}}}}}",
+                                                painting.variant, painting.facing,
+                                                painting.pos[0], painting.pos[1],
+                                                painting.pos[2]
+                                            ),
+                                        },
+                                        None => "No entity was found".to_string(),
+                                    }
+                                }
+                                AuxEntityKind::Frame => {
+                                    match world.frame_entities.get(aux.id) {
+                                        Some(frame) => match path {
+                                            Some("Facing") => format!(
+                                                "{} has the following entity data: {}b",
+                                                frame.kind(), frame.facing
+                                            ),
+                                            _ => format!(
+                                                "{} has the following entity data: {{Facing: {}b, ItemRotation: {}b, Fixed: {}b, Invisible: {}b}}",
+                                                frame.kind(), frame.facing,
+                                                frame.rotation,
+                                                i32::from(frame.fixed),
+                                                i32::from(frame.invisible)
+                                            ),
+                                        },
+                                        None => "No entity was found".to_string(),
+                                    }
+                                }
+                                _ => "No entity was found".to_string(),
+                            }
+                        } else {
+                            "No entity was found".to_string()
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /data".to_string(),
+                }
             }
             "say" => {
                 // Vanilla console say broadcasts to every player, not

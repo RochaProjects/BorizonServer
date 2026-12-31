@@ -29947,8 +29947,9 @@ fn handle_chat_command(
             }
         },
         "summon" => {
-            // Vanilla /summon <entity> [x y z], operator level 2. Only
-            // kinds with a mob definition can be summoned so far.
+            // Vanilla /summon <entity> [x y z], operator level 2:
+            // mob kinds plus the hanging entities (painting, item
+            // frames).
             let kind = args.get(1).map(|kind| {
                 if kind.contains(':') {
                     kind.to_string()
@@ -30048,6 +30049,95 @@ fn handle_chat_command(
                                                 .set_custom_name(id, name.to_owned());
                                         }
                                     }
+                                    world
+                                        .entity_chunks_to_save
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner())
+                                        .insert(entity_chunk(position));
+                                    format!("Summoned new {kind}")
+                                }
+                                Err(error) => format!("Could not summon {kind}: {error}"),
+                            }
+                        }
+                        None if matches!(
+                            kind.as_str(),
+                            "minecraft:painting"
+                                | "minecraft:item_frame"
+                                | "minecraft:glow_item_frame"
+                        ) =>
+                        {
+                            // Hanging entities summon at the block
+                            // holding the position; facing/variant
+                            // come from the summon NBT when present
+                            // (vanilla defaults: painting faces
+                            // south with the first variant, frames
+                            // face down).
+                            let pos = [
+                                position[0].floor() as i32,
+                                position[1].floor() as i32,
+                                position[2].floor() as i32,
+                            ];
+                            let nbt_byte = |key: &str| -> Option<i8> {
+                                nbt.as_deref()
+                                    .and_then(|nbt| nbt.split(key).nth(1))
+                                    .and_then(|rest| {
+                                        rest.trim_start_matches([':', ' '])
+                                            .split(|c: char| !(c.is_ascii_digit() || c == '-'))
+                                            .next()
+                                    })
+                                    .and_then(|value| value.parse::<i8>().ok())
+                            };
+                            let summoned = if kind == "minecraft:painting" {
+                                let variant_id = nbt.as_deref().and_then(|nbt| {
+                                    nbt.split("variant:")
+                                        .nth(1)
+                                        .map(|rest| {
+                                            rest.trim_start_matches(['"', ' '])
+                                                .split(['"', ',', '}'])
+                                                .next()
+                                                .unwrap_or_default()
+                                                .to_owned()
+                                        })
+                                        .filter(|id| !id.is_empty())
+                                        .map(|id| {
+                                            if id.contains(':') {
+                                                id
+                                            } else {
+                                                format!("minecraft:{id}")
+                                            }
+                                        })
+                                });
+                                let variant = variant_id
+                                    .as_deref()
+                                    .and_then(|id| {
+                                        world
+                                            .resources
+                                            .painting_variants
+                                            .iter()
+                                            .find(|candidate| candidate.id == id)
+                                    })
+                                    .or_else(|| world.resources.painting_variants.first());
+                                match variant {
+                                    Some(variant) => {
+                                        let facing = (nbt_byte("facing:").unwrap_or(0) % 4)
+                                            .unsigned_abs();
+                                        world
+                                            .painting_entities
+                                            .spawn(pos, facing, variant)
+                                            .map(|_| ())
+                                    }
+                                    None => Err("no painting variants loaded".to_owned()),
+                                }
+                            } else {
+                                let facing = (nbt_byte("Facing:").unwrap_or(0) % 6)
+                                    .unsigned_abs();
+                                world
+                                    .frame_entities
+                                    .spawn(pos, facing, kind == "minecraft:glow_item_frame")
+                                    .map(|_| ())
+                            };
+                            match summoned {
+                                Ok(()) => {
                                     world
                                         .entity_chunks_to_save
                                         .lock()

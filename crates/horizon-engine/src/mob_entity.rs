@@ -3021,6 +3021,24 @@ impl MobEntityStore {
         }
     }
 
+    /// Restore a saved baby: `AgeableMob.age` negative (growth left is
+    /// `-age` ticks, mapped onto the `age_ticks` 24_000 growth point)
+    /// or `IsBaby` for the kinds that never grow.
+    pub(crate) fn restore_baby(&self, id: i32, age: i32, is_baby: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id)
+            && (age < 0 || is_baby)
+            && !mob.baby
+        {
+            mob.baby = true;
+            mob.width /= 2.0;
+            mob.height /= 2.0;
+            if age < 0 {
+                mob.age_ticks = (24_000 + i64::from(age)).clamp(0, 23_999) as u64;
+            }
+        }
+    }
+
     pub(crate) fn set_baby(&self, id: i32) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {

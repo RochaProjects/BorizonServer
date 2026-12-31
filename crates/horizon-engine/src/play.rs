@@ -2090,6 +2090,8 @@ fn load_runtime_entity_chunk(
                 fox_variant,
                 wither_invuln_ticks,
                 tags,
+                age,
+                is_baby,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
                     .ok_or_else(|| format!("mob kind {kind} lost its definition during restore"));
@@ -2156,6 +2158,7 @@ fn load_runtime_entity_chunk(
                         if !tags.is_empty() {
                             stores.mob_entities.set_tags(id, tags);
                         }
+                        stores.mob_entities.restore_baby(id, age, is_baby);
                         stores.mob_entities.set_villager_data(
                             id,
                             villager_profession,

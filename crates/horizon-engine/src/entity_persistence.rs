@@ -118,6 +118,11 @@ pub(crate) enum RestoredEntity {
         wither_invuln_ticks: i32,
         /// Vanilla entity tags (`Tags` string list).
         tags: Vec<String>,
+        /// `AgeableMob.age`: negative while a baby, counting up to 0.
+        age: i32,
+        /// `IsBaby` for the never-growing baby kinds (zombie family,
+        /// piglin, zoglin), which have no `Age`.
+        is_baby: bool,
     },
 }
 
@@ -741,6 +746,10 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                     Some(Tag::String(name)) => name.to_string().ok(),
                     _ => None,
                 },
+                age: number(tag.get("Age"))
+                    .map(|value| value.clamp(-24_000, i64::from(i32::MAX)) as i32)
+                    .unwrap_or(0),
+                is_baby: number(tag.get("IsBaby")).is_some_and(|value| value != 0),
             })
         }
     }
@@ -1001,6 +1010,28 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
         ("PersistenceRequired", Tag::Byte(i8::from(mob.persistent))),
     ] {
         put(&mut tag, key, value);
+    }
+    // `AgeableMob.age` / `IsBaby`: a baby must still be a baby after a
+    // restart. Growth here is `age_ticks` reaching 24_000, so a baby's
+    // saved age is the negative remainder. An adult clears a stale
+    // negative raw `Age` (the positive breeding cooldown is not
+    // modelled, so it is not preserved either).
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:zombie"
+            | "minecraft:husk"
+            | "minecraft:drowned"
+            | "minecraft:zombie_villager"
+            | "minecraft:zombified_piglin"
+            | "minecraft:piglin"
+            | "minecraft:zoglin"
+    ) {
+        put(&mut tag, "IsBaby", Tag::Byte(i8::from(mob.baby)));
+    } else if mob.baby {
+        let age = (mob.age_ticks as i64 - 24_000).clamp(-24_000, -1) as i32;
+        put(&mut tag, "Age", Tag::Int(age));
+    } else if raw.is_some_and(|raw| raw.get("Age").is_some()) {
+        put(&mut tag, "Age", Tag::Int(0));
     }
     if mob.kind == "minecraft:iron_golem" {
         put(
@@ -1722,6 +1753,40 @@ mod tests {
         assert!(matches!(
             decode(&saved, &nbt),
             Some(RestoredEntity::Mob { health, .. }) if health == 9.0
+        ));
+    }
+
+    #[test]
+    fn baby_age_and_is_baby_decode_from_saved_nbt() {
+        let builtin = Builtin {
+            registries: std::collections::HashMap::from([(
+                "minecraft:item".into(),
+                Ids::from_names(vec!["minecraft:air".into(), "minecraft:stone".into()]),
+            )]),
+        };
+        let nbt = SavedNbtContext::new(&builtin, &Dynamic::default());
+        let saved = |kind: &str, extra: (&str, Tag)| {
+            Tag::compound([
+                ("id", Tag::String(kind.into())),
+                ("UUID", uuid_tag(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10)),
+                (
+                    "Pos",
+                    Tag::List(
+                        [1.5f64, 64.0, -2.5]
+                            .map(|v| Tag::Double(v.to_bits()))
+                            .into(),
+                    ),
+                ),
+                extra,
+            ])
+        };
+        assert!(matches!(
+            decode(&saved("minecraft:cow", ("Age", Tag::Int(-12_000))), &nbt),
+            Some(RestoredEntity::Mob { age: -12_000, .. })
+        ));
+        assert!(matches!(
+            decode(&saved("minecraft:zombie", ("IsBaby", Tag::Byte(1))), &nbt),
+            Some(RestoredEntity::Mob { is_baby: true, .. })
         ));
     }
 

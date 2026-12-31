@@ -3119,7 +3119,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, execute, tag, damage, random, locate, spawnpoint, rotate, tellraw, playsound, stopsound, particle, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, execute, tag, damage, random, locate, spawnpoint, rotate, tellraw, playsound, stopsound, particle, attribute, spreadplayers, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -6522,6 +6522,308 @@ impl PlayServer {
                         }
                     }
                     None => "Unknown or incomplete command: /particle".to_string(),
+                }
+            }
+            "attribute" => {
+                // Console form mirrors in-game /attribute for mob
+                // targets (player attributes live in the session).
+                match (args.get(1).copied(), args.get(2).copied(), args.get(3).copied()) {
+                    (Some(target), Some(attribute), Some(action))
+                        if matches!(action, "get" | "base" | "modifier") =>
+                    {
+                        let attribute = if attribute.contains(':') {
+                            attribute.to_string()
+                        } else {
+                            format!("minecraft:{attribute}")
+                        };
+                        let mob = resolve_mob_selector(world, world.spawn, target)
+                            .into_iter()
+                            .next();
+                        match (action, mob) {
+                            ("get", Some(mob)) => {
+                                match mob_attribute_value(world, &mob, &attribute) {
+                                    Some(value) => {
+                                        let scale = args
+                                            .get(4)
+                                            .and_then(|value| value.parse::<f64>().ok())
+                                            .unwrap_or(1.0);
+                                        format!(
+                                            "Value of attribute {attribute} for {} is {}",
+                                            mob.kind,
+                                            value * scale
+                                        )
+                                    }
+                                    None => {
+                                        "No entity was found or unknown attribute".to_string()
+                                    }
+                                }
+                            }
+                            ("base", Some(mob)) => match args.get(4).copied() {
+                                Some("get") => {
+                                    let base = mob
+                                        .attribute_bases
+                                        .iter()
+                                        .find(|(name, _)| name == &attribute)
+                                        .map(|(_, value)| *value)
+                                        .or_else(|| {
+                                            if attribute == "minecraft:max_health" {
+                                                Some(f64::from(mob.max_health))
+                                            } else {
+                                                world.resources.entity_attribute_default(
+                                                    &mob.kind,
+                                                    &attribute,
+                                                )
+                                            }
+                                        });
+                                    match base {
+                                        Some(value) => format!(
+                                            "Base value of attribute {attribute} for {} is {value}",
+                                            mob.kind
+                                        ),
+                                        None => {
+                                            "No entity was found or unknown attribute"
+                                                .to_string()
+                                        }
+                                    }
+                                }
+                                Some("set") => {
+                                    match args
+                                        .get(5)
+                                        .and_then(|value| value.parse::<f64>().ok())
+                                        .filter(|value| value.is_finite())
+                                    {
+                                        Some(value) => {
+                                            if attribute == "minecraft:max_health" && value > 0.0
+                                            {
+                                                world
+                                                    .mob_entities
+                                                    .set_max_health(mob.id, value as f32);
+                                            }
+                                            world.mob_entities.set_attribute_base(
+                                                mob.id,
+                                                &attribute,
+                                                value,
+                                            );
+                                            format!(
+                                                "Set base value of attribute {attribute} for {} to {value}",
+                                                mob.kind
+                                            )
+                                        }
+                                        None => {
+                                            "Unknown or incomplete command: /attribute"
+                                                .to_string()
+                                        }
+                                    }
+                                }
+                                _ => "Unknown or incomplete command: /attribute".to_string(),
+                            },
+                            ("modifier", Some(mob)) => match args.get(4).copied() {
+                                Some("add") => {
+                                    match (
+                                        args.get(5).copied(),
+                                        args.get(6)
+                                            .and_then(|value| value.parse::<f64>().ok()),
+                                        args.get(7).copied(),
+                                    ) {
+                                        (
+                                            Some(id),
+                                            Some(amount),
+                                            Some(
+                                                operation @ ("add_value"
+                                                | "add_multiplied_base"
+                                                | "add_multiplied_total"),
+                                            ),
+                                        ) if amount.is_finite() => {
+                                            if world.mob_entities.add_attribute_modifier(
+                                                mob.id,
+                                                &attribute,
+                                                id,
+                                                amount,
+                                                operation,
+                                            ) {
+                                                format!(
+                                                    "Added modifier {id} to attribute {attribute} for {}",
+                                                    mob.kind
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Modifier {id} already exists on attribute {attribute}"
+                                                )
+                                            }
+                                        }
+                                        _ => {
+                                            "Unknown or incomplete command: /attribute"
+                                                .to_string()
+                                        }
+                                    }
+                                }
+                                Some("remove") => match args.get(5).copied() {
+                                    Some(id) => {
+                                        if world.mob_entities.remove_attribute_modifier(
+                                            mob.id,
+                                            &attribute,
+                                            id,
+                                        ) {
+                                            format!(
+                                                "Removed modifier {id} from attribute {attribute} for {}",
+                                                mob.kind
+                                            )
+                                        } else {
+                                            format!(
+                                                "Modifier {id} does not exist on attribute {attribute}"
+                                            )
+                                        }
+                                    }
+                                    None => {
+                                        "Unknown or incomplete command: /attribute".to_string()
+                                    }
+                                },
+                                Some("value") if args.get(5).copied() == Some("get") => {
+                                    match args.get(6).copied() {
+                                        Some(id) => {
+                                            match mob.attribute_modifiers.iter().find(
+                                                |(name, modifier_id, _, _)| {
+                                                    name == &attribute && modifier_id == id
+                                                },
+                                            ) {
+                                                Some((_, _, amount, _)) => {
+                                                    let scale = args
+                                                        .get(7)
+                                                        .and_then(|value| {
+                                                            value.parse::<f64>().ok()
+                                                        })
+                                                        .unwrap_or(1.0);
+                                                    format!(
+                                                        "Value of modifier {id} on attribute {attribute} for {} is {}",
+                                                        mob.kind,
+                                                        amount * scale
+                                                    )
+                                                }
+                                                None => format!(
+                                                    "Modifier {id} does not exist on attribute {attribute}"
+                                                ),
+                                            }
+                                        }
+                                        None => {
+                                            "Unknown or incomplete command: /attribute"
+                                                .to_string()
+                                        }
+                                    }
+                                }
+                                _ => "Unknown or incomplete command: /attribute".to_string(),
+                            },
+                            _ => "No entity was found or unknown attribute".to_string(),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /attribute".to_string(),
+                }
+            }
+            "spreadplayers" => {
+                // Console form mirrors in-game /spreadplayers <x>
+                // <z> <spreadDistance> <maxRange> [under
+                // <maxHeight>] <targets>, players and mobs.
+                let coords: Option<Vec<f64>> = args
+                    .get(1..5)
+                    .map(|words| words.iter().map(|arg| arg.parse().ok()).collect())
+                    .unwrap_or_default();
+                let (target_arg, max_height) = if args.get(5).copied() == Some("under") {
+                    (
+                        args.get(7).copied(),
+                        args.get(6).and_then(|v| v.parse::<f64>().ok()),
+                    )
+                } else {
+                    (args.get(5).copied(), None)
+                };
+                match (coords, target_arg) {
+                    (Some(coords), Some(target)) if coords.len() == 4 => {
+                        let players: Vec<BroadcastedPlayer> = match target {
+                            "@a" | "@p" | "@r" => world.player_broadcast.all(),
+                            name if name.starts_with('@') => Vec::new(),
+                            name => find(name).into_iter().collect(),
+                        };
+                        let mobs = resolve_mob_selector(world, world.spawn, target);
+                        if players.is_empty() && mobs.is_empty() {
+                            "No entity was found".to_string()
+                        } else {
+                            let spread = coords[2].max(0.0);
+                            let range = coords[3].max(1.0);
+                            let mut placed: Vec<[f64; 3]> = Vec::new();
+                            let mut pick_spot = |placed: &Vec<[f64; 3]>| -> [f64; 3] {
+                                let mut chosen = None;
+                                for _ in 0..32 {
+                                    let (roll_x, roll_z) = {
+                                        let mut random = world
+                                            .loot_random
+                                            .lock()
+                                            .unwrap_or_else(|error| error.into_inner());
+                                        (random.next_double(), random.next_double())
+                                    };
+                                    let x = coords[0] + (roll_x * 2.0 - 1.0) * range;
+                                    let z = coords[1] + (roll_z * 2.0 - 1.0) * range;
+                                    if placed.iter().all(|other| {
+                                        (other[0] - x).powi(2) + (other[2] - z).powi(2)
+                                            >= spread * spread
+                                    }) {
+                                        chosen = Some([x, z]);
+                                        break;
+                                    }
+                                    chosen.get_or_insert([x, z]);
+                                }
+                                let [x, z] = chosen.unwrap_or([coords[0], coords[1]]);
+                                let surface_y = {
+                                    let runtime = world
+                                        .runtime
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    runtime
+                                        .dimension("minecraft:overworld")
+                                        .and_then(|dimension| {
+                                            let resident = dimension.resident();
+                                            let bx = x.floor() as i32;
+                                            let bz = z.floor() as i32;
+                                            if !resident
+                                                .level()
+                                                .is_loaded(BlockPos::new(bx, 64, bz))
+                                            {
+                                                return None;
+                                            }
+                                            (0..=320).rev().find_map(|y| {
+                                                let pos = BlockPos::new(bx, y, bz);
+                                                let state = world
+                                                    .resources
+                                                    .registry
+                                                    .state(resident.level().block_state(pos))?;
+                                                (state.name != "minecraft:air"
+                                                    && state.name != "minecraft:cave_air")
+                                                    .then_some(f64::from(y) + 1.0)
+                                            })
+                                        })
+                                };
+                                [x, surface_y.unwrap_or(world.spawn[1] + 16.0), z]
+                            };
+                            for target_player in &players {
+                                let position = pick_spot(&placed);
+                                if max_height.is_some_and(|max| position[1] > max) {
+                                    continue;
+                                }
+                                placed.push(position);
+                                world.player_broadcast.queue_action(
+                                    target_player.entity_id,
+                                    PendingPlayerAction::Teleport(position),
+                                );
+                            }
+                            for mob in &mobs {
+                                let position = pick_spot(&placed);
+                                if max_height.is_some_and(|max| position[1] > max) {
+                                    continue;
+                                }
+                                placed.push(position);
+                                world.mob_entities.teleport(mob.id, position);
+                            }
+                            format!("Spread {} entities", placed.len())
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /spreadplayers".to_string(),
                 }
             }
             _ => format!("Unknown command: {line}"),

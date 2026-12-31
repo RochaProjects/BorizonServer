@@ -7,7 +7,11 @@
 
 use crate::entity_ids::EntityIdAllocator;
 use horizon_protocol::item::Stack;
-use std::{collections::HashMap, sync::Mutex, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+    time::SystemTime,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ProjectileEntity {
@@ -56,6 +60,10 @@ pub(crate) struct ProjectileEntity {
     /// `AbstractArrow.pickup`: Multishot side arrows are intangible
     /// (never picked up).
     pub(crate) pickup_allowed: bool,
+    /// `Projectile.Owner` UUID, kept across a save/restore so the
+    /// owner entity id can be re-resolved when the owner is back;
+    /// `owner_id` alone does not survive a restart.
+    pub(crate) owner_uuid: Option<u128>,
 }
 
 /// Vanilla arrows despawn after a minute stuck in the ground; flying ones
@@ -154,9 +162,34 @@ impl ProjectileEntityStore {
                 returning: false,
                 hooked_id: None,
                 pickup_allowed: true,
+                owner_uuid: None,
             },
         );
         Ok(id)
+    }
+
+    /// A projectile read back from its entity chunk; the saved UUID
+    /// is kept, the entity id is fresh.
+    pub(crate) fn restore(&self, mut projectile: ProjectileEntity) -> Result<i32, String> {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let id = self.entity_ids.allocate()?;
+        projectile.id = id;
+        projectile.previous_position = projectile.position;
+        store.projectiles.insert(id, projectile);
+        Ok(id)
+    }
+
+    /// Re-resolve the owner entity id from the saved owner UUID.
+    pub(crate) fn set_owner(&self, id: i32, owner_id: i32) {
+        if let Some(projectile) = self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .projectiles
+            .get_mut(&id)
+        {
+            projectile.owner_id = owner_id;
+        }
     }
 
     pub(crate) fn all(&self) -> Vec<ProjectileEntity> {
@@ -274,6 +307,24 @@ impl ProjectileEntityStore {
             .projectiles
             .remove(&id)
             .is_some()
+    }
+
+    /// Remove entities after their chunks were durably written and parked.
+    pub(crate) fn remove_chunks(&self, chunks: &HashSet<(i32, i32)>) {
+        if chunks.is_empty() {
+            return;
+        }
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .projectiles
+            .retain(|_, projectile| {
+                let chunk = (
+                    (projectile.position[0].floor() as i32).div_euclid(16),
+                    (projectile.position[2].floor() as i32).div_euclid(16),
+                );
+                !chunks.contains(&chunk)
+            });
     }
 
     /// Advance projectiles once. Arrow physics: gravity 0.05, drag 0.99.

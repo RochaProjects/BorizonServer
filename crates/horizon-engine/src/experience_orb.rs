@@ -203,6 +203,15 @@ impl ExperienceOrbStore {
         result
     }
 
+    pub(crate) fn remove(&self, id: i32) -> bool {
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .orbs
+            .remove(&id)
+            .is_some()
+    }
+
     /// Remove entities after their chunks were durably written and parked.
     pub(crate) fn remove_chunks(&self, chunks: &HashSet<(i32, i32)>) {
         if chunks.is_empty() {

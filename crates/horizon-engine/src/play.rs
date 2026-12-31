@@ -357,6 +357,11 @@ struct PlayEntityChunkStores<'a> {
     experience_orbs: &'a ExperienceOrbStore,
     mob_entities: &'a MobEntityStore,
     frame_entities: &'a FrameEntityStore,
+    projectile_entities: &'a ProjectileEntityStore,
+    /// Owner UUID resolution at save time (player owners).
+    player_broadcast: &'a PlayerBroadcast,
+    loyalty_enchantment_id: Option<i32>,
+    channeling_enchantment_id: Option<i32>,
     loaded_entity_chunks: &'a Mutex<HashSet<ChunkPos>>,
     entity_chunks_to_save: &'a Mutex<HashSet<ChunkPos>>,
     preserved_entities: &'a Mutex<HashMap<ChunkPos, Vec<Tag>>>,
@@ -1732,12 +1737,19 @@ fn save_runtime_entity_chunks_for(
     let all_orbs = stores.experience_orbs.all();
     let all_mobs = stores.mob_entities.all();
     let all_frames = stores.frame_entities.all();
+    let all_projectiles: Vec<_> = stores
+        .projectile_entities
+        .all()
+        .into_iter()
+        .filter(|projectile| entity_persistence::projectile_persists(&projectile.kind))
+        .collect();
     let live_uuids = all_items
         .iter()
         .map(|item| item.uuid)
         .chain(all_orbs.iter().map(|orb| orb.uuid))
         .chain(all_mobs.iter().map(|mob| mob.uuid))
         .chain(all_frames.iter().map(|frame| frame.uuid))
+        .chain(all_projectiles.iter().map(|projectile| projectile.uuid))
         .collect::<HashSet<_>>();
     let items = all_items
         .iter()
@@ -1761,6 +1773,12 @@ fn save_runtime_entity_chunks_for(
         .iter()
         .filter(|frame| {
             selected_chunks.is_none_or(|chunks| chunks.contains(&entity_chunk(frame.center())))
+        })
+        .collect::<Vec<_>>();
+    let projectiles = all_projectiles
+        .iter()
+        .filter(|projectile| {
+            selected_chunks.is_none_or(|chunks| chunks.contains(&entity_chunk(projectile.position)))
         })
         .collect::<Vec<_>>();
     let mut by_chunk = HashMap::<ChunkPos, Vec<Tag>>::new();
@@ -1806,6 +1824,32 @@ fn save_runtime_entity_chunks_for(
                 frame,
                 raw.get(&frame.uuid),
                 &stores.saved_item_nbt,
+            )?);
+    }
+    for projectile in &projectiles {
+        let chunk = entity_chunk(projectile.position);
+        // `Projectile.Owner`: resolve the live owner entity (player
+        // or mob) to its UUID; the id alone does not survive restart.
+        let owner_uuid = stores
+            .player_broadcast
+            .all()
+            .into_iter()
+            .find(|player| player.entity_id == projectile.owner_id)
+            .map(|player| player.uuid)
+            .or_else(|| {
+                all_mobs
+                    .iter()
+                    .find(|mob| mob.id == projectile.owner_id)
+                    .map(|mob| mob.uuid)
+            });
+        by_chunk
+            .entry(chunk)
+            .or_default()
+            .push(entity_persistence::encode_projectile(
+                projectile,
+                raw.get(&projectile.uuid),
+                &stores.saved_item_nbt,
+                owner_uuid,
             )?);
     }
     drop(raw);
@@ -1862,6 +1906,11 @@ fn save_runtime_entity_chunks_for(
         .chain(all_orbs.iter().map(|orb| entity_chunk(orb.position)))
         .chain(all_mobs.iter().map(|mob| entity_chunk(mob.position)))
         .chain(all_frames.iter().map(|frame| entity_chunk(frame.center())))
+        .chain(
+            all_projectiles
+                .iter()
+                .map(|projectile| entity_chunk(projectile.position)),
+        )
         .chain(
             stores
                 .preserved_entities
@@ -2139,6 +2188,79 @@ fn load_runtime_entity_chunk(
                 }
                 Err(_) => preserved.push(tag),
             },
+            Some(RestoredEntity::Projectile {
+                kind,
+                uuid,
+                position,
+                velocity,
+                yaw,
+                pitch,
+                damage,
+                in_ground,
+                pickup_allowed,
+                age_ticks,
+                owner_uuid,
+                item,
+                dealt_damage,
+            }) => {
+                let trident = kind == "minecraft:trident";
+                let restored = crate::projectile_entity::ProjectileEntity {
+                    id: 0,
+                    uuid,
+                    kind,
+                    position,
+                    previous_position: position,
+                    velocity,
+                    yaw,
+                    pitch,
+                    damage,
+                    effect: None,
+                    // Re-resolved from owner_uuid by the tick once
+                    // the owner is present.
+                    owner_id: -1,
+                    age_ticks,
+                    in_ground,
+                    activate_at_age: 0,
+                    life_ticks: 1200,
+                    loyalty: 0,
+                    channeling: false,
+                    from_crossbow: false,
+                    return_stack: None,
+                    dealt_damage,
+                    in_ground_time: 0,
+                    no_physics: false,
+                    returning: false,
+                    hooked_id: None,
+                    pickup_allowed,
+                    owner_uuid,
+                };
+                match stores.projectile_entities.restore(restored) {
+                    Ok(id) => {
+                        if trident {
+                            if let Some(stack) = item {
+                                let loyalty = PlayerInventory::stack_enchantment_level(
+                                    &stack,
+                                    stores.loyalty_enchantment_id,
+                                );
+                                let channeling = PlayerInventory::stack_enchantment_level(
+                                    &stack,
+                                    stores.channeling_enchantment_id,
+                                ) > 0;
+                                stores
+                                    .projectile_entities
+                                    .attach_trident(id, loyalty, channeling, stack);
+                            }
+                        }
+                        stores
+                            .raw_entity_tags
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(uuid, tag);
+                        has_saved_entities = true;
+                    }
+                    Err(_) => preserved.push(tag),
+                }
+            }
             None => preserved.push(tag),
         }
     }
@@ -2278,6 +2400,7 @@ fn unload_parked_entity_chunks(stores: &PlayEntityChunkStores<'_>, chunks: &Hash
     stores.experience_orbs.remove_chunks(&coordinates);
     stores.mob_entities.remove_chunks(&coordinates);
     stores.frame_entities.remove_chunks(&coordinates);
+    stores.projectile_entities.remove_chunks(&coordinates);
     stores
         .loaded_entity_chunks
         .lock()
@@ -2306,6 +2429,13 @@ fn unload_parked_entity_chunks(stores: &PlayEntityChunkStores<'_>, chunks: &Hash
                 .all()
                 .into_iter()
                 .map(|frame| frame.uuid),
+        )
+        .chain(
+            stores
+                .projectile_entities
+                .all()
+                .into_iter()
+                .map(|projectile| projectile.uuid),
         )
         .collect::<HashSet<_>>();
     let preserved = stores
@@ -3198,7 +3328,7 @@ impl PlayServer {
                         let current = runtime.game_rules().get(rule);
                         let immediate = (rule == "immediate_respawn")
                             .then(|| runtime.game_rules().bool("immediate_respawn"));
-                        drop(runtime);
+        drop(runtime);
                         if let Some(on) = immediate {
                             for other in world.player_broadcast.all() {
                                 world.player_broadcast.queue_action(
@@ -3248,8 +3378,41 @@ impl PlayServer {
                     Some(target) => find(target).into_iter().collect(),
                     None => Vec::new(),
                 };
-                if targets.is_empty() {
+                // `@e[...]` from the console also kills mobs and aux
+                // entities (projectiles, items, orbs, frames), same
+                // grammar as in game; the console source sits at the
+                // origin for distance filters.
+                let mut killed_extra = 0usize;
+                if let Some(target) = args.get(1).copied()
+                    && parse_selector(target)
+                        .is_some_and(|selector| matches!(selector.base, 'e' | 'n'))
+                {
+                    for mob in resolve_mob_selector(world, [0.0, 0.0, 0.0], target) {
+                        if world.mob_entities.remove(mob.id) {
+                            killed_extra += 1;
+                            world
+                                .entity_chunks_to_save
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .insert(entity_chunk(mob.position));
+                            let _ = world.publish_entity_status(mob.id, mob.position, 3);
+                        }
+                    }
+                    for entity in resolve_aux_selector(world, [0.0, 0.0, 0.0], target) {
+                        if remove_aux_entity(world, &entity) {
+                            killed_extra += 1;
+                            world
+                                .entity_chunks_to_save
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .insert(entity_chunk(entity.position));
+                        }
+                    }
+                }
+                if targets.is_empty() && killed_extra == 0 {
                     "No entity was found".to_string()
+                } else if targets.is_empty() {
+                    format!("Killed {killed_extra} entities")
                 } else {
                     for target in &targets {
                         world.player_broadcast.queue_attack(
@@ -11112,6 +11275,33 @@ impl PlayServer {
                 crate::mob_entity::BeamOutcome::Idle => {}
             }
         }
+        // Restored projectiles carry only the owner UUID; re-resolve
+        // the owner entity id once that player/mob is present, so
+        // hit exclusion and Loyalty return work after a restart.
+        {
+            let unresolved: Vec<_> = world
+                .projectile_entities
+                .all()
+                .into_iter()
+                .filter(|projectile| projectile.owner_id < 0 && projectile.owner_uuid.is_some())
+                .collect();
+            if !unresolved.is_empty() {
+                let players = world.player_broadcast.all();
+                let mobs = world.mob_entities.all();
+                for projectile in unresolved {
+                    let owner = projectile.owner_uuid.and_then(|uuid| {
+                        players
+                            .iter()
+                            .find(|player| player.uuid == uuid)
+                            .map(|player| player.entity_id)
+                            .or_else(|| mobs.iter().find(|mob| mob.uuid == uuid).map(|mob| mob.id))
+                    });
+                    if let Some(owner_id) = owner {
+                        world.projectile_entities.set_owner(projectile.id, owner_id);
+                    }
+                }
+            }
+        }
         // Shulker bullets home toward the nearest target.
         for projectile in world.projectile_entities.all() {
             if projectile.kind != "minecraft:shulker_bullet" {
@@ -11326,7 +11516,16 @@ impl PlayServer {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
                         let pos = BlockPos::new(cell.x + dx, cell.y + dy, cell.z + dz);
-                        if block_name_at(world, pos).as_deref() == Some("minecraft:target") {
+                        // Read through the resident level directly:
+                        // `block_name_at` locks `world.runtime`, which
+                        // this tick already holds (self-deadlock).
+                        let is_target = resident.level().is_loaded(pos)
+                            && world
+                                .resources
+                                .registry
+                                .state(resident.level().block_state(pos))
+                                .is_some_and(|block| block.name == "minecraft:target");
+                        if is_target {
                             target_cell = Some(pos);
                         }
                     }
@@ -15246,6 +15445,10 @@ impl PreparedPlayWorld {
             experience_orbs: &self.experience_orbs,
             mob_entities: &self.mob_entities,
             frame_entities: &self.frame_entities,
+            projectile_entities: &self.projectile_entities,
+            player_broadcast: &self.player_broadcast,
+            loyalty_enchantment_id: self.resources.loyalty_enchantment_id,
+            channeling_enchantment_id: self.resources.channeling_enchantment_id,
             loaded_entity_chunks: &self.loaded_entity_chunks,
             entity_chunks_to_save: &self.entity_chunks_to_save,
             preserved_entities: &self.preserved_entities,
@@ -25483,6 +25686,155 @@ fn resolve_mob_selector(
     mobs
 }
 
+/// Non-mob, non-player entities a vanilla `@e` also selects:
+/// projectiles, dropped items, experience orbs and item frames.
+/// Each carries its vanilla entity-type name so `type=` filters work
+/// the same as for mobs. These stores hold no custom name, so a
+/// `name=` filter matches none of them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuxEntityKind {
+    Projectile,
+    Item,
+    Orb,
+    Frame,
+}
+
+struct AuxEntityRef {
+    id: i32,
+    kind: AuxEntityKind,
+    position: [f64; 3],
+}
+
+fn resolve_aux_selector(
+    world: &PreparedPlayWorld,
+    executor_position: [f64; 3],
+    arg: &str,
+) -> Vec<AuxEntityRef> {
+    let Some(selector) = parse_selector(arg) else {
+        return Vec::new();
+    };
+    if !matches!(selector.base, 'e' | 'n') || selector.name_filter.is_some() {
+        return Vec::new();
+    }
+    let center = [
+        selector.center[0].unwrap_or(executor_position[0]),
+        selector.center[1].unwrap_or(executor_position[1]),
+        selector.center[2].unwrap_or(executor_position[2]),
+    ];
+    let tags = selector.tag_filter.as_ref().map(|_| {
+        world
+            .entity_tags
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    });
+    let mut candidates: Vec<(i32, AuxEntityKind, String, [f64; 3])> = Vec::new();
+    for projectile in world.projectile_entities.all() {
+        candidates.push((
+            projectile.id,
+            AuxEntityKind::Projectile,
+            projectile.kind,
+            projectile.position,
+        ));
+    }
+    for item in world.item_entities.all() {
+        candidates.push((
+            item.id,
+            AuxEntityKind::Item,
+            "minecraft:item".to_string(),
+            item.position,
+        ));
+    }
+    for orb in world.experience_orbs.all() {
+        candidates.push((
+            orb.id,
+            AuxEntityKind::Orb,
+            "minecraft:experience_orb".to_string(),
+            orb.position,
+        ));
+    }
+    for frame in world.frame_entities.all() {
+        candidates.push((
+            frame.id,
+            AuxEntityKind::Frame,
+            if frame.glow {
+                "minecraft:glow_item_frame".to_string()
+            } else {
+                "minecraft:item_frame".to_string()
+            },
+            [
+                f64::from(frame.pos[0]) + 0.5,
+                f64::from(frame.pos[1]) + 0.5,
+                f64::from(frame.pos[2]) + 0.5,
+            ],
+        ));
+    }
+    let mut matched: Vec<AuxEntityRef> = candidates
+        .into_iter()
+        .filter(|(id, _, kind, position)| {
+            selector
+                .type_filter
+                .as_deref()
+                .is_none_or(|want| (want == kind) != selector.type_negated)
+                && selector.tag_filter.as_deref().is_none_or(|tag| {
+                    tags.as_ref().is_some_and(|tags| {
+                        tags.get(id)
+                            .is_some_and(|held| held.iter().any(|t| t == tag))
+                    }) != selector.tag_negated
+                })
+                && {
+                    let distance = (0..3)
+                        .map(|axis| (position[axis] - center[axis]).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    selector.distance_min.is_none_or(|min| distance >= min)
+                        && selector.distance_max.is_none_or(|max| distance <= max)
+                }
+        })
+        .map(|(id, kind, _, position)| AuxEntityRef { id, kind, position })
+        .collect();
+    match selector.sort {
+        "nearest" => matched.sort_by(|a, b| {
+            let da = (0..3)
+                .map(|axis| (a.position[axis] - center[axis]).powi(2))
+                .sum::<f64>();
+            let db = (0..3)
+                .map(|axis| (b.position[axis] - center[axis]).powi(2))
+                .sum::<f64>();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        }),
+        "furthest" => matched.sort_by(|a, b| {
+            let da = (0..3)
+                .map(|axis| (a.position[axis] - center[axis]).powi(2))
+                .sum::<f64>();
+            let db = (0..3)
+                .map(|axis| (b.position[axis] - center[axis]).powi(2))
+                .sum::<f64>();
+            db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+        }),
+        _ => {}
+    }
+    let limit = selector
+        .limit
+        .or(if selector.base == 'n' { Some(1) } else { None });
+    if let Some(limit) = limit {
+        matched.truncate(limit);
+    }
+    matched
+}
+
+/// Remove one aux entity from its store; returns whether it existed.
+/// The caller marks the entity chunk for saving so the removal
+/// persists instead of the saved copy resurrecting it.
+fn remove_aux_entity(world: &PreparedPlayWorld, entity: &AuxEntityRef) -> bool {
+    match entity.kind {
+        AuxEntityKind::Projectile => world.projectile_entities.remove(entity.id),
+        AuxEntityKind::Item => world.item_entities.remove(entity.id),
+        AuxEntityKind::Orb => world.experience_orbs.remove(entity.id),
+        AuxEntityKind::Frame => world.frame_entities.remove(entity.id).is_some(),
+    }
+}
+
 fn resolve_player_selector(
     world: &PreparedPlayWorld,
     player: &PlayerSession,
@@ -28552,9 +28904,14 @@ fn handle_chat_command(
                                 "@e" => world.is_some_and(|world| {
                                     !world.player_broadcast.all().is_empty()
                                         || !world.mob_entities.all().is_empty()
+                                        || !world.projectile_entities.all().is_empty()
+                                        || !world.item_entities.all().is_empty()
+                                        || !world.experience_orbs.all().is_empty()
+                                        || !world.frame_entities.all().is_empty()
                                 }),
                                 name if name.starts_with('@') => world.is_some_and(|world| {
                                     !resolve_mob_selector(world, position, name).is_empty()
+                                        || !resolve_aux_selector(world, position, name).is_empty()
                                         || resolve_player_selector(world, player, name)
                                             .is_some_and(|players| !players.is_empty())
                                 }),
@@ -29425,6 +29782,24 @@ fn handle_chat_command(
                                         &mob.equipment_drops(),
                                         &mob.chest_item_drops(),
                                     );
+                                }
+                            }
+                        }
+                        // Aux entities (projectiles, items, orbs,
+                        // frames): vanilla `@e` selects them too.
+                        if let Some(selector) = &selector
+                            && matches!(selector.base, 'e' | 'n')
+                        {
+                            for entity in
+                                resolve_aux_selector(world, player.position, target)
+                            {
+                                if remove_aux_entity(world, &entity) {
+                                    killed += 1;
+                                    world
+                                        .entity_chunks_to_save
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner())
+                                        .insert(entity_chunk(entity.position));
                                 }
                             }
                         }
@@ -57401,12 +57776,18 @@ mod tests {
         ]));
         let mobs = MobEntityStore::default();
         let frames = FrameEntityStore::default();
+        let projectiles = ProjectileEntityStore::default();
+        let broadcast = PlayerBroadcast::default();
         let stores = PlayEntityChunkStores {
             saved_item_nbt: &saved_item_nbt,
             item_entities: &items,
             experience_orbs: &orbs,
             mob_entities: &mobs,
             frame_entities: &frames,
+            projectile_entities: &projectiles,
+            player_broadcast: &broadcast,
+            loyalty_enchantment_id: None,
+            channeling_enchantment_id: None,
             loaded_entity_chunks: &loaded,
             entity_chunks_to_save: &dirty,
             preserved_entities: &preserved,

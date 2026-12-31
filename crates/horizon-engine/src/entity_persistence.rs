@@ -6,7 +6,7 @@
 
 use crate::{
     experience_orb::ExperienceOrb, frame_entity::ItemFrameEntity, item_entity::DroppedItem,
-    mob_entity::MobEntity,
+    mob_entity::MobEntity, projectile_entity::ProjectileEntity,
 };
 use horizon_protocol::item::SavedNbtContext;
 use horizon_world::nbt::Tag;
@@ -42,6 +42,26 @@ pub(crate) enum RestoredEntity {
         fixed: bool,
         invisible: bool,
         custom_name: Option<String>,
+    },
+    /// A simulated projectile (`AbstractArrow` / thrown / hurting
+    /// families the PLAY tick models). Bobbers, fangs, fireworks and
+    /// thrown potions are not restored: their live state (hooked
+    /// entity, warmup, flight life, potion contents) is not carried
+    /// by the projectile model, so a saved one stays opaque.
+    Projectile {
+        kind: String,
+        uuid: u128,
+        position: [f64; 3],
+        velocity: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+        damage: f32,
+        in_ground: bool,
+        pickup_allowed: bool,
+        age_ticks: u64,
+        owner_uuid: Option<u128>,
+        item: Option<horizon_protocol::item::Stack>,
+        dealt_damage: bool,
     },
     /// A living kind with a definition in `mob_entity`; every other living
     /// kind stays an opaque preserved compound until its slice lands.
@@ -372,6 +392,49 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                     }
                     _ => None,
                 },
+            })
+        }
+        "minecraft:arrow"
+        | "minecraft:spectral_arrow"
+        | "minecraft:trident"
+        | "minecraft:snowball"
+        | "minecraft:egg"
+        | "minecraft:ender_pearl"
+        | "minecraft:experience_bottle"
+        | "minecraft:wind_charge"
+        | "minecraft:small_fireball"
+        | "minecraft:fireball"
+        | "minecraft:wither_skull"
+        | "minecraft:dragon_fireball"
+        | "minecraft:shulker_bullet"
+        | "minecraft:llama_spit" => {
+            let (yaw, pitch) = rotation(tag.get("Rotation"));
+            Some(RestoredEntity::Projectile {
+                kind: kind.clone(),
+                uuid,
+                position,
+                velocity,
+                yaw,
+                pitch,
+                // `AbstractArrow.damage`; absent on thrown kinds,
+                // whose hit damage the tick tables own. A vanilla
+                // arrow's base damage (2.0) is not the live model's
+                // flat hit damage, so a restored vanilla arrow hits
+                // softer than a freshly shot one.
+                damage: float_value(tag.get("damage")).unwrap_or(0.0),
+                in_ground: number(tag.get("inGround")).is_some_and(|value| value != 0),
+                // Pickup byte: 1 ALLOWED; 0 DISALLOWED and 2
+                // CREATIVE_ONLY both read as not pickup-allowed.
+                pickup_allowed: number(tag.get("pickup")).is_none_or(|value| value == 1),
+                age_ticks: number(tag.get("life"))
+                    .map(|value| value.clamp(0, i64::from(i16::MAX)) as u64)
+                    .unwrap_or(0),
+                owner_uuid: uuid_from_tag(tag.get("Owner")),
+                item: tag
+                    .get("item")
+                    .and_then(|item| nbt.read(item).ok())
+                    .filter(|stack| stack.count > 0),
+                dealt_damage: number(tag.get("dealtDamage")).is_some_and(|value| value != 0),
             })
         }
         _ => {
@@ -731,6 +794,89 @@ pub(crate) fn encode_frame(
             .write(item)
             .map_err(|error| format!("encode saved item frame {} stack: {error}", frame.id))?;
         put(&mut tag, "Item", stack);
+    }
+    Ok(tag)
+}
+
+/// Whether the save sweep writes this projectile kind (the decode
+/// set above); bobbers, fangs, fireworks and thrown potions stay
+/// session-only, as their live state is not in the model.
+pub(crate) fn projectile_persists(kind: &str) -> bool {
+    matches!(
+        kind,
+        "minecraft:arrow"
+            | "minecraft:spectral_arrow"
+            | "minecraft:trident"
+            | "minecraft:snowball"
+            | "minecraft:egg"
+            | "minecraft:ender_pearl"
+            | "minecraft:experience_bottle"
+            | "minecraft:wind_charge"
+            | "minecraft:small_fireball"
+            | "minecraft:fireball"
+            | "minecraft:wither_skull"
+            | "minecraft:dragon_fireball"
+            | "minecraft:shulker_bullet"
+            | "minecraft:llama_spit"
+    )
+}
+
+/// `Projectile` + `AbstractArrow.addAdditionalSaveData` over the
+/// preserved compound: modeled fields win, everything else the save
+/// carried (weapon, SoundEvent, inBlockState, potion data) rides
+/// along. `owner_uuid` is resolved by the caller from the live
+/// owner entity; the trident's stack is its `item`.
+pub(crate) fn encode_projectile(
+    projectile: &ProjectileEntity,
+    raw: Option<&Tag>,
+    nbt: &SavedNbtContext,
+    owner_uuid: Option<u128>,
+) -> Result<Tag, String> {
+    let mut tag = base_tag(
+        &projectile.kind,
+        projectile.uuid,
+        projectile.position,
+        projectile.velocity,
+        projectile.in_ground,
+        raw,
+    );
+    for (key, value) in [
+        (
+            "Rotation",
+            Tag::List(vec![
+                Tag::Float(projectile.yaw.to_bits()),
+                Tag::Float(projectile.pitch.to_bits()),
+            ]),
+        ),
+        (
+            "life",
+            Tag::Short(projectile.age_ticks.min(i16::MAX as u64) as i16),
+        ),
+        ("inGround", Tag::Byte(i8::from(projectile.in_ground))),
+        (
+            "pickup",
+            Tag::Byte(if projectile.pickup_allowed { 1 } else { 0 }),
+        ),
+        (
+            "damage",
+            Tag::Double(f64::from(projectile.damage).to_bits()),
+        ),
+        ("dealtDamage", Tag::Byte(i8::from(projectile.dealt_damage))),
+    ] {
+        put(&mut tag, key, value);
+    }
+    if let Tag::Compound(fields) = &mut tag {
+        fields.remove(&"Owner".into());
+        fields.remove(&"LeftOwner".into());
+    }
+    if let Some(owner) = owner_uuid.or(projectile.owner_uuid) {
+        put(&mut tag, "Owner", uuid_tag(owner));
+    }
+    if let Some(stack) = &projectile.return_stack {
+        let stack = nbt
+            .write(stack)
+            .map_err(|error| format!("encode saved projectile {} stack: {error}", projectile.id))?;
+        put(&mut tag, "item", stack);
     }
     Ok(tag)
 }
@@ -1596,6 +1742,72 @@ mod tests {
         };
         assert_eq!(pos, [2, 65, 2]);
         assert_eq!(facing, 1);
+    }
+
+    #[test]
+    fn projectile_round_trips_through_saved_nbt() {
+        let nbt = SavedNbtContext::new(&Builtin::default(), &Dynamic::default());
+        let projectile = ProjectileEntity {
+            id: 9,
+            uuid: 42,
+            kind: "minecraft:arrow".into(),
+            position: [1.5, 64.25, -2.5],
+            previous_position: [1.5, 64.25, -2.5],
+            velocity: [0.1, -0.2, 0.3],
+            yaw: 90.0,
+            pitch: -45.0,
+            damage: 9.0,
+            effect: None,
+            owner_id: 7,
+            age_ticks: 55,
+            in_ground: true,
+            activate_at_age: 0,
+            life_ticks: 1200,
+            loyalty: 0,
+            channeling: false,
+            from_crossbow: false,
+            return_stack: None,
+            dealt_damage: false,
+            in_ground_time: 10,
+            no_physics: false,
+            returning: false,
+            hooked_id: None,
+            pickup_allowed: false,
+            owner_uuid: None,
+        };
+        let tag = encode_projectile(&projectile, None, &nbt, Some(1234)).unwrap();
+        let Some(RestoredEntity::Projectile {
+            kind,
+            uuid,
+            position,
+            velocity,
+            yaw,
+            pitch,
+            damage,
+            in_ground,
+            pickup_allowed,
+            age_ticks,
+            owner_uuid,
+            ..
+        }) = decode(&tag, &nbt)
+        else {
+            panic!("expected a restored projectile");
+        };
+        assert_eq!(kind, "minecraft:arrow");
+        assert_eq!(uuid, 42);
+        assert_eq!(position, projectile.position);
+        assert_eq!(velocity, projectile.velocity);
+        assert_eq!((yaw, pitch), (90.0, -45.0));
+        assert_eq!(damage, 9.0);
+        assert!(in_ground);
+        assert!(!pickup_allowed);
+        assert_eq!(age_ticks, 55);
+        assert_eq!(owner_uuid, Some(1234));
+        // Session-only kinds stay opaque on decode and out of the
+        // save sweep.
+        assert!(!projectile_persists("minecraft:fishing_bobber"));
+        assert!(!projectile_persists("minecraft:splash_potion"));
+        assert!(projectile_persists("minecraft:trident"));
     }
 
     #[test]

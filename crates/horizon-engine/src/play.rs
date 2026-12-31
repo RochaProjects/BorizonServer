@@ -3176,6 +3176,20 @@ impl PlayServer {
                                     "{} has the following entity data: {}b",
                                     mob.kind, mob.villager_food_level
                                 ),
+                                Some("Age") => format!(
+                                    "{} has the following entity data: {}",
+                                    mob.kind,
+                                    if mob.baby {
+                                        (mob.age_ticks as i64 - 24_000).clamp(-24_000, -1)
+                                    } else {
+                                        0
+                                    }
+                                ),
+                                Some("IsBaby") => format!(
+                                    "{} has the following entity data: {}b",
+                                    mob.kind,
+                                    i32::from(mob.baby)
+                                ),
                                 Some("Inventory") => format!(
                                     "{} has the following entity data: [{}]",
                                     mob.kind,
@@ -33542,6 +33556,30 @@ fn handle_chat_command(
                                                 .mob_entities
                                                 .set_villager_profession(id, &profession);
                                         }
+                                        // AgeableMob Age (negative =
+                                        // baby) / IsBaby, as vanilla
+                                        // summon NBT applies them.
+                                        let summon_age = nbt
+                                            .split("Age:")
+                                            .nth(1)
+                                            .and_then(|rest| {
+                                                rest.trim_start()
+                                                    .split(|c: char| {
+                                                        !(c.is_ascii_digit() || c == '-')
+                                                    })
+                                                    .next()
+                                            })
+                                            .and_then(|v| v.parse::<i32>().ok())
+                                            .unwrap_or(0);
+                                        let summon_is_baby = nbt.contains("IsBaby:1")
+                                            || nbt.contains("IsBaby:true");
+                                        if summon_age < 0 || summon_is_baby {
+                                            world.mob_entities.restore_baby(
+                                                id,
+                                                summon_age,
+                                                summon_is_baby,
+                                            );
+                                        }
                                         if nbt.contains("PersistenceRequired:1")
                                             || nbt.contains("PersistenceRequired:true")
                                         {
@@ -35975,6 +36013,21 @@ fn handle_chat_command(
                                     Some("FoodLevel") => format!(
                                         "{} has the following entity data: {}b",
                                         mob.kind, mob.villager_food_level
+                                    ),
+                                    Some("Age") => format!(
+                                        "{} has the following entity data: {}",
+                                        mob.kind,
+                                        if mob.baby {
+                                            (mob.age_ticks as i64 - 24_000)
+                                                .clamp(-24_000, -1)
+                                        } else {
+                                            0
+                                        }
+                                    ),
+                                    Some("IsBaby") => format!(
+                                        "{} has the following entity data: {}b",
+                                        mob.kind,
+                                        i32::from(mob.baby)
                                     ),
                                     Some("Inventory") => format!(
                                         "{} has the following entity data: [{}]",

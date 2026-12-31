@@ -1475,6 +1475,12 @@ enum PublishedLevelEvent {
         speed: f32,
         count: i32,
     },
+    /// `/fillbiome` resend (`ChunkMap.resendBiomesForChunks`): the
+    /// changed columns' new biome containers, in z-then-x order.
+    /// Sessions keep only the columns they have been sent.
+    Biomes {
+        chunks: Vec<play::ChunkBiomeData>,
+    },
     /// `/stopsound` for one recipient.
     StopSound {
         recipient: i32,
@@ -3492,6 +3498,48 @@ impl PlayServer {
                         }
                     }
                     _ => "Unknown or incomplete command: /fill".to_string(),
+                }
+            }
+            "fillbiome" => {
+                // Console form mirrors the in-game /fillbiome.
+                let coords: Option<Vec<i32>> = if args.len() >= 8 {
+                    args[1..7].iter().map(|arg| arg.parse().ok()).collect()
+                } else {
+                    None
+                };
+                match (coords, args.get(7).copied()) {
+                    (Some(coords), Some(biome)) => {
+                        let filter = match (args.get(8).copied(), args.get(9).copied()) {
+                            (None, _) => Some(None),
+                            (Some("replace"), Some(filter)) => Some(Some(filter)),
+                            _ => None,
+                        };
+                        match filter {
+                            Some(filter) => {
+                                let q = |v: i32| (v >> 2) << 2;
+                                let volume = (0..3)
+                                    .map(|axis| {
+                                        i64::from(q(coords[axis + 3]).max(q(coords[axis]))
+                                            - q(coords[axis + 3]).min(q(coords[axis])))
+                                            + 1
+                                    })
+                                    .product::<i64>();
+                                if volume > max_block_modifications(world) {
+                                    "Too many biomes in the specified area".to_string()
+                                } else {
+                                    match fill_biomes(world, &coords, biome, filter) {
+                                        Ok(Ok(changed)) => {
+                                            format!("Successfully filled {changed} biomes")
+                                        }
+                                        Ok(Err(message)) => message,
+                                        Err(error) => error,
+                                    }
+                                }
+                            }
+                            None => "Unknown or incomplete command: /fillbiome".to_string(),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /fillbiome".to_string(),
                 }
             }
             "clone" => {
@@ -16699,6 +16747,45 @@ impl PreparedPlayWorld {
         Ok(())
     }
 
+    /// Publish a `/fillbiome` resend: patch the cached chunk packets
+    /// first (later viewers load the new biomes), then queue the
+    /// `ChunksBiomes` event for sessions already viewing the columns.
+    fn publish_biome_resend(&self, chunks: Vec<play::ChunkBiomeData>) -> Result<(), String> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let (min_y, height) = {
+            let runtime = self
+                .runtime
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let level = runtime
+                .dimension("minecraft:overworld")
+                .expect("the Play Overworld is registered")
+                .resident()
+                .level();
+            (level.min_y(), level.max_y() - level.min_y())
+        };
+        {
+            let mut cache = self
+                .chunk_packet_cache
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for chunk in &chunks {
+                if let Some(packet) = cache.get_mut(&ChunkPos::new(chunk.pos[0], chunk.pos[1])) {
+                    play_chunk::patch_cached_biomes(packet, chunk, min_y, height)?;
+                }
+            }
+        }
+        self.level_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .append(
+                "minecraft:overworld".into(),
+                PublishedLevelEvent::Biomes { chunks },
+            )
+    }
+
     fn block_updates_since(&self, cursor: u64) -> Result<(Vec<WorldBlockUpdate>, u64), String> {
         self.block_updates
             .lock()
@@ -25755,6 +25842,138 @@ fn fill_blocks(
     Ok(changed)
 }
 
+/// Shared `/fillbiome` body for the in-game command and the panel
+/// console, following the reference `cmd_fillbiome`: corners quantize
+/// to quart cells, the volume cap is the caller's, every column in
+/// the box must be retained (vanilla loaded), `replace` filters by
+/// biome name or `#tag`, changed columns are marked dirty for the
+/// save sweep and resent to viewers. `coords` is from(3) + to(3).
+/// Returns the changed quart-cell count or the vanilla refusal.
+fn fill_biomes(
+    world: &PreparedPlayWorld,
+    coords: &[i32],
+    biome: &str,
+    filter: Option<&str>,
+) -> Result<Result<usize, String>, String> {
+    let normalize = |name: &str| {
+        if name.contains(':') {
+            name.to_owned()
+        } else {
+            format!("minecraft:{name}")
+        }
+    };
+    let biome = normalize(biome);
+    if world
+        .resources
+        .synchronized_registries
+        .entry_index("minecraft:worldgen/biome", &biome)
+        .is_none()
+    {
+        return Ok(Err(format!("Unknown biome: {biome}")));
+    }
+    let filter = filter.map(|filter| match filter.strip_prefix('#') {
+        Some(tag) => format!("#{}", normalize(tag)),
+        None => normalize(filter),
+    });
+    let q = |v: i32| (v >> 2) << 2;
+    let lo = [
+        q(coords[0]).min(q(coords[3])),
+        q(coords[1]).min(q(coords[4])),
+        q(coords[2]).min(q(coords[5])),
+    ];
+    let hi = [
+        q(coords[0]).max(q(coords[3])),
+        q(coords[1]).max(q(coords[4])),
+        q(coords[2]).max(q(coords[5])),
+    ];
+    let (changed, resend) = {
+        let mut runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(dimension) = runtime.dimension_mut("minecraft:overworld") else {
+            return Ok(Err("That position is not loaded".into()));
+        };
+        // Vanilla refuses the whole box when any column is unloaded.
+        for cz in (lo[2] >> 4)..=(hi[2] >> 4) {
+            for cx in (lo[0] >> 4)..=(hi[0] >> 4) {
+                if dimension
+                    .retained_chunk_data(ChunkPos::new(cx, cz))
+                    .is_none()
+                {
+                    return Ok(Err("That position is not loaded".into()));
+                }
+            }
+        }
+        let level = dimension.resident().level();
+        let (min_y, height) = (level.min_y(), level.max_y() - level.min_y());
+        // Gather the cells to change per column first (filter reads
+        // the pre-edit biome), in the reference's z/y/x walk.
+        let mut cells: std::collections::BTreeMap<(i32, i32), Vec<BlockPos>> =
+            std::collections::BTreeMap::new();
+        for z in (lo[2]..=hi[2]).step_by(4) {
+            for y in (lo[1]..=hi[1]).step_by(4) {
+                for x in (lo[0]..=hi[0]).step_by(4) {
+                    let pos = BlockPos::new(x, y.clamp(min_y, min_y + height - 1), z);
+                    let Some(current) = dimension
+                        .retained_chunk_data(pos.chunk())
+                        .and_then(|chunk| chunk.biome_at(pos))
+                    else {
+                        continue;
+                    };
+                    if current == biome {
+                        continue;
+                    }
+                    if let Some(filter) = &filter {
+                        let matches = match filter.strip_prefix('#') {
+                            Some(tag) => {
+                                world.resources.loot.in_tag("worldgen/biome", tag, &current)
+                            }
+                            None => filter == &current,
+                        };
+                        if !matches {
+                            continue;
+                        }
+                    }
+                    cells
+                        .entry((pos.chunk().z, pos.chunk().x))
+                        .or_default()
+                        .push(pos);
+                }
+            }
+        }
+        let mut changed = 0;
+        let mut touched = Vec::new();
+        for ((cz, cx), positions) in &cells {
+            let updates: Vec<(BlockPos, &str)> =
+                positions.iter().map(|pos| (*pos, biome.as_str())).collect();
+            changed += dimension
+                .update_biomes(ChunkPos::new(*cx, *cz), &updates)
+                .map_err(|error| format!("fillbiome chunk ({cx}, {cz}): {error}"))?;
+            touched.push(ChunkPos::new(*cx, *cz));
+        }
+        // Resend data reads the mutated retained payloads, still
+        // under the lock so no save sweep races the snapshot.
+        let mut resend = Vec::new();
+        for chunk in touched {
+            if let Some(data) = dimension.retained_chunk_data(chunk) {
+                resend.push(play_chunk::chunk_biome_data(
+                    data,
+                    min_y,
+                    height,
+                    &world.resources,
+                )?);
+            }
+        }
+        (changed, resend)
+    };
+    if changed == 0 {
+        return Ok(Err("No biomes were changed".into()));
+    }
+    world.publish_biome_resend(resend)?;
+    Ok(Ok(changed))
+}
+
 /// Shared `/clone` body for the in-game command and the panel console.
 /// `coords` is begin(3) + end(3) + destination(3), volume-capped by
 /// the caller. Mask: `replace` copies everything, `masked` skips air
@@ -26177,6 +26396,7 @@ fn command_usage(command: &str) -> Option<&'static str> {
         "gamemode" => "/gamemode <mode> [targets]",
         "setblock" => "/setblock <x> <y> <z> <block>",
         "fill" => "/fill <from> <to> <block> [destroy|hollow|keep|outline|replace [<filter>]]",
+        "fillbiome" => "/fillbiome <from> <to> <biome> [replace <filter>]",
         "clone" => {
             "/clone <begin> <end> <destination> [masked|replace|filtered <filter>] [force|move|normal]"
         }
@@ -26233,6 +26453,7 @@ const COMMAND_NAMES: &[&str] = &[
     "enchant",
     "setblock",
     "fill",
+    "fillbiome",
     "clone",
     "msg",
     "tell",
@@ -26870,6 +27091,30 @@ const COMMAND_TREES: &[(&str, &[CommandSpec])] = &[
                         CmdLit("replace", &[CmdArg("filter", 13, &[], &[])]),
                         CmdLit("strict", &[]),
                     ],
+                )],
+            )],
+        )],
+    ),
+    // /fillbiome <from> <to> <biome> [replace <filter>]
+    // (block_pos 8, resource 46 worldgen/biome, resource_or_tag 44)
+    (
+        "fillbiome",
+        &[CmdArg(
+            "from",
+            8,
+            &[],
+            &[CmdArg(
+                "to",
+                8,
+                &[],
+                &[CmdArg(
+                    "biome",
+                    46,
+                    b"\x18minecraft:worldgen/biome",
+                    &[CmdLit(
+                        "replace",
+                        &[CmdArg("filter", 44, b"\x18minecraft:worldgen/biome", &[])],
+                    )],
                 )],
             )],
         )],
@@ -29871,6 +30116,55 @@ fn handle_chat_command(
                 }
                 (false, _, _, _) => "You do not have permission to use this command".to_string(),
                 _ => "Unknown or incomplete command: /fill".to_string(),
+            }
+        }
+        "fillbiome" => {
+            // Vanilla /fillbiome <from> <to> <biome> [replace
+            // <filter>], gamemaster level, volume cap on the
+            // quart-quantized box.
+            if permission < 2 {
+                "You do not have permission to use this command".to_string()
+            } else {
+                let coords: Option<Vec<i32>> = if args.len() >= 8 {
+                    parse_block_coords(&args[1..7], player.position)
+                } else {
+                    None
+                };
+                match (coords, args.get(7).copied(), world) {
+                    (Some(coords), Some(biome), Some(world)) => {
+                        let filter = match (args.get(8).copied(), args.get(9).copied()) {
+                            (None, _) => Some(None),
+                            (Some("replace"), Some(filter)) => Some(Some(filter)),
+                            _ => None,
+                        };
+                        match filter {
+                            Some(filter) => {
+                                let q = |v: i32| (v >> 2) << 2;
+                                let volume = (0..3)
+                                    .map(|axis| {
+                                        i64::from(q(coords[axis + 3]).max(q(coords[axis]))
+                                            - q(coords[axis + 3]).min(q(coords[axis])))
+                                            + 1
+                                    })
+                                    .product::<i64>();
+                                if volume > max_block_modifications(world) {
+                                    "Too many biomes in the specified area".to_string()
+                                } else {
+                                    match fill_biomes(world, &coords, biome, filter)? {
+                                        Ok(changed) => {
+                                            format!("Successfully filled {changed} biomes")
+                                        }
+                                        Err(message) => message,
+                                    }
+                                }
+                            }
+                            None => {
+                                "Unknown or incomplete command: /fillbiome".to_string()
+                            }
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /fillbiome".to_string(),
+                }
             }
         }
         "msg" | "tell" | "w" => {
@@ -50107,7 +50401,11 @@ fn send_pending_level_events(
             &event.event,
             PublishedLevelEvent::PlayerSound { min_volume, .. } if *min_volume > 0.0
         );
-        if !far_sound && !player.sent_chunks.contains(&chunk) {
+        // A biome resend carries several columns; its arm filters to
+        // the columns this session has, so it skips the single-chunk
+        // gate here.
+        let biome_resend = matches!(&event.event, PublishedLevelEvent::Biomes { .. });
+        if !far_sound && !biome_resend && !player.sent_chunks.contains(&chunk) {
             continue;
         }
         let location = event_location(&event.event);
@@ -50136,6 +50434,26 @@ fn send_pending_level_events(
                         .encode(),
                     )
                     .map_err(|error| format!("send PLAY mining progress: {error}"))?;
+            }
+            PublishedLevelEvent::Biomes { chunks } => {
+                let visible: Vec<_> = chunks
+                    .into_iter()
+                    .filter(|chunk| {
+                        player
+                            .sent_chunks
+                            .contains(&ChunkPos::new(chunk.pos[0], chunk.pos[1]))
+                    })
+                    .collect();
+                if !visible.is_empty() {
+                    writer
+                        .send(
+                            &play::Clientbound::ChunksBiomes(play::ChunksBiomes {
+                                chunks: visible,
+                            })
+                            .encode(),
+                        )
+                        .map_err(|error| format!("send PLAY chunk biomes: {error}"))?;
+                }
             }
             PublishedLevelEvent::Level { pos, id, data } => {
                 if distance_squared > 64.0 * 64.0 {
@@ -50835,6 +51153,10 @@ fn event_pos(event: &PublishedLevelEvent) -> [i32; 3] {
         | PublishedLevelEvent::EntityLink { position, .. } => {
             position.map(|value| value.floor() as i32)
         }
+        PublishedLevelEvent::Biomes { chunks } => chunks
+            .first()
+            .map(|chunk| [chunk.pos[0] * 16, 0, chunk.pos[1] * 16])
+            .unwrap_or([0, 0, 0]),
         PublishedLevelEvent::GameEvent { .. } | PublishedLevelEvent::StopSound { .. } => [0, 0, 0],
     }
 }
@@ -50852,6 +51174,16 @@ fn event_location(event: &PublishedLevelEvent) -> [f64; 3] {
         | PublishedLevelEvent::Explosion { position, .. }
         | PublishedLevelEvent::Particle { position, .. }
         | PublishedLevelEvent::EntityLink { position, .. } => *position,
+        PublishedLevelEvent::Biomes { chunks } => chunks
+            .first()
+            .map(|chunk| {
+                [
+                    f64::from(chunk.pos[0] * 16),
+                    0.0,
+                    f64::from(chunk.pos[1] * 16),
+                ]
+            })
+            .unwrap_or([0.0, 0.0, 0.0]),
         PublishedLevelEvent::GameEvent { .. } | PublishedLevelEvent::StopSound { .. } => {
             [0.0, 0.0, 0.0]
         }
@@ -55600,6 +55932,23 @@ mod tests {
         assert_eq!(to.parser, Some((8, Vec::new())));
         let block = &tree.nodes[to.children[0] as usize];
         assert_eq!(block.parser, Some((12, Vec::new())));
+        // /fillbiome <block_pos> <block_pos> <resource biome>
+        // [replace <resource_or_tag biome>].
+        let fillbiome = by_name("fillbiome");
+        let from = &tree.nodes[fillbiome.children[0] as usize];
+        let to = &tree.nodes[from.children[0] as usize];
+        let biome = &tree.nodes[to.children[0] as usize];
+        assert_eq!(
+            biome.parser,
+            Some((46, b"\x18minecraft:worldgen/biome".to_vec()))
+        );
+        let replace = &tree.nodes[biome.children[0] as usize];
+        assert_eq!(replace.name, "replace");
+        let filter = &tree.nodes[replace.children[0] as usize];
+        assert_eq!(
+            filter.parser,
+            Some((44, b"\x18minecraft:worldgen/biome".to_vec()))
+        );
         // /tp branches: location | destination | targets + either,
         // covering every implemented form; /teleport mirrors it.
         for name in ["tp", "teleport"] {

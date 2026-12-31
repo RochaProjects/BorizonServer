@@ -529,6 +529,43 @@ impl ChunkData {
         name.to_string().ok()
     }
 
+    /// Set the stored biome of the quart cell holding `block`
+    /// (`LevelChunk.setBiome` over the saved palette), returning
+    /// whether it changed. A section without a `biomes` palette is an
+    /// error, not a silent no-op: a loaded vanilla chunk always has
+    /// one, so its absence means this payload cannot take the edit.
+    pub fn set_biome_at(&mut self, block: BlockPos, biome: &str) -> io::Result<bool> {
+        let index = self
+            .section_index(block)?
+            .ok_or_else(|| invalid("chunk section is absent"))?;
+        let quart =
+            (((block.y >> 2) & 3) << 4) | (((block.z >> 2) & 3) << 2) | ((block.x >> 2) & 3);
+        let Tag::List(sections) = self
+            .root
+            .tag
+            .get_mut("sections")
+            .ok_or_else(|| invalid("chunk sections are not a list"))?
+        else {
+            return Err(invalid("chunk sections are not a list"));
+        };
+        let Tag::Compound(section) = &mut sections[index] else {
+            return Err(invalid("chunk section is not a compound"));
+        };
+        let mut palette = PalettedContainer::from_nbt(
+            section
+                .get(&key("biomes"))
+                .ok_or_else(|| invalid("chunk section has no biomes palette"))?,
+            64,
+            1,
+        )?;
+        let old = palette.set(quart as usize, Tag::String(key(biome)))?;
+        let changed = old != Tag::String(key(biome));
+        if changed {
+            section.insert(key("biomes"), palette.to_nbt());
+        }
+        Ok(changed)
+    }
+
     /// Stored (sky, block) light at `block` from the section's saved
     /// `SkyLight`/`BlockLight` nibble layers. A section without a
     /// sky layer inherits the top row of the nearest saved layer
@@ -1065,15 +1102,37 @@ mod tests {
                 ),
             ]),
         };
-        let chunk = ChunkData::new(root).unwrap();
+        let mut chunk = ChunkData::new(root).unwrap();
         assert_eq!(
             chunk.biome_at(BlockPos::new(8, 68, 4)).as_deref(),
             Some("minecraft:desert")
         );
-        // Same quart cell, other block inside it.
+        // /fillbiome writes the quart cell and reports the change;
+        // writing the same biome again changes nothing, and a cell
+        // in a missing section is an error, not a silent no-op.
+        assert!(
+            chunk
+                .set_biome_at(BlockPos::new(8, 68, 4), "minecraft:jungle")
+                .unwrap()
+        );
         assert_eq!(
             chunk.biome_at(BlockPos::new(11, 71, 7)).as_deref(),
-            Some("minecraft:desert")
+            Some("minecraft:jungle")
+        );
+        assert!(
+            !chunk
+                .set_biome_at(BlockPos::new(8, 68, 4), "minecraft:jungle")
+                .unwrap()
+        );
+        assert!(
+            chunk
+                .set_biome_at(BlockPos::new(0, 0, 0), "minecraft:jungle")
+                .is_err()
+        );
+        // Same quart cell, other block inside it (now jungle).
+        assert_eq!(
+            chunk.biome_at(BlockPos::new(11, 71, 7)).as_deref(),
+            Some("minecraft:jungle")
         );
         assert_eq!(
             chunk.biome_at(BlockPos::new(0, 64, 0)).as_deref(),

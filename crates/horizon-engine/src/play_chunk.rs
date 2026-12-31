@@ -680,3 +680,102 @@ mod tests {
         assert_eq!(updated_sections[5].non_empty, 4096);
     }
 }
+
+/// One column's `ChunkBiomeData` (`extractChunkData`) from its retained
+/// saved payload, sections in dimension order. A section without a
+/// saved biome palette reuses the nearest section below it that has
+/// one (the packet overlay's fallback), or biome 0 when none does.
+pub(crate) fn chunk_biome_data(
+    saved: &SavedChunkData,
+    min_y: i32,
+    height: i32,
+    resources: &ServerResources,
+) -> Result<play::ChunkBiomeData, String> {
+    let section_count = section_count(min_y, height)?;
+    let min_section_y = min_y.div_euclid(16);
+    let Tag::List(saved_sections) = saved
+        .root()
+        .tag
+        .get("sections")
+        .ok_or("saved chunk has no sections")?
+    else {
+        return Err("saved chunk sections are not a list".into());
+    };
+    let mut sections: Vec<Paletted> = Vec::with_capacity(section_count);
+    for section_y in min_section_y..min_section_y + section_count as i32 {
+        let biome_tag = saved_sections
+            .iter()
+            .find(|section| section.get("Y") == Some(&Tag::Byte(section_y as i8)))
+            .and_then(|section| section.get("biomes"));
+        let Some(biome_tag) = biome_tag else {
+            sections.push(sections.last().cloned().unwrap_or_else(|| {
+                Paletted::from_values(&[0; chunk::BIOMES], Strategy::Biomes, BIOME_BITS)
+            }));
+            continue;
+        };
+        let biome_palette =
+            horizon_world::chunk::PalettedContainer::from_nbt(biome_tag, chunk::BIOMES, 1)
+                .map_err(|error| {
+                    format!("decode saved biome palette at section Y={section_y}: {error}")
+                })?;
+        let mut values = Vec::with_capacity(chunk::BIOMES);
+        for index in 0..chunk::BIOMES {
+            let tag = biome_palette.get(index).map_err(|error| {
+                format!("read saved biome {index} at section Y={section_y}: {error}")
+            })?;
+            let Tag::String(name) = tag else {
+                return Err(format!(
+                    "saved biome palette at section Y={section_y} contains a non-string ID"
+                ));
+            };
+            let name = name
+                .to_string()
+                .map_err(|error| format!("decode saved biome ID: {error}"))?;
+            let id = resources
+                .synchronized_registries
+                .entry_index("minecraft:worldgen/biome", &name)
+                .ok_or_else(|| format!("saved biome `{name}` is absent from the registry"))?;
+            values.push(id);
+        }
+        sections.push(Paletted::from_values(&values, Strategy::Biomes, BIOME_BITS));
+    }
+    let pos = saved.position();
+    Ok(play::ChunkBiomeData::from_biomes([pos.x, pos.z], &sections))
+}
+
+/// Keep a cached client chunk's biome palettes coherent with a
+/// `/fillbiome` resend, so a player who loads the column afterwards
+/// sees the new biomes without waiting for a fresh encode.
+pub(crate) fn patch_cached_biomes(
+    packet: &mut Vec<u8>,
+    data: &play::ChunkBiomeData,
+    min_y: i32,
+    height: i32,
+) -> Result<(), String> {
+    let mut reader = Reader::new(packet);
+    let packet_id = reader
+        .varint()
+        .map_err(|error| format!("read cached chunk packet ID: {error}"))?;
+    let decoded = play::Clientbound::decode(packet_id, reader.rest())
+        .map_err(|error| format!("decode cached chunk packet: {error}"))?;
+    let play::Clientbound::LevelChunkWithLight(mut chunk_packet) = decoded else {
+        return Err("cached packet is not LevelChunkWithLight".into());
+    };
+    if (chunk_packet.x, chunk_packet.z) != (data.pos[0], data.pos[1]) {
+        return Err("cached LevelChunkWithLight coordinates do not match biomes".into());
+    }
+    let count = section_count(min_y, height)?;
+    let mut sections = chunk_packet
+        .chunk
+        .sections(count, BLOCK_BITS, BIOME_BITS)
+        .map_err(|error| format!("decode cached chunk sections: {error}"))?;
+    let biomes = data
+        .biomes(count, BIOME_BITS)
+        .map_err(|error| format!("decode resent biome containers: {error}"))?;
+    for (section, biomes) in sections.iter_mut().zip(biomes) {
+        section.biomes = biomes;
+    }
+    chunk_packet.chunk.buffer = chunk::ChunkData::from_sections(&sections);
+    *packet = play::Clientbound::LevelChunkWithLight(chunk_packet).encode();
+    Ok(())
+}

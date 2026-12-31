@@ -397,6 +397,45 @@ impl<'registry> WorldDimension<'registry> {
         Ok(())
     }
 
+    /// Apply `/fillbiome` cells to a retained chunk and ensure an
+    /// active resident chunk is included in the next dirty save sweep,
+    /// as `update_block_entities` does. Returns the changed count.
+    pub fn update_biomes(
+        &mut self,
+        position: ChunkPos,
+        cells: &[(horizon_core::position::BlockPos, &str)],
+    ) -> io::Result<usize> {
+        let (changed, active) = if let Some(data) = self.active.get_mut(&position) {
+            let mut changed = 0;
+            for (block, biome) in cells {
+                if data.set_biome_at(*block, biome)? {
+                    changed += 1;
+                }
+            }
+            (changed, true)
+        } else if let Some(data) = self.parked.get_mut(&position) {
+            let mut changed = 0;
+            for (block, biome) in cells {
+                if data.set_biome_at(*block, biome)? {
+                    changed += 1;
+                }
+            }
+            (changed, false)
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "chunk is not retained",
+            ));
+        };
+        if active && changed > 0 && !self.resident.level_mut().mark_chunk_dirty(position) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "chunk is not resident",
+            ));
+        }
+        Ok(changed)
+    }
+
     /// Insert a newly generated chunk into resident block/tick state and retain
     /// its NBT record as dirty for a later caller-triggered region save.
     pub fn insert_generated_chunk(

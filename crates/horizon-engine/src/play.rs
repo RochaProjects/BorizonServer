@@ -2661,6 +2661,9 @@ enum PendingPlayerAction {
     PullVelocity([f64; 3]),
     /// `/rotate` on this player (yaw, pitch).
     Rotate(f32, f32),
+    /// `/spawnpoint <this player> <pos>` from the console: block
+    /// position and the yaw to respawn with.
+    Spawnpoint([i32; 3], f32),
     /// `/title <targets> ...` for another player: kind, text JSON
     /// (empty for clear/reset/times packed as kind), times.
     Title(String, String, [i32; 3]),
@@ -3105,7 +3108,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, execute, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, execute, tag, damage, random, locate, spawnpoint, rotate, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -5701,6 +5704,580 @@ impl PlayServer {
                     }
                 }
                 responses.join("\n")
+            }
+            "tag" => {
+                // Console form mirrors in-game /tag: players by
+                // name/@a/@p/@r, mobs through @e selectors resolved
+                // from the spawn.
+                match (args.get(1).copied(), args.get(2).copied()) {
+                    (Some(target), Some(action)) => {
+                        let players: Vec<BroadcastedPlayer> = match target {
+                            "@a" | "@p" | "@r" => world.player_broadcast.all(),
+                            name if name.starts_with('@') => {
+                                let parsed = parse_selector(name);
+                                match parsed {
+                                    Some(parsed)
+                                        if matches!(parsed.base, 'a' | 'p' | 'r' | 'e')
+                                            && parsed.type_filter.as_deref().is_none_or(
+                                                |kind| {
+                                                    if parsed.type_negated {
+                                                        kind != "minecraft:player"
+                                                    } else {
+                                                        kind == "minecraft:player"
+                                                    }
+                                                },
+                                            ) =>
+                                    {
+                                        world.player_broadcast.all()
+                                    }
+                                    _ => Vec::new(),
+                                }
+                            }
+                            name => find(name).into_iter().collect(),
+                        };
+                        let mobs = resolve_mob_selector(world, world.spawn, target);
+                        if players.is_empty() && mobs.is_empty() {
+                            "No entity was found".to_string()
+                        } else {
+                            match (action, args.get(3).copied()) {
+                                ("add", Some(tag)) | ("remove", Some(tag)) => {
+                                    let add = action == "add";
+                                    let mut changed = 0;
+                                    {
+                                        let mut tags = world
+                                            .entity_tags
+                                            .lock()
+                                            .unwrap_or_else(|error| error.into_inner());
+                                        for target in &players {
+                                            if add {
+                                                let list =
+                                                    tags.entry(target.entity_id).or_default();
+                                                if !list.contains(&tag.to_string()) {
+                                                    list.push(tag.to_string());
+                                                    changed += 1;
+                                                }
+                                            } else if let Some(list) =
+                                                tags.get_mut(&target.entity_id)
+                                                && list.contains(&tag.to_string())
+                                            {
+                                                list.retain(|existing| existing != tag);
+                                                changed += 1;
+                                            }
+                                        }
+                                    }
+                                    for mob in &mobs {
+                                        if world.mob_entities.modify_tag(mob.id, tag, add) {
+                                            changed += 1;
+                                            world
+                                                .entity_chunks_to_save
+                                                .lock()
+                                                .unwrap_or_else(|error| error.into_inner())
+                                                .insert(entity_chunk(mob.position));
+                                        }
+                                    }
+                                    if add {
+                                        format!("Added tag '{tag}' to {changed} entities")
+                                    } else {
+                                        format!("Removed tag '{tag}' from {changed} entities")
+                                    }
+                                }
+                                ("list", _) => {
+                                    let mut lines: Vec<String> = Vec::new();
+                                    let tags = world
+                                        .entity_tags
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    for target in &players {
+                                        let list = tags
+                                            .get(&target.entity_id)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        lines.push(format!(
+                                            "{} has {} tags: {}",
+                                            target.name,
+                                            list.len(),
+                                            list.join(", ")
+                                        ));
+                                    }
+                                    drop(tags);
+                                    for mob in &mobs {
+                                        lines.push(format!(
+                                            "{} has {} tags: {}",
+                                            mob.kind,
+                                            mob.tags.len(),
+                                            mob.tags.join(", ")
+                                        ));
+                                    }
+                                    lines.join("\n")
+                                }
+                                _ => "Unknown or incomplete command: /tag".to_string(),
+                            }
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /tag".to_string(),
+                }
+            }
+            "damage" => {
+                // Console form mirrors in-game /damage <target>
+                // <amount> [damageType] [at x y z | by <entity>].
+                match (
+                    args.get(1).copied(),
+                    args.get(2).and_then(|v| v.parse::<f32>().ok()),
+                ) {
+                    (Some(target), Some(amount)) if amount > 0.0 => {
+                        let damage_name = args
+                            .get(3)
+                            .filter(|kind| !matches!(**kind, "at" | "by"))
+                            .map(|kind| {
+                                if kind.contains(':') {
+                                    (*kind).to_owned()
+                                } else {
+                                    format!("minecraft:{kind}")
+                                }
+                            })
+                            .unwrap_or_else(|| "minecraft:generic".to_owned());
+                        let tail_start = if args
+                            .get(3)
+                            .is_some_and(|kind| !matches!(*kind, "at" | "by"))
+                        {
+                            4
+                        } else {
+                            3
+                        };
+                        let (mut origin, mut attacker_name): (
+                            Option<[f64; 3]>,
+                            Option<String>,
+                        ) = (None, None);
+                        let mut attacker_is_player = false;
+                        match args.get(tail_start).copied() {
+                            Some("at") => {
+                                let coords: Option<Vec<f64>> = (1..4)
+                                    .map(|offset| {
+                                        args.get(tail_start + offset)
+                                            .and_then(|v| v.parse::<f64>().ok())
+                                    })
+                                    .collect();
+                                if let Some(coords) = coords {
+                                    origin = Some([coords[0], coords[1], coords[2]]);
+                                }
+                            }
+                            Some("by") => {
+                                if let Some(who) = args.get(tail_start + 1).copied() {
+                                    if let Some(other) = find(who) {
+                                        origin = Some(other.position);
+                                        attacker_name = Some(other.name.clone());
+                                        attacker_is_player = true;
+                                    } else if let Some(mob) =
+                                        resolve_mob_selector(world, world.spawn, who).first()
+                                    {
+                                        origin = Some(mob.position);
+                                        attacker_name = mob
+                                            .custom_name
+                                            .clone()
+                                            .or_else(|| Some(mob.kind.clone()));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        let knockback_from = |position: [f64; 3]| -> [f64; 3] {
+                            match origin {
+                                Some(origin) => {
+                                    let dx = position[0] - origin[0];
+                                    let dz = position[2] - origin[2];
+                                    let length = (dx * dx + dz * dz).sqrt();
+                                    if length > 0.01 {
+                                        [dx / length * 0.4, 0.4, dz / length * 0.4]
+                                    } else {
+                                        [0.0; 3]
+                                    }
+                                }
+                                None => [0.0; 3],
+                            }
+                        };
+                        let players: Vec<BroadcastedPlayer> = match target {
+                            "@a" | "@p" | "@r" => world.player_broadcast.all(),
+                            name if name.starts_with('@') => Vec::new(),
+                            name => find(name).into_iter().collect(),
+                        };
+                        let mobs = resolve_mob_selector(world, world.spawn, target);
+                        if players.is_empty() && mobs.is_empty() {
+                            "No entity was found".to_string()
+                        } else {
+                            for target_player in &players {
+                                world.player_broadcast.queue_attack(
+                                    target_player.entity_id,
+                                    PendingPlayerAttack {
+                                        damage: amount,
+                                        source_yaw: 0.0,
+                                        damage_name: damage_name.clone().into(),
+                                        attacker_name: attacker_name.clone(),
+                                        effect: None,
+                                        knockback: knockback_from(target_player.position),
+                                    },
+                                );
+                            }
+                            for mob in &mobs {
+                                if let Some(outcome) = world.mob_entities.hurt(
+                                    mob.id,
+                                    amount,
+                                    knockback_from(mob.position),
+                                ) {
+                                    let _ = world.publish_entity_status(
+                                        mob.id,
+                                        outcome.position,
+                                        if outcome.died { 3 } else { 2 },
+                                    );
+                                    if mob.kind == "minecraft:villager"
+                                        && attacker_is_player
+                                        && let Some(attacker) = &attacker_name
+                                    {
+                                        if outcome.died {
+                                            for witness in world.mob_entities.all() {
+                                                if witness.kind == "minecraft:villager"
+                                                    && witness.id != mob.id
+                                                    && (0..3)
+                                                        .map(|axis| {
+                                                            (witness.position[axis]
+                                                                - mob.position[axis])
+                                                                .powi(2)
+                                                        })
+                                                        .sum::<f64>()
+                                                        <= 256.0
+                                                {
+                                                    world.mob_entities.add_gossip(
+                                                        witness.id,
+                                                        attacker,
+                                                        0,
+                                                        25,
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            world.mob_entities.add_gossip(
+                                                mob.id,
+                                                attacker,
+                                                1,
+                                                25,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            format!(
+                                "Applied {amount} damage to {} entities",
+                                players.len() + mobs.len()
+                            )
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /damage".to_string(),
+                }
+            }
+            "random" => {
+                // Console form mirrors in-game /random.
+                if args.get(1).copied() == Some("reset") {
+                    match args.get(2) {
+                        Some(sequence) => {
+                            let seed = args
+                                .get(3)
+                                .and_then(|value| value.parse::<i64>().ok())
+                                .unwrap_or(0);
+                            let include_world = args.get(4).copied() != Some("false");
+                            let include_id = args.get(5).copied() != Some("false");
+                            let mut sequences = world
+                                .random_sequences
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            sequences.reset(
+                                sequence,
+                                world.world_seed,
+                                seed,
+                                include_world,
+                                include_id,
+                            );
+                            let _ = horizon_world::world_saved_data::WorldSavedData::new(
+                                &world.world_root,
+                            )
+                            .save_random_sequences(&sequences);
+                            format!("Reset random sequence {sequence}")
+                        }
+                        None => "Unknown or incomplete command: /random".to_string(),
+                    }
+                } else {
+                    match (args.get(1).copied(), args.get(2)) {
+                        (Some("value" | "roll"), Some(range)) => {
+                            let bounds: Option<(i64, i64)> = match range.split_once("..") {
+                                Some(("", "")) => None,
+                                Some((min, max)) => {
+                                    let min = if min.is_empty() {
+                                        Some(i64::from(i32::MIN))
+                                    } else {
+                                        min.parse::<i32>().ok().map(i64::from)
+                                    };
+                                    let max = if max.is_empty() {
+                                        Some(i64::from(i32::MAX))
+                                    } else {
+                                        max.parse::<i32>().ok().map(i64::from)
+                                    };
+                                    match (min, max) {
+                                        (Some(min), Some(max)) => Some((min, max)),
+                                        _ => None,
+                                    }
+                                }
+                                None => range
+                                    .parse::<i32>()
+                                    .ok()
+                                    .map(|value| (i64::from(value), i64::from(value))),
+                            };
+                            match bounds {
+                                Some((min, max)) if max >= min => {
+                                    let roll = if let Some(sequence) = args.get(3) {
+                                        use horizon_core::random::RandomSource as _;
+                                        let mut sequences = world
+                                            .random_sequences
+                                            .lock()
+                                            .unwrap_or_else(|error| error.into_inner());
+                                        let value = sequences
+                                            .get(sequence, world.world_seed)
+                                            .next_double();
+                                        let _ =
+                                            horizon_world::world_saved_data::WorldSavedData::new(
+                                                &world.world_root,
+                                            )
+                                            .save_random_sequences(&sequences);
+                                        value
+                                    } else {
+                                        let mut random = world
+                                            .loot_random
+                                            .lock()
+                                            .unwrap_or_else(|error| error.into_inner());
+                                        random.next_double()
+                                    };
+                                    let value = min + (roll * ((max - min + 1) as f64)) as i64;
+                                    format!("Random value: {}", value.min(max))
+                                }
+                                _ => "Unknown or incomplete command: /random".to_string(),
+                            }
+                        }
+                        _ => "Unknown or incomplete command: /random".to_string(),
+                    }
+                }
+            }
+            "locate" => {
+                // Console form mirrors in-game /locate biome|structure
+                // <id>, searched from the world spawn. The console
+                // answers synchronously (no session keepalive to
+                // stall), through the same seeded generator.
+                match (args.get(1).copied(), args.get(2)) {
+                    (Some(kind @ ("biome" | "structure")), Some(id)) => {
+                        let id = if id.contains(':') {
+                            id.to_string()
+                        } else {
+                            format!("minecraft:{id}")
+                        };
+                        let origin = [
+                            world.spawn[0].floor() as i32,
+                            world.spawn[1].floor() as i32,
+                            world.spawn[2].floor() as i32,
+                        ];
+                        let mut worker = world.generator.worker();
+                        let found = if kind == "biome" {
+                            worker.find_closest_biome(
+                                &horizon_world::worldgen::generator::BiomeSearch {
+                                    allowed: &|name| name == id,
+                                    origin,
+                                    radius: 6400,
+                                    horizontal: 32,
+                                    vertical: 64,
+                                    min_y: -64,
+                                    max_y: 320,
+                                },
+                            )
+                        } else {
+                            worker.locate(std::slice::from_ref(&id), origin, 100)
+                        };
+                        match found {
+                            Some((_, found)) => locate_answer(kind, &id, found, origin),
+                            None => format!("Could not find {kind} {id}"),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /locate".to_string(),
+                }
+            }
+            "spawnpoint" => {
+                // Console form: spawnpoint <targets> [x y z] (the
+                // console has no self to default to); applied in
+                // each target's session through the pending-action
+                // queue, like other console player commands.
+                match args.get(1).copied() {
+                    Some(target) => {
+                        let players: Vec<BroadcastedPlayer> = match target {
+                            "@a" | "@p" | "@r" => world.player_broadcast.all(),
+                            name if name.starts_with('@') => Vec::new(),
+                            name => find(name).into_iter().collect(),
+                        };
+                        if players.is_empty() {
+                            "No player was found".to_string()
+                        } else {
+                            let mut lines: Vec<String> = Vec::new();
+                            for target_player in &players {
+                                let coords: Option<[i32; 3]> = if args.len() >= 5 {
+                                    parse_block_coords(&args[2..5], target_player.position)
+                                        .map(|coords| [coords[0], coords[1], coords[2]])
+                                } else {
+                                    Some([
+                                        target_player.position[0].floor() as i32,
+                                        target_player.position[1].floor() as i32,
+                                        target_player.position[2].floor() as i32,
+                                    ])
+                                };
+                                match coords {
+                                    Some(coords) => {
+                                        world.player_broadcast.queue_action(
+                                            target_player.entity_id,
+                                            PendingPlayerAction::Spawnpoint(
+                                                coords,
+                                                target_player.yaw,
+                                            ),
+                                        );
+                                        lines.push(format!(
+                                            "Set {}'s spawn point to {}, {}, {}",
+                                            target_player.name, coords[0], coords[1], coords[2]
+                                        ));
+                                    }
+                                    None => {
+                                        return "Unknown or incomplete command: /spawnpoint"
+                                            .to_string();
+                                    }
+                                }
+                            }
+                            lines.join("\n")
+                        }
+                    }
+                    None => "Unknown or incomplete command: /spawnpoint".to_string(),
+                }
+            }
+            "rotate" => {
+                // Console form mirrors in-game /rotate <target>
+                // <yaw> <pitch> | facing <x y z> | facing entity
+                // <target> [eyes|feet].
+                match args.get(1).copied() {
+                    Some(target) => {
+                        let players: Vec<BroadcastedPlayer> = match target {
+                            "@a" | "@p" | "@r" => world.player_broadcast.all(),
+                            name if name.starts_with('@') => {
+                                let parsed = parse_selector(name);
+                                match parsed {
+                                    Some(parsed)
+                                        if matches!(parsed.base, 'a' | 'p' | 'r' | 'e')
+                                            && parsed.type_filter.as_deref().is_none_or(
+                                                |kind| {
+                                                    if parsed.type_negated {
+                                                        kind != "minecraft:player"
+                                                    } else {
+                                                        kind == "minecraft:player"
+                                                    }
+                                                },
+                                            ) =>
+                                    {
+                                        world.player_broadcast.all()
+                                    }
+                                    _ => Vec::new(),
+                                }
+                            }
+                            name => find(name).into_iter().collect(),
+                        };
+                        let mobs = resolve_mob_selector(world, world.spawn, target);
+                        if players.is_empty() && mobs.is_empty() {
+                            "No entity was found".to_string()
+                        } else {
+                            let facing_point: Option<Option<[f64; 3]>> =
+                                if args.get(2).copied() == Some("facing") {
+                                    if args.get(3).copied() == Some("entity") {
+                                        let anchor_eyes = args.get(5).copied() != Some("feet");
+                                        let point = args.get(4).copied().and_then(|who| {
+                                            if let Some(other) = find(who) {
+                                                let mut point = other.position;
+                                                if anchor_eyes {
+                                                    point[1] += 1.62;
+                                                }
+                                                Some(point)
+                                            } else {
+                                                resolve_mob_selector(world, world.spawn, who)
+                                                    .first()
+                                                    .map(|mob| {
+                                                        let mut point = mob.position;
+                                                        if anchor_eyes {
+                                                            point[1] += 1.0;
+                                                        }
+                                                        point
+                                                    })
+                                            }
+                                        });
+                                        Some(point)
+                                    } else {
+                                        let coords: Option<Vec<f64>> = (3..6)
+                                            .map(|index| {
+                                                args.get(index)
+                                                    .and_then(|v| v.parse::<f64>().ok())
+                                            })
+                                            .collect();
+                                        Some(coords.map(|c| [c[0], c[1], c[2]]))
+                                    }
+                                } else {
+                                    None
+                                };
+                            let absolute = (
+                                args.get(2).and_then(|v| v.parse::<f32>().ok()),
+                                args.get(3).and_then(|v| v.parse::<f32>().ok()),
+                            );
+                            let rotation_for = |from: [f64; 3]| -> Option<(f32, f32)> {
+                                match &facing_point {
+                                    Some(Some(point)) => {
+                                        let dx = point[0] - from[0];
+                                        let dy = point[1] - (from[1] + 1.62);
+                                        let dz = point[2] - from[2];
+                                        let horizontal = (dx * dx + dz * dz).sqrt();
+                                        let yaw = (-dx.atan2(dz).to_degrees()) as f32;
+                                        let pitch = (-dy.atan2(horizontal).to_degrees()) as f32;
+                                        Some((yaw, pitch.clamp(-90.0, 90.0)))
+                                    }
+                                    Some(None) => None,
+                                    None => match absolute {
+                                        (Some(yaw), Some(pitch)) => {
+                                            Some((yaw, pitch.clamp(-90.0, 90.0)))
+                                        }
+                                        _ => None,
+                                    },
+                                }
+                            };
+                            let mut rotated = 0usize;
+                            for target_player in &players {
+                                if let Some((yaw, pitch)) =
+                                    rotation_for(target_player.position)
+                                {
+                                    rotated += 1;
+                                    world.player_broadcast.queue_action(
+                                        target_player.entity_id,
+                                        PendingPlayerAction::Rotate(yaw, pitch),
+                                    );
+                                }
+                            }
+                            for mob in &mobs {
+                                if let Some((yaw, pitch)) = rotation_for(mob.position) {
+                                    rotated += 1;
+                                    world.mob_entities.set_rotation(mob.id, yaw, pitch);
+                                }
+                            }
+                            if rotated == 0 {
+                                "Unknown or incomplete command: /rotate".to_string()
+                            } else {
+                                format!("Rotated {rotated} entities")
+                            }
+                        }
+                    }
+                    None => "Unknown or incomplete command: /rotate".to_string(),
+                }
             }
             _ => format!("Unknown command: {line}"),
         }
@@ -26414,6 +26991,15 @@ fn apply_pending_player_attacks(
                 player.pitch = pitch;
                 let position = player.position;
                 player.send_correction(writer, position)?;
+            }
+            PendingPlayerAction::Spawnpoint(coords, yaw) => {
+                player.respawn_point = Some(crate::player_data::RespawnPoint {
+                    dimension: "minecraft:overworld".into(),
+                    pos: coords,
+                    yaw,
+                    pitch: 0.0,
+                    forced: true,
+                });
             }
             PendingPlayerAction::EnchantHeld(id, level) => {
                 if player

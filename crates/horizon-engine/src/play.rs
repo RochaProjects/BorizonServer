@@ -3952,6 +3952,55 @@ impl PlayServer {
                                     Err(error) => format!("Could not summon {kind}: {error}"),
                                 }
                             }
+                            None if matches!(
+                                kind.as_str(),
+                                "minecraft:painting"
+                                    | "minecraft:item_frame"
+                                    | "minecraft:glow_item_frame"
+                            ) =>
+                            {
+                                // Same hanging defaults as in-game
+                                // (console takes no NBT): painting
+                                // south/first variant, frame down.
+                                let pos = [
+                                    position[0].floor() as i32,
+                                    position[1].floor() as i32,
+                                    position[2].floor() as i32,
+                                ];
+                                let summoned = if kind == "minecraft:painting" {
+                                    match world.resources.painting_variants.first() {
+                                        Some(variant) => world
+                                            .painting_entities
+                                            .spawn(pos, 0, variant)
+                                            .map(|_| ()),
+                                        None => {
+                                            Err("no painting variants loaded".to_owned())
+                                        }
+                                    }
+                                } else {
+                                    world
+                                        .frame_entities
+                                        .spawn(
+                                            pos,
+                                            0,
+                                            kind == "minecraft:glow_item_frame",
+                                        )
+                                        .map(|_| ())
+                                };
+                                match summoned {
+                                    Ok(()) => {
+                                        world
+                                            .entity_chunks_to_save
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(entity_chunk(position));
+                                        format!("Summoned new {kind}")
+                                    }
+                                    Err(error) => {
+                                        format!("Could not summon {kind}: {error}")
+                                    }
+                                }
+                            }
                             None => format!("Unknown entity: {kind}"),
                         }
                     }

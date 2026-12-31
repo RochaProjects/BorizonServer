@@ -28934,6 +28934,10 @@ fn handle_chat_command(
                 // except `at @s`, which follows each executor).
                 let mut as_selectors: Vec<String> = Vec::new();
                 let mut at_selectors: Vec<String> = Vec::new();
+                // `positioned as @s` / `rotated as @s` after an `as`
+                // fork follow each executor, like `at @s`.
+                let mut positioned_as_s = false;
+                let mut rotated_as_s = false;
                 let parse_coord = |word: &str, origin: f64| -> Option<f64> {
                     if let Some(rest) = word.strip_prefix('~') {
                         if rest.is_empty() {
@@ -28951,7 +28955,10 @@ fn handle_chat_command(
                         "positioned"
                             if modifiers.get(i + 1) == Some(&"as") && i + 2 < modifiers.len() =>
                         {
-                            if modifiers[i + 2] == "@s" || modifiers[i + 2] == player.name {
+                            if modifiers[i + 2] == "@s" {
+                                positioned_as_s = true;
+                                position = player.position;
+                            } else if modifiers[i + 2] == player.name {
                                 position = player.position;
                             } else if let Some(world) = world {
                                 if let Some(mob) =
@@ -28974,7 +28981,11 @@ fn handle_chat_command(
                         "rotated"
                             if modifiers.get(i + 1) == Some(&"as") && i + 2 < modifiers.len() =>
                         {
-                            if modifiers[i + 2] == "@s" || modifiers[i + 2] == player.name {
+                            if modifiers[i + 2] == "@s" {
+                                rotated_as_s = true;
+                                yaw = player.yaw;
+                                pitch = player.pitch;
+                            } else if modifiers[i + 2] == player.name {
                                 yaw = player.yaw;
                                 pitch = player.pitch;
                             } else if let Some(world) = world {
@@ -29877,6 +29888,19 @@ fn handle_chat_command(
                     contexts = next;
                     if contexts.is_empty() {
                         break;
+                    }
+                }
+                if positioned_as_s || rotated_as_s {
+                    for (executor, pos, y, p) in &mut contexts {
+                        if let Some(target) = executor {
+                            if positioned_as_s {
+                                *pos = target.2;
+                            }
+                            if rotated_as_s {
+                                *y = target.3;
+                                *p = target.4;
+                            }
+                        }
                     }
                 }
                 if contexts.is_empty() {

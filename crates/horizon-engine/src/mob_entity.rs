@@ -2163,6 +2163,10 @@ pub(crate) struct MobEntity {
     pub(crate) egg_target: Option<[i32; 3]>,
     pub(crate) egg_next_search: u64,
     pub(crate) egg_reached_since: u64,
+    /// Strider `StriderGoToLavaGoal` state: the lava cell being
+    /// walked to and the next search age tick. Runtime only.
+    pub(crate) lava_target: Option<[i32; 3]>,
+    pub(crate) lava_next_search: u64,
     /// Vanilla entity tags (`/tag`, saved as the `Tags` list).
     pub(crate) tags: Vec<String>,
 }
@@ -2504,6 +2508,8 @@ impl MobEntityStore {
                 egg_target: None,
                 egg_next_search: 0,
                 egg_reached_since: 0,
+                lava_target: None,
+                lava_next_search: 0,
                 tags: Vec::new(),
                 eat_until: 0,
                 offer_until: 0,
@@ -2717,6 +2723,8 @@ impl MobEntityStore {
                 egg_target: None,
                 egg_next_search: 0,
                 egg_reached_since: 0,
+                lava_target: None,
+                lava_next_search: 0,
                 tags: Vec::new(),
                 eat_until: 0,
                 offer_until: 0,
@@ -4034,6 +4042,15 @@ impl MobEntityStore {
             mob.egg_target = target;
             mob.egg_next_search = next_search;
             mob.egg_reached_since = reached_since;
+        }
+    }
+
+    /// Strider `StriderGoToLavaGoal` state.
+    pub(crate) fn set_lava(&self, id: i32, target: Option<[i32; 3]>, next_search: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.lava_target = target;
+            mob.lava_next_search = next_search;
         }
     }
 

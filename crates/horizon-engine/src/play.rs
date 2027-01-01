@@ -8914,6 +8914,70 @@ impl PlayServer {
                         }
                     }
                 }
+                if mob.kind == "minecraft:strider" {
+                    // StriderGoToLavaGoal (priority 4): a
+                    // MoveToBlockGoal (1.0, range 8, vertical 2) to
+                    // the nearest lava with room above, searched
+                    // every 200-400 ticks while out of lava.
+                    // Steering walks straight to the lava.
+                    let block_name = |runtime: &LocalWorldRuntime<'static>, cell: [i32; 3]| {
+                        let resident = runtime
+                            .dimension("minecraft:overworld")
+                            .expect("the PLAY Overworld is registered")
+                            .resident();
+                        let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                        if resident.level().is_loaded(pos) {
+                            world
+                                .resources
+                                .registry
+                                .state(resident.level().block_state(pos))
+                                .map(|state| state.name.to_string())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        }
+                    };
+                    let in_lava = block_name(&*runtime, [feet.x, feet.y, feet.z])
+                        == "minecraft:lava"
+                        || block_name(&*runtime, [feet.x, feet.y - 1, feet.z]) == "minecraft:lava";
+                    let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                        ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                    if in_lava {
+                        if mob.lava_target.is_some() {
+                            world
+                                .mob_entities
+                                .set_lava(mob.id, None, mob.lava_next_search);
+                        }
+                    } else if let Some(cell) = mob.lava_target {
+                        if block_name(&*runtime, cell) != "minecraft:lava" {
+                            world.mob_entities.set_lava(
+                                mob.id,
+                                None,
+                                mob.age_ticks + 200 + roll % 200,
+                            );
+                        }
+                    } else if mob.age_ticks >= mob.lava_next_search {
+                        let found = move_to_block_cells(feet, 8, 2).into_iter().find(|cell| {
+                            block_name(&*runtime, *cell) == "minecraft:lava"
+                                && matches!(
+                                    block_name(&*runtime, [cell[0], cell[1] + 1, cell[2]]).as_str(),
+                                    "minecraft:air" | "minecraft:cave_air"
+                                )
+                        });
+                        match found {
+                            Some(cell) => world.mob_entities.set_lava(
+                                mob.id,
+                                Some(cell),
+                                mob.lava_next_search,
+                            ),
+                            None => world.mob_entities.set_lava(
+                                mob.id,
+                                None,
+                                mob.age_ticks + 200 + roll % 200,
+                            ),
+                        }
+                    }
+                }
                 if mob.kind == "minecraft:fox" && !mob.sleeping {
                     // FoxSearchForItemsGoal (priority 11) pickup and
                     // Fox.aiStep eating: a fox takes a dropped item it
@@ -13319,6 +13383,33 @@ impl PlayServer {
                             vertical_velocity: None,
                             jump_velocity: None,
                             yaw: mob.yaw,
+                        });
+                    }
+                    // StriderGoToLavaGoal (priority 4): walk to the
+                    // lava at speed modifier 1.0.
+                    if mob.kind == "minecraft:strider"
+                        && let Some(cell) = mob.lava_target
+                    {
+                        let dx = f64::from(cell[0]) + 0.5 - mob.position[0];
+                        let dz = f64::from(cell[2]) + 0.5 - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                        if horizontal < 0.6 {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw,
+                            });
+                        }
+                        let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                            .unwrap_or(0.3)
+                            / 2.0;
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                            vertical_velocity: None,
+                            jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                            yaw,
                         });
                     }
                     // FoxEatBerriesGoal (priority 10, below shelter

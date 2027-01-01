@@ -1659,6 +1659,8 @@ mod tests {
             pose_change_age: 0,
             home_pos: None,
             bed_pos: None,
+            last_slept_at: None,
+            golem_detected_until: 0,
             breed_target: None,
             breed_birth_at: 0,
             breed_cooldown_until: 0,

@@ -7841,6 +7841,212 @@ impl PlayServer {
                 }
             }
         }
+        // Villager golem spawning (`spawnGolemIfNeeded`): the
+        // GolemSensor (every 200 ticks) marks villagers that can
+        // see an iron golem; the check runs with the gossip round
+        // (needed 5, as after TradeWithVillager gossip) and every
+        // 100 ticks for a panicking villager (needed 3, as
+        // PanicTrigger). Approximations: visible range is the
+        // follow-range box without line of sight, the spawn spot
+        // search keeps the legacy floor refusals and obstruction
+        // shape but reads collision flags instead of exact shapes,
+        // and LAST_SLEPT/GOLEM_DETECTED_RECENTLY are runtime only.
+        {
+            let now = runtime.game_time();
+            let villagers: Vec<MobEntity> = world
+                .mob_entities
+                .all()
+                .into_iter()
+                .filter(|mob| mob.kind == "minecraft:villager")
+                .collect();
+            if now % 200 == 0 {
+                let golems: Vec<[f64; 3]> = world
+                    .mob_entities
+                    .all()
+                    .into_iter()
+                    .filter(|mob| mob.kind == "minecraft:iron_golem")
+                    .map(|mob| mob.position)
+                    .collect();
+                if !golems.is_empty() {
+                    let range = world
+                        .resources
+                        .entity_attribute_default("minecraft:villager", "minecraft:follow_range")
+                        .unwrap_or(48.0);
+                    for villager in &villagers {
+                        if golems.iter().any(|golem| {
+                            (0..3)
+                                .all(|axis| (golem[axis] - villager.position[axis]).abs() <= range)
+                        }) {
+                            world
+                                .mob_entities
+                                .set_golem_detected_until(villager.id, now + 600);
+                        }
+                    }
+                }
+            }
+            if std::env::var_os("BORIZON_GOLEM_DEBUG").is_some()
+                && now % 100 == 0
+                && !villagers.is_empty()
+            {
+                eprintln!(
+                    "golem-debug now={now} villagers={} wants={} slept={:?}",
+                    villagers.len(),
+                    villagers
+                        .iter()
+                        .filter(|v| crate::mob_entity::villager_wants_golem(v, now))
+                        .count(),
+                    villagers
+                        .iter()
+                        .map(|v| v.last_slept_at)
+                        .collect::<Vec<_>>()
+                );
+            }
+            let gossip_round = now % 1200 == 0;
+            let panic_round = now % 100 == 0;
+            if (gossip_round || panic_round) && !villagers.is_empty() {
+                let resident = runtime
+                    .dimension("minecraft:overworld")
+                    .expect("the PLAY Overworld is registered")
+                    .resident();
+                let block_at = |pos: BlockPos| -> Option<(String, u32)> {
+                    if !resident.level().is_loaded(pos) {
+                        return None;
+                    }
+                    let state_id = resident.level().block_state(pos);
+                    let name = world
+                        .resources
+                        .registry
+                        .state(state_id)
+                        .map(|state| state.name.clone())?;
+                    let flags = world.resources.behaviours.facts(state_id).flags;
+                    Some((name, flags))
+                };
+                'villagers: for villager in &villagers {
+                    let needed = if gossip_round {
+                        5
+                    } else if villager.age_ticks < villager.frightened_until {
+                        3
+                    } else {
+                        continue;
+                    };
+                    if !crate::mob_entity::villager_wants_golem(villager, now) {
+                        continue;
+                    }
+                    let near: Vec<&MobEntity> = villagers
+                        .iter()
+                        .filter(|other| {
+                            (0..3).all(|axis| {
+                                (other.position[axis] - villager.position[axis]).abs() <= 10.6
+                            })
+                        })
+                        .collect();
+                    let wanting = near
+                        .iter()
+                        .filter(|other| crate::mob_entity::villager_wants_golem(other, now))
+                        .take(5)
+                        .count();
+                    if wanting < needed {
+                        continue;
+                    }
+                    // SpawnUtil.trySpawnMob LEGACY_IRON_GOLEM: ten
+                    // columns within 8, searched down from 6 above.
+                    let start = [
+                        villager.position[0].floor() as i32,
+                        villager.position[1].floor() as i32,
+                        villager.position[2].floor() as i32,
+                    ];
+                    for _ in 0..10 {
+                        let (dx, dz, yaw) = {
+                            use horizon_core::random::RandomSource as _;
+                            let mut random = world
+                                .loot_random
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            (
+                                random.next_int_bound(17).unwrap_or(8) - 8,
+                                random.next_int_bound(17).unwrap_or(8) - 8,
+                                random.next_float() * 360.0,
+                            )
+                        };
+                        let (x, z) = (start[0] + dx, start[2] + dz);
+                        let mut spot = None;
+                        for step in 0..=12 {
+                            let y = start[1] + 6 - step;
+                            let Some((floor_name, floor_flags)) =
+                                block_at(BlockPos::new(x, y - 1, z))
+                            else {
+                                continue;
+                            };
+                            let refused = matches!(
+                                floor_name.as_str(),
+                                "minecraft:cobweb"
+                                    | "minecraft:cactus"
+                                    | "minecraft:glass_pane"
+                                    | "minecraft:conduit"
+                                    | "minecraft:ice"
+                                    | "minecraft:tnt"
+                                    | "minecraft:glowstone"
+                                    | "minecraft:beacon"
+                                    | "minecraft:sea_lantern"
+                                    | "minecraft:frosted_ice"
+                                    | "minecraft:tinted_glass"
+                                    | "minecraft:glass"
+                            ) || floor_name.ends_with("_stained_glass_pane")
+                                || floor_name.ends_with("_stained_glass")
+                                || floor_name.ends_with("leaves");
+                            let solid = floor_flags & state_flags::FULL_COLLISION != 0
+                                || floor_name == "minecraft:powder_snow";
+                            let open = |pos: BlockPos| {
+                                block_at(pos).is_some_and(|(name, flags)| {
+                                    name == "minecraft:water"
+                                        || flags & state_flags::FULL_COLLISION == 0
+                                })
+                            };
+                            if !refused
+                                && solid
+                                && open(BlockPos::new(x, y, z))
+                                && open(BlockPos::new(x, y + 1, z))
+                                && open(BlockPos::new(x, y + 2, z))
+                            {
+                                spot = Some([x, y, z]);
+                                break;
+                            }
+                        }
+                        let Some([x, y, z]) = spot else {
+                            continue;
+                        };
+                        if let Some(definition) =
+                            crate::mob_entity::definition("minecraft:iron_golem")
+                            && world
+                                .mob_entities
+                                .spawn(
+                                    definition,
+                                    [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5],
+                                    yaw,
+                                    definition.max_health,
+                                )
+                                .is_ok()
+                        {
+                            for other in &near {
+                                world
+                                    .mob_entities
+                                    .set_golem_detected_until(other.id, now + 600);
+                            }
+                            world
+                                .entity_chunks_to_save
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .insert(entity_chunk([
+                                    f64::from(x) + 0.5,
+                                    f64::from(y),
+                                    f64::from(z) + 0.5,
+                                ]));
+                            break 'villagers;
+                        }
+                    }
+                }
+            }
+        }
         // Cat morning gift: a tamed cat that was lying on its
         // sleeping owner may drop a gift when the owner wakes in
         // the morning window (70% chance, day tick 23667..362).
@@ -9099,6 +9305,7 @@ impl PlayServer {
             .dimension("minecraft:overworld")
             .map_or(0, |dimension| dimension.day_time());
         let day_time = total_day_time.rem_euclid(24_000);
+        let game_time_now = runtime.game_time();
         // Mob AI (first slice): hostile mobs steer toward the nearest
         // survival/adventure player inside their follow range and melee
         // when close. Pathfinding, senses and goals are the E3 extraction;
@@ -10731,6 +10938,7 @@ impl PlayServer {
                                     if !mob.sleeping {
                                         world.mob_entities.teleport(mob.id, target);
                                         world.mob_entities.set_sleeping(mob.id, true);
+                                        world.mob_entities.set_last_slept(mob.id, game_time_now);
                                     }
                                     return Some(crate::mob_entity::MobSteer {
                                         velocity: [0.0, 0.0],

@@ -1943,6 +1943,11 @@ pub(crate) struct MobEntity {
     /// and the breeding cooldown end age tick (vanilla positive
     /// `Age` 6000 after a birth). Target/birth runtime only;
     /// cooldown persists through `Age`.
+    /// Villager brain `LAST_SLEPT` (game time) and
+    /// `GOLEM_DETECTED_RECENTLY` expiry (game time), for
+    /// `spawnGolemIfNeeded`. Runtime only.
+    pub(crate) last_slept_at: Option<i64>,
+    pub(crate) golem_detected_until: i64,
     pub(crate) breed_target: Option<i32>,
     pub(crate) breed_birth_at: u64,
     pub(crate) breed_cooldown_until: u64,
@@ -2494,6 +2499,8 @@ impl MobEntityStore {
                 pose_change_age: 0,
                 home_pos: None,
                 bed_pos: None,
+                last_slept_at: None,
+                golem_detected_until: 0,
                 breed_target: None,
                 breed_birth_at: 0,
                 breed_cooldown_until: 0,
@@ -2688,6 +2695,8 @@ impl MobEntityStore {
                 pose_change_age: 0,
                 home_pos: None,
                 bed_pos: None,
+                last_slept_at: None,
+                golem_detected_until: 0,
                 breed_target: None,
                 breed_birth_at: 0,
                 breed_cooldown_until: 0,
@@ -3887,6 +3896,20 @@ impl MobEntityStore {
             if wake_at == 0 || mob.wake_at == 0 {
                 mob.wake_at = wake_at;
             }
+        }
+    }
+
+    pub(crate) fn set_last_slept(&self, id: i32, game_time: i64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.last_slept_at = Some(game_time);
+        }
+    }
+
+    pub(crate) fn set_golem_detected_until(&self, id: i32, until: i64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.golem_detected_until = until;
         }
     }
 
@@ -5236,6 +5259,22 @@ mod tests {
     }
 
     #[test]
+    fn villager_wants_golem_after_sleeping() {
+        let store = MobEntityStore::default();
+        let villager = definition("minecraft:villager").expect("villager definition");
+        let id = store.spawn(villager, [0.5, 64.0, 0.5], 0.0, 20.0).unwrap();
+        assert!(!villager_wants_golem(&store.get(id).unwrap(), 1_000));
+        store.set_last_slept(id, 1_000);
+        assert!(villager_wants_golem(&store.get(id).unwrap(), 2_000));
+        // A day later the sleep is stale; a detected golem also
+        // suppresses wanting for its 600 ticks.
+        assert!(!villager_wants_golem(&store.get(id).unwrap(), 25_000));
+        store.set_golem_detected_until(id, 2_600);
+        assert!(!villager_wants_golem(&store.get(id).unwrap(), 2_000));
+        assert!(villager_wants_golem(&store.get(id).unwrap(), 2_600));
+    }
+
+    #[test]
     fn villager_type_by_biome_table() {
         assert_eq!(
             villager_type_for_biome("minecraft:desert"),
@@ -5366,6 +5405,14 @@ pub(crate) fn villager_food_points(item: &str) -> i32 {
         "minecraft:potato" | "minecraft:carrot" | "minecraft:beetroot" => 1,
         _ => 0,
     }
+}
+
+/// `Villager.wantsToSpawnGolem`: slept within the last day and no
+/// golem detected recently.
+pub(crate) fn villager_wants_golem(mob: &MobEntity, now: i64) -> bool {
+    mob.kind == "minecraft:villager"
+        && mob.last_slept_at.is_some_and(|slept| now - slept < 24_000)
+        && now >= mob.golem_detected_until
 }
 
 /// `VillagerType.byBiome`: the villager type a biome spawns.

@@ -1013,9 +1013,8 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
     }
     // `AgeableMob.age` / `IsBaby`: a baby must still be a baby after a
     // restart. Growth here is `age_ticks` reaching 24_000, so a baby's
-    // saved age is the negative remainder. An adult clears a stale
-    // negative raw `Age` (the positive breeding cooldown is not
-    // modelled, so it is not preserved either).
+    // saved age is the negative remainder; an adult's positive age is
+    // the breeding cooldown left, and a stale raw `Age` is cleared.
     if matches!(
         mob.kind.as_str(),
         "minecraft:zombie"
@@ -1027,8 +1026,8 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
             | "minecraft:zoglin"
     ) {
         put(&mut tag, "IsBaby", Tag::Byte(i8::from(mob.baby)));
-    } else if mob.baby {
-        let age = (mob.age_ticks as i64 - 24_000).clamp(-24_000, -1) as i32;
+    } else if mob.baby || crate::mob_entity::saved_age(mob) > 0 {
+        let age = crate::mob_entity::saved_age(mob) as i32;
         put(&mut tag, "Age", Tag::Int(age));
     } else if raw.is_some_and(|raw| raw.get("Age").is_some()) {
         put(&mut tag, "Age", Tag::Int(0));
@@ -1655,6 +1654,9 @@ mod tests {
             pose_change_age: 0,
             home_pos: None,
             bed_pos: None,
+            breed_target: None,
+            breed_birth_at: 0,
+            breed_cooldown_until: 0,
             work_pos: None,
             got_fish: false,
             has_egg: false,

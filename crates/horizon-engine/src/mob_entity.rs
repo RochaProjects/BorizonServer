@@ -1938,6 +1938,14 @@ pub(crate) struct MobEntity {
     /// Villager claimed bed (brain `HOME` memory). Runtime only;
     /// re-found each night, not persisted.
     pub(crate) bed_pos: Option<[i32; 3]>,
+    /// Villager breeding (brain `BREED_TARGET` + `VillagerMakeLove`):
+    /// partner entity ID, the initiator's birth age tick (0 = none)
+    /// and the breeding cooldown end age tick (vanilla positive
+    /// `Age` 6000 after a birth). Target/birth runtime only;
+    /// cooldown persists through `Age`.
+    pub(crate) breed_target: Option<i32>,
+    pub(crate) breed_birth_at: u64,
+    pub(crate) breed_cooldown_until: u64,
     /// Villager workstation / meeting bell target (brain JOB_SITE /
     /// MEETING_POINT memories). Runtime only.
     pub(crate) work_pos: Option<[i32; 3]>,
@@ -2482,6 +2490,9 @@ impl MobEntityStore {
                 pose_change_age: 0,
                 home_pos: None,
                 bed_pos: None,
+                breed_target: None,
+                breed_birth_at: 0,
+                breed_cooldown_until: 0,
                 work_pos: None,
                 got_fish: false,
                 has_egg: false,
@@ -2672,6 +2683,9 @@ impl MobEntityStore {
                 pose_change_age: 0,
                 home_pos: None,
                 bed_pos: None,
+                breed_target: None,
+                breed_birth_at: 0,
+                breed_cooldown_until: 0,
                 work_pos: None,
                 got_fish: false,
                 has_egg: false,
@@ -3021,21 +3035,58 @@ impl MobEntityStore {
         }
     }
 
-    /// Restore a saved baby: `AgeableMob.age` negative (growth left is
-    /// `-age` ticks, mapped onto the `age_ticks` 24_000 growth point)
-    /// or `IsBaby` for the kinds that never grow.
+    /// Restore a saved `AgeableMob.age`: negative is a baby (growth
+    /// left is `-age` ticks, mapped onto the `age_ticks` 24_000
+    /// growth point), positive is the breeding cooldown left, and
+    /// `IsBaby` marks the kinds that never grow.
     pub(crate) fn restore_baby(&self, id: i32, age: i32, is_baby: bool) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(mob) = store.mobs.get_mut(&id)
-            && (age < 0 || is_baby)
-            && !mob.baby
-        {
-            mob.baby = true;
-            mob.width /= 2.0;
-            mob.height /= 2.0;
-            if age < 0 {
-                mob.age_ticks = (24_000 + i64::from(age)).clamp(0, 23_999) as u64;
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            if age > 0 && !mob.baby {
+                mob.breed_cooldown_until = mob.age_ticks + age as u64;
+            } else if (age < 0 || is_baby) && !mob.baby {
+                mob.baby = true;
+                mob.width /= 2.0;
+                mob.height /= 2.0;
+                if age < 0 {
+                    mob.age_ticks = (24_000 + i64::from(age)).clamp(0, 23_999) as u64;
+                }
             }
+        }
+    }
+
+    /// Pair two villagers for `VillagerMakeLove`: both remember each
+    /// other (`lockGazeAndWalkToEachOther`); only the initiator
+    /// carries the birth tick.
+    pub(crate) fn set_breed_pair(&self, initiator: i32, partner: i32, birth_at: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&initiator) {
+            mob.breed_target = Some(partner);
+            mob.breed_birth_at = birth_at;
+        }
+        if let Some(mob) = store.mobs.get_mut(&partner) {
+            mob.breed_target = Some(initiator);
+            mob.breed_birth_at = 0;
+        }
+    }
+
+    /// Forget a breeding pairing on one villager (MakeLove stop).
+    pub(crate) fn clear_breed(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.breed_target = None;
+            mob.breed_birth_at = 0;
+        }
+    }
+
+    /// `age = 6000` after a birth: five minutes before the villager
+    /// can breed again; also forgets the pairing.
+    pub(crate) fn set_breed_cooldown(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.breed_cooldown_until = mob.age_ticks + 6_000;
+            mob.breed_target = None;
+            mob.breed_birth_at = 0;
         }
     }
 
@@ -5173,6 +5224,40 @@ mod tests {
     }
 
     #[test]
+    fn villager_can_breed_food_cooldown_and_saved_age() {
+        let store = MobEntityStore::default();
+        let villager = definition("minecraft:villager").expect("villager definition");
+        let id = store.spawn(villager, [0.5, 64.0, 0.5], 0.0, 20.0).unwrap();
+        // Hungry adult cannot breed; 3 bread = 12 points can.
+        assert!(!villager_can_breed(&store.get(id).unwrap()));
+        assert_eq!(store.villager_add_item(id, "minecraft:bread", 3), 0);
+        assert!(villager_can_breed(&store.get(id).unwrap()));
+        // Sleeping blocks it, as does the post-birth cooldown, which
+        // persists as positive Age and restores as a cooldown.
+        store.set_sleeping(id, true);
+        assert!(!villager_can_breed(&store.get(id).unwrap()));
+        store.set_sleeping(id, false);
+        store.set_breed_cooldown(id);
+        let mob = store.get(id).unwrap();
+        assert!(!villager_can_breed(&mob));
+        assert_eq!(saved_age(&mob), 6_000);
+        let id2 = store.spawn(villager, [2.5, 64.0, 0.5], 0.0, 20.0).unwrap();
+        store.restore_baby(id2, 6_000, false);
+        let mob2 = store.get(id2).unwrap();
+        assert!(!mob2.baby);
+        assert_eq!(saved_age(&mob2), 6_000);
+        // Pairing remembers both sides; only the initiator has the
+        // birth tick, and clearing forgets it.
+        store.set_breed_pair(id, id2, 275);
+        assert_eq!(store.get(id).unwrap().breed_target, Some(id2));
+        assert_eq!(store.get(id).unwrap().breed_birth_at, 275);
+        assert_eq!(store.get(id2).unwrap().breed_target, Some(id));
+        assert_eq!(store.get(id2).unwrap().breed_birth_at, 0);
+        store.clear_breed(id);
+        assert_eq!(store.get(id).unwrap().breed_target, None);
+    }
+
+    #[test]
     fn villager_restock_twice_a_day_at_job_site() {
         let store = MobEntityStore::default();
         let villager = definition("minecraft:villager").expect("villager definition");
@@ -5230,6 +5315,26 @@ pub(crate) fn villager_food_points(item: &str) -> i32 {
         "minecraft:bread" => 4,
         "minecraft:potato" | "minecraft:carrot" | "minecraft:beetroot" => 1,
         _ => 0,
+    }
+}
+
+/// `Villager.canBreed`: adult (no baby, no breeding cooldown),
+/// awake, and `foodLevel + countFoodPointsInInventory() >= 12`.
+pub(crate) fn villager_can_breed(mob: &MobEntity) -> bool {
+    mob.kind == "minecraft:villager"
+        && !mob.baby
+        && mob.age_ticks >= mob.breed_cooldown_until
+        && !mob.sleeping
+        && mob.villager_food_level + villager_food_in_inventory(mob) >= 12
+}
+
+/// The vanilla `Age` value of a mob snapshot: negative growth left
+/// for a baby, positive breeding cooldown left for an adult.
+pub(crate) fn saved_age(mob: &MobEntity) -> i64 {
+    if mob.baby {
+        (mob.age_ticks as i64 - 24_000).clamp(-24_000, -1)
+    } else {
+        mob.breed_cooldown_until.saturating_sub(mob.age_ticks) as i64
     }
 }
 

@@ -3179,11 +3179,7 @@ impl PlayServer {
                                 Some("Age") => format!(
                                     "{} has the following entity data: {}",
                                     mob.kind,
-                                    if mob.baby {
-                                        (mob.age_ticks as i64 - 24_000).clamp(-24_000, -1)
-                                    } else {
-                                        0
-                                    }
+                                    crate::mob_entity::saved_age(&mob)
                                 ),
                                 Some("IsBaby") => format!(
                                     "{} has the following entity data: {}b",
@@ -10628,6 +10624,46 @@ impl PlayServer {
                             }
                         }
                     }
+                    // Villager breeding approach
+                    // (`InteractWith(BreedVillager)` walk target +
+                    // `lockGazeAndWalkToEachOther`): walk at the 0.5
+                    // modifier until within 2 blocks of the partner,
+                    // then stand facing it while MakeLove runs. The
+                    // pairing/birth tick below owns the state.
+                    if mob.kind == "minecraft:villager"
+                        && crate::mob_entity::villager_can_breed(mob)
+                        && let Some(partner_id) = mob.breed_target
+                        && let Some(partner) = villager_snapshot
+                            .iter()
+                            .find(|other| other.id == partner_id)
+                        && crate::mob_entity::villager_can_breed(partner)
+                    {
+                        let dx = partner.position[0] - mob.position[0];
+                        let dz = partner.position[2] - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                        if horizontal <= 2.0 {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw,
+                            });
+                        }
+                        let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                            .unwrap_or(0.5)
+                            / 2.0
+                            * 0.5;
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [
+                                dx / horizontal.max(0.001) * speed,
+                                dz / horizontal.max(0.001) * speed,
+                            ],
+                            vertical_velocity: mob.in_water.then_some(0.04),
+                            jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                            yaw,
+                        });
+                    }
                     // Villager food sharing (`TradeWithVillager`):
                     // excess food (>= 24 points in inventory) goes
                     // to a nearby hungry villager as a thrown half
@@ -15480,6 +15516,191 @@ impl PlayServer {
                             mob.equipment_drops(),
                             mob.chest_item_drops(),
                         ));
+                    }
+                }
+            }
+        }
+        // Villager breeding (`InteractWith(BreedVillager)` +
+        // `VillagerMakeLove`, IDLE activity): a villager that
+        // `canBreed` pairs with the nearest other `canBreed` villager
+        // within 8 blocks; both walk to each other (steering above),
+        // hearts (entity event 12) roll 1/35 per tick within
+        // dist^2 <= 5, and at `start + 275 + rand(50)` the parent
+        // eats, takes the nearest free bed head within 48 for the
+        // child and the partner eats too. No free bed: event 13 on
+        // both, no child, no cooldown. With a bed: baby at the
+        // parent with that bed claimed, event 12 on the child, both
+        // parents on the 6000-tick cooldown. Approximations: no
+        // visible-mobs/LOS memory (partner validity is existence +
+        // canBreed), no path-reachability check for the bed (nearest
+        // free head in loaded chunks), villager type is not modelled
+        // (child stays plains; the 50% biome / 25% / 25% parent type
+        // roll has nothing to write to), pairing is deterministic
+        // nearest instead of the brain's weighted RunOne.
+        {
+            use horizon_core::random::RandomSource as _;
+            let villagers: Vec<MobEntity> = world
+                .mob_entities
+                .all()
+                .into_iter()
+                .filter(|mob| mob.kind == "minecraft:villager")
+                .collect();
+            let dist2 = |a: &MobEntity, b: &MobEntity| -> f64 {
+                (0..3)
+                    .map(|axis| (a.position[axis] - b.position[axis]).powi(2))
+                    .sum()
+            };
+            // Pairing (IDLE windows of the schedule: before WORK and
+            // between MEET and REST).
+            if day_time < 2_000 || (11_000..12_000).contains(&day_time) {
+                let mut taken: Vec<i32> = villagers
+                    .iter()
+                    .filter(|mob| mob.breed_target.is_some())
+                    .map(|mob| mob.id)
+                    .collect();
+                for first in &villagers {
+                    if taken.contains(&first.id) || !crate::mob_entity::villager_can_breed(first) {
+                        continue;
+                    }
+                    let partner = villagers
+                        .iter()
+                        .filter(|other| {
+                            other.id != first.id
+                                && !taken.contains(&other.id)
+                                && crate::mob_entity::villager_can_breed(other)
+                                && dist2(first, other) <= 64.0
+                        })
+                        .min_by(|a, b| dist2(first, a).total_cmp(&dist2(first, b)));
+                    if let Some(partner) = partner {
+                        let birth_at = {
+                            let mut random = world
+                                .loot_random
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            first.age_ticks + 275 + random.next_int_bound(50).unwrap_or(0) as u64
+                        };
+                        world
+                            .mob_entities
+                            .set_breed_pair(first.id, partner.id, birth_at);
+                        taken.push(first.id);
+                        taken.push(partner.id);
+                    }
+                }
+            }
+            // MakeLove progress for each initiator (the one carrying
+            // the birth tick).
+            for parent in villagers.iter().filter(|mob| mob.breed_birth_at > 0) {
+                let Some(partner) = villagers
+                    .iter()
+                    .find(|other| Some(other.id) == parent.breed_target)
+                else {
+                    world.mob_entities.clear_breed(parent.id);
+                    continue;
+                };
+                let possible = crate::mob_entity::villager_can_breed(parent)
+                    && crate::mob_entity::villager_can_breed(partner);
+                if !possible || parent.age_ticks > parent.breed_birth_at {
+                    // MakeLove stop: forget the pairing on both sides
+                    // (the partner's half is the lock-gaze walk).
+                    world.mob_entities.clear_breed(parent.id);
+                    if partner.breed_target == Some(parent.id) {
+                        world.mob_entities.clear_breed(partner.id);
+                    }
+                    continue;
+                }
+                if dist2(parent, partner) > 5.0 {
+                    continue;
+                }
+                if parent.age_ticks < parent.breed_birth_at {
+                    let hearts = {
+                        let mut random = world
+                            .loot_random
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        random.next_int_bound(35).unwrap_or(1) == 0
+                    };
+                    if hearts {
+                        let _ = world.publish_entity_status(partner.id, partner.position, 12);
+                        let _ = world.publish_entity_status(parent.id, parent.position, 12);
+                    }
+                    continue;
+                }
+                // Birth tick: parent eats first, then the bed decides.
+                world.mob_entities.villager_eat_and_digest(parent.id);
+                let claimed: Vec<[i32; 3]> =
+                    villagers.iter().filter_map(|mob| mob.bed_pos).collect();
+                let feet = [
+                    parent.position[0].floor() as i32,
+                    parent.position[1].floor() as i32,
+                    parent.position[2].floor() as i32,
+                ];
+                let mut best_bed: Option<(i32, [i32; 3])> = None;
+                for dx in -48..=48 {
+                    for dz in -48..=48 {
+                        if dx * dx + dz * dz > 48 * 48 {
+                            continue;
+                        }
+                        for dy in -48..=48 {
+                            let distance = dx * dx + dy * dy + dz * dz;
+                            if distance > 48 * 48
+                                || best_bed.is_some_and(|(best, _)| distance >= best)
+                            {
+                                continue;
+                            }
+                            let pos = BlockPos::new(feet[0] + dx, feet[1] + dy, feet[2] + dz);
+                            if !resident.level().is_loaded(pos) {
+                                continue;
+                            }
+                            let Some(state) = world
+                                .resources
+                                .registry
+                                .state(resident.level().block_state(pos))
+                            else {
+                                continue;
+                            };
+                            if !state.name.ends_with("_bed")
+                                || state.properties.get("part").map(String::as_str) != Some("head")
+                                || state.properties.get("occupied").map(String::as_str)
+                                    == Some("true")
+                                || claimed.contains(&[pos.x, pos.y, pos.z])
+                            {
+                                continue;
+                            }
+                            best_bed = Some((distance, [pos.x, pos.y, pos.z]));
+                        }
+                    }
+                }
+                // The partner eats whether or not there is a bed.
+                world.mob_entities.villager_eat_and_digest(partner.id);
+                match best_bed {
+                    None => {
+                        let _ = world.publish_entity_status(partner.id, partner.position, 13);
+                        let _ = world.publish_entity_status(parent.id, parent.position, 13);
+                        world.mob_entities.clear_breed(parent.id);
+                        world.mob_entities.clear_breed(partner.id);
+                    }
+                    Some((_, bed)) => {
+                        world.mob_entities.set_breed_cooldown(parent.id);
+                        world.mob_entities.set_breed_cooldown(partner.id);
+                        if let Some(definition) =
+                            crate::mob_entity::definition("minecraft:villager")
+                            && let Ok(child_id) = world.mob_entities.spawn(
+                                definition,
+                                parent.position,
+                                parent.yaw,
+                                definition.max_health,
+                            )
+                        {
+                            world.mob_entities.set_baby(child_id);
+                            world.mob_entities.set_persistent(child_id);
+                            world.mob_entities.set_bed_pos(child_id, Some(bed));
+                            let _ = world.publish_entity_status(child_id, parent.position, 12);
+                            world
+                                .entity_chunks_to_save
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .insert(entity_chunk(parent.position));
+                        }
                     }
                 }
             }
@@ -33573,12 +33794,90 @@ fn handle_chat_command(
                                             .unwrap_or(0);
                                         let summon_is_baby = nbt.contains("IsBaby:1")
                                             || nbt.contains("IsBaby:true");
-                                        if summon_age < 0 || summon_is_baby {
+                                        if summon_age != 0 || summon_is_baby {
                                             world.mob_entities.restore_baby(
                                                 id,
                                                 summon_age,
                                                 summon_is_baby,
                                             );
+                                        }
+                                        // Villager FoodLevel / Inventory
+                                        // summon NBT, as vanilla applies
+                                        // them on spawn.
+                                        if matches!(
+                                            kind.as_str(),
+                                            "minecraft:villager"
+                                                | "minecraft:zombie_villager"
+                                        ) {
+                                            if let Some(level) = nbt
+                                                .split("FoodLevel:")
+                                                .nth(1)
+                                                .and_then(|rest| {
+                                                    rest.trim_start()
+                                                        .split(|c: char| {
+                                                            !(c.is_ascii_digit()
+                                                                || c == '-')
+                                                        })
+                                                        .next()
+                                                })
+                                                .and_then(|v| v.parse::<i32>().ok())
+                                            {
+                                                world
+                                                    .mob_entities
+                                                    .set_villager_food_level(id, level);
+                                            }
+                                            if let Some(inventory) =
+                                                nbt.split("Inventory:").nth(1)
+                                            {
+                                                let mut stacks: Vec<(String, i32)> =
+                                                    Vec::new();
+                                                for entry in inventory.split("id:").skip(1)
+                                                {
+                                                    let item = entry
+                                                        .trim_start()
+                                                        .trim_start_matches('"')
+                                                        .split(|c: char| {
+                                                            !(c.is_ascii_alphanumeric()
+                                                                || c == ':'
+                                                                || c == '_'
+                                                                || c == '/')
+                                                        })
+                                                        .next()
+                                                        .unwrap_or_default();
+                                                    if item.is_empty() || stacks.len() >= 8 {
+                                                        continue;
+                                                    }
+                                                    let count = entry
+                                                        .split("count:")
+                                                        .nth(1)
+                                                        .and_then(|rest| {
+                                                            rest.trim_start()
+                                                                .split(|c: char| {
+                                                                    !c.is_ascii_digit()
+                                                                })
+                                                                .next()
+                                                        })
+                                                        .and_then(|v| {
+                                                            v.parse::<i32>().ok()
+                                                        })
+                                                        .unwrap_or(1)
+                                                        .clamp(1, 64);
+                                                    let item = if item.contains(':') {
+                                                        item.to_owned()
+                                                    } else {
+                                                        format!("minecraft:{item}")
+                                                    };
+                                                    stacks.push((item, count));
+                                                    if entry.contains(']') {
+                                                        break;
+                                                    }
+                                                }
+                                                if !stacks.is_empty() {
+                                                    world
+                                                        .mob_entities
+                                                        .set_villager_inventory(id, stacks);
+                                                }
+                                            }
                                         }
                                         if nbt.contains("PersistenceRequired:1")
                                             || nbt.contains("PersistenceRequired:true")
@@ -36017,12 +36316,7 @@ fn handle_chat_command(
                                     Some("Age") => format!(
                                         "{} has the following entity data: {}",
                                         mob.kind,
-                                        if mob.baby {
-                                            (mob.age_ticks as i64 - 24_000)
-                                                .clamp(-24_000, -1)
-                                        } else {
-                                            0
-                                        }
+                                        crate::mob_entity::saved_age(&mob)
                                     ),
                                     Some("IsBaby") => format!(
                                         "{} has the following entity data: {}b",

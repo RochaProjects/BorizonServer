@@ -3921,7 +3921,7 @@ impl PlayServer {
                                         Some("replace" | "strict") => match args.get(9) {
                                             None => Some(FillMode::Replace(None)),
                                             Some(filter) => {
-                                                parse_block_state_arg(world, filter)
+                                                parse_block_predicate(world, filter)
                                                     .map(|f| FillMode::Replace(Some(f)))
                                             }
                                         },
@@ -4025,7 +4025,7 @@ impl PlayServer {
                                     mask = "filtered";
                                     match rest.get(1) {
                                         Some(arg) => {
-                                            filter = parse_block_state_arg(world, arg);
+                                            filter = parse_block_predicate(world, arg);
                                             valid = filter.is_some();
                                             rest = &rest[2..];
                                         }
@@ -30449,12 +30449,89 @@ fn max_block_modifications(world: &PreparedPlayWorld) -> i64 {
     i64::from(runtime.game_rules().int("max_block_modifications"))
 }
 
-/// Vanilla `/fill` modes. `Replace` carries the optional filter state
-/// (exact state match; a predicate's unspecified properties are not
-/// modelled, so `minecraft:stone` matches default stone only).
-#[derive(Clone, Copy, PartialEq)]
+/// Vanilla block predicate argument (`/fill ... replace <filter>`,
+/// `/clone ... filtered <filter>`, `execute if block`): a block
+/// name or `#tag`, optionally with `[prop=value,...]` where only
+/// the specified properties must match.
+#[derive(Clone, PartialEq)]
+struct BlockPredicate {
+    name: String,
+    tag: bool,
+    properties: Vec<(String, String)>,
+}
+
+fn parse_block_predicate(world: &PreparedPlayWorld, arg: &str) -> Option<BlockPredicate> {
+    let (name, properties) = match arg.split_once('[') {
+        Some((name, rest)) => (name, Some(rest.strip_suffix(']')?)),
+        None => (arg, None),
+    };
+    let (tag, name) = match name.strip_prefix('#') {
+        Some(tag) => (true, tag),
+        None => (false, name),
+    };
+    let name = if name.contains(':') {
+        name.to_owned()
+    } else {
+        format!("minecraft:{name}")
+    };
+    let mut parsed = Vec::new();
+    if let Some(properties) = properties {
+        if !properties.is_empty() {
+            for pair in properties.split(',') {
+                let (key, value) = pair.split_once('=')?;
+                parsed.push((key.to_owned(), value.to_owned()));
+            }
+        }
+    }
+    if !tag {
+        // The block must exist and every named property must be one
+        // of its properties, as vanilla rejects unknown ones.
+        let default = world.resources.registry.default_state(&name)?;
+        let state = world.resources.registry.state(default)?;
+        if parsed
+            .iter()
+            .any(|(key, _)| !state.properties.contains_key(key))
+        {
+            return None;
+        }
+    }
+    Some(BlockPredicate {
+        name,
+        tag,
+        properties: parsed,
+    })
+}
+
+impl BlockPredicate {
+    fn matches(
+        &self,
+        world: &PreparedPlayWorld,
+        state: horizon_world::registry::BlockStateId,
+    ) -> bool {
+        let Some(block) = world.resources.registry.state(state) else {
+            return false;
+        };
+        let name_matches = if self.tag {
+            world
+                .resources
+                .loot
+                .in_tag("block", &self.name, &block.name)
+        } else {
+            block.name == self.name
+        };
+        name_matches
+            && self
+                .properties
+                .iter()
+                .all(|(key, value)| block.properties.get(key) == Some(value))
+    }
+}
+
+/// Vanilla `/fill` modes. `Replace` carries the optional filter
+/// predicate (unspecified properties match any value).
+#[derive(Clone, PartialEq)]
 enum FillMode {
-    Replace(Option<horizon_world::registry::BlockStateId>),
+    Replace(Option<BlockPredicate>),
     Destroy,
     Keep,
     Hollow,
@@ -30499,7 +30576,7 @@ fn fill_blocks(
                             || y == hi[1]
                             || z == lo[2]
                             || z == hi[2];
-                        let target = match mode {
+                        let target = match &mode {
                             FillMode::Outline if !shell => continue,
                             FillMode::Hollow if !shell => match air {
                                 Some(air) => air,
@@ -30507,7 +30584,7 @@ fn fill_blocks(
                             },
                             _ => state,
                         };
-                        match mode {
+                        match &mode {
                             FillMode::Keep => {
                                 let current = resident.level().block_state(pos);
                                 if Some(current) != air
@@ -30521,7 +30598,7 @@ fn fill_blocks(
                                 }
                             }
                             FillMode::Replace(Some(filter)) => {
-                                if resident.level().block_state(pos) != filter {
+                                if !filter.matches(world, resident.level().block_state(pos)) {
                                     continue;
                                 }
                             }
@@ -30700,7 +30777,8 @@ fn fill_biomes(
 /// Shared `/clone` body for the in-game command and the panel console.
 /// `coords` is begin(3) + end(3) + destination(3), volume-capped by
 /// the caller. Mask: `replace` copies everything, `masked` skips air
-/// source cells, `filtered` copies only the filter state. Clone mode:
+/// source cells, `filtered` copies only cells matching the filter
+/// predicate. Clone mode:
 /// `normal` refuses overlapping source/destination, `force` allows
 /// it, `move` also clears the source. Returns the changed count, or
 /// the vanilla overlap refusal.
@@ -30708,7 +30786,7 @@ fn clone_blocks(
     world: &PreparedPlayWorld,
     coords: &[i32],
     mask: &str,
-    filter: Option<horizon_world::registry::BlockStateId>,
+    filter: Option<BlockPredicate>,
     clone_mode: &str,
 ) -> Result<Result<usize, &'static str>, String> {
     let size = [
@@ -30756,7 +30834,9 @@ fn clone_blocks(
             for (dx, dy, dz, state) in &snapshot {
                 let copy = match mask {
                     "masked" => Some(*state) != air,
-                    "filtered" => filter == Some(*state),
+                    "filtered" => filter
+                        .as_ref()
+                        .is_some_and(|filter| filter.matches(world, *state)),
                     _ => true,
                 };
                 if copy
@@ -36030,7 +36110,7 @@ fn handle_chat_command(
                                     Some("outline") => Some(FillMode::Outline),
                                     Some("replace" | "strict") => match args.get(9) {
                                         None => Some(FillMode::Replace(None)),
-                                        Some(filter) => parse_block_state_arg(world, filter)
+                                        Some(filter) => parse_block_predicate(world, filter)
                                             .map(|filter| FillMode::Replace(Some(filter))),
                                     },
                                     Some(_) => None,
@@ -39196,7 +39276,7 @@ fn handle_chat_command(
                                 mask = "filtered";
                                 match rest.get(1) {
                                     Some(arg) => {
-                                        filter = parse_block_state_arg(world, arg);
+                                        filter = parse_block_predicate(world, arg);
                                         valid = filter.is_some();
                                         rest = &rest[2..];
                                     }

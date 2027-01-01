@@ -2035,6 +2035,9 @@ pub(crate) struct MobEntity {
     /// Villager/zombie-villager profession (`VillagerData.profession`),
     /// level 1..=5 and trade XP; `None`/1/0 for other kinds.
     pub(crate) villager_profession: Option<String>,
+    /// `VillagerData.type` (`minecraft:plains` default; biome type
+    /// for villagers/zombie villagers).
+    pub(crate) villager_type: String,
     pub(crate) villager_level: u8,
     pub(crate) villager_xp: i32,
     /// Per-offer trade uses (index-aligned with `villager_offers`) and
@@ -2414,6 +2417,7 @@ impl MobEntityStore {
                     "minecraft:villager" | "minecraft:zombie_villager"
                 )
                 .then(|| villager_profession_for(uuid).to_owned()),
+                villager_type: "minecraft:plains".to_owned(),
                 villager_level: 1,
                 villager_xp: 0,
                 trade_uses: Vec::new(),
@@ -2607,6 +2611,7 @@ impl MobEntityStore {
                     "minecraft:villager" | "minecraft:zombie_villager"
                 )
                 .then(|| villager_profession_for(uuid).to_owned()),
+                villager_type: "minecraft:plains".to_owned(),
                 villager_level: 1,
                 villager_xp: 0,
                 trade_uses: Vec::new(),
@@ -3254,6 +3259,13 @@ impl MobEntityStore {
             }
             mob.villager_level = level.clamp(1, 5);
             mob.villager_xp = xp.max(0);
+        }
+    }
+
+    pub(crate) fn set_villager_type(&self, id: i32, villager_type: &str) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.villager_type = villager_type.to_owned();
         }
     }
 
@@ -5224,6 +5236,44 @@ mod tests {
     }
 
     #[test]
+    fn villager_type_by_biome_table() {
+        assert_eq!(
+            villager_type_for_biome("minecraft:desert"),
+            "minecraft:desert"
+        );
+        assert_eq!(
+            villager_type_for_biome("minecraft:badlands"),
+            "minecraft:desert"
+        );
+        assert_eq!(
+            villager_type_for_biome("minecraft:jungle"),
+            "minecraft:jungle"
+        );
+        assert_eq!(
+            villager_type_for_biome("minecraft:savanna"),
+            "minecraft:savanna"
+        );
+        assert_eq!(
+            villager_type_for_biome("minecraft:snowy_plains"),
+            "minecraft:snow"
+        );
+        assert_eq!(villager_type_for_biome("minecraft:grove"), "minecraft:snow");
+        assert_eq!(
+            villager_type_for_biome("minecraft:swamp"),
+            "minecraft:swamp"
+        );
+        assert_eq!(
+            villager_type_for_biome("minecraft:taiga"),
+            "minecraft:taiga"
+        );
+        assert_eq!(
+            villager_type_for_biome("minecraft:plains"),
+            "minecraft:plains"
+        );
+        assert_eq!(villager_type_for_biome(""), "minecraft:plains");
+    }
+
+    #[test]
     fn villager_can_breed_food_cooldown_and_saved_age() {
         let store = MobEntityStore::default();
         let villager = definition("minecraft:villager").expect("villager definition");
@@ -5315,6 +5365,26 @@ pub(crate) fn villager_food_points(item: &str) -> i32 {
         "minecraft:bread" => 4,
         "minecraft:potato" | "minecraft:carrot" | "minecraft:beetroot" => 1,
         _ => 0,
+    }
+}
+
+/// `VillagerType.byBiome`: the villager type a biome spawns.
+pub(crate) fn villager_type_for_biome(biome: &str) -> &'static str {
+    match biome.strip_prefix("minecraft:").unwrap_or(biome) {
+        "badlands" | "desert" | "eroded_badlands" | "wooded_badlands" => "minecraft:desert",
+        "bamboo_jungle" | "jungle" | "sparse_jungle" => "minecraft:jungle",
+        "savanna_plateau" | "savanna" | "windswept_savanna" => "minecraft:savanna",
+        "deep_frozen_ocean" | "frozen_ocean" | "frozen_river" | "ice_spikes" | "snowy_beach"
+        | "snowy_taiga" | "snowy_plains" | "grove" | "snowy_slopes" | "frozen_peaks"
+        | "jagged_peaks" => "minecraft:snow",
+        "swamp" | "mangrove_swamp" => "minecraft:swamp",
+        "old_growth_spruce_taiga"
+        | "old_growth_pine_taiga"
+        | "windswept_gravelly_hills"
+        | "windswept_hills"
+        | "taiga"
+        | "windswept_forest" => "minecraft:taiga",
+        _ => "minecraft:plains",
     }
 }
 

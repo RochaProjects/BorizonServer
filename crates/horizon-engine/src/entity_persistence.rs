@@ -98,6 +98,7 @@ pub(crate) enum RestoredEntity {
         sulfur_content: Option<String>,
         custom_name: Option<String>,
         villager_profession: Option<String>,
+        villager_type: Option<String>,
         villager_level: u8,
         villager_xp: i32,
         trade_uses: Vec<i32>,
@@ -556,6 +557,10 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                     .get("VillagerData")
                     .and_then(|data| data.get("profession"))
                 {
+                    Some(Tag::String(name)) => name.to_string().ok(),
+                    _ => None,
+                },
+                villager_type: match tag.get("VillagerData").and_then(|data| data.get("type")) {
                     Some(Tag::String(name)) => name.to_string().ok(),
                     _ => None,
                 },
@@ -1107,7 +1112,7 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
         mob.kind.as_str(),
         "minecraft:villager" | "minecraft:zombie_villager"
     ) {
-        // Vanilla VillagerData; type stays plains until biome typing lands.
+        // Vanilla VillagerData with the modelled biome type.
         let profession = mob
             .villager_profession
             .clone()
@@ -1116,7 +1121,7 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
             &mut tag,
             "VillagerData",
             Tag::compound([
-                ("type", Tag::String("minecraft:plains".into())),
+                ("type", Tag::String(mob.villager_type.as_str().into())),
                 ("profession", Tag::String(profession.as_str().into())),
                 ("level", Tag::Int(i32::from(mob.villager_level.clamp(1, 5)))),
             ]),
@@ -1703,6 +1708,7 @@ mod tests {
             water_ticks: 0,
             custom_name: None,
             villager_profession: None,
+            villager_type: "minecraft:plains".to_owned(),
             villager_level: 1,
             villager_xp: 0,
             trade_uses: Vec::new(),

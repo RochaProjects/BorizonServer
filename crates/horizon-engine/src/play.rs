@@ -2078,6 +2078,7 @@ fn load_runtime_entity_chunk(
                 sulfur_content,
                 custom_name,
                 villager_profession,
+                villager_type,
                 villager_level,
                 villager_xp,
                 trade_uses,
@@ -2170,6 +2171,9 @@ fn load_runtime_entity_chunk(
                             villager_level,
                             villager_xp,
                         );
+                        if let Some(villager_type) = villager_type {
+                            stores.mob_entities.set_villager_type(id, &villager_type);
+                        }
                         stores.mob_entities.set_trade_uses(id, trade_uses);
                         stores.mob_entities.set_trade_demand(id, trade_demand);
                         stores.mob_entities.set_attribute_state(
@@ -3176,6 +3180,20 @@ impl PlayServer {
                                 Some("id") => format!(
                                     "{} has the following entity data: \"{}\"",
                                     mob.kind, mob.kind
+                                ),
+                                Some("VillagerData") => format!(
+                                    "{} has the following entity data: {{type: \"{}\", profession: \"{}\", level: {}}}",
+                                    mob.kind,
+                                    mob.villager_type,
+                                    mob.villager_profession
+                                        .clone()
+                                        .unwrap_or_else(|| {
+                                            crate::mob_entity::villager_profession_for(
+                                                mob.uuid,
+                                            )
+                                            .to_owned()
+                                        }),
+                                    mob.villager_level
                                 ),
                                 Some("FoodLevel") => format!(
                                     "{} has the following entity data: {}b",
@@ -15650,9 +15668,7 @@ impl PlayServer {
         // parents on the 6000-tick cooldown. Approximations: no
         // visible-mobs/LOS memory (partner validity is existence +
         // canBreed), no path-reachability check for the bed (nearest
-        // free head in loaded chunks), villager type is not modelled
-        // (child stays plains; the 50% biome / 25% / 25% parent type
-        // roll has nothing to write to), pairing is deterministic
+        // free head in loaded chunks), pairing is deterministic
         // nearest instead of the brain's weighted RunOne.
         {
             use horizon_core::random::RandomSource as _;
@@ -15811,6 +15827,27 @@ impl PlayServer {
                             world.mob_entities.set_baby(child_id);
                             world.mob_entities.set_persistent(child_id);
                             world.mob_entities.set_bed_pos(child_id, Some(bed));
+                            // `Villager.getBreedOffspring` type: 50%
+                            // biome, 25% parent, 25% partner.
+                            let child_type = {
+                                let mut random = world
+                                    .loot_random
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let roll = random.next_double();
+                                if roll < 0.5 {
+                                    let biome = biome_name_at(
+                                        runtime.dimension("minecraft:overworld"),
+                                        BlockPos::new(feet[0], feet[1], feet[2]),
+                                    );
+                                    crate::mob_entity::villager_type_for_biome(&biome).to_owned()
+                                } else if roll < 0.75 {
+                                    parent.villager_type.clone()
+                                } else {
+                                    partner.villager_type.clone()
+                                }
+                            };
+                            world.mob_entities.set_villager_type(child_id, &child_type);
                             let _ = world.publish_entity_status(child_id, parent.position, 12);
                             world
                                 .entity_chunks_to_save
@@ -17634,12 +17671,22 @@ impl PlayServer {
                             ) {
                                 continue;
                             }
-                            world.mob_entities.spawn(
+                            let spawned_id = world.mob_entities.spawn(
                                 definition,
                                 offset,
                                 (random.next_double() * 360.0) as f32,
                                 max_health,
                             )?;
+                            // VillagerType.byBiome on natural spawn.
+                            if matches!(
+                                definition.kind,
+                                "minecraft:villager" | "minecraft:zombie_villager"
+                            ) {
+                                world.mob_entities.set_villager_type(
+                                    spawned_id,
+                                    crate::mob_entity::villager_type_for_biome(&biome),
+                                );
+                            }
                             if let Some(cost) = world.resources.spawn_cost(&biome, definition.kind)
                             {
                                 added_charges.push((
@@ -18342,6 +18389,15 @@ impl PlayServer {
                                 )
                             {
                                 world.mob_entities.set_fox_variant(spawned_id, 1);
+                            }
+                            if matches!(
+                                definition.kind,
+                                "minecraft:villager" | "minecraft:zombie_villager"
+                            ) {
+                                world.mob_entities.set_villager_type(
+                                    spawned_id,
+                                    crate::mob_entity::villager_type_for_biome(&biome),
+                                );
                             }
                             if let Some(cost) = world.resources.spawn_cost(&biome, definition.kind)
                             {
@@ -34049,6 +34105,54 @@ fn handle_chat_command(
                                             "minecraft:villager"
                                                 | "minecraft:zombie_villager"
                                         ) {
+                                            if let Some(villager_type) = nbt
+                                                .split("type:")
+                                                .nth(1)
+                                                .map(|rest| {
+                                                    rest.trim_start()
+                                                        .trim_start_matches('"')
+                                                        .split(|c: char| {
+                                                            !(c.is_ascii_alphanumeric()
+                                                                || c == ':'
+                                                                || c == '_')
+                                                        })
+                                                        .next()
+                                                        .unwrap_or_default()
+                                                })
+                                                .filter(|name| !name.is_empty())
+                                            {
+                                                let villager_type =
+                                                    if villager_type.contains(':') {
+                                                        villager_type.to_owned()
+                                                    } else {
+                                                        format!(
+                                                            "minecraft:{villager_type}"
+                                                        )
+                                                    };
+                                                world.mob_entities.set_villager_type(
+                                                    id,
+                                                    &villager_type,
+                                                );
+                                            }
+                                            if let Some(level) = nbt
+                                                .split("level:")
+                                                .nth(1)
+                                                .and_then(|rest| {
+                                                    rest.trim_start()
+                                                        .split(|c: char| {
+                                                            !c.is_ascii_digit()
+                                                        })
+                                                        .next()
+                                                })
+                                                .and_then(|v| v.parse::<u8>().ok())
+                                            {
+                                                world.mob_entities.set_villager_data(
+                                                    id,
+                                                    None,
+                                                    level,
+                                                    0,
+                                                );
+                                            }
                                             if let Some(level) = nbt
                                                 .split("FoodLevel:")
                                                 .nth(1)
@@ -36548,6 +36652,20 @@ fn handle_chat_command(
                                     Some("id") => format!(
                                         "{} has the following entity data: \"{}\"",
                                         mob.kind, mob.kind
+                                    ),
+                                    Some("VillagerData") => format!(
+                                        "{} has the following entity data: {{type: \"{}\", profession: \"{}\", level: {}}}",
+                                        mob.kind,
+                                        mob.villager_type,
+                                        mob.villager_profession
+                                            .clone()
+                                            .unwrap_or_else(|| {
+                                                crate::mob_entity::villager_profession_for(
+                                                    mob.uuid,
+                                                )
+                                                .to_owned()
+                                            }),
+                                        mob.villager_level
                                     ),
                                     Some("FoodLevel") => format!(
                                         "{} has the following entity data: {}b",
@@ -57888,6 +58006,7 @@ fn send_mob_metadata(
         "minecraft:villager" | "minecraft:zombie_villager"
     ) && previous.map_or(true, |prev| {
         prev.villager_profession != mob.villager_profession
+            || prev.villager_type != mob.villager_type
             || prev.villager_level != mob.villager_level
     }) {
         // Villager.DATA_VILLAGER_DATA (19; zombie villager 20 after
@@ -57900,7 +58019,7 @@ fn send_mob_metadata(
         let ids = &world.resources.builtin_registries;
         if let (Some(villager_type), Some(profession_id)) = (
             ids.get("minecraft:villager_type")
-                .and_then(|registry| registry.id("minecraft:plains")),
+                .and_then(|registry| registry.id(&mob.villager_type)),
             ids.get("minecraft:villager_profession")
                 .and_then(|registry| registry.id(&profession)),
         ) {

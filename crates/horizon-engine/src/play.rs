@@ -9852,6 +9852,51 @@ impl PlayServer {
                 }
                 if mob.kind == "minecraft:bee" {
                     world.mob_entities.age_bee_without_nectar(mob.id);
+                    // ValidateHiveGoal/ValidateFlowerGoal (3): a calm
+                    // bee periodically forgets a hive/flower that is
+                    // gone (loaded chunk only), so it can locate a new
+                    // one. Vanilla draws a 20-40 tick cooldown per
+                    // goal at construction; here a fixed 30-tick cadence
+                    // offset by entity id stands in for it.
+                    if !mob.aggro
+                        && (mob.age_ticks + u64::try_from(mob.id).unwrap_or(0) % 30) % 30 == 0
+                    {
+                        if let Some(hive) = mob.bee_hive
+                            && let Some(state) = block_state_at(
+                                world,
+                                &runtime,
+                                BlockPos::new(hive[0], hive[1], hive[2]),
+                            )
+                            && !is_hive_block(&state.name)
+                        {
+                            world.mob_entities.set_bee_hive(mob.id, None);
+                        }
+                        if let Some(flower) = mob.flower_target
+                            && let Some(state) = block_state_at(
+                                world,
+                                &runtime,
+                                BlockPos::new(flower[0], flower[1], flower[2]),
+                            )
+                            && !(world.resources.loot.in_tag(
+                                "block",
+                                "minecraft:bee_attractive",
+                                &state.name,
+                            ) && state.properties.get("waterlogged").map(String::as_str)
+                                != Some("true")
+                                && (state.name != "minecraft:sunflower"
+                                    || state.properties.get("half").map(String::as_str)
+                                        == Some("upper")))
+                        {
+                            world.mob_entities.set_bee_state(
+                                mob.id,
+                                mob.bee_nectar,
+                                mob.bee_stung,
+                                mob.bee_crops,
+                                None,
+                                0,
+                            );
+                        }
+                    }
                     // BeeEnterHiveGoal (1): a bee that wants in
                     // (nectar, tired of looking, night or rain)
                     // beside its hive goes inside; honey is

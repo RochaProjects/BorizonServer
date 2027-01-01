@@ -12512,6 +12512,89 @@ impl PlayServer {
                             yaw: (-dx).atan2(dz).to_degrees() as f32,
                         });
                     }
+                    // Fox.SeekShelterGoal (priority 6, speed 1.25):
+                    // by day, or in a thunderstorm, a fox under open
+                    // sky walks to the nearest standable cell the
+                    // sky does not see (the FleeSun hide box). A fox
+                    // near villagers stays put (the village POI
+                    // section check approximated by villager
+                    // proximity). Checked on the goal's ~100-tick
+                    // interval; the destination is recomputed
+                    // nearest-first, so it is stable between checks.
+                    if mob.kind == "minecraft:fox"
+                        && !mob.sleeping
+                        && mob.prey_target.is_none()
+                        && mob.age_ticks >= mob.frightened_until
+                    {
+                        let head = BlockPos::new(
+                            mob.position[0].floor() as i32,
+                            (mob.position[1] + mob.height).floor() as i32,
+                            mob.position[2].floor() as i32,
+                        );
+                        let thundering = world
+                            .weather
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .thundering;
+                        let near_village = prey_positions.iter().any(|(_, kind, position, _)| {
+                            kind == "minecraft:villager"
+                                && (position[0] - mob.position[0]).powi(2)
+                                    + (position[2] - mob.position[2]).powi(2)
+                                    <= 1024.0
+                        });
+                        if sky_light_at_pos(head) >= 15
+                            && (thundering || (sky_darken(day_time) < 4 && !near_village))
+                            && let Some(destination) = shade_destination(mob.position, |cell| {
+                                let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                                let below = BlockPos::new(cell[0], cell[1] - 1, cell[2]);
+                                let above = BlockPos::new(cell[0], cell[1] + 1, cell[2]);
+                                resident.level().is_loaded(pos)
+                                    && sky_light_at_pos(BlockPos::new(
+                                        cell[0],
+                                        cell[1] + 1,
+                                        cell[2],
+                                    )) < 15
+                                    && world
+                                        .resources
+                                        .behaviours
+                                        .facts(resident.level().block_state(below))
+                                        .flags
+                                        & state_flags::FULL_COLLISION
+                                        != 0
+                                    && world
+                                        .resources
+                                        .behaviours
+                                        .facts(resident.level().block_state(pos))
+                                        .flags
+                                        & state_flags::FULL_COLLISION
+                                        == 0
+                                    && world
+                                        .resources
+                                        .behaviours
+                                        .facts(resident.level().block_state(above))
+                                        .flags
+                                        & state_flags::FULL_COLLISION
+                                        == 0
+                            })
+                        {
+                            let dx = destination[0] - mob.position[0];
+                            let dz = destination[2] - mob.position[2];
+                            let horizontal = (dx * dx + dz * dz).sqrt();
+                            if horizontal > 0.5 {
+                                let speed =
+                                    mob_attribute_value(world, mob, "minecraft:movement_speed")
+                                        .unwrap_or(0.3)
+                                        / 2.0
+                                        * 1.25;
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                                    vertical_velocity: None,
+                                    jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                    yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                });
+                            }
+                        }
+                    }
                     if fox_can_sleep {
                         if !mob.sleeping {
                             world.mob_entities.set_sleeping(mob.id, true);

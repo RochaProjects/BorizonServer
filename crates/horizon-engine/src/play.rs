@@ -15124,6 +15124,67 @@ impl PlayServer {
                             }
                         }
                     }
+                    // FollowMobGoal (parrot, priority 3): hover by
+                    // the nearest mob of another kind within 7
+                    // blocks, keeping 3 blocks away (backing off
+                    // when closer than sqrt(3), as vanilla writes
+                    // the stop check).
+                    if mob.kind == "minecraft:parrot" && mob.owner.is_none() {
+                        let followed = prey_positions
+                            .iter()
+                            .filter(|(id, kind, _, _)| *id != mob.id && kind != "minecraft:parrot")
+                            .min_by(|a, b| {
+                                let da = (0..3)
+                                    .map(|axis| (a.2[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                let db = (0..3)
+                                    .map(|axis| (b.2[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>();
+                                da.total_cmp(&db)
+                            });
+                        if let Some((_, _, position, _)) = followed {
+                            let dx = position[0] - mob.position[0];
+                            let dy = position[1] + 1.0 - mob.position[1];
+                            let dz = position[2] - mob.position[2];
+                            let distance_squared = dx * dx + dy * dy + dz * dz;
+                            if distance_squared <= 49.0 {
+                                let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                                let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                                let speed =
+                                    mob_attribute_value(world, mob, "minecraft:movement_speed")
+                                        .unwrap_or(0.3)
+                                        / 2.0;
+                                if distance_squared > 9.0 {
+                                    return Some(crate::mob_entity::MobSteer {
+                                        velocity: [
+                                            dx / horizontal * speed,
+                                            dz / horizontal * speed,
+                                        ],
+                                        vertical_velocity: Some(dy.clamp(-0.1, 0.1)),
+                                        jump_velocity: None,
+                                        yaw,
+                                    });
+                                } else if distance_squared <= 3.0 {
+                                    return Some(crate::mob_entity::MobSteer {
+                                        velocity: [
+                                            -dx / horizontal * speed,
+                                            -dz / horizontal * speed,
+                                        ],
+                                        vertical_velocity: Some(0.05),
+                                        jump_velocity: None,
+                                        yaw,
+                                    });
+                                } else {
+                                    return Some(crate::mob_entity::MobSteer {
+                                        velocity: [0.0, 0.0],
+                                        vertical_velocity: Some(dy.clamp(-0.05, 0.05)),
+                                        jump_velocity: None,
+                                        yaw,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     // Dolphin plays with a dropped item nearby.
                     if mob.kind == "minecraft:dolphin" && mob.in_water {
                         let toy = world

@@ -26659,17 +26659,71 @@ fn process_mob_interact(
     Ok(())
 }
 
-/// Build a plain stack by item name through the saved-item decoder, the
-/// same path loot and `/give` use.
+/// Build a stack by item argument through the saved-item decoder,
+/// the same path loot and `/give` use. The argument may carry
+/// vanilla data components: `item[comp=value,...]` with SNBT
+/// values (`!comp` removes a component).
 fn item_stack_by_name(world: &PreparedPlayWorld, item: &str, count: i32) -> Option<Stack> {
     use horizon_world::nbt::{Compound, Tag};
-    if world.resources.item_ids.id(item).is_none() {
+    let (name, components) = match item.split_once('[') {
+        Some((name, rest)) => (name, Some(rest.strip_suffix(']')?)),
+        None => (item, None),
+    };
+    if world.resources.item_ids.id(name).is_none() {
         return None;
     }
+    let mut fields = Compound::new();
+    if let Some(components) = components {
+        // Split on top-level commas (values may nest).
+        let mut parts = Vec::new();
+        let mut depth = 0i32;
+        let mut start = 0usize;
+        let mut quoted = false;
+        for (index, ch) in components.char_indices() {
+            match ch {
+                '"' => quoted = !quoted,
+                '{' | '[' | '(' if !quoted => depth += 1,
+                '}' | ']' | ')' if !quoted => depth -= 1,
+                ',' if !quoted && depth == 0 => {
+                    parts.push(&components[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(&components[start..]);
+        for part in parts {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some(removed) = part.strip_prefix('!') {
+                let removed = if removed.contains(':') {
+                    removed.to_owned()
+                } else {
+                    format!("minecraft:{removed}")
+                };
+                fields.insert(
+                    format!("!{removed}").as_str().into(),
+                    Tag::Compound(Compound::new()),
+                );
+                continue;
+            }
+            let (key, value) = part.split_once('=')?;
+            let key = key.trim();
+            let key = if key.contains(':') {
+                key.to_owned()
+            } else {
+                format!("minecraft:{key}")
+            };
+            let (value, _) = horizon_world::nbt::parse_snbt(value.trim()).ok()?;
+            fields.insert(key.as_str().into(), value);
+        }
+    }
     let saved = Tag::compound([
-        ("id", Tag::String(item.into())),
+        ("id", Tag::String(name.into())),
         ("count", Tag::Int(count)),
-        ("components", Tag::Compound(Compound::new())),
+        ("components", Tag::Compound(fields)),
     ]);
     world.resources.saved_item_nbt.read(&saved).ok()
 }
@@ -30963,6 +31017,279 @@ fn format_snbt(tag: &horizon_world::nbt::Tag) -> String {
 /// The numeric result a command reports to `execute store result`
 /// for the query commands modelled so far; other completed commands
 /// report 1 (their success count approximation).
+/// Vanilla item predicate argument (`execute if items`): `*`, an
+/// item name, a `#tag`, each optionally followed by component
+/// tests `[comp]`, `[!comp]`, `[comp=value]`/`[comp~=value]`.
+/// Approximations: component presence reads only the stack patch
+/// (defaults not modelled) and a value test checks presence only,
+/// not the value.
+fn item_predicate_matches(
+    world: &PreparedPlayWorld,
+    predicate: &str,
+    stack: &horizon_protocol::item::Stack,
+) -> bool {
+    let (base, components) = match predicate.split_once('[') {
+        Some((base, rest)) => (base, rest.strip_suffix(']').unwrap_or(rest)),
+        None => (predicate, ""),
+    };
+    let item_name = world.resources.item_ids.name(stack.item);
+    let base_matches = if base == "*" || base.is_empty() {
+        true
+    } else if let Some(tag) = base.strip_prefix('#') {
+        let tag = if tag.contains(':') {
+            tag.to_owned()
+        } else {
+            format!("minecraft:{tag}")
+        };
+        item_name.is_some_and(|name| world.resources.loot.in_tag("item", &tag, name))
+    } else {
+        let want = if base.contains(':') {
+            base.to_owned()
+        } else {
+            format!("minecraft:{base}")
+        };
+        item_name == Some(want.as_str())
+    };
+    if !base_matches {
+        return false;
+    }
+    if components.is_empty() {
+        return true;
+    }
+    // Split component tests on top-level commas.
+    let mut tests = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (index, ch) in components.char_indices() {
+        match ch {
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                tests.push(&components[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    tests.push(&components[start..]);
+    tests.iter().all(|test| {
+        let test = test.trim();
+        let (negated, test) = match test.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, test),
+        };
+        let name = test.split(['=', '~']).next().unwrap_or(test).trim();
+        let name = if name.contains(':') {
+            name.to_owned()
+        } else {
+            format!("minecraft:{name}")
+        };
+        // Component ids are the protocol registry ids; the name
+        // table covers the components the protocol model knows.
+        const COMPONENT_IDS: &[(&str, i32)] = &[
+            (
+                "custom_data",
+                horizon_protocol::item::component::CUSTOM_DATA,
+            ),
+            (
+                "max_stack_size",
+                horizon_protocol::item::component::MAX_STACK_SIZE,
+            ),
+            ("max_damage", horizon_protocol::item::component::MAX_DAMAGE),
+            ("damage", horizon_protocol::item::component::DAMAGE),
+            (
+                "unbreakable",
+                horizon_protocol::item::component::UNBREAKABLE,
+            ),
+            (
+                "custom_name",
+                horizon_protocol::item::component::CUSTOM_NAME,
+            ),
+            ("item_name", horizon_protocol::item::component::ITEM_NAME),
+            ("item_model", horizon_protocol::item::component::ITEM_MODEL),
+            ("lore", horizon_protocol::item::component::LORE),
+            ("rarity", horizon_protocol::item::component::RARITY),
+            (
+                "enchantments",
+                horizon_protocol::item::component::ENCHANTMENTS,
+            ),
+            (
+                "can_place_on",
+                horizon_protocol::item::component::CAN_PLACE_ON,
+            ),
+            ("can_break", horizon_protocol::item::component::CAN_BREAK),
+            (
+                "attribute_modifiers",
+                horizon_protocol::item::component::ATTRIBUTE_MODIFIERS,
+            ),
+            (
+                "custom_model_data",
+                horizon_protocol::item::component::CUSTOM_MODEL_DATA,
+            ),
+            (
+                "tooltip_display",
+                horizon_protocol::item::component::TOOLTIP_DISPLAY,
+            ),
+            (
+                "repair_cost",
+                horizon_protocol::item::component::REPAIR_COST,
+            ),
+            (
+                "creative_slot_lock",
+                horizon_protocol::item::component::CREATIVE_SLOT_LOCK,
+            ),
+            (
+                "enchantment_glint_override",
+                horizon_protocol::item::component::ENCHANTMENT_GLINT_OVERRIDE,
+            ),
+            ("consumable", horizon_protocol::item::component::CONSUMABLE),
+            (
+                "attack_range",
+                horizon_protocol::item::component::ATTACK_RANGE,
+            ),
+            ("equippable", horizon_protocol::item::component::EQUIPPABLE),
+            ("glider", horizon_protocol::item::component::GLIDER),
+            (
+                "death_protection",
+                horizon_protocol::item::component::DEATH_PROTECTION,
+            ),
+            (
+                "blocks_attacks",
+                horizon_protocol::item::component::BLOCKS_ATTACKS,
+            ),
+            (
+                "stored_enchantments",
+                horizon_protocol::item::component::STORED_ENCHANTMENTS,
+            ),
+            ("profile", horizon_protocol::item::component::PROFILE),
+            (
+                "banner_patterns",
+                horizon_protocol::item::component::BANNER_PATTERNS,
+            ),
+            ("base_color", horizon_protocol::item::component::BASE_COLOR),
+            ("dyed_color", horizon_protocol::item::component::DYED_COLOR),
+            ("map_id", horizon_protocol::item::component::MAP_ID),
+            (
+                "map_decorations",
+                horizon_protocol::item::component::MAP_DECORATIONS,
+            ),
+            (
+                "map_post_processing",
+                horizon_protocol::item::component::MAP_POST_PROCESSING,
+            ),
+            (
+                "charged_projectiles",
+                horizon_protocol::item::component::CHARGED_PROJECTILES,
+            ),
+            (
+                "bundle_contents",
+                horizon_protocol::item::component::BUNDLE_CONTENTS,
+            ),
+            (
+                "potion_contents",
+                horizon_protocol::item::component::POTION_CONTENTS,
+            ),
+            (
+                "suspicious_stew_effects",
+                horizon_protocol::item::component::SUSPICIOUS_STEW_EFFECTS,
+            ),
+            (
+                "writable_book_content",
+                horizon_protocol::item::component::WRITABLE_BOOK_CONTENT,
+            ),
+            (
+                "written_book_content",
+                horizon_protocol::item::component::WRITTEN_BOOK_CONTENT,
+            ),
+            ("trim", horizon_protocol::item::component::TRIM),
+            ("instrument", horizon_protocol::item::component::INSTRUMENT),
+            (
+                "provides_trim_material",
+                horizon_protocol::item::component::PROVIDES_TRIM_MATERIAL,
+            ),
+            (
+                "provides_banner_patterns",
+                horizon_protocol::item::component::PROVIDES_BANNER_PATTERNS,
+            ),
+            (
+                "damage_type",
+                horizon_protocol::item::component::DAMAGE_TYPE,
+            ),
+            (
+                "chicken_variant",
+                horizon_protocol::item::component::CHICKEN_VARIANT,
+            ),
+            (
+                "zombie_nautilus_variant",
+                horizon_protocol::item::component::ZOMBIE_NAUTILUS_VARIANT,
+            ),
+            (
+                "lodestone_tracker",
+                horizon_protocol::item::component::LODESTONE_TRACKER,
+            ),
+            (
+                "firework_explosion",
+                horizon_protocol::item::component::FIREWORK_EXPLOSION,
+            ),
+            ("fireworks", horizon_protocol::item::component::FIREWORKS),
+            (
+                "block_entity_data",
+                horizon_protocol::item::component::BLOCK_ENTITY_DATA,
+            ),
+            (
+                "ominous_bottle_amplifier",
+                horizon_protocol::item::component::OMINOUS_BOTTLE_AMPLIFIER,
+            ),
+            (
+                "use_remainder",
+                horizon_protocol::item::component::USE_REMAINDER,
+            ),
+            (
+                "pot_decorations",
+                horizon_protocol::item::component::POT_DECORATIONS,
+            ),
+            (
+                "jukebox_playable",
+                horizon_protocol::item::component::JUKEBOX_PLAYABLE,
+            ),
+            (
+                "damage_resistant",
+                horizon_protocol::item::component::DAMAGE_RESISTANT,
+            ),
+            ("tool", horizon_protocol::item::component::TOOL),
+            ("container", horizon_protocol::item::component::CONTAINER),
+            (
+                "block_state",
+                horizon_protocol::item::component::BLOCK_STATE,
+            ),
+            (
+                "sulfur_cube_content",
+                horizon_protocol::item::component::SULFUR_CUBE_CONTENT,
+            ),
+            (
+                "painting_variant",
+                horizon_protocol::item::component::PAINTING_VARIANT,
+            ),
+            (
+                "sign_text_front",
+                horizon_protocol::item::component::SIGN_TEXT_FRONT,
+            ),
+            (
+                "sign_text_back",
+                horizon_protocol::item::component::SIGN_TEXT_BACK,
+            ),
+        ];
+        let short = name.strip_prefix("minecraft:").unwrap_or(&name);
+        let present = COMPONENT_IDS
+            .iter()
+            .find(|(known, _)| *known == short)
+            .is_some_and(|(_, id)| {
+                stack.added.iter().any(|(added, _)| added == id) && !stack.removed.contains(id)
+            });
+        present != negated
+    })
+}
+
 /// Plain text of a component JSON value (text + extra), for
 /// selector separators.
 fn component_plain_text(value: &serde_json::Value) -> String {
@@ -33896,8 +34223,9 @@ fn handle_chat_command(
                             // to the caller's own player slots (a fork
                             // executor that is not the caller has no
                             // modelled inventory) and 27-slot
-                            // containers, predicate `*` or an item name
-                            // (components/tags not matched).
+                            // containers, predicate `*`, item name,
+                            // `#tag` or component tests (see
+                            // item_predicate_matches approximations).
                             let negate = modifiers[i] == "unless";
                             let consumed = if modifiers[i + 2] == "entity" {
                                 if i + 5 < modifiers.len() { 6 } else { 1 }
@@ -33956,17 +34284,7 @@ fn handle_chat_command(
                                     let matches_item = stack.is_some_and(|stack| {
                                         predicate == "*"
                                             || world.is_some_and(|world| {
-                                                let want = predicate
-                                                    .split('[')
-                                                    .next()
-                                                    .unwrap_or(predicate);
-                                                let want = if want.contains(':') {
-                                                    want.to_owned()
-                                                } else {
-                                                    format!("minecraft:{want}")
-                                                };
-                                                world.resources.item_ids.name(stack.item)
-                                                    == Some(want.as_str())
+                                                item_predicate_matches(world, predicate, &stack)
                                             })
                                     });
                                     matches_item != negate
@@ -35137,17 +35455,15 @@ fn handle_chat_command(
             };
             match (permission >= 2, item, count, world) {
                 (true, Some(item), Some(count), Some(world)) => {
-                    if world.resources.item_ids.id(&item).is_none() {
-                        format!("Unknown item: {item}")
-                    } else {
-                        use horizon_world::nbt::{Compound, Tag};
-                        let saved = Tag::compound([
-                            ("id", Tag::String(item.as_str().into())),
-                            ("count", Tag::Int(count)),
-                            ("components", Tag::Compound(Compound::new())),
-                        ]);
-                        match world.resources.saved_item_nbt.read(&saved) {
-                            Ok(stack) => {
+                    match item_stack_by_name(world, &item, count) {
+                        None => format!("Unknown item: {item}"),
+                        Some(stack) => {
+                            let item = item
+                                .split('[')
+                                .next()
+                                .unwrap_or(&item)
+                                .to_owned();
+                            {
                                 let max_stack = world.resources.loot.max_stack(&item);
                                 let inserted =
                                     player.inventory.add_stack(&stack, max_stack);
@@ -35169,7 +35485,6 @@ fn handle_chat_command(
                                     format!("Gave {count} [{item}] to {player_name}")
                                 }
                             }
-                            Err(error) => format!("Could not give {item}: {error}"),
                         }
                     }
                 }

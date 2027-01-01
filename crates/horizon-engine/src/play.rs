@@ -11346,6 +11346,71 @@ impl PlayServer {
                         });
                     }
                 }
+                // SquidFleeGoal (priority 1): a squid hurt by
+                // something within 10 blocks jets away from it in
+                // water, the flee vector scaled as vanilla scales it
+                // (avoid 3, easing past 5 blocks, over 20 ticks).
+                if matches!(
+                    mob.kind.as_str(),
+                    "minecraft:squid" | "minecraft:glow_squid"
+                ) && mob.in_water
+                    && let Some((attacker_id, _, _)) = mob.hurt_by
+                    && let Some(attacker) = all_players
+                        .iter()
+                        .find(|player| player.entity_id == attacker_id)
+                        .map(|player| player.position)
+                        .or_else(|| {
+                            prey_positions
+                                .iter()
+                                .find(|(id, _, _, _)| *id == attacker_id)
+                                .map(|(_, _, position, _)| *position)
+                        })
+                {
+                    let delta = [
+                        mob.position[0] - attacker[0],
+                        mob.position[1] - attacker[1],
+                        mob.position[2] - attacker[2],
+                    ];
+                    let length_squared = delta.iter().map(|c| c * c).sum::<f64>();
+                    if length_squared < 100.0 && length_squared > 0.0 {
+                        let at = BlockPos::new(
+                            (mob.position[0] + delta[0]).floor() as i32,
+                            (mob.position[1] + delta[1]).floor() as i32,
+                            (mob.position[2] + delta[2]).floor() as i32,
+                        );
+                        let target_name = if resident.level().is_loaded(at) {
+                            world
+                                .resources
+                                .registry
+                                .state(resident.level().block_state(at))
+                                .map(|state| state.name.to_string())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let air =
+                            target_name == "minecraft:air" || target_name == "minecraft:cave_air";
+                        if air || target_name == "minecraft:water" {
+                            let length = length_squared.sqrt();
+                            let mut avoid = 3.0;
+                            if length > 5.0 {
+                                avoid -= (length - 5.0) / 5.0;
+                            }
+                            if avoid > 0.0 {
+                                let mut flee = delta.map(|c| c * avoid / 20.0);
+                                if air {
+                                    flee[1] = 0.0;
+                                }
+                                return Some(crate::mob_entity::MobSteer {
+                                    velocity: [flee[0], flee[2]],
+                                    vertical_velocity: Some(flee[1]),
+                                    jump_velocity: None,
+                                    yaw: (-flee[0]).atan2(flee[2]).to_degrees() as f32,
+                                });
+                            }
+                        }
+                    }
+                }
                 // Ridden mount: the rider's MoveVehicle drives it.
                 if !mob.passengers.is_empty() {
                     return Some(crate::mob_entity::MobSteer {

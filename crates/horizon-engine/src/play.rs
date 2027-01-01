@@ -5030,9 +5030,10 @@ impl PlayServer {
                 // through the console dispatch once per surviving
                 // fork, with `@s` bound to the fork executor and
                 // `~` coordinates resolved against the fork
-                // position. Approximations: `if items entity` has
-                // no console inventory to test, `on <relation>`
-                // matches nothing, anchored eyes adds the player
+                // position. Approximations: `if items entity`
+                // tests only a mob's held item (player inventories
+                // are session-owned), `on` models vehicle/
+                // passengers only, anchored eyes adds the player
                 // eye height, and the stored result is modelled
                 // for data/scoreboard/time/list inners only.
                 type Executor = (u128, String, [f64; 3], f32, f32);
@@ -5364,10 +5365,83 @@ impl PlayServer {
                             i += 2;
                         }
                         "on" if i + 1 < modifiers.len() => {
-                            // No relation is modelled for the
-                            // console source; forks die, as a fork
-                            // with no entities would.
-                            contexts.clear();
+                            // Relations modelled for the console:
+                            // `vehicle` (a player executor moves to
+                            // the mob carrying them) and
+                            // `passengers` (a mob executor forks
+                            // per riding player). Other relations
+                            // (owner/target/attacker/leasher/
+                            // origin/controller) match nothing.
+                            let relation = modifiers[i + 1];
+                            let mut next: Vec<Context> = Vec::new();
+                            for (executor, position, yaw, pitch) in &contexts {
+                                match (relation, executor) {
+                                    ("vehicle", Some(target)) => {
+                                        let rider = world
+                                            .player_broadcast
+                                            .all()
+                                            .into_iter()
+                                            .find(|player| player.uuid == target.0);
+                                        if let Some(mob) = rider.and_then(|rider| {
+                                            world
+                                                .mob_entities
+                                                .all()
+                                                .into_iter()
+                                                .find(|mob| {
+                                                    mob.passengers
+                                                        .contains(&rider.entity_id)
+                                                })
+                                        }) {
+                                            next.push((
+                                                Some((
+                                                    mob.uuid,
+                                                    format_uuid(mob.uuid),
+                                                    mob.position,
+                                                    mob.yaw,
+                                                    mob.pitch,
+                                                )),
+                                                *position,
+                                                *yaw,
+                                                *pitch,
+                                            ));
+                                        }
+                                    }
+                                    ("passengers", Some(target)) => {
+                                        if let Some(mob) = world
+                                            .mob_entities
+                                            .all()
+                                            .into_iter()
+                                            .find(|mob| mob.uuid == target.0)
+                                        {
+                                            for passenger in &mob.passengers {
+                                                if let Some(player) = world
+                                                    .player_broadcast
+                                                    .all()
+                                                    .into_iter()
+                                                    .find(|player| {
+                                                        player.entity_id == *passenger
+                                                    })
+                                                {
+                                                    next.push((
+                                                        Some((
+                                                            player.uuid,
+                                                            player.name.clone(),
+                                                            player.position,
+                                                            player.yaw,
+                                                            player.pitch,
+                                                        )),
+                                                        *position,
+                                                        *yaw,
+                                                        *pitch,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            contexts = next;
                             i += 2;
                         }
                         "store" if matches!(modifiers.get(i + 1), Some(&"result" | &"success")) => {
@@ -5539,6 +5613,110 @@ impl PlayServer {
                                 exists != negate
                             });
                             i += 3;
+                        }
+                        "if" | "unless"
+                            if matches!(modifiers.get(i + 1), Some(&"items" | &"slots"))
+                                && matches!(modifiers.get(i + 2), Some(&"entity" | &"block")) =>
+                        {
+                            // Console `if items|slots`: block
+                            // containers test the full predicate;
+                            // entity tests a mob's held item in
+                            // weapon.mainhand (player inventories
+                            // live in their sessions, unmodelled
+                            // here, so they never match).
+                            let negate = modifiers[i] == "unless";
+                            let consumed = if modifiers[i + 2] == "entity" {
+                                if i + 5 < modifiers.len() { 6 } else { 1 }
+                            } else if i + 7 < modifiers.len() {
+                                8
+                            } else {
+                                1
+                            };
+                            if consumed > 1 {
+                                let words: Vec<&str> = modifiers[i..i + consumed].to_vec();
+                                contexts.retain(|(executor, position, _, _)| {
+                                    let predicate = words[consumed - 1];
+                                    let matches_item = if words[2] == "entity" {
+                                        let targets = if words[3] == "@s" {
+                                            executor
+                                                .clone()
+                                                .map(|target| vec![target])
+                                                .unwrap_or_default()
+                                        } else {
+                                            resolve_targets(words[3], *position)
+                                        };
+                                        words[4] == "weapon.mainhand"
+                                            && targets.iter().any(|target| {
+                                                world
+                                                    .mob_entities
+                                                    .all()
+                                                    .into_iter()
+                                                    .find(|mob| mob.uuid == target.0)
+                                                    .and_then(|mob| mob.held_item)
+                                                    .is_some_and(|held| {
+                                                        predicate == "*"
+                                                            || held
+                                                                == predicate
+                                                                    .split('[')
+                                                                    .next()
+                                                                    .unwrap_or(predicate)
+                                                            || predicate
+                                                                .strip_prefix('#')
+                                                                .is_some_and(|tag| {
+                                                                    let tag =
+                                                                        if tag.contains(':') {
+                                                                            tag.to_owned()
+                                                                        } else {
+                                                                            format!(
+                                                                                "minecraft:{tag}"
+                                                                            )
+                                                                        };
+                                                                    world
+                                                                        .resources
+                                                                        .loot
+                                                                        .in_tag(
+                                                                            "item", &tag, &held,
+                                                                        )
+                                                                })
+                                                    })
+                                            })
+                                    } else {
+                                        let mut at = [0i32; 3];
+                                        for axis in 0..3 {
+                                            at[axis] =
+                                                parse_coord(words[3 + axis], position[axis])
+                                                    .map(|value| value.floor() as i32)
+                                                    .unwrap_or(0);
+                                        }
+                                        words[6]
+                                            .strip_prefix("container.")
+                                            .and_then(|index| index.parse::<usize>().ok())
+                                            .filter(|index| *index < 27)
+                                            .and_then(|index| {
+                                                load_chest_menu_slots(
+                                                    world,
+                                                    [
+                                                        BlockPos::new(at[0], at[1], at[2]),
+                                                        BlockPos::new(at[0], at[1], at[2]),
+                                                    ],
+                                                    1,
+                                                )
+                                                .ok()
+                                                .and_then(|slots| {
+                                                    slots.into_iter().nth(index).flatten()
+                                                })
+                                            })
+                                            .is_some_and(|stack| {
+                                                predicate == "*"
+                                                    || item_predicate_matches(
+                                                        world, predicate, &stack,
+                                                    )
+                                            })
+                                    };
+                                    matches_item != negate
+                                });
+                            }
+                            i += consumed;
                         }
                         "if" | "unless"
                             if modifiers.get(i + 1) == Some(&"loaded")

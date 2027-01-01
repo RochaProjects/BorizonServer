@@ -9053,6 +9053,41 @@ impl PlayServer {
                         );
                     }
                 }
+                if mob.kind == "minecraft:trader_llama" && !mob.aggro {
+                    // TraderLlamaDefendWanderingTraderGoal: attack
+                    // whoever last hurt the wandering trader this
+                    // llama travels with (nearest trader within 12
+                    // blocks stands in for the lead holder).
+                    let trader_attacker = world
+                        .mob_entities
+                        .all()
+                        .into_iter()
+                        .filter(|other| {
+                            other.kind == "minecraft:wandering_trader"
+                                && (0..3)
+                                    .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>()
+                                    <= 144.0
+                        })
+                        .find_map(|trader| trader.hurt_by.map(|(attacker, _, _)| attacker));
+                    if let Some(attacker) = trader_attacker {
+                        let is_player =
+                            world.player_broadcast.all().iter().any(|player| {
+                                player.entity_id == attacker && player.game_mode == 0
+                            });
+                        let is_mob = world
+                            .mob_entities
+                            .all()
+                            .into_iter()
+                            .any(|other| other.id == attacker && other.health > 0.0);
+                        if is_player || is_mob {
+                            world.mob_entities.set_aggro(mob.id);
+                            if is_mob {
+                                world.mob_entities.set_prey_target(mob.id, Some(attacker));
+                            }
+                        }
+                    }
+                }
                 if mob.kind == "minecraft:fox" && !mob.sleeping {
                     // FoxSearchForItemsGoal (priority 11) pickup and
                     // Fox.aiStep eating: a fox takes a dropped item it
@@ -12051,6 +12086,7 @@ impl PlayServer {
                                 | "minecraft:wolf"
                                 | "minecraft:panda"
                                 | "minecraft:polar_bear"
+                                | "minecraft:trader_llama"
                         )))
                     || spider_neutral
                     || piglin_calm
@@ -15713,7 +15749,11 @@ impl PlayServer {
                     || (mob.aggro
                         && matches!(
                             mob.kind.as_str(),
-                            "minecraft:bee" | "minecraft:wolf" | "minecraft:panda" | "minecraft:polar_bear"
+                            "minecraft:bee"
+                                | "minecraft:wolf"
+                                | "minecraft:panda"
+                                | "minecraft:polar_bear"
+                                | "minecraft:trader_llama"
                         ))
                     || crate::mob_entity::definition(&mob.kind).is_some_and(|definition| {
                         definition.hostile

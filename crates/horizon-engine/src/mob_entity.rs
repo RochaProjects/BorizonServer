@@ -1871,6 +1871,14 @@ pub(crate) struct MobEntity {
     /// and the villager/copper golem being offered to. Runtime only.
     pub(crate) offer_until: u64,
     pub(crate) offer_target: Option<i32>,
+    /// Rabbit `RaidGardenGoal`: farmland cell under the ripe carrots
+    /// being raided, when the goal may search again, when the current
+    /// raid started, and `moreCarrotTicks` as an age-tick deadline.
+    /// Runtime only.
+    pub(crate) raid_target: Option<[i32; 3]>,
+    pub(crate) raid_next_start: u64,
+    pub(crate) raid_since: u64,
+    pub(crate) more_carrot_until: u64,
     /// Wolf `DATA_INTERESTED_ID`: `BegGoal` head tilt while a nearby
     /// player holds a bone or wolf food. Runtime only.
     pub(crate) interested: bool,
@@ -2467,6 +2475,10 @@ impl MobEntityStore {
                 eat_until: 0,
                 offer_until: 0,
                 offer_target: None,
+                raid_target: None,
+                raid_next_start: 0,
+                raid_since: 0,
+                more_carrot_until: 0,
                 interested: false,
                 wake_at: 0,
                 sleeping: false,
@@ -2665,6 +2677,10 @@ impl MobEntityStore {
                 eat_until: 0,
                 offer_until: 0,
                 offer_target: None,
+                raid_target: None,
+                raid_next_start: 0,
+                raid_since: 0,
+                more_carrot_until: 0,
                 interested: false,
                 wake_at: 0,
                 sleeping: false,
@@ -3904,6 +3920,24 @@ impl MobEntityStore {
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.offer_until = until;
             mob.offer_target = target;
+        }
+    }
+
+    /// Rabbit `RaidGardenGoal` state.
+    pub(crate) fn set_raid(
+        &self,
+        id: i32,
+        target: Option<[i32; 3]>,
+        next_start: u64,
+        since: u64,
+        more_carrot_until: u64,
+    ) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.raid_target = target;
+            mob.raid_next_start = next_start;
+            mob.raid_since = since;
+            mob.more_carrot_until = more_carrot_until;
         }
     }
 

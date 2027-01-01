@@ -8790,6 +8790,142 @@ impl PlayServer {
                         }
                     }
                 }
+                if mob.kind == "minecraft:rabbit" {
+                    // RaidGardenGoal (priority 5): a MoveToBlockGoal
+                    // (0.7, range 16, vertical 1) to ripe carrots
+                    // (age 7) on #supports_crops ground, behind
+                    // mobGriefing; eating takes one age off the crop
+                    // (age 0 becomes air) and fills the rabbit for
+                    // ~40 ticks (moreCarrotTicks). Searches repeat
+                    // every 200-400 ticks; steering walks to the crop.
+                    let block_at = |runtime: &LocalWorldRuntime<'static>, pos: BlockPos| {
+                        let resident = runtime
+                            .dimension("minecraft:overworld")
+                            .expect("the PLAY Overworld is registered")
+                            .resident();
+                        if resident.level().is_loaded(pos) {
+                            world
+                                .resources
+                                .registry
+                                .state(resident.level().block_state(pos))
+                                .cloned()
+                        } else {
+                            None
+                        }
+                    };
+                    let ripe_carrots = |runtime: &LocalWorldRuntime<'static>, ground: [i32; 3]| {
+                        let crop = BlockPos::new(ground[0], ground[1] + 1, ground[2]);
+                        block_at(runtime, crop).is_some_and(|state| {
+                            state.name == "minecraft:carrots"
+                                && state
+                                    .properties
+                                    .get("age")
+                                    .and_then(|age| age.parse::<i32>().ok())
+                                    .is_some_and(|age| age >= 7)
+                        }) && block_at(runtime, BlockPos::new(ground[0], ground[1], ground[2]))
+                            .is_some_and(|state| {
+                                world.resources.loot.in_tag(
+                                    "block",
+                                    "minecraft:supports_crops",
+                                    &state.name,
+                                )
+                            })
+                    };
+                    if let Some(ground) = mob.raid_target {
+                        let crop = BlockPos::new(ground[0], ground[1] + 1, ground[2]);
+                        let target = [
+                            f64::from(ground[0]) + 0.5,
+                            f64::from(ground[1] + 1) + 0.5,
+                            f64::from(ground[2]) + 0.5,
+                        ];
+                        let distance_squared = (0..3)
+                            .map(|axis| (mob.position[axis] - target[axis]).powi(2))
+                            .sum::<f64>();
+                        if distance_squared < 1.0 {
+                            if let Some(state) = block_at(&*runtime, crop)
+                                && state.name == "minecraft:carrots"
+                            {
+                                let age = state
+                                    .properties
+                                    .get("age")
+                                    .and_then(|age| age.parse::<i32>().ok())
+                                    .unwrap_or(0);
+                                let replacement = if age == 0 {
+                                    world.resources.registry.default_state("minecraft:air")
+                                } else {
+                                    let mut lowered = state.clone();
+                                    lowered
+                                        .properties
+                                        .insert("age".into(), (age - 1).to_string());
+                                    world.resources.registry.resolve(&lowered).ok()
+                                };
+                                if let Some(replacement) = replacement {
+                                    runtime
+                                        .dimension_mut("minecraft:overworld")
+                                        .expect("the PLAY Overworld is registered")
+                                        .resident_mut()
+                                        .set_block(
+                                            &world.resources.behaviours,
+                                            crop,
+                                            replacement,
+                                            3,
+                                        );
+                                    changes_made = true;
+                                }
+                                world.mob_entities.set_raid(
+                                    mob.id,
+                                    None,
+                                    mob.age_ticks + 20,
+                                    0,
+                                    mob.age_ticks + 40,
+                                );
+                            } else {
+                                world.mob_entities.set_raid(
+                                    mob.id,
+                                    None,
+                                    mob.age_ticks + 20,
+                                    0,
+                                    mob.more_carrot_until,
+                                );
+                            }
+                        } else if !ripe_carrots(&*runtime, ground)
+                            || mob.age_ticks > mob.raid_since + 2400
+                        {
+                            world.mob_entities.set_raid(
+                                mob.id,
+                                None,
+                                mob.age_ticks + 20,
+                                0,
+                                mob.more_carrot_until,
+                            );
+                        }
+                    } else if mob.age_ticks >= mob.raid_next_start
+                        && mob.age_ticks >= mob.more_carrot_until
+                        && runtime.game_rules().bool("mob_griefing")
+                    {
+                        let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                            ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                        let found = move_to_block_cells(feet, 16, 1)
+                            .into_iter()
+                            .find(|ground| ripe_carrots(&*runtime, *ground));
+                        match found {
+                            Some(ground) => world.mob_entities.set_raid(
+                                mob.id,
+                                Some(ground),
+                                mob.raid_next_start,
+                                mob.age_ticks,
+                                mob.more_carrot_until,
+                            ),
+                            None => world.mob_entities.set_raid(
+                                mob.id,
+                                None,
+                                mob.age_ticks + 200 + roll % 200,
+                                0,
+                                mob.more_carrot_until,
+                            ),
+                        }
+                    }
+                }
                 if mob.kind == "minecraft:turtle"
                     && mob.laying_egg
                     && mob.age_ticks >= mob.lay_since + 200
@@ -12094,6 +12230,37 @@ impl PlayServer {
                             velocity: [0.0, 0.0],
                             vertical_velocity: None,
                             jump_velocity: None,
+                            yaw,
+                        });
+                    }
+                    // RaidGardenGoal (rabbit, priority 5, below the
+                    // priority-4 avoid goals): walk to the ripe
+                    // carrots at speed modifier 0.7 when nothing is
+                    // being fled.
+                    if mob.kind == "minecraft:rabbit"
+                        && let Some(ground) = mob.raid_target
+                        && avoid_threat(mob).is_none()
+                    {
+                        let dx = f64::from(ground[0]) + 0.5 - mob.position[0];
+                        let dz = f64::from(ground[2]) + 0.5 - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                        if horizontal < 0.5 {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw,
+                            });
+                        }
+                        let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                            .unwrap_or(0.3)
+                            / 2.0
+                            * 0.7;
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                            vertical_velocity: None,
+                            jump_velocity: mob.blocked_horizontal.then_some(0.42),
                             yaw,
                         });
                     }
@@ -28940,6 +29107,32 @@ fn biome_name_at(
 
 /// Vanilla `Level.getSkyDarken` approximation from the day clock:
 /// 0 through the day, rising to 11 at midnight (sun-height curve).
+/// `MoveToBlockGoal.findNearestBlock` cell order: rings outward from
+/// the feet, heights alternating out from 0, each cell a block below
+/// the scanned height (the ground under the target block).
+fn move_to_block_cells(feet: BlockPos, range: i32, vertical_range: i32) -> Vec<[i32; 3]> {
+    fn next(v: i32) -> i32 {
+        if v > 0 { -v } else { 1 - v }
+    }
+    let mut cells = Vec::new();
+    let mut y = 0;
+    while y <= vertical_range {
+        for r in 0..range {
+            let mut x = 0;
+            while x <= r {
+                let mut z = if x < r && x > -r { r } else { 0 };
+                while z <= r {
+                    cells.push([feet.x + x, feet.y + y - 1, feet.z + z]);
+                    z = next(z);
+                }
+                x = next(x);
+            }
+        }
+        y = next(y);
+    }
+    cells
+}
+
 /// `OfferFlowerGoal.getNearestEntity`: the nearest villager or copper
 /// golem (`#candidate_for_iron_golem_gift`) within 6 blocks and in
 /// sight. Candidates arrive as (id, kind, position, visible).
@@ -63469,6 +63662,20 @@ mod tests {
             locate_answer("biome", "minecraft:plains", [10, 64, -20], [0, 64, 0]),
             "The nearest minecraft:plains is at [10, 64, -20] (22 blocks away)"
         );
+    }
+
+    #[test]
+    fn move_to_block_cells_walk_rings_and_alternating_heights() {
+        let cells = move_to_block_cells(BlockPos::new(10, 64, 10), 16, 1);
+        // First height is the ground under the feet, ring 0 first.
+        assert_eq!(cells[0], [10, 63, 10]);
+        assert!(cells.contains(&[25, 63, 10]));
+        assert!(!cells.contains(&[26, 63, 10]));
+        // Heights alternate 0, 1, -1: ground at feet, feet-1, feet-2.
+        let heights: Vec<i32> = cells.iter().map(|cell| cell[1]).collect();
+        assert!(heights.contains(&64) && heights.contains(&62));
+        let first_feet = heights.iter().position(|y| *y == 64).unwrap();
+        assert!(heights[..first_feet].iter().all(|y| *y == 63));
     }
 
     #[test]

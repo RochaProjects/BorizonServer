@@ -2153,6 +2153,9 @@ pub(crate) struct MobEntity {
     pub(crate) berry_target: Option<[i32; 3]>,
     pub(crate) berry_next_search: u64,
     pub(crate) berry_reached_since: u64,
+    /// Fox `ticksSinceEaten` as the age tick the mouth item was taken
+    /// (food is eaten once it is more than 600 ticks old). Runtime only.
+    pub(crate) fox_took_item_at: u64,
     /// Vanilla entity tags (`/tag`, saved as the `Tags` list).
     pub(crate) tags: Vec<String>,
 }
@@ -2490,6 +2493,7 @@ impl MobEntityStore {
                 berry_target: None,
                 berry_next_search: 0,
                 berry_reached_since: 0,
+                fox_took_item_at: 0,
                 tags: Vec::new(),
                 eat_until: 0,
                 offer_until: 0,
@@ -2699,6 +2703,7 @@ impl MobEntityStore {
                 berry_target: None,
                 berry_next_search: 0,
                 berry_reached_since: 0,
+                fox_took_item_at: 0,
                 tags: Vec::new(),
                 eat_until: 0,
                 offer_until: 0,
@@ -4000,6 +4005,13 @@ impl MobEntityStore {
             mob.berry_target = target;
             mob.berry_next_search = next_search;
             mob.berry_reached_since = reached_since;
+        }
+    }
+
+    pub(crate) fn set_fox_took_item(&self, id: i32, at: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.fox_took_item_at = at;
         }
     }
 

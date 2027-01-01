@@ -8780,6 +8780,124 @@ impl PlayServer {
                     }
                 }
                 if mob.kind == "minecraft:fox" && !mob.sleeping {
+                    // FoxSearchForItemsGoal (priority 11) pickup and
+                    // Fox.aiStep eating: a fox takes a dropped item it
+                    // can hold (`canHoldItem`: empty mouth, or food
+                    // swapping for non-food once ticksSinceEaten > 0)
+                    // within reach, and eats consumable food in its
+                    // mouth after 600 ticks (crumb sounds and entity
+                    // event 45 past 560). Steering to the item is in
+                    // the movement chain below.
+                    let is_food =
+                        |name: &str| {
+                            world.resources.item_ids.id(name).is_some_and(|id| {
+                                world.resources.consumable_items.contains_key(&id)
+                            })
+                        };
+                    if let Some(held) = &mob.held_item
+                        && is_food(held)
+                        && mob.prey_target.is_none()
+                        && mob.on_ground
+                    {
+                        let eaten = mob.age_ticks.saturating_sub(mob.fox_took_item_at);
+                        let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                            ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                        if eaten > 600 {
+                            if mob.held_count > 1 {
+                                world.mob_entities.set_held_item(
+                                    mob.id,
+                                    Some(held.clone()),
+                                    mob.held_count - 1,
+                                );
+                            } else {
+                                let remainder = world
+                                    .resources
+                                    .item_ids
+                                    .id(held)
+                                    .and_then(|id| world.resources.consumable_items.get(&id))
+                                    .and_then(|consumable| consumable.remainder)
+                                    .and_then(|(item, count)| {
+                                        world
+                                            .resources
+                                            .item_ids
+                                            .name(item)
+                                            .map(|name| (name.to_string(), count))
+                                    });
+                                match remainder {
+                                    Some((name, count)) => {
+                                        world.mob_entities.set_held_item(mob.id, Some(name), count)
+                                    }
+                                    None => world.mob_entities.set_held_item(mob.id, None, 0),
+                                }
+                            }
+                            world.mob_entities.set_fox_took_item(mob.id, mob.age_ticks);
+                            let _ = world.publish_named_sound(
+                                mob.position,
+                                "minecraft:entity.fox.eat",
+                                1.0,
+                                1.0,
+                            );
+                            let _ = world.publish_entity_status(mob.id, mob.position, 45);
+                        } else if eaten > 560 && roll % 10 == 0 {
+                            let _ = world.publish_named_sound(
+                                mob.position,
+                                "minecraft:entity.fox.eat",
+                                1.0,
+                                1.0,
+                            );
+                            let _ = world.publish_entity_status(mob.id, mob.position, 45);
+                        }
+                    }
+                    if mob.prey_target.is_none() {
+                        let held_is_food = mob.held_item.as_deref().is_some_and(is_food);
+                        let candidate = world
+                            .item_entities
+                            .all()
+                            .into_iter()
+                            .filter(|item| item.pickup_delay <= 0)
+                            .filter(|item| {
+                                (0..3)
+                                    .map(|axis| (item.position[axis] - mob.position[axis]).powi(2))
+                                    .sum::<f64>()
+                                    < 1.0
+                            })
+                            .find(|item| {
+                                world
+                                    .resources
+                                    .item_ids
+                                    .name(item.stack.item)
+                                    .is_some_and(|name| {
+                                        mob.held_item.is_none()
+                                            || (mob.age_ticks > mob.fox_took_item_at
+                                                && is_food(name)
+                                                && !held_is_food)
+                                    })
+                            });
+                        if let Some(item) = candidate
+                            && let Some(name) = world.resources.item_ids.name(item.stack.item)
+                        {
+                            let name = name.to_string();
+                            if let Some(old) = &mob.held_item {
+                                if let Some(stack) =
+                                    item_stack_by_name(world, old, mob.held_count.max(1))
+                                {
+                                    let _ = world.item_entities.spawn_with_pickup_delay(
+                                        stack,
+                                        mob.position,
+                                        [0.0, 0.2, 0.0],
+                                        40,
+                                    );
+                                }
+                            }
+                            world.item_entities.remove(item.id);
+                            world.mob_entities.set_held_item(
+                                mob.id,
+                                Some(name),
+                                i32::from(item.stack.count).max(1),
+                            );
+                            world.mob_entities.set_fox_took_item(mob.id, mob.age_ticks);
+                        }
+                    }
                     // FoxEatBerriesGoal (priority 10): MoveToBlockGoal
                     // (1.2, range 12, vertical 1) to a ripe sweet berry
                     // bush (age >= 2) or glow berries on cave vines,
@@ -8864,6 +8982,9 @@ impl PlayServer {
                                                     Some("minecraft:sweet_berries".to_string()),
                                                     1,
                                                 );
+                                                world
+                                                    .mob_entities
+                                                    .set_fox_took_item(mob.id, mob.age_ticks);
                                                 count -= 1;
                                             }
                                             if count > 0
@@ -12935,6 +13056,53 @@ impl PlayServer {
                             jump_velocity: mob.blocked_horizontal.then_some(0.42),
                             yaw,
                         });
+                    }
+                    // FoxSearchForItemsGoal (priority 11, below
+                    // EatBerries): an empty-mouthed fox walks at 1.2
+                    // to the nearest dropped item within 8 blocks it
+                    // may pick up. The goal's 1-in-10 start roll is
+                    // not modelled; the nearest item is recomputed
+                    // each tick.
+                    if mob.kind == "minecraft:fox"
+                        && !mob.sleeping
+                        && mob.prey_target.is_none()
+                        && mob.held_item.is_none()
+                        && mob.age_ticks >= mob.frightened_until
+                        && let Some(item) = world
+                            .item_entities
+                            .all()
+                            .into_iter()
+                            .filter(|item| item.pickup_delay <= 0)
+                            .min_by(|a, b| {
+                                let dist = |item: &crate::item_entity::DroppedItem| {
+                                    (0..3)
+                                        .map(|axis| {
+                                            (item.position[axis] - mob.position[axis]).powi(2)
+                                        })
+                                        .sum::<f64>()
+                                };
+                                dist(a).total_cmp(&dist(b))
+                            })
+                        && (0..3)
+                            .map(|axis| (item.position[axis] - mob.position[axis]).powi(2))
+                            .sum::<f64>()
+                            <= 64.0
+                    {
+                        let dx = item.position[0] - mob.position[0];
+                        let dz = item.position[2] - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        if horizontal > 0.4 {
+                            let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                                .unwrap_or(0.3)
+                                / 2.0
+                                * 1.2;
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                                vertical_velocity: None,
+                                jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
                     }
                     // Fox.PerchAndSearchGoal (priority 13): now and
                     // then (2% a tick) an idle fox sits and looks

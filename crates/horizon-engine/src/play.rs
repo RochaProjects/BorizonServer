@@ -12228,16 +12228,21 @@ impl PlayServer {
                         }
                     }
                     // Tempt: a passive follows a player holding its
-                    // breeding food within 10 blocks.
-                    if let Some(player) = mob_targets.iter().find(|player| {
-                        let held = player
-                            .equipment
-                            .iter()
-                            .find(|(slot, _)| *slot == 0)
-                            .and_then(|(_, stack)| stack.as_ref())
-                            .and_then(|stack| world.resources.item_ids.name(stack.item));
-                        held.is_some_and(|item| is_breeding_food(&mob.kind, item))
-                    }) {
+                    // breeding food within 10 blocks. CatTemptGoal
+                    // only runs for wild cats, and wolves have no
+                    // tempt goal (bone is BegGoal only).
+                    if mob.kind != "minecraft:wolf"
+                        && !(mob.kind == "minecraft:cat" && mob.owner.is_some())
+                        && let Some(player) = mob_targets.iter().find(|player| {
+                            let held = player
+                                .equipment
+                                .iter()
+                                .find(|(slot, _)| *slot == 0)
+                                .and_then(|(_, stack)| stack.as_ref())
+                                .and_then(|stack| world.resources.item_ids.name(stack.item));
+                            held.is_some_and(|item| is_breeding_food(&mob.kind, item))
+                        })
+                    {
                         let dx = player.position[0] - mob.position[0];
                         let dz = player.position[2] - mob.position[2];
                         let horizontal = (dx * dx + dz * dz).sqrt();

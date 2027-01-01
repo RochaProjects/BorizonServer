@@ -9021,6 +9021,38 @@ impl PlayServer {
                         }
                     }
                 }
+                if mob.kind == "minecraft:polar_bear" && !mob.baby && !mob.aggro {
+                    // PolarBearAttackPlayersGoal: an adult with a cub
+                    // within 8 blocks (4 vertical) turns on a
+                    // survival player within half its follow range
+                    // (10 blocks).
+                    let cub_nearby = world.mob_entities.all().into_iter().any(|other| {
+                        other.kind == "minecraft:polar_bear"
+                            && other.baby
+                            && (other.position[0] - mob.position[0]).abs() <= 8.0
+                            && (other.position[1] - mob.position[1]).abs() <= 4.0
+                            && (other.position[2] - mob.position[2]).abs() <= 8.0
+                    });
+                    if cub_nearby
+                        && world.player_broadcast.all().iter().any(|player| {
+                            player.game_mode == 0
+                                && (0..3)
+                                    .map(|axis| {
+                                        (player.position[axis] - mob.position[axis]).powi(2)
+                                    })
+                                    .sum::<f64>()
+                                    <= 100.0
+                        })
+                    {
+                        world.mob_entities.set_aggro(mob.id);
+                        let _ = world.publish_named_sound(
+                            mob.position,
+                            "minecraft:entity.polar_bear.warning",
+                            1.0,
+                            1.0,
+                        );
+                    }
+                }
                 if mob.kind == "minecraft:fox" && !mob.sleeping {
                     // FoxSearchForItemsGoal (priority 11) pickup and
                     // Fox.aiStep eating: a fox takes a dropped item it
@@ -12015,7 +12047,10 @@ impl PlayServer {
                     && !(mob.aggro
                         && matches!(
                             mob.kind.as_str(),
-                            "minecraft:bee" | "minecraft:wolf" | "minecraft:panda"
+                            "minecraft:bee"
+                                | "minecraft:wolf"
+                                | "minecraft:panda"
+                                | "minecraft:polar_bear"
                         )))
                     || spider_neutral
                     || piglin_calm
@@ -15678,7 +15713,7 @@ impl PlayServer {
                     || (mob.aggro
                         && matches!(
                             mob.kind.as_str(),
-                            "minecraft:bee" | "minecraft:wolf" | "minecraft:panda"
+                            "minecraft:bee" | "minecraft:wolf" | "minecraft:panda" | "minecraft:polar_bear"
                         ))
                     || crate::mob_entity::definition(&mob.kind).is_some_and(|definition| {
                         definition.hostile
@@ -30000,6 +30035,12 @@ fn prey_goal(
             | "minecraft:wither_skeleton" => Some((7, 10)),
             _ => None,
         },
+        // PolarBear: NearestTarget fox at priority 4 (adults only;
+        // the baby gate is not modelled in prey_goal).
+        "minecraft:polar_bear" => match prey {
+            "minecraft:fox" => Some((4, 10)),
+            _ => None,
+        },
         "minecraft:axolotl" => match prey {
             // Axolotl hunt targets: fish, squid and aquatic
             // hostiles.
@@ -30037,6 +30078,8 @@ fn prey_goal(
 /// but out of reach, 0.6 inside 15, else 0.8).
 fn hunt_speed_modifier(predator: &str, prey: &str, distance_squared: f64) -> f64 {
     match predator {
+        // PolarBear MeleeAttackGoal speed modifier 1.25.
+        "minecraft:polar_bear" => 1.25,
         "minecraft:wolf" => 1.0,
         "minecraft:fox" => {
             if matches!(prey, "minecraft:chicken" | "minecraft:rabbit") && distance_squared > 36.0 {

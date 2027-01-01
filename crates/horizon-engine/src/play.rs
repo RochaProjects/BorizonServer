@@ -32910,6 +32910,58 @@ fn item_predicate_matches(
     })
 }
 
+/// `CustomName` from summon SNBT, in every form vanilla accepts:
+/// a plain string component (`{CustomName:"Bob"}`), the legacy
+/// JSON component string (`{CustomName:'{"text":"Bob"}'}`) and the
+/// compound component (`{CustomName:{text:"Bob"}}`). Only the
+/// plain text is kept, like the rest of the custom-name handling.
+/// Unparseable SNBT falls back to the old `"text"` scan so a name
+/// still lands when another field is malformed.
+fn summon_custom_name(nbt: &str) -> Option<String> {
+    use horizon_world::nbt::{JavaString, Tag};
+    fn component_text(tag: &Tag) -> Option<String> {
+        match tag {
+            Tag::String(text) => {
+                let text = text.to_string_lossy();
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    let plain = component_plain_text(&value);
+                    if !plain.is_empty() {
+                        return Some(plain);
+                    }
+                }
+                (!text.is_empty()).then_some(text)
+            }
+            Tag::Compound(fields) => {
+                let mut out = match fields.get(&JavaString::from("text")) {
+                    Some(Tag::String(text)) => text.to_string_lossy(),
+                    _ => String::new(),
+                };
+                if let Some(Tag::List(extra)) = fields.get(&JavaString::from("extra")) {
+                    for item in extra {
+                        out.extend(component_text(item));
+                    }
+                }
+                (!out.is_empty()).then_some(out)
+            }
+            Tag::List(items) => {
+                let out: String = items.iter().filter_map(component_text).collect();
+                (!out.is_empty()).then_some(out)
+            }
+            _ => None,
+        }
+    }
+    if let Ok((Tag::Compound(fields), _)) = horizon_world::nbt::parse_snbt(nbt) {
+        return fields
+            .get(&JavaString::from("CustomName"))
+            .and_then(component_text);
+    }
+    nbt.split("\"text\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').nth(1))
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
 /// Plain text of a component JSON value (text + extra), for
 /// selector separators.
 fn component_plain_text(value: &serde_json::Value) -> String {
@@ -36726,15 +36778,8 @@ fn handle_chat_command(
                                         {
                                             world.mob_entities.set_persistent(id);
                                         }
-                                        if let Some(name) = nbt
-                                            .split("\"text\"")
-                                            .nth(1)
-                                            .and_then(|rest| rest.split('"').nth(1))
-                                            .filter(|name| !name.is_empty())
-                                        {
-                                            world
-                                                .mob_entities
-                                                .set_custom_name(id, name.to_owned());
+                                        if let Some(name) = summon_custom_name(nbt) {
+                                            world.mob_entities.set_custom_name(id, name);
                                         }
                                     }
                                     world
@@ -63864,6 +63909,32 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn summon_custom_name_reads_plain_json_and_compound_forms() {
+        assert_eq!(
+            summon_custom_name("{CustomName:\"Bob\"}").as_deref(),
+            Some("Bob")
+        );
+        assert_eq!(
+            summon_custom_name("{CustomName:'Bob'}").as_deref(),
+            Some("Bob")
+        );
+        assert_eq!(
+            summon_custom_name("{CustomName:'{\"text\":\"Bob\"}'}").as_deref(),
+            Some("Bob")
+        );
+        assert_eq!(
+            summon_custom_name("{CustomName:{text:\"Bob\"}}").as_deref(),
+            Some("Bob")
+        );
+        assert_eq!(
+            summon_custom_name("{CustomName:{text:\"Bo\",extra:[{text:\"b\"}]}}").as_deref(),
+            Some("Bob")
+        );
+        assert_eq!(summon_custom_name("{Health:10}"), None);
+        assert_eq!(summon_custom_name("{CustomName:\"\"}"), None);
+    }
+
     fn selector_parser_reads_base_and_arguments() {
         let selector = parse_selector("@e[type=zombie,limit=3,sort=nearest,distance=..16]")
             .expect("parse selector");

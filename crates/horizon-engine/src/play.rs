@@ -157,6 +157,10 @@ pub(crate) struct PreparedPlayWorld {
     /// `/tick rate` target TPS and `/tick freeze` state.
     tick_rate: std::sync::atomic::AtomicU32,
     tick_frozen: AtomicBool,
+    /// `/tick step [n]` ticks still allowed while frozen, and
+    /// `/tick sprint <n>` ticks to run as fast as possible.
+    tick_step_remaining: std::sync::atomic::AtomicU32,
+    tick_sprint_remaining: std::sync::atomic::AtomicU32,
     /// `/save-off` disables autosave.
     autosave_enabled: AtomicBool,
     /// `/data storage` command storages (raw NBT text per id/path).
@@ -4491,6 +4495,26 @@ impl PlayServer {
                     world.tick_frozen.store(false, Ordering::Relaxed);
                     "The game is running normally".to_string()
                 }
+                Some("step") => {
+                    let ticks = args
+                        .get(2)
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(1)
+                        .max(1);
+                    world
+                        .tick_step_remaining
+                        .fetch_add(ticks, Ordering::Relaxed);
+                    format!("Stepping {ticks} tick(s)")
+                }
+                Some("sprint") => match args.get(2).and_then(|v| v.parse::<u32>().ok()) {
+                    Some(ticks) if ticks > 0 => {
+                        world
+                            .tick_sprint_remaining
+                            .fetch_add(ticks, Ordering::Relaxed);
+                        format!("Sprinting {ticks} tick(s)")
+                    }
+                    _ => "Unknown or incomplete command: /tick".to_string(),
+                },
                 _ => "Unknown or incomplete command: /tick".to_string(),
             },
             "ban-ip" | "pardon-ip" => match args.get(1).copied() {
@@ -7833,11 +7857,23 @@ impl PlayServer {
                         if ticks_until_autosave <= 0 {
                             ticks_until_autosave = AUTOSAVE_TICKS.max(100);
                         }
-                        if !server
+                        let frozen = server
                             .world
                             .tick_frozen
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                        {
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let stepping = frozen
+                            && server
+                                .world
+                                .tick_step_remaining
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                                > 0;
+                        if stepping {
+                            server
+                                .world
+                                .tick_step_remaining
+                                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if !frozen || stepping {
                             if let Err(error) = Self::tick_shared_world(&server.world, autosave) {
                                 eprintln!("Borizon world tick: {error}");
                             }
@@ -7877,6 +7913,19 @@ impl PlayServer {
                             .load(std::sync::atomic::Ordering::Relaxed)
                             .clamp(1, 1000);
                         next_tick += Duration::from_millis(u64::from(1000 / rate).max(1));
+                        if server
+                            .world
+                            .tick_sprint_remaining
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            > 0
+                        {
+                            server
+                                .world
+                                .tick_sprint_remaining
+                                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            // Sprint: the next tick is due now.
+                            next_tick = Instant::now();
+                        }
                         match stop_rx.try_recv() {
                             Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
                                 return Self::save_final_world(&server.world);
@@ -19993,6 +20042,8 @@ impl PreparedPlayWorld {
             entity_tags: Mutex::new(std::collections::HashMap::new()),
             tick_rate: std::sync::atomic::AtomicU32::new(20),
             tick_frozen: AtomicBool::new(false),
+            tick_step_remaining: std::sync::atomic::AtomicU32::new(0),
+            tick_sprint_remaining: std::sync::atomic::AtomicU32::new(0),
             autosave_enabled: AtomicBool::new(true),
             command_storage: Mutex::new(std::collections::HashMap::new()),
             bossbars: Mutex::new(std::collections::HashMap::new()),
@@ -37139,6 +37190,28 @@ fn handle_chat_command(
                     Some("unfreeze") => {
                         world.tick_frozen.store(false, Ordering::Relaxed);
                         "The game is running normally".to_string()
+                    }
+                    Some("step") => {
+                        let ticks = args
+                            .get(2)
+                            .and_then(|value| value.parse::<u32>().ok())
+                            .unwrap_or(1)
+                            .max(1);
+                        world
+                            .tick_step_remaining
+                            .fetch_add(ticks, Ordering::Relaxed);
+                        format!("Stepping {ticks} tick(s)")
+                    }
+                    Some("sprint") => {
+                        match args.get(2).and_then(|value| value.parse::<u32>().ok()) {
+                            Some(ticks) if ticks > 0 => {
+                                world
+                                    .tick_sprint_remaining
+                                    .fetch_add(ticks, Ordering::Relaxed);
+                                format!("Sprinting {ticks} tick(s)")
+                            }
+                            _ => "Unknown or incomplete command: /tick".to_string(),
+                        }
                     }
                     _ => "Unknown or incomplete command: /tick".to_string(),
                 }
@@ -64846,6 +64919,8 @@ mod tests {
             entity_tags: Mutex::new(std::collections::HashMap::new()),
             tick_rate: std::sync::atomic::AtomicU32::new(20),
             tick_frozen: AtomicBool::new(false),
+            tick_step_remaining: std::sync::atomic::AtomicU32::new(0),
+            tick_sprint_remaining: std::sync::atomic::AtomicU32::new(0),
             autosave_enabled: AtomicBool::new(true),
             command_storage: Mutex::new(std::collections::HashMap::new()),
             bossbars: Mutex::new(std::collections::HashMap::new()),

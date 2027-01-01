@@ -7710,6 +7710,7 @@ impl PlayServer {
             maps.save_dirty(&saved)
                 .map_err(|error| format!("save final PLAY maps: {error}"))?;
         }
+        save_scheduled_server_functions(world);
         runtime
             .save_world_data()
             .map_err(|error| format!("save final PLAY world data: {error}"))?;
@@ -7780,6 +7781,7 @@ impl PlayServer {
                     .unwrap_or_else(|error| error.into_inner());
                 let _ = horizon_world::world_saved_data::WorldSavedData::new(&world.world_root)
                     .save_weather(&weather);
+                save_scheduled_server_functions(world);
             }
         }
         // Sleep: when enough survival/adventure players sleep through
@@ -19814,7 +19816,14 @@ impl PreparedPlayWorld {
             pending_hero: Mutex::new(Vec::new()),
             pending_breath: Mutex::new(Vec::new()),
             omen_positions: Mutex::new(HashMap::new()),
-            scheduled_server_functions: Mutex::new(Vec::new()),
+            scheduled_server_functions: Mutex::new(
+                horizon_world::world_saved_data::WorldSavedData::new(world_root)
+                    .load_scheduled_events()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(id, due)| (due, id))
+                    .collect(),
+            ),
         };
         // Loaded raids get their boss bars back.
         {
@@ -32942,6 +32951,20 @@ fn substitute_macros(
     }
     out.push_str(rest);
     Some(out)
+}
+
+/// Persist the server schedule queue in the vanilla
+/// `scheduled_events.dat` shape.
+fn save_scheduled_server_functions(world: &PreparedPlayWorld) {
+    let events: Vec<(String, i64)> = world
+        .scheduled_server_functions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .map(|(due, id)| (id.clone(), *due))
+        .collect();
+    let _ = horizon_world::world_saved_data::WorldSavedData::new(&world.world_root)
+        .save_scheduled_events(&events);
 }
 
 /// Current game time for `/schedule` due times.

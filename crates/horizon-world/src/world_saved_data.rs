@@ -257,6 +257,61 @@ impl WorldSavedData {
         write_dat(&path, &root)
     }
 
+    /// Load vanilla scheduled function events
+    /// (`data/minecraft/scheduled_events.dat`): `(id, trigger_time)`
+    /// pairs, ids keeping a leading `#` for function tags.
+    pub fn load_scheduled_events(&self) -> io::Result<Vec<(String, i64)>> {
+        let data = read_saved_data(&self.scheduled_events_path(), Ty::SavedScheduledEvents)?
+            .unwrap_or_else(empty_compound);
+        let mut events = Vec::new();
+        if let Some(Tag::List(items)) = data.get("events") {
+            for event in items {
+                if let (Some(Tag::String(id)), Some(time)) =
+                    (event.get("id"), integer(event.get("trigger_time")))
+                {
+                    events.push((id.to_string_lossy(), time));
+                }
+            }
+        }
+        Ok(events)
+    }
+
+    /// Save scheduled function events in the vanilla SavedData
+    /// shape, callback type split on the `#` tag prefix.
+    pub fn save_scheduled_events(&self, events: &[(String, i64)]) -> io::Result<()> {
+        let path = self.scheduled_events_path();
+        if events.is_empty() && !path.exists() {
+            return Ok(());
+        }
+        let mut sorted: Vec<&(String, i64)> = events.iter().collect();
+        sorted.sort_by_key(|(_, time)| *time);
+        let list = sorted
+            .iter()
+            .map(|(id, time)| {
+                let (kind, name) = match id.strip_prefix('#') {
+                    Some(tag) => ("minecraft:function_tag", tag),
+                    None => ("minecraft:function", id.as_str()),
+                };
+                Tag::compound([
+                    ("trigger_time", Tag::Long(*time)),
+                    ("id", Tag::String(id.as_str().into())),
+                    (
+                        "callback",
+                        Tag::compound([
+                            ("type", Tag::String(kind.into())),
+                            ("id", Tag::String(name.into())),
+                        ]),
+                    ),
+                ])
+            })
+            .collect();
+        write_saved_data(&path, Tag::compound([("events", Tag::List(list))]))
+    }
+
+    pub fn scheduled_events_path(&self) -> PathBuf {
+        self.world_root.join("data/minecraft/scheduled_events.dat")
+    }
+
     /// The world-global `data/minecraft/scoreboard.dat`.
     pub fn scoreboard_path(&self) -> PathBuf {
         self.world_root.join("data/minecraft/scoreboard.dat")

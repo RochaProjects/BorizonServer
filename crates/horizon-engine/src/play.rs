@@ -13834,7 +13834,11 @@ impl PlayServer {
                                     <= 4.0
                         }) || prey_positions.iter().any(|(id, kind, position, _)| {
                             *id != mob.id
-                                && kind != "minecraft:pufferfish"
+                                && !world.resources.loot.in_tag(
+                                    "entity_type",
+                                    "minecraft:not_scary_for_pufferfish",
+                                    kind,
+                                )
                                 && (0..3)
                                     .map(|axis| (position[axis] - mob.position[axis]).powi(2))
                                     .sum::<f64>()
@@ -18280,33 +18284,71 @@ impl PlayServer {
                 }
             }
         }
-        // Pufferfish poison players who get too close in the water.
+        // Pufferfish sting (`Pufferfish.touch` / `playerTouch`): a
+        // puffed pufferfish stings whatever touches it (its box
+        // inflated by 0.3, approximated as distance squared <= 1) for
+        // puff + 1 mob-attack damage and 60 * puff ticks of poison,
+        // players and mobs alike except `#not_scary_for_pufferfish`.
+        // The hurt cooldown gates repeats, as in vanilla.
         for mob in world.mob_entities.all() {
-            if mob.kind == "minecraft:pufferfish" && mob.age_ticks % 20 == 0 {
-                for player in &mob_targets {
-                    let distance_squared = (0..3)
-                        .map(|axis| (player.position[axis] - mob.position[axis]).powi(2))
-                        .sum::<f64>();
-                    if distance_squared <= 2.25 {
-                        world.player_broadcast.queue_effect(
-                            player.entity_id,
-                            "minecraft:poison",
-                            140,
-                            0,
-                            0,
-                        );
-                        world.player_broadcast.queue_attack(
-                            player.entity_id,
-                            PendingPlayerAttack {
-                                damage: 1.0,
-                                source_yaw: player.yaw,
-                                damage_name: "minecraft:mob_attack".into(),
-                                attacker_name: None,
-                                effect: None,
-                                knockback: [0.0; 3],
-                            },
-                        );
-                    }
+            if mob.kind != "minecraft:pufferfish" || mob.puff_state == 0 {
+                continue;
+            }
+            let damage = f32::from(mob.puff_state) + 1.0;
+            let poison_ticks = 60 * i32::from(mob.puff_state);
+            let touching = |position: [f64; 3]| {
+                (0..3)
+                    .map(|axis| (position[axis] - mob.position[axis]).powi(2))
+                    .sum::<f64>()
+                    <= 1.0
+            };
+            for player in &mob_targets {
+                if touching(player.position) {
+                    world.player_broadcast.queue_effect(
+                        player.entity_id,
+                        "minecraft:poison",
+                        poison_ticks,
+                        0,
+                        0,
+                    );
+                    world.player_broadcast.queue_attack(
+                        player.entity_id,
+                        PendingPlayerAttack {
+                            damage,
+                            source_yaw: player.yaw,
+                            damage_name: "minecraft:mob_attack".into(),
+                            attacker_name: None,
+                            effect: None,
+                            knockback: [0.0; 3],
+                        },
+                    );
+                    let _ = world.publish_named_sound(
+                        mob.position,
+                        "minecraft:entity.puffer_fish.sting",
+                        1.0,
+                        1.0,
+                    );
+                }
+            }
+            for other in world.mob_entities.all() {
+                if other.id != mob.id
+                    && !world.resources.loot.in_tag(
+                        "entity_type",
+                        "minecraft:not_scary_for_pufferfish",
+                        &other.kind,
+                    )
+                    && touching(other.position)
+                    && world
+                        .mob_entities
+                        .hurt(other.id, damage, [0.0; 3])
+                        .is_some()
+                {
+                    let _ = world.publish_named_sound(
+                        mob.position,
+                        "minecraft:entity.puffer_fish.sting",
+                        1.0,
+                        1.0,
+                    );
                 }
             }
         }

@@ -1879,6 +1879,12 @@ pub(crate) struct MobEntity {
     pub(crate) raid_next_start: u64,
     pub(crate) raid_since: u64,
     pub(crate) more_carrot_until: u64,
+    /// Schooling fish (`FollowFlockLeaderGoal`): leader entity id,
+    /// follower count when leading, and the next school-search age
+    /// tick. Runtime only.
+    pub(crate) school_leader: Option<i32>,
+    pub(crate) school_followers: i32,
+    pub(crate) school_next_start: u64,
     /// Wolf `DATA_INTERESTED_ID`: `BegGoal` head tilt while a nearby
     /// player holds a bone or wolf food. Runtime only.
     pub(crate) interested: bool,
@@ -2479,6 +2485,9 @@ impl MobEntityStore {
                 raid_next_start: 0,
                 raid_since: 0,
                 more_carrot_until: 0,
+                school_leader: None,
+                school_followers: 0,
+                school_next_start: 0,
                 interested: false,
                 wake_at: 0,
                 sleeping: false,
@@ -2681,6 +2690,9 @@ impl MobEntityStore {
                 raid_next_start: 0,
                 raid_since: 0,
                 more_carrot_until: 0,
+                school_leader: None,
+                school_followers: 0,
+                school_next_start: 0,
                 interested: false,
                 wake_at: 0,
                 sleeping: false,
@@ -3938,6 +3950,23 @@ impl MobEntityStore {
             mob.raid_next_start = next_start;
             mob.raid_since = since;
             mob.more_carrot_until = more_carrot_until;
+        }
+    }
+
+    /// Schooling fish state (`FollowFlockLeaderGoal`).
+    pub(crate) fn set_school(&self, id: i32, leader: Option<i32>, followers: i32, next_start: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.school_leader = leader;
+            mob.school_followers = followers;
+            mob.school_next_start = next_start;
+        }
+    }
+
+    pub(crate) fn add_school_followers(&self, id: i32, delta: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.school_followers = (mob.school_followers + delta).max(0);
         }
     }
 

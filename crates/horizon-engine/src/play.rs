@@ -8929,6 +8929,66 @@ impl PlayServer {
                         }
                     }
                 }
+                if matches!(
+                    mob.kind.as_str(),
+                    "minecraft:cod" | "minecraft:salmon" | "minecraft:tropical_fish"
+                ) && mob.school_followers == 0
+                    && mob.age_ticks >= mob.school_next_start
+                {
+                    // FollowFlockLeaderGoal search (every ~200
+                    // ticks): a leaderless fish joins a nearby
+                    // school with room or gathers the leaderless
+                    // around it (max 8, salmon 5).
+                    let all = world.mob_entities.all();
+                    let leader_alive = mob
+                        .school_leader
+                        .is_some_and(|leader| all.iter().any(|other| other.id == leader));
+                    if !leader_alive {
+                        let candidates: Vec<(i32, bool, i32)> = all
+                            .iter()
+                            .filter(|other| {
+                                other.kind == mob.kind
+                                    && (0..3).all(|axis| {
+                                        (other.position[axis] - mob.position[axis]).abs() <= 8.0
+                                    })
+                            })
+                            .map(|other| {
+                                (
+                                    other.id,
+                                    other.school_leader.is_some_and(|leader| {
+                                        all.iter().any(|candidate| candidate.id == leader)
+                                    }),
+                                    other.school_followers,
+                                )
+                            })
+                            .collect();
+                        let max_size = if mob.kind == "minecraft:salmon" { 5 } else { 8 };
+                        for (fish, leader) in school_recruits(&candidates, mob.id, max_size) {
+                            world.mob_entities.set_school(
+                                fish,
+                                Some(leader),
+                                0,
+                                mob.age_ticks + 200,
+                            );
+                            world.mob_entities.add_school_followers(leader, 1);
+                        }
+                    }
+                    let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                        ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                    let current = world
+                        .mob_entities
+                        .all()
+                        .into_iter()
+                        .find(|other| other.id == mob.id);
+                    if let Some(current) = current {
+                        world.mob_entities.set_school(
+                            mob.id,
+                            current.school_leader,
+                            current.school_followers,
+                            mob.age_ticks + 200 + roll % 20,
+                        );
+                    }
+                }
                 if mob.kind == "minecraft:turtle"
                     && mob.laying_egg
                     && mob.age_ticks >= mob.lay_since + 200
@@ -12511,6 +12571,68 @@ impl PlayServer {
                             jump_velocity: None,
                             yaw: (-dx).atan2(dz).to_degrees() as f32,
                         });
+                    }
+                    // FollowFlockLeaderGoal: a schooling fish swims
+                    // after its leader while within 11 blocks
+                    // (speed modifier 1.0); beyond that it leaves
+                    // the school.
+                    if matches!(
+                        mob.kind.as_str(),
+                        "minecraft:cod" | "minecraft:salmon" | "minecraft:tropical_fish"
+                    ) && mob.in_water
+                        && let Some(leader) = mob.school_leader
+                    {
+                        match prey_positions
+                            .iter()
+                            .find(|(id, _, _, _)| *id == leader)
+                            .map(|(_, _, position, _)| *position)
+                        {
+                            Some(position) => {
+                                let dx = position[0] - mob.position[0];
+                                let dy = position[1] - mob.position[1];
+                                let dz = position[2] - mob.position[2];
+                                let distance_squared = dx * dx + dy * dy + dz * dz;
+                                if distance_squared > 121.0 {
+                                    world.mob_entities.add_school_followers(leader, -1);
+                                    world.mob_entities.set_school(
+                                        mob.id,
+                                        None,
+                                        mob.school_followers,
+                                        mob.age_ticks + 200,
+                                    );
+                                } else if distance_squared > 1.0 {
+                                    let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                                    let speed =
+                                        mob_attribute_value(world, mob, "minecraft:movement_speed")
+                                            .unwrap_or(0.3)
+                                            / 2.0;
+                                    return Some(crate::mob_entity::MobSteer {
+                                        velocity: [
+                                            dx / horizontal * speed,
+                                            dz / horizontal * speed,
+                                        ],
+                                        vertical_velocity: Some(dy.clamp(-0.2, 0.2)),
+                                        jump_velocity: None,
+                                        yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                    });
+                                } else {
+                                    return Some(crate::mob_entity::MobSteer {
+                                        velocity: [0.0, 0.0],
+                                        vertical_velocity: Some(0.0),
+                                        jump_velocity: None,
+                                        yaw: mob.yaw,
+                                    });
+                                }
+                            }
+                            None => {
+                                world.mob_entities.set_school(
+                                    mob.id,
+                                    None,
+                                    mob.school_followers,
+                                    mob.age_ticks + 200,
+                                );
+                            }
+                        }
                     }
                     // Fox.SeekShelterGoal (priority 6, speed 1.25):
                     // by day, or in a thunderstorm, a fox under open
@@ -28556,6 +28678,42 @@ fn trim_sunlit_path(
         path.truncate(index);
     }
     path
+}
+
+/// `FollowFlockLeaderGoal` school assignment over the fish of one
+/// kind in an 8-block box, as (id, follows_a_leader, followers):
+/// join the first school with room (`canBeFollowed`: followers > 0
+/// and followers + 1 < max), else gather the leaderless around this
+/// fish into its own school, capped by the max school size (the
+/// leader counts). Returns (fish, leader) recruits.
+fn school_recruits(
+    candidates: &[(i32, bool, i32)],
+    self_id: i32,
+    max_school_size: i32,
+) -> Vec<(i32, i32)> {
+    let can_be_followed = |followers: i32| followers > 0 && followers + 1 < max_school_size;
+    let eligible: Vec<&(i32, bool, i32)> = candidates
+        .iter()
+        .filter(|(_, follows, followers)| can_be_followed(*followers) || !follows)
+        .collect();
+    let self_followers = candidates
+        .iter()
+        .find(|(id, _, _)| *id == self_id)
+        .map_or(0, |(_, _, followers)| *followers);
+    let (leader, school_size) = eligible
+        .iter()
+        .find(|(_, _, followers)| can_be_followed(*followers))
+        .map_or((self_id, self_followers + 1), |(id, _, followers)| {
+            (*id, followers + 1)
+        });
+    let room = (max_school_size - school_size).max(0) as usize;
+    eligible
+        .iter()
+        .filter(|(_, follows, _)| !follows)
+        .take(room)
+        .filter(|(id, _, _)| *id != leader)
+        .map(|(id, _, _)| (*id, leader))
+        .collect()
 }
 
 /// FleeSunGoal hide spot: the nearest cell within 10 blocks
@@ -64719,6 +64877,21 @@ mod tests {
         );
         assert_eq!(trader_hostile_distance("minecraft:pillager"), Some(15.0));
         assert_eq!(trader_hostile_distance("minecraft:ravager"), None);
+    }
+
+    #[test]
+    fn school_recruits_join_roomy_school_or_gather_leaderless() {
+        // No school yet: fish 1 gathers 2 and 3 (not itself).
+        let lone = vec![(1, false, 0), (2, false, 0), (3, false, 0)];
+        assert_eq!(school_recruits(&lone, 1, 8), vec![(2, 1), (3, 1)]);
+        // A school with room (leader 9, 2 followers) is joined.
+        let roomy = vec![(1, false, 0), (9, false, 2), (4, true, 0)];
+        assert_eq!(school_recruits(&roomy, 1, 8), vec![(1, 9)]);
+        // A full salmon school (4 followers, max 5) is not joined
+        // (canBeFollowed needs followers + 1 < max); the leaderless
+        // searcher instead gathers its leader, as vanilla does.
+        let full = vec![(1, false, 0), (9, false, 4)];
+        assert_eq!(school_recruits(&full, 1, 5), vec![(9, 1)]);
     }
 
     #[test]

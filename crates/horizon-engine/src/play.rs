@@ -4744,40 +4744,17 @@ impl PlayServer {
                 },
                 Some("join") => match (args.get(2), args.get(3)) {
                     (Some(name), Some(member)) => {
-                        let mut teams = world
-                            .teams
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
-                        match teams.get_mut(*name) {
-                            Some(team) => {
-                                if !team.members.iter().any(|m| m == member) {
-                                    team.members.push(member.to_string());
-                                }
-                                format!("Added {member} to team [{name}]")
-                            }
-                            None => "Unknown team".to_string(),
-                        }
+                        let members =
+                            resolve_team_members(world, world.spawn, None, member);
+                        team_join_members(world, name, &members)
                     }
                     _ => "Unknown or incomplete command: /team".to_string(),
                 },
                 Some("leave") => match args.get(2) {
                     Some(member) => {
-                        let mut teams = world
-                            .teams
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
-                        let mut left = None;
-                        for (name, team) in teams.iter_mut() {
-                            if let Some(index) = team.members.iter().position(|m| m == member) {
-                                team.members.remove(index);
-                                left = Some(name.clone());
-                                break;
-                            }
-                        }
-                        match left {
-                            Some(name) => format!("Removed {member} from team [{name}]"),
-                            None => format!("{member} is not in a team"),
-                        }
+                        let members =
+                            resolve_team_members(world, world.spawn, None, member);
+                        team_leave_members(world, &members)
                     }
                     None => "Unknown or incomplete command: /team".to_string(),
                 },
@@ -31483,6 +31460,18 @@ fn resolve_player_selector(
     player: &PlayerSession,
     arg: &str,
 ) -> Option<Vec<BroadcastedPlayer>> {
+    resolve_player_selector_from(world, Some(player.entity_id), player.position, arg)
+}
+
+/// Player selector resolution from an arbitrary source: the console
+/// has no session, so `@s` matches nobody there and distance/sort
+/// center on the given origin (world spawn for the console).
+fn resolve_player_selector_from(
+    world: &PreparedPlayWorld,
+    self_entity_id: Option<i32>,
+    origin: [f64; 3],
+    arg: &str,
+) -> Option<Vec<BroadcastedPlayer>> {
     let all = world.player_broadcast.all();
     let Some(selector) = parse_selector(arg) else {
         // Plain player name.
@@ -31504,7 +31493,7 @@ fn resolve_player_selector(
     let mut candidates: Vec<BroadcastedPlayer> = match selector.base {
         's' => all
             .into_iter()
-            .filter(|candidate| candidate.entity_id == player.entity_id)
+            .filter(|candidate| Some(candidate.entity_id) == self_entity_id)
             .collect(),
         _ => all,
     };
@@ -31587,9 +31576,9 @@ fn resolve_player_selector(
         });
     }
     let center = [
-        selector.center[0].unwrap_or(player.position[0]),
-        selector.center[1].unwrap_or(player.position[1]),
-        selector.center[2].unwrap_or(player.position[2]),
+        selector.center[0].unwrap_or(origin[0]),
+        selector.center[1].unwrap_or(origin[1]),
+        selector.center[2].unwrap_or(origin[2]),
     ];
     if selector.distance_min.is_some() || selector.distance_max.is_some() {
         candidates.retain(|candidate| {
@@ -31665,6 +31654,135 @@ fn resolve_player_selector(
         candidates.truncate(limit);
     }
     Some(candidates)
+}
+
+/// Members a `/team join|leave` argument names, as (member key,
+/// display name) pairs. Vanilla takes a score-holder argument: a
+/// plain name is a (possibly fake) member as written, a selector
+/// resolves to entities — players join under their name, other
+/// entities under their UUID string, which is also what the
+/// `team=` selector filter matches. The console passes no executor,
+/// so `@s` matches nobody there.
+fn resolve_team_members(
+    world: &PreparedPlayWorld,
+    origin: [f64; 3],
+    executor: Option<&PlayerSession>,
+    arg: &str,
+) -> Vec<(String, String)> {
+    let Some(selector) = parse_selector(arg) else {
+        return vec![(arg.to_string(), arg.to_string())];
+    };
+    let mut found: Vec<(String, String, [f64; 3])> = Vec::new();
+    for player in
+        resolve_player_selector_from(world, executor.map(|player| player.entity_id), origin, arg)
+            .unwrap_or_default()
+    {
+        found.push((player.name.clone(), player.name, player.position));
+    }
+    for mob in resolve_mob_selector(world, origin, arg) {
+        let display = mob.custom_name.clone().unwrap_or_else(|| mob.kind.clone());
+        found.push((format_uuid(mob.uuid), display, mob.position));
+    }
+    for aux in resolve_aux_selector(world, origin, arg) {
+        let display = match aux.kind {
+            AuxEntityKind::Projectile => "minecraft:arrow",
+            AuxEntityKind::Item => "minecraft:item",
+            AuxEntityKind::Orb => "minecraft:experience_orb",
+            AuxEntityKind::Frame => "minecraft:item_frame",
+            AuxEntityKind::Painting => "minecraft:painting",
+        };
+        found.push((format_uuid(aux.uuid), display.to_string(), aux.position));
+    }
+    let center = [
+        selector.center[0].unwrap_or(origin[0]),
+        selector.center[1].unwrap_or(origin[1]),
+        selector.center[2].unwrap_or(origin[2]),
+    ];
+    let distance = |position: [f64; 3]| {
+        (0..3)
+            .map(|axis| (position[axis] - center[axis]).powi(2))
+            .sum::<f64>()
+    };
+    match selector.sort {
+        "nearest" => found.sort_by(|a, b| distance(a.2).total_cmp(&distance(b.2))),
+        "furthest" => found.sort_by(|a, b| distance(b.2).total_cmp(&distance(a.2))),
+        _ => {}
+    }
+    let limit = selector.limit.or(match selector.base {
+        'p' | 'r' | 's' | 'n' => Some(1),
+        _ => None,
+    });
+    if let Some(limit) = limit {
+        found.truncate(limit);
+    }
+    let mut members: Vec<(String, String)> = Vec::new();
+    for (key, display, _) in found {
+        if !members.iter().any(|(held, _)| held == &key) {
+            members.push((key, display));
+        }
+    }
+    members
+}
+
+/// Vanilla `/team join`: each member leaves any previous team (an
+/// entity is on at most one team) and joins the named one.
+fn team_join_members(
+    world: &PreparedPlayWorld,
+    name: &str,
+    members: &[(String, String)],
+) -> String {
+    let mut teams = world
+        .teams
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !teams.contains_key(name) {
+        return "Unknown team".to_string();
+    }
+    if members.is_empty() {
+        return "No entity was found".to_string();
+    }
+    for (key, _) in members {
+        for team in teams.values_mut() {
+            team.members.retain(|member| member != key);
+        }
+    }
+    let team = teams.get_mut(name).expect("team checked above");
+    for (key, _) in members {
+        team.members.push(key.clone());
+    }
+    match members {
+        [(_, display)] => format!("Added {display} to team [{name}]"),
+        _ => format!("Added {} entities to team [{name}]", members.len()),
+    }
+}
+
+/// Vanilla `/team leave`: each member leaves whichever team holds
+/// it. Feedback counts only members actually removed; when none
+/// was on a team the failure form names the count.
+fn team_leave_members(world: &PreparedPlayWorld, members: &[(String, String)]) -> String {
+    if members.is_empty() {
+        return "No entity was found".to_string();
+    }
+    let mut teams = world
+        .teams
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut removed: Vec<(&str, String)> = Vec::new();
+    for (key, display) in members {
+        for (name, team) in teams.iter_mut() {
+            if let Some(index) = team.members.iter().position(|member| member == key) {
+                team.members.remove(index);
+                removed.push((display, name.clone()));
+                break;
+            }
+        }
+    }
+    match (removed.as_slice(), members) {
+        ([(display, name)], _) => format!("Removed {display} from team [{name}]"),
+        ([], [(_, display)]) => format!("{display} is not on a team"),
+        ([], _) => format!("{} entities are not on a team", members.len()),
+        _ => format!("Removed {} entities from their teams", removed.len()),
+    }
 }
 
 /// Whether an argument names command targets: a selector, or a
@@ -39980,23 +40098,19 @@ fn handle_chat_command(
                     },
                     (Some("join"), Some(world)) => match args.get(2) {
                         Some(name) => {
-                            let member = args
-                                .get(3)
-                                .map(|member| member.to_string())
-                                .unwrap_or_else(|| player_name.to_string());
-                            let mut teams = world
-                                .teams
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner());
-                            match teams.get_mut(*name) {
-                                Some(team) => {
-                                    if !team.members.contains(&member) {
-                                        team.members.push(member.clone());
-                                    }
-                                    format!("Added {member} to team [{name}]")
-                                }
-                                None => "Unknown team".to_string(),
-                            }
+                            let members = match args.get(3) {
+                                Some(member) => resolve_team_members(
+                                    world,
+                                    player.position,
+                                    Some(&*player),
+                                    member,
+                                ),
+                                None => vec![(
+                                    player_name.to_string(),
+                                    player_name.to_string(),
+                                )],
+                            };
+                            team_join_members(world, name, &members)
                         }
                         None => "Unknown or incomplete command: /team".to_string(),
                     },
@@ -40087,25 +40201,19 @@ fn handle_chat_command(
                         }
                     }
                     (Some("leave"), Some(world)) => {
-                        let member = args
-                            .get(2)
-                            .map(|member| member.to_string())
-                            .unwrap_or_else(|| player_name.to_string());
-                        let mut teams = world
-                            .teams
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
-                        let mut left = None;
-                        for (name, team) in teams.iter_mut() {
-                            if let Some(index) = team.members.iter().position(|m| m == &member) {
-                                team.members.remove(index);
-                                left = Some(name.clone());
-                            }
-                        }
-                        match left {
-                            Some(name) => format!("Removed {member} from team [{name}]"),
-                            None => format!("{member} is not on a team"),
-                        }
+                        let members = match args.get(2) {
+                            Some(member) => resolve_team_members(
+                                world,
+                                player.position,
+                                Some(&*player),
+                                member,
+                            ),
+                            None => vec![(
+                                player_name.to_string(),
+                                player_name.to_string(),
+                            )],
+                        };
+                        team_leave_members(world, &members)
                     }
                     _ => "Unknown or incomplete command: /team".to_string(),
                 }

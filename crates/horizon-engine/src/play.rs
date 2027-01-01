@@ -7772,7 +7772,29 @@ impl PlayServer {
                     _ => "Unknown or incomplete command: /schedule".to_string(),
                 }
             }
-            "place" => "Feature placement is not available yet".to_string(),
+            "place" => {
+                // Console /place template ...; feature/structure/
+                // jigsaw placement is not modelled yet.
+                if args.get(1).copied() == Some("template") {
+                    match place_template_args(&args, world.spawn) {
+                        Some((id, pos, rotation, mirror, integrity, seed)) => {
+                            match place_template(
+                                world, &id, pos, &rotation, &mirror, integrity, seed,
+                            ) {
+                                Ok(Some(_)) => format!(
+                                    "Template {id} placed at {}, {}, {}",
+                                    pos[0], pos[1], pos[2]
+                                ),
+                                Ok(None) => format!("Unknown template: {id}"),
+                                Err(error) => error,
+                            }
+                        }
+                        None => "Unknown or incomplete command: /place".to_string(),
+                    }
+                } else {
+                    "Feature placement is not available yet".to_string()
+                }
+            }
             _ => format!("Unknown command: {line}"),
         }
     }
@@ -30716,6 +30738,122 @@ enum FillMode {
     Outline,
 }
 
+/// Vanilla `/place template <id> [pos] [rotation] [mirror]
+/// [integrity] [seed]`: blocks of the first palette placed with
+/// mirror/rotation transforms on position and state; integrity
+/// below 1 keeps each block with that probability under the seed.
+/// Approximations: template entities and block-entity NBT are not
+/// placed, structure blocks are placed as-is, and templates come
+/// from the resource bundle/datapacks loaded at startup (world
+/// `generated/` structures are not read). Returns blocks placed,
+/// or None for an unknown template.
+fn place_template(
+    world: &PreparedPlayWorld,
+    id: &str,
+    pos: [i32; 3],
+    rotation: &str,
+    mirror: &str,
+    integrity: f32,
+    seed: i64,
+) -> Result<Option<usize>, String> {
+    use horizon_world::worldgen::structure::{Mirror, Rotation, StructureTemplate};
+    let Some(resources) = world.resources.worldgen.structure_resources() else {
+        return Ok(None);
+    };
+    let Some(template) = resources.template(id) else {
+        return Ok(None);
+    };
+    if template.size == [0, 0, 0] || template.palettes().is_empty() {
+        return Ok(None);
+    }
+    let rotation = Rotation::from_name(rotation).unwrap_or(Rotation::None);
+    let mirror = match mirror {
+        "left_right" => Mirror::LeftRight,
+        "front_back" => Mirror::FrontBack,
+        _ => Mirror::None,
+    };
+    let zero = StructureTemplate::zero_position_with_transform(
+        pos,
+        mirror,
+        rotation,
+        template.size[0],
+        template.size[2],
+    );
+    // Deterministic integrity roll (xorshift on the seed).
+    let mut state = (seed as u64) ^ 0x9E3779B97F4A7C15;
+    let mut roll = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let (placed, changes, events) = {
+        let mut runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut placed = 0usize;
+        if let Some(dimension) = runtime.dimension_mut("minecraft:overworld") {
+            let resident = dimension.resident_mut();
+            for block in template.palettes()[0].blocks() {
+                if integrity < 1.0 && roll() > integrity {
+                    continue;
+                }
+                let at = StructureTemplate::transform(block.pos, mirror, rotation, [0, 0, 0]);
+                let target = BlockPos::new(zero[0] + at[0], zero[1] + at[1], zero[2] + at[2]);
+                let state = resources
+                    .transforms
+                    .rotate(resources.transforms.mirror(block.state, mirror), rotation);
+                if resident.set_block(&world.resources.behaviours, target, state, 3) {
+                    placed += 1;
+                }
+            }
+        }
+        (
+            placed,
+            runtime.take_block_changes(),
+            runtime.take_level_events(),
+        )
+    };
+    world.publish_block_changes(changes)?;
+    world.publish_level_events(events)?;
+    Ok(Some(placed))
+}
+
+/// Parse the shared `/place template` tail: id [x y z] [rotation]
+/// [mirror] [integrity] [seed], position defaulting to `origin`.
+fn place_template_args(
+    args: &[&str],
+    origin: [f64; 3],
+) -> Option<(String, [i32; 3], String, String, f32, i64)> {
+    // args[0] = "place", args[1] = "template", args[2] = id.
+    let id = args.get(2)?.to_string();
+    let mut index = 3;
+    let mut pos = [
+        origin[0].floor() as i32,
+        origin[1].floor() as i32,
+        origin[2].floor() as i32,
+    ];
+    if args.len() >= index + 3
+        && let Some(coords) = parse_block_coords(&args[index..index + 3], origin)
+    {
+        pos = [coords[0], coords[1], coords[2]];
+        index += 3;
+    }
+    let rotation = args.get(index).copied().unwrap_or("none").to_owned();
+    let mirror = args.get(index + 1).copied().unwrap_or("none").to_owned();
+    let integrity = args
+        .get(index + 2)
+        .and_then(|value| value.parse::<f32>().ok())
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    let seed = args
+        .get(index + 3)
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    Some((id, pos, rotation, mirror, integrity, seed))
+}
+
 /// Shared `/fill` body for the in-game command and the panel console.
 /// `coords` is from(3) + to(3), already volume-capped by the caller.
 /// Returns the vanilla changed count.
@@ -37076,10 +37214,25 @@ fn handle_chat_command(
             }
         }
         "place" => {
-            // Vanilla /place feature|structure|template ...: feature
-            // placement is not modelled yet; say so plainly.
+            // Vanilla /place feature|structure|template|jigsaw:
+            // template placement is modelled; the generated forms
+            // are not yet, and say so plainly.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
+            } else if args.get(1).copied() == Some("template") {
+                match (world, place_template_args(&args, player.position)) {
+                    (Some(world), Some((id, pos, rotation, mirror, integrity, seed))) => {
+                        match place_template(
+                            world, &id, pos, &rotation, &mirror, integrity, seed,
+                        )? {
+                            Some(_) => {
+                                format!("Template {id} placed at {}, {}, {}", pos[0], pos[1], pos[2])
+                            }
+                            None => format!("Unknown template: {id}"),
+                        }
+                    }
+                    _ => "Unknown or incomplete command: /place".to_string(),
+                }
             } else {
                 "Feature placement is not available yet".to_string()
             }

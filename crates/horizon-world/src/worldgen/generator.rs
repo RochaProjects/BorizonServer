@@ -671,6 +671,13 @@ impl GeneratorData {
             .map_err(|e| resource(format!("biome source: {e}")))?;
         self.decoration_for(&source_json, &source).map(drop)
     }
+    /// Structure templates and per-state transforms, when the bundle
+    /// carries them (for `/place template`).
+    pub fn structure_resources(
+        &self,
+    ) -> Option<std::sync::Arc<super::structure::StructureResources>> {
+        self.structures.clone()
+    }
     pub fn registry(&self) -> &'static BlockRegistry {
         self.registry
     }

@@ -3277,6 +3277,60 @@ impl PlayServer {
                             "No entity was found".to_string()
                         }
                     }
+                    (Some("get"), Some("storage"), Some(id)) => {
+                        // Console data get storage <id> [path],
+                        // mirroring the in-game answer.
+                        let path = args.get(4).copied().unwrap_or_default();
+                        let storage = world
+                            .command_storage
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        match storage.get(id).and_then(|root| {
+                            parse_nbt_path(path)
+                                .and_then(|segments| nbt_get_path(root, &segments))
+                        }) {
+                            Some(value) => format!(
+                                "Storage {id} has the following contents: {}",
+                                format_snbt(value)
+                            ),
+                            None => "Found no elements matching the path".to_string(),
+                        }
+                    }
+                    (Some("merge"), Some("storage"), Some(id)) => {
+                        let text = args[4..].join(" ");
+                        match horizon_world::nbt::parse_snbt(&text) {
+                            Ok((value @ horizon_world::nbt::Tag::Compound(_), _)) => {
+                                let mut storage = world
+                                    .command_storage
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let root = storage.entry(id.to_owned()).or_insert_with(|| {
+                                    horizon_world::nbt::Tag::Compound(
+                                        horizon_world::nbt::Compound::new(),
+                                    )
+                                });
+                                nbt_merge(root, value);
+                                format!("Modified storage {id}")
+                            }
+                            _ => "Unknown or incomplete command: /data".to_string(),
+                        }
+                    }
+                    (Some("remove"), Some("storage"), Some(id)) => {
+                        let path = args.get(4).copied().unwrap_or_default();
+                        let mut storage = world
+                            .command_storage
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let removed = storage.get_mut(id).is_some_and(|root| {
+                            parse_nbt_path(path)
+                                .is_some_and(|segments| nbt_remove_path(root, &segments))
+                        });
+                        if removed {
+                            format!("Modified storage {id}")
+                        } else {
+                            "Found no elements matching the path".to_string()
+                        }
+                    }
                     _ => "Unknown or incomplete command: /data".to_string(),
                 }
             }
@@ -7442,8 +7496,15 @@ impl PlayServer {
                 }
             }
             "function" => {
-                // Console /function <id|#tag>: each line runs through
-                // the console dispatch as the server source.
+                // Console /function <id|#tag> [macro args]: each line
+                // runs through the console dispatch as the server
+                // source.
+                let macro_args = function_macro_args(
+                    world,
+                    line.splitn(3, char::is_whitespace)
+                        .nth(2)
+                        .unwrap_or_default(),
+                );
                 match args.get(1) {
                     Some(id) => match expand_function_id(&world.world_root, id) {
                         Some(function_ids) => {
@@ -7459,6 +7520,21 @@ impl PlayServer {
                                     if line.is_empty() || line.starts_with('#') {
                                         continue;
                                     }
+                                    let substituted;
+                                    let line =
+                                        if let Some(macro_line) = line.strip_prefix('$') {
+                                            match macro_args.as_ref().and_then(|args| {
+                                                substitute_macros(macro_line, args)
+                                            }) {
+                                                Some(text) => {
+                                                    substituted = text;
+                                                    substituted.trim()
+                                                }
+                                                None => continue,
+                                            }
+                                        } else {
+                                            line
+                                        };
                                     if let Some(rest) = line
                                         .trim_start_matches('/')
                                         .strip_prefix("return")
@@ -32792,6 +32868,82 @@ fn expand_function_id(world_root: &std::path::Path, id: &str) -> Option<Vec<Stri
     }
 }
 
+/// Macro arguments for a `/function` call: an SNBT compound
+/// literal or `with storage <id> [path]`. Values render as vanilla
+/// macro substitution does: strings bare, numbers plain, compounds
+/// and lists as SNBT. `with block`/`with entity` sources are not
+/// modelled. None = malformed arguments.
+fn function_macro_args(
+    world: &PreparedPlayWorld,
+    rest: &str,
+) -> Option<std::collections::HashMap<String, String>> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Some(std::collections::HashMap::new());
+    }
+    let compound = if let Some(after) = rest.strip_prefix("with ") {
+        let words: Vec<&str> = after.split_whitespace().collect();
+        if words.first() != Some(&"storage") || words.len() < 2 {
+            return None;
+        }
+        let storage = world
+            .command_storage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = storage.get(words[1])?.clone();
+        match words.get(2) {
+            Some(path) => {
+                parse_nbt_path(path).and_then(|segments| nbt_get_path(&root, &segments).cloned())?
+            }
+            None => root,
+        }
+    } else {
+        horizon_world::nbt::parse_snbt(rest).ok()?.0
+    };
+    let horizon_world::nbt::Tag::Compound(fields) = compound else {
+        return None;
+    };
+    Some(
+        fields
+            .iter()
+            .map(|(key, value)| {
+                let rendered = match value {
+                    horizon_world::nbt::Tag::String(text) => text.to_string_lossy(),
+                    horizon_world::nbt::Tag::Byte(value) => value.to_string(),
+                    horizon_world::nbt::Tag::Short(value) => value.to_string(),
+                    horizon_world::nbt::Tag::Int(value) => value.to_string(),
+                    horizon_world::nbt::Tag::Long(value) => value.to_string(),
+                    horizon_world::nbt::Tag::Float(value) => f32::from_bits(*value).to_string(),
+                    horizon_world::nbt::Tag::Double(value) => f64::from_bits(*value).to_string(),
+                    other => format_snbt(other),
+                };
+                (key.to_string_lossy(), rendered)
+            })
+            .collect(),
+    )
+}
+
+/// Substitute `$(key)` in a macro line; None when a key is missing
+/// (vanilla fails the whole instantiation; here the line is
+/// skipped, declared in the matrix).
+fn substitute_macros(
+    line: &str,
+    args: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find("$(") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after.find(')')?;
+        let key = &after[..end];
+        out.push_str(args.get(key)?);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
 /// Current game time for `/schedule` due times.
 fn world_game_time(world: &PreparedPlayWorld) -> i64 {
     world
@@ -32961,6 +33113,11 @@ fn handle_chat_command(
         let words: Vec<&str> = trimmed.split_whitespace().collect();
         if words.first() == Some(&"function") && words.len() >= 2 {
             let id = words[1];
+            let macro_rest = trimmed
+                .splitn(3, char::is_whitespace)
+                .nth(2)
+                .unwrap_or_default();
+            let macro_args = world.and_then(|world| function_macro_args(world, macro_rest));
             match world.and_then(|world| expand_function_id(&world.world_root, id)) {
                 Some(function_ids) => {
                     let mut ran = 0usize;
@@ -32976,6 +33133,22 @@ fn handle_chat_command(
                             if line.is_empty() || line.starts_with('#') {
                                 continue;
                             }
+                            // Macro line: `$command $(key)`.
+                            let substituted;
+                            let line = if let Some(macro_line) = line.strip_prefix('$') {
+                                match macro_args
+                                    .as_ref()
+                                    .and_then(|args| substitute_macros(macro_line, args))
+                                {
+                                    Some(text) => {
+                                        substituted = text;
+                                        substituted.trim()
+                                    }
+                                    None => continue,
+                                }
+                            } else {
+                                line
+                            };
                             if let Some(rest) = line
                                 .trim_start_matches('/')
                                 .strip_prefix("return")
@@ -60730,6 +60903,25 @@ mod tests {
         ));
         drop(writer);
         assert!(client.recv().is_err());
+    }
+
+    #[test]
+    fn macro_substitution_replaces_keys_and_fails_missing() {
+        let args: std::collections::HashMap<String, String> = [
+            ("value".to_owned(), "42".to_owned()),
+            ("msg".to_owned(), "ola".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            substitute_macros("say $(msg) $(value)", &args),
+            Some("say ola 42".to_owned())
+        );
+        assert_eq!(substitute_macros("say $(missing)", &args), None);
+        assert_eq!(
+            substitute_macros("say plain", &args),
+            Some("say plain".to_owned())
+        );
     }
 
     #[test]

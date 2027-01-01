@@ -30258,6 +30258,10 @@ struct Selector {
     /// `advancements={id=true,id2={crit=false}}`: per advancement,
     /// either the done flag or per-criterion done flags.
     advancements: Vec<(String, AdvancementWant)>,
+    /// `predicate=<id>` datapack predicates (repeatable).
+    predicates: Vec<String>,
+    /// `nbt={...}` / `nbt=!{...}` SNBT compounds (repeatable).
+    nbt: Vec<(bool, Tag)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30450,6 +30454,8 @@ fn parse_selector(arg: &str) -> Option<Selector> {
         y_rotation: (None, None),
         uuid_filter: None,
         advancements: Vec::new(),
+        predicates: Vec::new(),
+        nbt: Vec::new(),
     };
     if tail.is_empty() {
         return Some(selector);
@@ -30457,14 +30463,26 @@ fn parse_selector(arg: &str) -> Option<Selector> {
     let inner_owned;
     let inner = {
         let raw = tail.strip_prefix('[')?.strip_suffix(']')?;
-        let raw_owned;
-        let raw = if let Some((content, rest)) = extract_braced_arg(raw, "advancements=") {
+        let mut raw_owned = raw.to_string();
+        while let Some((negated, tag, rest)) = extract_braced_arg(&raw_owned, "nbt=!")
+            .map(|(content, rest)| (true, content, rest))
+            .or_else(|| {
+                extract_braced_arg(&raw_owned, "nbt=").map(|(content, rest)| (false, content, rest))
+            })
+            .map(|(negated, content, rest)| {
+                let tag =
+                    horizon_world::nbt::parse_snbt(&format!("{{{content}}}")).map(|(tag, _)| tag);
+                (negated, tag, rest)
+            })
+        {
+            selector.nbt.push((negated, tag.ok()?));
+            raw_owned = rest;
+        }
+        if let Some((content, rest)) = extract_braced_arg(&raw_owned, "advancements=") {
             selector.advancements = parse_advancements_arg(&content)?;
             raw_owned = rest;
-            raw_owned.as_str()
-        } else {
-            raw
-        };
+        }
+        let raw = raw_owned.as_str();
         if let Some(start) = raw.find("scores={") {
             let rest = &raw[start + "scores={".len()..];
             let end = rest.find('}')?;
@@ -30613,6 +30631,13 @@ fn parse_selector(arg: &str) -> Option<Selector> {
             "uuid" => {
                 selector.uuid_filter = Some(parse_uuid(value)?);
             }
+            "predicate" => {
+                selector.predicates.push(if value.contains(':') {
+                    value.to_string()
+                } else {
+                    format!("minecraft:{value}")
+                });
+            }
             _ => return None,
         }
     }
@@ -30730,6 +30755,19 @@ fn resolve_mob_selector(
                     teams.as_ref().is_some_and(|teams| {
                         team_filter_matches(teams, team, selector.team_negated, &names)
                     })
+                })
+                && selector_predicates_match(world, &selector, &mob_loot_entity(mob))
+                && (selector.nbt.is_empty() || {
+                    let raw = world
+                        .raw_entity_tags
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let actual = crate::entity_persistence::encode_mob(
+                        mob,
+                        raw.get(&mob.uuid),
+                        &world.resources.saved_item_nbt,
+                    );
+                    selector_nbt_matches(&selector, &actual)
                 })
         })
         .filter(|mob| {
@@ -30895,6 +30933,27 @@ fn resolve_aux_selector(
                     team_filter_matches(&teams, team, selector.team_negated, &[&uuid])
                 })
                 && {
+                    let mut entity = horizon_world::loot::LootEntity::new(kind);
+                    entity.living = false;
+                    selector_predicates_match(world, &selector, &entity)
+                }
+                && (selector.nbt.is_empty()
+                    || selector_nbt_matches(
+                        &selector,
+                        &Tag::compound([
+                            ("id", Tag::String(kind.as_str().into())),
+                            (
+                                "Pos",
+                                Tag::List(
+                                    position
+                                        .iter()
+                                        .map(|axis| Tag::Double(axis.to_bits()))
+                                        .collect(),
+                                ),
+                            ),
+                        ]),
+                    ))
+                && {
                     let distance = (0..3)
                         .map(|axis| (position[axis] - center[axis]).powi(2))
                         .sum::<f64>()
@@ -30980,6 +31039,165 @@ fn team_filter_matches(
     matches != negated
 }
 
+/// Vanilla `NbtPredicate` subset match: a compound pattern matches
+/// when every patterned key is present and matches; a list pattern
+/// matches when every patterned element matches some element of the
+/// target list; anything else must be exactly equal (type included).
+fn nbt_subset_matches(pattern: &Tag, target: &Tag) -> bool {
+    match (pattern, target) {
+        (Tag::Compound(want), Tag::Compound(have)) => want.iter().all(|(key, value)| {
+            have.get(key)
+                .is_some_and(|actual| nbt_subset_matches(value, actual))
+        }),
+        (Tag::List(want), Tag::List(have)) => want
+            .iter()
+            .all(|value| have.iter().any(|actual| nbt_subset_matches(value, actual))),
+        _ => pattern == target,
+    }
+}
+
+fn selector_nbt_matches(selector: &Selector, actual: &Tag) -> bool {
+    selector
+        .nbt
+        .iter()
+        .all(|(negated, pattern)| nbt_subset_matches(pattern, actual) != *negated)
+}
+
+/// A datapack predicate condition from
+/// `<world>/datapacks/*/data/<ns>/predicate/<path>.json` (the last
+/// pack by name wins, like functions). The loot bundle overlay is
+/// not wired to world datapacks, so the selector reads the file
+/// itself; vanilla predicates resolve from the bundle first.
+fn datapack_predicate(world: &PreparedPlayWorld, id: &str) -> Option<serde_json::Value> {
+    let (namespace, path) = id.split_once(':')?;
+    if namespace.contains(['/', '.']) || path.contains("..") {
+        return None;
+    }
+    datapack_dirs(&world.world_root)
+        .iter()
+        .rev()
+        .find_map(|pack| {
+            let file = pack
+                .join("data")
+                .join(namespace)
+                .join("predicate")
+                .join(format!("{path}.json"));
+            std::fs::read(file)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        })
+}
+
+fn selector_predicates_match(
+    world: &PreparedPlayWorld,
+    selector: &Selector,
+    entity: &horizon_world::loot::LootEntity,
+) -> bool {
+    if selector.predicates.is_empty() {
+        return true;
+    }
+    let mut random = world
+        .loot_random
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    selector.predicates.iter().all(|id| {
+        world
+            .resources
+            .loot
+            .predicate_matches(id, entity, &mut *random)
+            || datapack_predicate(world, id).is_some_and(|value| {
+                world
+                    .resources
+                    .loot
+                    .predicate_value_matches(&value, entity, &mut *random)
+            })
+    })
+}
+
+fn player_loot_entity(
+    world: &PreparedPlayWorld,
+    candidate: &BroadcastedPlayer,
+) -> horizon_world::loot::LootEntity {
+    let mut entity = horizon_world::loot::LootEntity::new("minecraft:player");
+    entity.on_fire = candidate.shared_flags & 0x01 != 0;
+    for (slot, stack) in &candidate.equipment {
+        if let Some(stack) = stack
+            && let Some(name) = world.resources.item_ids.name(stack.item)
+            && let Some(slot_name) = horizon_world::loot::EQUIPMENT_SLOTS.get(*slot as usize)
+        {
+            let mut loot_stack = horizon_world::loot::LootStack::new(name);
+            loot_stack.count = i32::from(stack.count);
+            entity.equipment.push((slot_name.to_string(), loot_stack));
+        }
+    }
+    entity
+}
+
+fn mob_loot_entity(mob: &crate::mob_entity::MobEntity) -> horizon_world::loot::LootEntity {
+    let mut entity = horizon_world::loot::LootEntity::new(&mob.kind);
+    entity.baby = mob.baby;
+    entity.on_fire = mob.fire_ticks > 0;
+    entity.powered = mob.powered;
+    if let Some(held) = &mob.held_item {
+        entity.equipment.push((
+            "mainhand".to_string(),
+            horizon_world::loot::LootStack::new(held),
+        ));
+    }
+    if let Some(body) = &mob.body_armor {
+        entity.equipment.push((
+            "body".to_string(),
+            horizon_world::loot::LootStack::new(body),
+        ));
+    }
+    entity
+}
+
+/// The modeled player NBT an `nbt=` selector tests: identity,
+/// position/rotation, gamemode, XP level and tags. Fields the
+/// broadcast snapshot does not carry (health, inventory...) are
+/// absent, so patterns naming them match nothing.
+fn player_selector_nbt(world: &PreparedPlayWorld, candidate: &BroadcastedPlayer) -> Tag {
+    let tags = world
+        .entity_tags
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&candidate.entity_id)
+        .cloned()
+        .unwrap_or_default();
+    Tag::compound([
+        ("id", Tag::String("minecraft:player".into())),
+        (
+            "Pos",
+            Tag::List(
+                candidate
+                    .position
+                    .iter()
+                    .map(|axis| Tag::Double(axis.to_bits()))
+                    .collect(),
+            ),
+        ),
+        (
+            "Rotation",
+            Tag::List(vec![
+                Tag::Float(candidate.yaw.to_bits()),
+                Tag::Float(candidate.pitch.to_bits()),
+            ]),
+        ),
+        ("OnGround", Tag::Byte(i8::from(candidate.on_ground))),
+        ("playerGameType", Tag::Int(candidate.game_mode)),
+        ("XpLevel", Tag::Int(candidate.experience_level)),
+        (
+            "Tags",
+            Tag::List(
+                tags.into_iter()
+                    .map(|tag| Tag::String(tag.as_str().into()))
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
 fn resolve_player_selector(
     world: &PreparedPlayWorld,
     player: &PlayerSession,
@@ -31061,6 +31279,16 @@ fn resolve_player_selector(
                     .map(|(_, value)| &value["requirements"]);
                 advancement_want_matches(want, done, requirements)
             })
+        });
+    }
+    if !selector.predicates.is_empty() {
+        candidates.retain(|candidate| {
+            selector_predicates_match(world, &selector, &player_loot_entity(world, candidate))
+        });
+    }
+    if !selector.nbt.is_empty() {
+        candidates.retain(|candidate| {
+            selector_nbt_matches(&selector, &player_selector_nbt(world, candidate))
         });
     }
     if !selector.scores.is_empty() {

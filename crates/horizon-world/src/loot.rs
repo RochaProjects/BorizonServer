@@ -1314,6 +1314,69 @@ impl LootData {
             .tool
             .map(|tool| tool.damage_per_block.max(0))
     }
+    /// Whether a datapack predicate (`data/<ns>/predicate/<id>.json`)
+    /// matches an entity as the `this` parameter, for the selector
+    /// `predicate=` argument. Unknown ids match nothing.
+    pub fn predicate_matches<R: RandomSource + Clone>(
+        &self,
+        id: &str,
+        entity: &LootEntity,
+        random: &mut R,
+    ) -> bool {
+        if !self.predicates.contains_key(id) {
+            return false;
+        }
+        let params = EntityLootParams {
+            this: entity.clone(),
+            damage: None,
+            player: None,
+            luck: 0.0,
+        };
+        let mut context = Context {
+            data: self,
+            random: random.clone(),
+            biome: None,
+            visited: Vec::new(),
+            luck: 0.0,
+            open_water: None,
+            entity: Some(&params),
+            block: None,
+        };
+        let result = context.condition(&Value::String(id.to_string()));
+        *random = context.random;
+        result
+    }
+
+    /// Like `predicate_matches`, for a predicate condition value the
+    /// caller loaded itself (a datapack file the bundle overlay does
+    /// not carry).
+    pub fn predicate_value_matches<R: RandomSource + Clone>(
+        &self,
+        value: &Value,
+        entity: &LootEntity,
+        random: &mut R,
+    ) -> bool {
+        let params = EntityLootParams {
+            this: entity.clone(),
+            damage: None,
+            player: None,
+            luck: 0.0,
+        };
+        let mut context = Context {
+            data: self,
+            random: random.clone(),
+            biome: None,
+            visited: Vec::new(),
+            luck: 0.0,
+            open_water: None,
+            entity: Some(&params),
+            block: None,
+        };
+        let result = context.condition(value);
+        *random = context.random;
+        result
+    }
+
     /// Whether a registry tag (`entity_type`, `damage_type`, `item`...) holds `id`.
     /// Whether a datapack item modifier id exists (`/item modify`).
     pub fn has_item_modifier(&self, id: &str) -> bool {

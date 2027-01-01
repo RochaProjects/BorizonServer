@@ -4470,6 +4470,29 @@ impl PlayServer {
                 }
                 _ => "Unknown or incomplete command: /forceload".to_string(),
             },
+            "debug" => match args.get(1).copied() {
+                Some("start") => "Started debug profiling".to_string(),
+                Some("stop") => "Stopped debug profiling".to_string(),
+                Some("function") => match args.get(2) {
+                    // Vanilla /debug function <id>: run the function
+                    // and report how long it took.
+                    Some(id) => {
+                        let rest = line
+                            .splitn(4, char::is_whitespace)
+                            .nth(3)
+                            .unwrap_or_default();
+                        let started = std::time::Instant::now();
+                        let output = self.console_command(&format!("function {id} {rest}"));
+                        let elapsed = started.elapsed();
+                        format!(
+                            "{output} Function {id} took {:.3}ms",
+                            elapsed.as_secs_f64() * 1000.0
+                        )
+                    }
+                    None => "Unknown or incomplete command: /debug".to_string(),
+                },
+                _ => "Unknown or incomplete command: /debug".to_string(),
+            },
             "tick" => match args.get(1).copied() {
                 Some("query") | None => format!(
                     "Target tick rate: {} per second{}",
@@ -37250,6 +37273,12 @@ fn handle_chat_command(
                 match args.get(1).copied() {
                     Some("start") => "Started debug profiling".to_string(),
                     Some("stop") => "Stopped debug profiling".to_string(),
+                    // /debug function runs from the console (server
+                    // source); in-game it would need the player
+                    // source, not modelled here.
+                    Some("function") => {
+                        "Debug function is available from the server console".to_string()
+                    }
                     _ => "Unknown or incomplete command: /debug".to_string(),
                 }
             }

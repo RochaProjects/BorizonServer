@@ -245,6 +245,35 @@ impl<'registry> ResidentDimension<'registry> {
         behaviours.place_inline_feature(&mut self.level, &mut self.ticks, json, pos)
     }
 
+    /// `/place jigsaw`: assemble through `assemble`, then place the pieces
+    /// on this dimension's paired level/tick owners. Returns whether pieces
+    /// were assembled and the entities they carried (NBT, for the caller).
+    pub fn place_jigsaw(
+        &mut self,
+        behaviours: &Behaviours,
+        reference: [i32; 3],
+        keep_jigsaws: bool,
+        assemble: impl FnOnce() -> Option<crate::worldgen::generator::JigsawPieces>,
+    ) -> (bool, Vec<crate::nbt::Compound>) {
+        behaviours.place_jigsaw(
+            &mut self.level,
+            &mut self.ticks,
+            reference,
+            keep_jigsaws,
+            assemble,
+        )
+    }
+
+    /// `/place structure`: place a generated start on this dimension's
+    /// paired level/tick owners, chunk by chunk over its bounding box.
+    pub fn place_structure(
+        &mut self,
+        behaviours: &Behaviours,
+        start: &crate::worldgen::structure::start::StructureStart,
+    ) -> (bool, Vec<crate::nbt::Compound>) {
+        behaviours.place_structure(&mut self.level, &mut self.ticks, start)
+    }
+
     /// `CopperChestBlock.getFromCopperBlock` through the paired owners:
     /// the copper chest a copper block becomes under a copper golem.
     pub fn copper_chest_from_block(

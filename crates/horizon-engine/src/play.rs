@@ -7798,10 +7798,14 @@ impl PlayServer {
                 }
             }
             "place" => {
-                // Console /place template|feature ...; structure and
-                // jigsaw placement is not modelled yet.
+                // Console /place template|feature|structure|jigsaw ...
                 if args.get(1).copied() == Some("feature") {
                     match place_feature_command(world, &args, world.spawn) {
+                        Ok(message) => message,
+                        Err(error) => error,
+                    }
+                } else if matches!(args.get(1).copied(), Some("structure" | "jigsaw")) {
+                    match place_generated_command(world, &args, world.spawn) {
                         Ok(message) => message,
                         Err(error) => error,
                     }
@@ -7822,7 +7826,7 @@ impl PlayServer {
                         None => "Unknown or incomplete command: /place".to_string(),
                     }
                 } else {
-                    "Structure and jigsaw placement is not available yet".to_string()
+                    "Unknown or incomplete command: /place".to_string()
                 }
             }
             _ => format!("Unknown command: {line}"),
@@ -32164,6 +32168,155 @@ fn place_feature_command(
     })
 }
 
+/// Vanilla `/place structure <structure> [pos]` and
+/// `/place jigsaw <pool> <target> <max_depth> [pos]`
+/// (PlaceCommand.placeStructure / placeJigsaw), shared by the in-game
+/// command and the panel console. The start/pieces come from the generator
+/// worker (the reference's locator), then place on the resident level.
+/// Approximations: entities the pieces carry are not spawned (as with
+/// `/place template`), an unknown structure/pool answers the plain failure
+/// instead of the registry error, and jigsaw pieces reaching into
+/// unloaded chunks are clipped by the resident level.
+fn place_generated_command(
+    world: &PreparedPlayWorld,
+    args: &[&str],
+    origin: [f64; 3],
+) -> Result<String, String> {
+    let default_pos = [
+        origin[0].floor() as i32,
+        origin[1].floor() as i32,
+        origin[2].floor() as i32,
+    ];
+    let parse_pos = |tokens: &[&str]| -> Option<[i32; 3]> {
+        if tokens.is_empty() {
+            return Some(default_pos);
+        }
+        if tokens.len() != 3 {
+            return None;
+        }
+        let coords = parse_block_coords(tokens, origin)?;
+        Some([coords[0], coords[1], coords[2]])
+    };
+    let namespaced = |id: &str| {
+        if id.contains(':') {
+            id.to_string()
+        } else {
+            format!("minecraft:{id}")
+        }
+    };
+    match args.get(1).copied() {
+        Some("structure") => {
+            let Some(id) = args.get(2).copied() else {
+                return Ok("Unknown or incomplete command: /place".to_string());
+            };
+            let Some(pos) = parse_pos(&args[3..]) else {
+                return Ok("Unknown or incomplete command: /place".to_string());
+            };
+            let id = namespaced(id);
+            let mut worker = world.generator.worker();
+            let Some(start) = worker.structure_start(&id, ChunkPos::new(pos[0] >> 4, pos[2] >> 4))
+            else {
+                return Ok("Failed to place structure".to_string());
+            };
+            let (min, max) = (start.bounding_box.min, start.bounding_box.max);
+            let (placed, changes, events) = {
+                let mut runtime = world
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let mut placed = false;
+                if let Some(dimension) = runtime.dimension_mut("minecraft:overworld") {
+                    let resident = dimension.resident_mut();
+                    // PlaceCommand.checkLoaded over the start's box.
+                    let loaded = (min[0] >> 4..=max[0] >> 4).all(|cx| {
+                        (min[2] >> 4..=max[2] >> 4).all(|cz| {
+                            resident
+                                .level()
+                                .is_loaded(BlockPos::new(cx << 4, pos[1], cz << 4))
+                        })
+                    });
+                    if !loaded {
+                        return Ok("That position is not loaded".to_string());
+                    }
+                    placed = resident
+                        .place_structure(&world.resources.behaviours, &start)
+                        .0;
+                }
+                (
+                    placed,
+                    runtime.take_block_changes(),
+                    runtime.take_level_events(),
+                )
+            };
+            world.publish_block_changes(changes)?;
+            world.publish_level_events(events)?;
+            Ok(if placed {
+                format!(
+                    "Placed structure \"{id}\" at {}, {}, {}",
+                    pos[0], pos[1], pos[2]
+                )
+            } else {
+                "Failed to place structure".to_string()
+            })
+        }
+        Some("jigsaw") => {
+            let (Some(pool), Some(target), Some(max_depth)) = (
+                args.get(2).copied(),
+                args.get(3).copied(),
+                args.get(4).and_then(|value| value.parse::<i32>().ok()),
+            ) else {
+                return Ok("Unknown or incomplete command: /place".to_string());
+            };
+            let Some(pos) = parse_pos(&args[5..]) else {
+                return Ok("Unknown or incomplete command: /place".to_string());
+            };
+            let pool = namespaced(pool);
+            let target = namespaced(target);
+            let (placed, changes, events) = {
+                let mut runtime = world
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let mut placed = false;
+                if let Some(dimension) = runtime.dimension_mut("minecraft:overworld") {
+                    let resident = dimension.resident_mut();
+                    if !resident
+                        .level()
+                        .is_loaded(BlockPos::new(pos[0], pos[1], pos[2]))
+                    {
+                        return Ok("That position is not loaded".to_string());
+                    }
+                    let query = horizon_world::worldgen::generator::JigsawQuery {
+                        pool: &pool,
+                        target: &target,
+                        max_depth,
+                        position: pos,
+                    };
+                    let mut worker = world.generator.worker();
+                    placed = resident
+                        .place_jigsaw(&world.resources.behaviours, pos, false, || {
+                            worker.jigsaw_pieces(&query)
+                        })
+                        .0;
+                }
+                (
+                    placed,
+                    runtime.take_block_changes(),
+                    runtime.take_level_events(),
+                )
+            };
+            world.publish_block_changes(changes)?;
+            world.publish_level_events(events)?;
+            Ok(if placed {
+                format!("Placed jigsaw at {}, {}, {}", pos[0], pos[1], pos[2])
+            } else {
+                "Failed to place jigsaw".to_string()
+            })
+        }
+        _ => Ok("Unknown or incomplete command: /place".to_string()),
+    }
+}
+
 /// Shared `/fill` body for the in-game command and the panel console.
 /// `coords` is from(3) + to(3), already volume-capped by the caller.
 /// Returns the vanilla changed count.
@@ -38598,13 +38751,17 @@ fn handle_chat_command(
         }
         "place" => {
             // Vanilla /place feature|structure|template|jigsaw:
-            // template and feature placement are modelled; structure
-            // and jigsaw are not yet, and say so plainly.
+            // all four forms are modelled.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
             } else if args.get(1).copied() == Some("feature") {
                 match world {
                     Some(world) => place_feature_command(world, &args, player.position)?,
+                    None => "Unknown or incomplete command: /place".to_string(),
+                }
+            } else if matches!(args.get(1).copied(), Some("structure" | "jigsaw")) {
+                match world {
+                    Some(world) => place_generated_command(world, &args, player.position)?,
                     None => "Unknown or incomplete command: /place".to_string(),
                 }
             } else if args.get(1).copied() == Some("template") {
@@ -38622,7 +38779,7 @@ fn handle_chat_command(
                     _ => "Unknown or incomplete command: /place".to_string(),
                 }
             } else {
-                "Structure and jigsaw placement is not available yet".to_string()
+                "Unknown or incomplete command: /place".to_string()
             }
         }
         "say" => {

@@ -8779,6 +8779,192 @@ impl PlayServer {
                         }
                     }
                 }
+                if mob.kind == "minecraft:fox" && !mob.sleeping {
+                    // FoxEatBerriesGoal (priority 10): MoveToBlockGoal
+                    // (1.2, range 12, vertical 1) to a ripe sweet berry
+                    // bush (age >= 2) or glow berries on cave vines,
+                    // searched every 200-400 ticks; on reaching it the
+                    // fox waits 40 ticks and picks behind mobGriefing
+                    // (bush back to age 1, one berry to an empty mouth
+                    // and the rest dropped; vine back to bare).
+                    // Steering walks straight to the bush.
+                    let block_at = |runtime: &LocalWorldRuntime<'static>, pos: BlockPos| {
+                        let resident = runtime
+                            .dimension("minecraft:overworld")
+                            .expect("the PLAY Overworld is registered")
+                            .resident();
+                        if resident.level().is_loaded(pos) {
+                            world
+                                .resources
+                                .registry
+                                .state(resident.level().block_state(pos))
+                                .cloned()
+                        } else {
+                            None
+                        }
+                    };
+                    let has_berries = |runtime: &LocalWorldRuntime<'static>, cell: [i32; 3]| {
+                        block_at(runtime, BlockPos::new(cell[0], cell[1], cell[2])).is_some_and(
+                            |state| match state.name.as_str() {
+                                "minecraft:sweet_berry_bush" => state
+                                    .properties
+                                    .get("age")
+                                    .and_then(|age| age.parse::<i32>().ok())
+                                    .is_some_and(|age| age >= 2),
+                                "minecraft:cave_vines" | "minecraft:cave_vines_plant" => {
+                                    state.properties.get("berries").map(String::as_str)
+                                        == Some("true")
+                                }
+                                _ => false,
+                            },
+                        )
+                    };
+                    let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                        ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                    if let Some(cell) = mob.berry_target {
+                        let center = [
+                            f64::from(cell[0]) + 0.5,
+                            f64::from(cell[1]) + 0.5,
+                            f64::from(cell[2]) + 0.5,
+                        ];
+                        let distance_squared = (0..3)
+                            .map(|axis| (mob.position[axis] - center[axis]).powi(2))
+                            .sum::<f64>();
+                        if !has_berries(&*runtime, cell) {
+                            world.mob_entities.set_berry(
+                                mob.id,
+                                None,
+                                mob.age_ticks + 200 + roll % 200,
+                                0,
+                            );
+                        } else if distance_squared < 2.25 {
+                            if mob.berry_reached_since == 0 {
+                                world.mob_entities.set_berry(
+                                    mob.id,
+                                    Some(cell),
+                                    mob.berry_next_search,
+                                    mob.age_ticks,
+                                );
+                            } else if mob.age_ticks >= mob.berry_reached_since + 40 {
+                                if runtime.game_rules().bool("mob_griefing") {
+                                    let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                                    if let Some(state) = block_at(&*runtime, pos) {
+                                        let mut lowered = state.clone();
+                                        if state.name == "minecraft:sweet_berry_bush" {
+                                            let age = state
+                                                .properties
+                                                .get("age")
+                                                .and_then(|age| age.parse::<i32>().ok())
+                                                .unwrap_or(0);
+                                            let mut count =
+                                                1 + (roll % 2) as i32 + i32::from(age == 3);
+                                            if mob.held_item.is_none() {
+                                                world.mob_entities.set_held_item(
+                                                    mob.id,
+                                                    Some("minecraft:sweet_berries".to_string()),
+                                                    1,
+                                                );
+                                                count -= 1;
+                                            }
+                                            if count > 0
+                                                && let Some(stack) = item_stack_by_name(
+                                                    world,
+                                                    "minecraft:sweet_berries",
+                                                    count,
+                                                )
+                                            {
+                                                let _ = world.item_entities.spawn(
+                                                    stack,
+                                                    center,
+                                                    [0.0, 0.2, 0.0],
+                                                );
+                                            }
+                                            lowered
+                                                .properties
+                                                .insert("age".into(), "1".to_string());
+                                            let _ = world.publish_named_sound(
+                                                center,
+                                                "minecraft:block.sweet_berry_bush.pick_berries",
+                                                1.0,
+                                                1.0,
+                                            );
+                                        } else {
+                                            if let Some(stack) = item_stack_by_name(
+                                                world,
+                                                "minecraft:glow_berries",
+                                                1,
+                                            ) {
+                                                let _ = world.item_entities.spawn(
+                                                    stack,
+                                                    center,
+                                                    [0.0, 0.2, 0.0],
+                                                );
+                                            }
+                                            lowered
+                                                .properties
+                                                .insert("berries".into(), "false".to_string());
+                                            let _ = world.publish_named_sound(
+                                                center,
+                                                "minecraft:block.cave_vines.pick_berries",
+                                                1.0,
+                                                0.8 + (roll % 40) as f32 / 100.0,
+                                            );
+                                        }
+                                        if let Ok(replacement) =
+                                            world.resources.registry.resolve(&lowered)
+                                        {
+                                            runtime
+                                                .dimension_mut("minecraft:overworld")
+                                                .expect("the PLAY Overworld is registered")
+                                                .resident_mut()
+                                                .set_block(
+                                                    &world.resources.behaviours,
+                                                    pos,
+                                                    replacement,
+                                                    3,
+                                                );
+                                            changes_made = true;
+                                        }
+                                    }
+                                }
+                                world.mob_entities.set_berry(
+                                    mob.id,
+                                    None,
+                                    mob.age_ticks + 200 + roll % 200,
+                                    0,
+                                );
+                            }
+                        } else if mob.berry_reached_since != 0 {
+                            world.mob_entities.set_berry(
+                                mob.id,
+                                Some(cell),
+                                mob.berry_next_search,
+                                0,
+                            );
+                        }
+                    } else if mob.age_ticks >= mob.berry_next_search
+                        && mob.prey_target.is_none()
+                        && mob.age_ticks >= mob.frightened_until
+                    {
+                        let found = move_to_block_cells(feet, 12, 1)
+                            .into_iter()
+                            .find(|cell| has_berries(&*runtime, *cell));
+                        match found {
+                            Some(cell) => world.mob_entities.set_berry(
+                                mob.id,
+                                Some(cell),
+                                mob.berry_next_search,
+                                0,
+                            ),
+                            None => world.mob_entities.set_berry(
+                                mob.id,
+                                None,
+                                mob.age_ticks + 200 + roll % 200,
+                                0,
+                            ),
+                        }
+                    }
+                }
                 if mob.kind == "minecraft:rabbit" {
                     // RaidGardenGoal (priority 5): a MoveToBlockGoal
                     // (0.7, range 16, vertical 1) to ripe carrots
@@ -12717,6 +12903,37 @@ impl PlayServer {
                             vertical_velocity: None,
                             jump_velocity: None,
                             yaw: mob.yaw,
+                        });
+                    }
+                    // FoxEatBerriesGoal (priority 10, below shelter
+                    // and sleep): walk to the ripe bush at speed
+                    // modifier 1.2 and stop beside it to pick.
+                    if mob.kind == "minecraft:fox"
+                        && !mob.sleeping
+                        && mob.prey_target.is_none()
+                        && let Some(cell) = mob.berry_target
+                    {
+                        let dx = f64::from(cell[0]) + 0.5 - mob.position[0];
+                        let dz = f64::from(cell[2]) + 0.5 - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                        if horizontal < 1.2 {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw,
+                            });
+                        }
+                        let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                            .unwrap_or(0.3)
+                            / 2.0
+                            * 1.2;
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                            vertical_velocity: None,
+                            jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                            yaw,
                         });
                     }
                     // Fox.PerchAndSearchGoal (priority 13): now and

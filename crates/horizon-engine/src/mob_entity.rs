@@ -2147,6 +2147,12 @@ pub(crate) struct MobEntity {
     /// Fox `PerchAndSearchGoal` window end (age tick); sitting flag
     /// bit 1 while it runs. Runtime only.
     pub(crate) fox_perch_until: u64,
+    /// Fox `FoxEatBerriesGoal` state: the ripe bush/vine cell being
+    /// walked to, the next search age tick, and when the fox reached
+    /// it (0 = not reached; picks after 40 ticks). Runtime only.
+    pub(crate) berry_target: Option<[i32; 3]>,
+    pub(crate) berry_next_search: u64,
+    pub(crate) berry_reached_since: u64,
     /// Vanilla entity tags (`/tag`, saved as the `Tags` list).
     pub(crate) tags: Vec<String>,
 }
@@ -2481,6 +2487,9 @@ impl MobEntityStore {
                 fox_faceplanted_until: 0,
                 fox_crouch_since: 0,
                 fox_perch_until: 0,
+                berry_target: None,
+                berry_next_search: 0,
+                berry_reached_since: 0,
                 tags: Vec::new(),
                 eat_until: 0,
                 offer_until: 0,
@@ -2687,6 +2696,9 @@ impl MobEntityStore {
                 fox_faceplanted_until: 0,
                 fox_crouch_since: 0,
                 fox_perch_until: 0,
+                berry_target: None,
+                berry_next_search: 0,
+                berry_reached_since: 0,
                 tags: Vec::new(),
                 eat_until: 0,
                 offer_until: 0,
@@ -3972,6 +3984,22 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.school_followers = (mob.school_followers + delta).max(0);
+        }
+    }
+
+    /// Fox `FoxEatBerriesGoal` state.
+    pub(crate) fn set_berry(
+        &self,
+        id: i32,
+        target: Option<[i32; 3]>,
+        next_search: u64,
+        reached_since: u64,
+    ) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.berry_target = target;
+            mob.berry_next_search = next_search;
+            mob.berry_reached_since = reached_since;
         }
     }
 

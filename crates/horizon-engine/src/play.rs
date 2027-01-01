@@ -31325,31 +31325,6 @@ fn selector_nbt_matches(selector: &Selector, actual: &Tag) -> bool {
         .all(|(negated, pattern)| nbt_subset_matches(pattern, actual) != *negated)
 }
 
-/// A datapack predicate condition from
-/// `<world>/datapacks/*/data/<ns>/predicate/<path>.json` (the last
-/// pack by name wins, like functions). The loot bundle overlay is
-/// not wired to world datapacks, so the selector reads the file
-/// itself; vanilla predicates resolve from the bundle first.
-fn datapack_predicate(world: &PreparedPlayWorld, id: &str) -> Option<serde_json::Value> {
-    let (namespace, path) = id.split_once(':')?;
-    if namespace.contains(['/', '.']) || path.contains("..") {
-        return None;
-    }
-    datapack_dirs(&world.world_root)
-        .iter()
-        .rev()
-        .find_map(|pack| {
-            let file = pack
-                .join("data")
-                .join(namespace)
-                .join("predicate")
-                .join(format!("{path}.json"));
-            std::fs::read(file)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        })
-}
-
 fn selector_predicates_match(
     world: &PreparedPlayWorld,
     selector: &Selector,
@@ -31362,17 +31337,13 @@ fn selector_predicates_match(
         .loot_random
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    // Predicates resolve from the one loot source: the bundle with the
+    // world's datapack overlay layered over it at load.
     selector.predicates.iter().all(|id| {
         world
             .resources
             .loot
             .predicate_matches(id, entity, &mut *random)
-            || datapack_predicate(world, id).is_some_and(|value| {
-                world
-                    .resources
-                    .loot
-                    .predicate_value_matches(&value, entity, &mut *random)
-            })
     })
 }
 

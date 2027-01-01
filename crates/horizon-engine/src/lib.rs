@@ -221,7 +221,6 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
         }
         Command::PlayListen(address, directory, seed, world_root) => {
             enable_resource_cache();
-            let resources = std::sync::Arc::new(resources::load(&directory)?);
             let mut entropy = horizon_server_files::properties::SystemEntropy::default();
             let properties = horizon_server_files::properties::ServerProperties::from_file(
                 &std::path::PathBuf::from("server.properties"),
@@ -229,6 +228,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
             )?;
             let seed = seed.unwrap_or(properties.seed);
             let world_root = world_root.unwrap_or_else(|| PathBuf::from(&properties.level_name));
+            let resources =
+                std::sync::Arc::new(resources::load_with_world(&directory, Some(&world_root))?);
             let world = play::PreparedPlayWorld::build_with_settings(
                 resources.clone(),
                 seed,
@@ -297,9 +298,12 @@ fn run_default_server() -> Result<String, String> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("resources"));
     enable_resource_cache();
-    let resources = std::sync::Arc::new(resources::load(&resources_dir)?);
-    status::boot_phase("resources loaded");
     let world_root = PathBuf::from(&properties.level_name);
+    let resources = std::sync::Arc::new(resources::load_with_world(
+        &resources_dir,
+        Some(&world_root),
+    )?);
+    status::boot_phase("resources loaded");
     let world = play::PreparedPlayWorld::build_with_settings(
         resources.clone(),
         properties.seed,

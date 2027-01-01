@@ -433,9 +433,109 @@ fn parse_biome_spawns(
     (biomes, all_costs)
 }
 
+/// The world's data packs as a [`PackOverlay`]: every JSON file under
+/// `<world>/datapacks/*/data/<ns>/` for the kinds the content tables merge
+/// (loot tables, item modifiers, predicates, recipes, advancements,
+/// damage types and tags), keyed `<kind>/<ns>:<path>` with each id's files
+/// in pack order. Packs sort by folder name, the same order the function
+/// reader uses (vanilla orders by the enabled pack list; pack metadata is
+/// not modelled). Zip packs are not read, matching the function reader.
+fn world_datapack_overlay(world_root: &Path) -> Vec<(String, Vec<Vec<u8>>)> {
+    const KINDS: [&str; 6] = [
+        "loot_table",
+        "item_modifier",
+        "predicate",
+        "recipe",
+        "advancement",
+        "damage_type",
+    ];
+    fn collect(dir: &Path, prefix: &str, key_prefix: &str, out: &mut Vec<(String, Vec<Vec<u8>>)>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if path.is_dir() {
+                collect(&path, &format!("{prefix}{name}/"), key_prefix, out);
+            } else if let Some(stem) = name.strip_suffix(".json") {
+                if let Ok(bytes) = fs::read(&path) {
+                    let key = format!("{key_prefix}{prefix}{stem}");
+                    match out.iter_mut().find(|(existing, _)| *existing == key) {
+                        Some((_, files)) => files.push(bytes),
+                        None => out.push((key, vec![bytes])),
+                    }
+                }
+            }
+        }
+    }
+    let mut packs: Vec<_> = fs::read_dir(world_root.join("datapacks"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+    packs.sort();
+    let mut overlay = Vec::new();
+    for pack in &packs {
+        let data = pack.join("data");
+        let Ok(namespaces) = fs::read_dir(&data) else {
+            continue;
+        };
+        let mut namespaces: Vec<_> = namespaces
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .collect();
+        namespaces.sort_by_key(|entry| entry.file_name());
+        for namespace in namespaces {
+            let Some(ns) = namespace.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            for kind in KINDS {
+                collect(
+                    &namespace.path().join(kind),
+                    "",
+                    &format!("{kind}/{ns}:"),
+                    &mut overlay,
+                );
+            }
+            // Tag files key as `tags/<ns>:<registry>/<path>`, the shape
+            // `PackOverlay::tag_kind` reads back.
+            collect(
+                &namespace.path().join("tags"),
+                "",
+                &format!("tags/{ns}:"),
+                &mut overlay,
+            );
+        }
+    }
+    overlay
+}
+
 /// Load only gameplay resources. Client model bindings, textures, fonts, audio,
 /// shaders and other presentation assets are deliberately not read here.
 pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
+    load_with_world(root, None)
+}
+
+/// [`load`] with the world's data packs layered over the bundle's data
+/// (loot tables, predicates, tags, recipes, advancements, damage types),
+/// as vanilla's pack stack does. Without a world the bundle stands alone.
+pub(crate) fn load_with_world(
+    root: &Path,
+    world_root: Option<&Path>,
+) -> Result<ServerResources, String> {
+    let overlay_files = world_root.map(world_datapack_overlay).unwrap_or_default();
+    let overlay = PackOverlay {
+        files: &overlay_files,
+    };
     // The legacy datafix tables live in the prepared bundle; without this the
     // fixer falls back to a checkout-relative path that a deployed server
     // does not have.
@@ -490,7 +590,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
                 loaded
             });
             let loot = scope.spawn(|| {
-                let loaded = LootData::load(root, &PackOverlay::NONE)
+                let loaded = LootData::load(root, &overlay)
                     .map_err(|error| format!("load vanilla item defaults and loot data: {error}"));
                 crate::status::boot_phase("resources: loot thread done");
                 loaded
@@ -793,7 +893,7 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
     {
         return Err("player health float IDs are aliased or reserved".into());
     }
-    let damage_sources = horizon_world::damage_source::Catalog::load(root, &PackOverlay::NONE)
+    let damage_sources = horizon_world::damage_source::Catalog::load(root, &overlay)
         .map_err(|error| format!("load vanilla damage types and tags: {error}"))?;
     for name in [
         "minecraft:fall",

@@ -11251,6 +11251,101 @@ impl PlayServer {
                         vertical_velocity: mob.in_water.then_some(0.04),
                     });
                 }
+                // ClimbOnTopOfPowderSnowGoal (priority 0): a
+                // powder-snow-walkable mob (rabbit, endermite,
+                // silverfish, fox) standing in powder snow jumps
+                // while the block above is powder snow or has no
+                // collision. The goal only asks for the jump; the
+                // horizontal push toward the nearest non-powder cell
+                // stands in for the lower goals' movement here.
+                if world.resources.loot.in_tag(
+                    "entity_type",
+                    "minecraft:powder_snow_walkable_mobs",
+                    &mob.kind,
+                ) {
+                    let feet = BlockPos::new(
+                        mob.position[0].floor() as i32,
+                        mob.position[1].floor() as i32,
+                        mob.position[2].floor() as i32,
+                    );
+                    let block_name = |pos: BlockPos| {
+                        if resident.level().is_loaded(pos) {
+                            world
+                                .resources
+                                .registry
+                                .state(resident.level().block_state(pos))
+                                .map(|state| state.name.to_string())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        }
+                    };
+                    let above = BlockPos::new(feet.x, feet.y + 1, feet.z);
+                    let above_name = block_name(above);
+                    let above_open = above_name == "minecraft:powder_snow"
+                        || world
+                            .resources
+                            .behaviours
+                            .facts(resident.level().block_state(above))
+                            .flags
+                            & state_flags::FULL_COLLISION
+                            == 0;
+                    if (block_name(feet) == "minecraft:powder_snow"
+                        || above_name == "minecraft:powder_snow")
+                        && above_open
+                        && !mob.in_water
+                    {
+                        // Head for the nearest column whose feet cell
+                        // is not powder snow, so the jumps gain the
+                        // surface instead of bouncing in place.
+                        let mut escape: Option<(i32, [f64; 2])> = None;
+                        for dx in -3..=3 {
+                            for dz in -3..=3 {
+                                if dx == 0 && dz == 0 {
+                                    continue;
+                                }
+                                let cell = BlockPos::new(feet.x + dx, feet.y, feet.z + dz);
+                                if block_name(cell) != "minecraft:powder_snow" {
+                                    let dist = dx * dx + dz * dz;
+                                    if escape.is_none_or(|(best, _)| dist < best) {
+                                        escape = Some((
+                                            dist,
+                                            [
+                                                f64::from(feet.x + dx) + 0.5,
+                                                f64::from(feet.z + dz) + 0.5,
+                                            ],
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        let (velocity, yaw) = match escape {
+                            Some((_, [tx, tz])) => {
+                                let dx = tx - mob.position[0];
+                                let dz = tz - mob.position[2];
+                                let horizontal = (dx * dx + dz * dz).sqrt().max(0.001);
+                                let speed =
+                                    mob_attribute_value(world, mob, "minecraft:movement_speed")
+                                        .unwrap_or(0.3)
+                                        / 2.0;
+                                (
+                                    [dx / horizontal * speed, dz / horizontal * speed],
+                                    (-dx).atan2(dz).to_degrees() as f32,
+                                )
+                            }
+                            None => ([0.0, 0.0], mob.yaw),
+                        };
+                        // The jump is a steady rise here: mob physics
+                        // only applies jump velocity from the ground,
+                        // and powder snow gives no ground to jump from.
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity,
+                            vertical_velocity: Some(0.25),
+                            jump_velocity: None,
+                            yaw,
+                        });
+                    }
+                }
                 // Ridden mount: the rider's MoveVehicle drives it.
                 if !mob.passengers.is_empty() {
                     return Some(crate::mob_entity::MobSteer {

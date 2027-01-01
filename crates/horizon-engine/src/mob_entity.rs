@@ -1867,6 +1867,10 @@ pub(crate) struct MobEntity {
     /// Age tick until which a sheep's `EatBlockGoal` runs (40 ticks,
     /// head down via entity event 10); 0 = not eating. Runtime only.
     pub(crate) eat_until: u64,
+    /// Iron golem `OfferFlowerGoal` window end (age tick, 400 ticks)
+    /// and the villager/copper golem being offered to. Runtime only.
+    pub(crate) offer_until: u64,
+    pub(crate) offer_target: Option<i32>,
     /// Wolf `DATA_INTERESTED_ID`: `BegGoal` head tilt while a nearby
     /// player holds a bone or wolf food. Runtime only.
     pub(crate) interested: bool,
@@ -2461,6 +2465,8 @@ impl MobEntityStore {
                 fox_crouch_since: 0,
                 tags: Vec::new(),
                 eat_until: 0,
+                offer_until: 0,
+                offer_target: None,
                 interested: false,
                 wake_at: 0,
                 sleeping: false,
@@ -2657,6 +2663,8 @@ impl MobEntityStore {
                 fox_crouch_since: 0,
                 tags: Vec::new(),
                 eat_until: 0,
+                offer_until: 0,
+                offer_target: None,
                 interested: false,
                 wake_at: 0,
                 sleeping: false,
@@ -3887,6 +3895,15 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.eat_until = until;
+        }
+    }
+
+    /// Start/stop an iron golem's `OfferFlowerGoal` window.
+    pub(crate) fn set_offer(&self, id: i32, until: u64, target: Option<i32>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.offer_until = until;
+            mob.offer_target = target;
         }
     }
 

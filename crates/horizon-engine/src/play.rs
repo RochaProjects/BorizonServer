@@ -8703,6 +8703,93 @@ impl PlayServer {
                         }
                     }
                 }
+                if mob.kind == "minecraft:iron_golem" {
+                    // OfferFlowerGoal: in bright daylight, a 1/8000
+                    // per-tick chance to hold out a poppy for 400
+                    // ticks (entity events 11/34) to the nearest
+                    // villager or copper golem within 6 blocks in
+                    // sight; a copper golem still beside it at the
+                    // end takes the poppy on its antenna when it has
+                    // none. Steering stands still facing the target.
+                    if mob.offer_until != 0 && mob.age_ticks >= mob.offer_until {
+                        let _ = world.publish_entity_status(mob.id, mob.position, 34);
+                        if let Some(target) = mob.offer_target.and_then(|id| {
+                            world
+                                .mob_entities
+                                .all()
+                                .into_iter()
+                                .find(|other| other.id == id)
+                        }) && target.kind == "minecraft:copper_golem"
+                            && target.body_armor.is_none()
+                            && (target.position[0] - mob.position[0]).abs() < 6.0
+                            && (target.position[1] - mob.position[1]).abs() < 2.0
+                            && (target.position[2] - mob.position[2]).abs() < 6.0
+                        {
+                            world
+                                .mob_entities
+                                .set_body_armor(target.id, Some("minecraft:poppy".to_owned()));
+                        }
+                        world.mob_entities.set_offer(mob.id, 0, None);
+                    } else if mob.offer_until == 0 {
+                        let day_time = runtime
+                            .dimension("minecraft:overworld")
+                            .map_or(0, |dimension| dimension.day_time());
+                        let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                            ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                        if sky_darken(day_time) < 4 && roll % 8000 == 0 {
+                            let resident = runtime
+                                .dimension("minecraft:overworld")
+                                .expect("the PLAY Overworld is registered")
+                                .resident();
+                            let candidates: Vec<(i32, String, [f64; 3], bool)> = world
+                                .mob_entities
+                                .all()
+                                .iter()
+                                .filter(|other| {
+                                    matches!(
+                                        other.kind.as_str(),
+                                        "minecraft:villager" | "minecraft:copper_golem"
+                                    )
+                                })
+                                .map(|other| {
+                                    let visible = has_line_of_sight(
+                                        [
+                                            mob.position[0],
+                                            mob.position[1] + mob.height * 0.85,
+                                            mob.position[2],
+                                        ],
+                                        [
+                                            other.position[0],
+                                            other.position[1] + other.height * 0.85,
+                                            other.position[2],
+                                        ],
+                                        |cell| {
+                                            let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                                            resident.level().is_loaded(pos)
+                                                && world
+                                                    .resources
+                                                    .behaviours
+                                                    .facts(resident.level().block_state(pos))
+                                                    .flags
+                                                    & state_flags::FULL_COLLISION
+                                                    != 0
+                                        },
+                                    );
+                                    (other.id, other.kind.clone(), other.position, visible)
+                                })
+                                .collect();
+                            if let Some(target) = offer_flower_candidate(mob.position, &candidates)
+                            {
+                                world.mob_entities.set_offer(
+                                    mob.id,
+                                    mob.age_ticks + 400,
+                                    Some(target),
+                                );
+                                let _ = world.publish_entity_status(mob.id, mob.position, 11);
+                            }
+                        }
+                    }
+                }
                 if mob.kind == "minecraft:turtle"
                     && mob.laying_egg
                     && mob.age_ticks >= mob.lay_since + 200
@@ -11984,6 +12071,30 @@ impl PlayServer {
                             vertical_velocity: None,
                             jump_velocity: None,
                             yaw: mob.yaw,
+                        });
+                    }
+                    // OfferFlowerGoal (iron golem, MOVE|LOOK): stand
+                    // still facing the villager/copper golem while
+                    // the poppy is held out.
+                    if mob.kind == "minecraft:iron_golem" && mob.age_ticks < mob.offer_until {
+                        let yaw = mob
+                            .offer_target
+                            .and_then(|id| {
+                                prey_positions
+                                    .iter()
+                                    .find(|(prey_id, _, _, _)| *prey_id == id)
+                                    .map(|(_, _, position, _)| *position)
+                            })
+                            .map_or(mob.yaw, |position| {
+                                let dx = position[0] - mob.position[0];
+                                let dz = position[2] - mob.position[2];
+                                (-dx).atan2(dz).to_degrees() as f32
+                            });
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            vertical_velocity: None,
+                            jump_velocity: None,
+                            yaw,
                         });
                     }
                     // AvoidEntityGoal, below panic/tempt in vanilla
@@ -17055,8 +17166,8 @@ impl PlayServer {
                 }
             }
         }
-        // Dolphin's grace for nearby swimming players, frog eating
-        // small slimes for froglight, iron golem poppy offerings.
+        // Dolphin's grace for nearby swimming players and frog
+        // eating small slimes for froglight.
         for mob in world.mob_entities.all() {
             if mob.kind == "minecraft:dolphin" && mob.age_ticks % 20 == 0 {
                 for player in &mob_targets {
@@ -17105,24 +17216,6 @@ impl PlayServer {
                         1.0,
                         1.0,
                     )?;
-                }
-            }
-            if mob.kind == "minecraft:iron_golem" && mob.age_ticks % 6000 == 3000 {
-                let villager_near = world.mob_entities.all().iter().any(|other| {
-                    other.kind == "minecraft:villager"
-                        && (0..3)
-                            .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
-                            .sum::<f64>()
-                            <= 64.0
-                });
-                if villager_near
-                    && let Some(stack) = item_stack_by_name(world, "minecraft:poppy", 1)
-                {
-                    let _ = world.item_entities.spawn(
-                        stack,
-                        [mob.position[0], mob.position[1] + 1.0, mob.position[2]],
-                        [0.0, 0.2, 0.0],
-                    );
                 }
             }
         }
@@ -17425,28 +17518,6 @@ impl PlayServer {
                     mob.position,
                     "minecraft:entity.goat.screaming.ambient",
                     1.0,
-                    1.0,
-                )?;
-            }
-        }
-        // Iron golems occasionally offer a poppy to a nearby
-        // villager (sound/particle stand-in for the held flower).
-        for mob in world.mob_entities.all() {
-            if mob.kind != "minecraft:iron_golem" || mob.age_ticks % 1200 != 0 {
-                continue;
-            }
-            let villager = world.mob_entities.all().into_iter().any(|other| {
-                other.kind == "minecraft:villager"
-                    && (0..3)
-                        .map(|axis| (other.position[axis] - mob.position[axis]).powi(2))
-                        .sum::<f64>()
-                        <= 16.0
-            });
-            if villager {
-                world.publish_named_sound(
-                    mob.position,
-                    "minecraft:entity.iron_golem.repair",
-                    0.5,
                     1.0,
                 )?;
             }
@@ -28869,6 +28940,35 @@ fn biome_name_at(
 
 /// Vanilla `Level.getSkyDarken` approximation from the day clock:
 /// 0 through the day, rising to 11 at midnight (sun-height curve).
+/// `OfferFlowerGoal.getNearestEntity`: the nearest villager or copper
+/// golem (`#candidate_for_iron_golem_gift`) within 6 blocks and in
+/// sight. Candidates arrive as (id, kind, position, visible).
+fn offer_flower_candidate(
+    position: [f64; 3],
+    candidates: &[(i32, String, [f64; 3], bool)],
+) -> Option<i32> {
+    candidates
+        .iter()
+        .filter(|(_, kind, _, visible)| {
+            *visible
+                && matches!(
+                    kind.as_str(),
+                    "minecraft:villager" | "minecraft:copper_golem"
+                )
+        })
+        .map(|(id, _, other, _)| {
+            (
+                *id,
+                (0..3)
+                    .map(|axis| (other[axis] - position[axis]).powi(2))
+                    .sum::<f64>(),
+            )
+        })
+        .filter(|(_, distance_squared)| *distance_squared <= 36.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| id)
+}
+
 fn sky_darken(day_time: i64) -> i32 {
     let t = day_time.rem_euclid(24_000) as f64;
     let sun = 0.5 + 0.5 * ((t - 6_000.0) / 24_000.0 * std::f64::consts::TAU).cos();
@@ -63369,6 +63469,24 @@ mod tests {
             locate_answer("biome", "minecraft:plains", [10, 64, -20], [0, 64, 0]),
             "The nearest minecraft:plains is at [10, 64, -20] (22 blocks away)"
         );
+    }
+
+    #[test]
+    fn offer_flower_picks_nearest_visible_gift_candidate_within_six() {
+        let candidates = vec![
+            (1, "minecraft:villager".to_owned(), [7.0, 0.0, 0.0], true),
+            (2, "minecraft:villager".to_owned(), [3.0, 0.0, 0.0], false),
+            (
+                3,
+                "minecraft:copper_golem".to_owned(),
+                [0.0, 0.0, 4.0],
+                true,
+            ),
+            (4, "minecraft:zombie".to_owned(), [1.0, 0.0, 0.0], true),
+            (5, "minecraft:villager".to_owned(), [0.0, 0.0, 2.0], true),
+        ];
+        assert_eq!(offer_flower_candidate([0.0; 3], &candidates), Some(5));
+        assert_eq!(offer_flower_candidate([0.0; 3], &candidates[..2]), None);
     }
 
     #[test]

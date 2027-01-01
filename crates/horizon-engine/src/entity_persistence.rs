@@ -1621,6 +1621,8 @@ mod tests {
             fall_distance: 0.0,
             sheared: false,
             eat_until: 0,
+            offer_until: 0,
+            offer_target: None,
             interested: false,
             wake_at: 0,
             sleeping: false,

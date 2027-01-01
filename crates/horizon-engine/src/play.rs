@@ -5064,14 +5064,12 @@ impl PlayServer {
                                 })
                             {
                                 for other in world.player_broadcast.all() {
-                                    if parsed
-                                        .name_filter
-                                        .as_deref()
-                                        .is_some_and(|name| !other.name.eq_ignore_ascii_case(name))
-                                        || parsed
-                                            .gamemode_filter
-                                            .is_some_and(|mode| other.game_mode != mode)
-                                    {
+                                    if parsed.name_filter.as_deref().is_some_and(|name| {
+                                        other.name.eq_ignore_ascii_case(name)
+                                            == parsed.name_negated
+                                    }) || parsed.gamemode_filter.is_some_and(|mode| {
+                                        (other.game_mode == mode) == parsed.gamemode_negated
+                                    }) {
                                         continue;
                                     }
                                     let center = [
@@ -29867,8 +29865,11 @@ struct Selector {
     distance_min: Option<f64>,
     distance_max: Option<f64>,
     name_filter: Option<String>,
+    name_negated: bool,
     gamemode_filter: Option<i32>,
+    gamemode_negated: bool,
     team_filter: Option<String>,
+    team_negated: bool,
     tag_filter: Option<String>,
     tag_negated: bool,
     center: [Option<f64>; 3],
@@ -29944,8 +29945,11 @@ fn parse_selector(arg: &str) -> Option<Selector> {
         distance_min: None,
         distance_max: None,
         name_filter: None,
+        name_negated: false,
         gamemode_filter: None,
+        gamemode_negated: false,
         team_filter: None,
+        team_negated: false,
         tag_filter: None,
         tag_negated: false,
         center: [None; 3],
@@ -30016,6 +30020,11 @@ fn parse_selector(arg: &str) -> Option<Selector> {
                 });
             }
             "gamemode" => {
+                let (negated, value) = match value.strip_prefix('!') {
+                    Some(rest) => (true, rest),
+                    None => (false, value),
+                };
+                selector.gamemode_negated = negated;
                 selector.gamemode_filter = Some(match value {
                     "survival" | "0" => 0,
                     "creative" | "1" => 1,
@@ -30024,7 +30033,14 @@ fn parse_selector(arg: &str) -> Option<Selector> {
                     _ => return None,
                 });
             }
-            "team" => selector.team_filter = Some(value.to_string()),
+            "team" => {
+                let (negated, value) = match value.strip_prefix('!') {
+                    Some(rest) => (true, rest),
+                    None => (false, value),
+                };
+                selector.team_negated = negated;
+                selector.team_filter = Some(value.to_string());
+            }
             "tag" => {
                 let (negated, value) = match value.strip_prefix('!') {
                     Some(rest) => (true, rest),
@@ -30065,7 +30081,14 @@ fn parse_selector(arg: &str) -> Option<Selector> {
                     selector.distance_max = Some(exact);
                 }
             }
-            "name" => selector.name_filter = Some(value.to_string()),
+            "name" => {
+                let (negated, value) = match value.strip_prefix('!') {
+                    Some(rest) => (true, rest),
+                    None => (false, value),
+                };
+                selector.name_negated = negated;
+                selector.name_filter = Some(value.to_string());
+            }
             "dx" => selector.volume[0] = value.parse().ok(),
             "dy" => selector.volume[1] = value.parse().ok(),
             "dz" => selector.volume[2] = value.parse().ok(),
@@ -30185,10 +30208,9 @@ fn resolve_mob_selector(
                     .type_filter
                     .as_deref()
                     .is_none_or(|kind| (kind == mob.kind) != selector.type_negated)
-                && selector
-                    .name_filter
-                    .as_deref()
-                    .is_none_or(|name| mob.custom_name.as_deref() == Some(name))
+                && selector.name_filter.as_deref().is_none_or(|name| {
+                    (mob.custom_name.as_deref() == Some(name)) != selector.name_negated
+                })
                 && selector.tag_filter.as_deref().is_none_or(|tag| {
                     mob.tags.iter().any(|held| held == tag) != selector.tag_negated
                 })
@@ -30261,7 +30283,9 @@ fn resolve_aux_selector(
     let Some(selector) = parse_selector(arg) else {
         return Vec::new();
     };
-    if !matches!(selector.base, 'e' | 'n') || selector.name_filter.is_some() {
+    if !matches!(selector.base, 'e' | 'n')
+        || (selector.name_filter.is_some() && !selector.name_negated)
+    {
         return Vec::new();
     }
     let center = [
@@ -30437,10 +30461,12 @@ fn resolve_player_selector(
         candidates.retain(|candidate| candidate.uuid == uuid);
     }
     if let Some(name) = &selector.name_filter {
-        candidates.retain(|candidate| candidate.name.eq_ignore_ascii_case(name));
+        candidates
+            .retain(|candidate| candidate.name.eq_ignore_ascii_case(name) != selector.name_negated);
     }
     if let Some(gamemode) = selector.gamemode_filter {
-        candidates.retain(|candidate| candidate.game_mode == gamemode);
+        candidates
+            .retain(|candidate| (candidate.game_mode == gamemode) != selector.gamemode_negated);
     }
     if let Some(tag) = &selector.tag_filter {
         let tags = world
@@ -30456,14 +30482,25 @@ fn resolve_player_selector(
         });
     }
     if let Some(team) = &selector.team_filter {
-        let members = world
+        // Vanilla: `team=` (empty) selects teamless players,
+        // `team=!red` everyone not on red.
+        let teams = world
             .teams
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .get(team)
-            .map(|state| state.members.clone())
-            .unwrap_or_default();
-        candidates.retain(|candidate| members.contains(&candidate.name));
+            .clone();
+        candidates.retain(|candidate| {
+            let on_team = if team.is_empty() {
+                teams
+                    .values()
+                    .any(|state| state.members.contains(&candidate.name))
+            } else {
+                teams
+                    .get(team)
+                    .is_some_and(|state| state.members.contains(&candidate.name))
+            };
+            on_team != selector.team_negated
+        });
     }
     if !selector.scores.is_empty() {
         let scores = world
@@ -62636,6 +62673,11 @@ mod tests {
         let negated = parse_selector("@e[type=!player]").expect("negated type");
         assert!(negated.type_negated);
         assert_eq!(negated.type_filter.as_deref(), Some("minecraft:player"));
+        let negations = parse_selector("@a[gamemode=!creative,name=!Steve,team=!red]")
+            .expect("negated selector");
+        assert!(negations.gamemode_negated && negations.name_negated && negations.team_negated);
+        let teamless = parse_selector("@a[team=]").expect("teamless selector");
+        assert_eq!(teamless.team_filter.as_deref(), Some(""));
         assert!(parse_selector("@x").is_none());
         assert!(parse_selector("@a[foo=bar]").is_none());
         assert!(parse_selector("Steve").is_none());

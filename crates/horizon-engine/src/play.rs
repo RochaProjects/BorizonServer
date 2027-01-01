@@ -8779,6 +8779,141 @@ impl PlayServer {
                         }
                     }
                 }
+                if matches!(
+                    mob.kind.as_str(),
+                    "minecraft:zombie"
+                        | "minecraft:husk"
+                        | "minecraft:zombie_villager"
+                        | "minecraft:zombified_piglin"
+                        | "minecraft:drowned"
+                ) {
+                    // ZombieAttackTurtleEggGoal (priority 4, below
+                    // melee): MoveToBlockGoal (1.0, range 24,
+                    // vertical 3) to a turtle egg with two air blocks
+                    // above, behind mobGriefing, searched every
+                    // 200-400 ticks; on reaching it the zombie
+                    // tramples for 60 ticks and breaks the egg with
+                    // no drop. Steering walks straight to the egg.
+                    let egg_name = |runtime: &LocalWorldRuntime<'static>, cell: [i32; 3]| {
+                        let resident = runtime
+                            .dimension("minecraft:overworld")
+                            .expect("the PLAY Overworld is registered")
+                            .resident();
+                        let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                        if resident.level().is_loaded(pos) {
+                            world
+                                .resources
+                                .registry
+                                .state(resident.level().block_state(pos))
+                                .map(|state| state.name.to_string())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        }
+                    };
+                    let is_egg = |runtime: &LocalWorldRuntime<'static>, cell: [i32; 3]| {
+                        egg_name(runtime, cell) == "minecraft:turtle_egg"
+                            && matches!(
+                                egg_name(runtime, [cell[0], cell[1] + 1, cell[2]]).as_str(),
+                                "minecraft:air" | "minecraft:cave_air"
+                            )
+                            && matches!(
+                                egg_name(runtime, [cell[0], cell[1] + 2, cell[2]]).as_str(),
+                                "minecraft:air" | "minecraft:cave_air"
+                            )
+                    };
+                    let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                        ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                    if let Some(cell) = mob.egg_target {
+                        let center = [
+                            f64::from(cell[0]) + 0.5,
+                            f64::from(cell[1]) + 0.5,
+                            f64::from(cell[2]) + 0.5,
+                        ];
+                        let distance_squared = (0..3)
+                            .map(|axis| (mob.position[axis] - center[axis]).powi(2))
+                            .sum::<f64>();
+                        if egg_name(&*runtime, cell) != "minecraft:turtle_egg" {
+                            world.mob_entities.set_egg(
+                                mob.id,
+                                None,
+                                mob.age_ticks + 200 + roll % 200,
+                                0,
+                            );
+                        } else if distance_squared < 2.25 {
+                            if mob.egg_reached_since == 0 {
+                                world.mob_entities.set_egg(
+                                    mob.id,
+                                    Some(cell),
+                                    mob.egg_next_search,
+                                    mob.age_ticks,
+                                );
+                            } else if mob.age_ticks >= mob.egg_reached_since + 60 {
+                                if runtime.game_rules().bool("mob_griefing")
+                                    && let Some(air) =
+                                        world.resources.registry.default_state("minecraft:air")
+                                {
+                                    runtime
+                                        .dimension_mut("minecraft:overworld")
+                                        .expect("the PLAY Overworld is registered")
+                                        .resident_mut()
+                                        .set_block(
+                                            &world.resources.behaviours,
+                                            BlockPos::new(cell[0], cell[1], cell[2]),
+                                            air,
+                                            3,
+                                        );
+                                    changes_made = true;
+                                    let _ = world.publish_named_sound(
+                                        center,
+                                        "minecraft:entity.turtle.egg_break",
+                                        0.7,
+                                        0.9 + (roll % 20) as f32 / 100.0,
+                                    );
+                                }
+                                world.mob_entities.set_egg(
+                                    mob.id,
+                                    None,
+                                    mob.age_ticks + 200 + roll % 200,
+                                    0,
+                                );
+                            } else if (mob.age_ticks - mob.egg_reached_since) % 6 == 0 {
+                                let _ = world.publish_named_sound(
+                                    center,
+                                    "minecraft:entity.zombie.destroy_egg",
+                                    0.5,
+                                    0.9 + (roll % 20) as f32 / 100.0,
+                                );
+                            }
+                        } else if mob.egg_reached_since != 0 {
+                            world
+                                .mob_entities
+                                .set_egg(mob.id, Some(cell), mob.egg_next_search, 0);
+                        }
+                    } else if mob.age_ticks >= mob.egg_next_search && mob.prey_target.is_none() {
+                        let found = if runtime.game_rules().bool("mob_griefing") {
+                            move_to_block_cells(feet, 24, 3)
+                                .into_iter()
+                                .find(|cell| is_egg(&*runtime, *cell))
+                        } else {
+                            None
+                        };
+                        match found {
+                            Some(cell) => world.mob_entities.set_egg(
+                                mob.id,
+                                Some(cell),
+                                mob.egg_next_search,
+                                0,
+                            ),
+                            None => world.mob_entities.set_egg(
+                                mob.id,
+                                None,
+                                mob.age_ticks + 200 + roll % 200,
+                                0,
+                            ),
+                        }
+                    }
+                }
                 if mob.kind == "minecraft:fox" && !mob.sleeping {
                     // FoxSearchForItemsGoal (priority 11) pickup and
                     // Fox.aiStep eating: a fox takes a dropped item it
@@ -14907,6 +15042,42 @@ impl PlayServer {
                                 .unwrap_or(0.42)
                         }),
                         yaw: angle.to_degrees() as f32,
+                    });
+                }
+                // ZombieAttackTurtleEggGoal (priority 4, below
+                // melee): walk to the egg at speed modifier 1.0
+                // and stop beside it to trample.
+                if matches!(
+                    mob.kind.as_str(),
+                    "minecraft:zombie"
+                        | "minecraft:husk"
+                        | "minecraft:zombie_villager"
+                        | "minecraft:zombified_piglin"
+                        | "minecraft:drowned"
+                ) && mob.prey_target.is_none()
+                    && nearest_target(mob.position, 35.0).is_none()
+                    && let Some(cell) = mob.egg_target
+                {
+                    let dx = f64::from(cell[0]) + 0.5 - mob.position[0];
+                    let dz = f64::from(cell[2]) + 0.5 - mob.position[2];
+                    let horizontal = (dx * dx + dz * dz).sqrt();
+                    let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                    if horizontal < 1.2 {
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            vertical_velocity: None,
+                            jump_velocity: None,
+                            yaw,
+                        });
+                    }
+                    let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                        .unwrap_or(0.3)
+                        / 2.0;
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                        vertical_velocity: None,
+                        jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                        yaw,
                     });
                 }
                 // AvoidEntityGoal for hostiles (skeleton family vs wolves,

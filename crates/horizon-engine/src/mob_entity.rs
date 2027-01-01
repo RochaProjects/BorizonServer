@@ -2156,6 +2156,13 @@ pub(crate) struct MobEntity {
     /// Fox `ticksSinceEaten` as the age tick the mouth item was taken
     /// (food is eaten once it is more than 600 ticks old). Runtime only.
     pub(crate) fox_took_item_at: u64,
+    /// Zombie `ZombieAttackTurtleEggGoal` state: the egg cell being
+    /// walked to, the next search age tick, and when the zombie
+    /// reached it (0 = not reached; tramples after 60 ticks).
+    /// Runtime only.
+    pub(crate) egg_target: Option<[i32; 3]>,
+    pub(crate) egg_next_search: u64,
+    pub(crate) egg_reached_since: u64,
     /// Vanilla entity tags (`/tag`, saved as the `Tags` list).
     pub(crate) tags: Vec<String>,
 }
@@ -2494,6 +2501,9 @@ impl MobEntityStore {
                 berry_next_search: 0,
                 berry_reached_since: 0,
                 fox_took_item_at: 0,
+                egg_target: None,
+                egg_next_search: 0,
+                egg_reached_since: 0,
                 tags: Vec::new(),
                 eat_until: 0,
                 offer_until: 0,
@@ -2704,6 +2714,9 @@ impl MobEntityStore {
                 berry_next_search: 0,
                 berry_reached_since: 0,
                 fox_took_item_at: 0,
+                egg_target: None,
+                egg_next_search: 0,
+                egg_reached_since: 0,
                 tags: Vec::new(),
                 eat_until: 0,
                 offer_until: 0,
@@ -4005,6 +4018,22 @@ impl MobEntityStore {
             mob.berry_target = target;
             mob.berry_next_search = next_search;
             mob.berry_reached_since = reached_since;
+        }
+    }
+
+    /// Zombie `ZombieAttackTurtleEggGoal` state.
+    pub(crate) fn set_egg(
+        &self,
+        id: i32,
+        target: Option<[i32; 3]>,
+        next_search: u64,
+        reached_since: u64,
+    ) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.egg_target = target;
+            mob.egg_next_search = next_search;
+            mob.egg_reached_since = reached_since;
         }
     }
 

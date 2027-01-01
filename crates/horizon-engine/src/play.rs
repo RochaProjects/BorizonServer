@@ -206,6 +206,11 @@ pub(crate) struct PreparedPlayWorld {
     pending_hero: Mutex<Vec<(u128, i32)>>,
     pending_breath: Mutex<Vec<u128>>,
     omen_positions: Mutex<HashMap<u128, [i32; 3]>>,
+    /// `/schedule function` queue (vanilla `TimerQueue`): (game time
+    /// due, function id or `#tag`), run by the world tick loop as
+    /// the server source. Runtime only; not persisted across
+    /// restarts (vanilla saves it in level data).
+    scheduled_server_functions: Mutex<Vec<(i64, String)>>,
 }
 
 /// One running raid (`Raid`): waves spawn on the pre-raid countdown
@@ -3134,7 +3139,7 @@ impl PlayServer {
         };
         match name {
             "help" | "?" => {
-                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, execute, tag, damage, random, locate, spawnpoint, rotate, tellraw, playsound, stopsound, particle, attribute, spreadplayers, loot, recipe, advancement, ride, jukebox, place, stop".to_string()
+                "Console commands: op, deop, give, gamemode, defaultgamemode, list, say, tell, kick, ban, pardon, banlist, ban-ip, pardon-ip, whitelist, save-all, me, setworldspawn, worldborder, title, scoreboard, team, bossbar, datapack, reload, save-off, save-on, setidletimeout, tick, forceload, seed, time, weather, difficulty, gamerule, tp, kill, clear, xp, effect, enchant, setblock, fill, clone, item, summon, data, execute, tag, damage, random, locate, spawnpoint, rotate, tellraw, playsound, stopsound, particle, attribute, spreadplayers, loot, recipe, advancement, ride, jukebox, place, function, schedule, stop".to_string()
             }
             "list" => {
                 let players = world.player_broadcast.all();
@@ -7418,6 +7423,83 @@ impl PlayServer {
                     _ => "Unknown or incomplete command: /jukebox".to_string(),
                 }
             }
+            "function" => {
+                // Console /function <id|#tag>: each line runs through
+                // the console dispatch as the server source.
+                match args.get(1) {
+                    Some(id) => match expand_function_id(&world.world_root, id) {
+                        Some(function_ids) => {
+                            let mut ran = 0usize;
+                            for function_id in &function_ids {
+                                let Some(lines) =
+                                    read_datapack_function(&world.world_root, function_id)
+                                else {
+                                    continue;
+                                };
+                                for line in lines {
+                                    let line = line.trim();
+                                    if line.is_empty() || line.starts_with('#') {
+                                        continue;
+                                    }
+                                    if let Some(rest) = line
+                                        .trim_start_matches('/')
+                                        .strip_prefix("return")
+                                        .filter(|rest| {
+                                            rest.is_empty()
+                                                || rest.starts_with(char::is_whitespace)
+                                        })
+                                    {
+                                        let rest = rest.trim();
+                                        if let Some(inner) = rest.strip_prefix("run ") {
+                                            self.console_command(inner);
+                                        }
+                                        ran += 1;
+                                        break;
+                                    }
+                                    self.console_command(line);
+                                    ran += 1;
+                                }
+                            }
+                            format!("Ran {ran} commands from function {id}")
+                        }
+                        None => format!("Unknown function {id}"),
+                    },
+                    None => "Unknown or incomplete command: /function".to_string(),
+                }
+            }
+            "schedule" => {
+                // Console /schedule function|clear over the same
+                // server queue the in-game command uses.
+                match (args.get(1).copied(), args.get(2).copied(), args.get(3).copied()) {
+                    (Some("function"), Some(id), Some(time)) => {
+                        match parse_schedule_time(time) {
+                            Some(ticks) => {
+                                let due = world_game_time(world) + ticks as i64;
+                                let mut queue = world
+                                    .scheduled_server_functions
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                if args.get(4).copied() == Some("replace") {
+                                    queue.retain(|(_, existing)| existing != id);
+                                }
+                                queue.push((due, id.to_string()));
+                                format!("Scheduled function {id} in {ticks} ticks")
+                            }
+                            None => "Unknown or incomplete command: /schedule".to_string(),
+                        }
+                    }
+                    (Some("clear"), Some(id), _) => {
+                        let mut queue = world
+                            .scheduled_server_functions
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let before = queue.len();
+                        queue.retain(|(_, existing)| existing != id);
+                        format!("Cleared {} scheduled functions", before - queue.len())
+                    }
+                    _ => "Unknown or incomplete command: /schedule".to_string(),
+                }
+            }
             "place" => "Feature placement is not available yet".to_string(),
             _ => format!("Unknown command: {line}"),
         }
@@ -7434,6 +7516,11 @@ impl PlayServer {
                 // Main's autosave interval at the fixed 20 TPS used here:
                 // 300 seconds of ticks, with its 100-tick minimum.
                 const AUTOSAVE_TICKS: i64 = 20 * 300;
+                // `#minecraft:load` datapack functions run once when
+                // the world starts ticking (vanilla load tag).
+                if expand_function_id(&server.world.world_root, "#minecraft:load").is_some() {
+                    server.console_command("function #minecraft:load");
+                }
                 let mut ticks_until_autosave = AUTOSAVE_TICKS.max(100);
                 let mut next_tick = Instant::now() + SERVER_TICK;
                 loop {
@@ -7458,9 +7545,39 @@ impl PlayServer {
                             .world
                             .tick_frozen
                             .load(std::sync::atomic::Ordering::Relaxed)
-                            && let Err(error) = Self::tick_shared_world(&server.world, autosave)
                         {
-                            eprintln!("Borizon world tick: {error}");
+                            if let Err(error) = Self::tick_shared_world(&server.world, autosave) {
+                                eprintln!("Borizon world tick: {error}");
+                            }
+                            // `#minecraft:tick` functions and due
+                            // `/schedule` functions run as the server
+                            // source after the world tick.
+                            if expand_function_id(&server.world.world_root, "#minecraft:tick")
+                                .is_some()
+                            {
+                                server.console_command("function #minecraft:tick");
+                            }
+                            let now = world_game_time(&server.world);
+                            let due: Vec<String> = {
+                                let mut queue = server
+                                    .world
+                                    .scheduled_server_functions
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                let mut due = Vec::new();
+                                queue.retain(|(at, id)| {
+                                    if now >= *at {
+                                        due.push(id.clone());
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+                                due
+                            };
+                            for id in due {
+                                server.console_command(&format!("function {id}"));
+                            }
                         }
                         let rate = server
                             .world
@@ -19357,6 +19474,7 @@ impl PreparedPlayWorld {
             pending_hero: Mutex::new(Vec::new()),
             pending_breath: Mutex::new(Vec::new()),
             omen_positions: Mutex::new(HashMap::new()),
+            scheduled_server_functions: Mutex::new(Vec::new()),
         };
         // Loaded raids get their boss bars back.
         {
@@ -21283,7 +21401,6 @@ struct PlayerSession {
     fall_distance: f64,
     /// Y where the current levitation started (LevitationTrigger).
     levitation_start_y: Option<f64>,
-    scheduled_functions: Vec<(u64, String)>,
     /// Last `/return <value>` inside a datapack function, read by
     /// `execute store result ... run function`.
     function_return: Option<i32>,
@@ -21747,7 +21864,6 @@ impl PlayerSession {
             above_ground_ticks: 0,
             fall_distance: 0.0,
             levitation_start_y: None,
-            scheduled_functions: Vec::new(),
             function_return: None,
             attribute_bases: Vec::new(),
             attribute_modifiers: Vec::new(),
@@ -32297,26 +32413,128 @@ fn parse_schedule_time(value: &str) -> Option<u64> {
     }
 }
 
+/// Datapack folders under `<world>/datapacks/`, sorted by name for a
+/// deterministic load order (vanilla orders by the enabled pack
+/// list; pack metadata/order is not modelled).
+fn datapack_dirs(world_root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut packs: Vec<std::path::PathBuf> = std::fs::read_dir(world_root.join("datapacks"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+    packs.sort();
+    packs
+}
+
 /// Read a datapack function file: `<world>/datapacks/*/data/<ns>/
-/// function/<path>.mcfunction` for id `ns:path`.
-fn read_datapack_function(world: &PreparedPlayWorld, id: &str) -> Option<Vec<String>> {
+/// function/<path>.mcfunction` for id `ns:path` (later packs win,
+/// as vanilla datapack override).
+fn read_datapack_function(world_root: &std::path::Path, id: &str) -> Option<Vec<String>> {
     let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
     if namespace.contains(['/', '.']) || path.contains("..") {
         return None;
     }
-    let packs = world.world_root.join("datapacks");
-    for entry in std::fs::read_dir(packs).ok()?.flatten() {
-        let file = entry
-            .path()
+    let mut found = None;
+    for pack in datapack_dirs(world_root) {
+        let file = pack
             .join("data")
             .join(namespace)
             .join("function")
             .join(format!("{path}.mcfunction"));
         if let Ok(text) = std::fs::read_to_string(file) {
-            return Some(text.lines().map(str::to_owned).collect());
+            found = Some(text.lines().map(str::to_owned).collect());
         }
     }
-    None
+    found
+}
+
+/// Resolve a function tag `#ns:path` from
+/// `data/<ns>/tags/function/<path>.json` across packs: `values`
+/// entries are function ids, `#other` nested tags, or
+/// `{id, required}` objects; `replace: true` discards earlier
+/// packs' values. None when no pack defines the tag.
+fn resolve_function_tag(world_root: &std::path::Path, id: &str) -> Option<Vec<String>> {
+    fn resolve(
+        world_root: &std::path::Path,
+        id: &str,
+        visited: &mut Vec<String>,
+    ) -> Option<Vec<String>> {
+        let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+        if namespace.contains(['/', '.']) || path.contains("..") {
+            return None;
+        }
+        if visited.iter().any(|seen| seen == id) {
+            return Some(Vec::new());
+        }
+        visited.push(id.to_owned());
+        let mut values: Option<Vec<String>> = None;
+        for pack in datapack_dirs(world_root) {
+            let file = pack
+                .join("data")
+                .join(namespace)
+                .join("tags")
+                .join("function")
+                .join(format!("{path}.json"));
+            let Ok(text) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let replace = json
+                .get("replace")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let list = values.get_or_insert_with(Vec::new);
+            if replace {
+                list.clear();
+            }
+            if let Some(entries) = json.get("values").and_then(serde_json::Value::as_array) {
+                for entry in entries {
+                    let entry_id = entry
+                        .as_str()
+                        .or_else(|| entry.get("id").and_then(serde_json::Value::as_str));
+                    if let Some(entry_id) = entry_id {
+                        if let Some(nested) = entry_id.strip_prefix('#') {
+                            if let Some(mut nested_values) = resolve(world_root, nested, visited) {
+                                list.append(&mut nested_values);
+                            }
+                        } else {
+                            list.push(entry_id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        visited.pop();
+        values
+    }
+    resolve(world_root, id, &mut Vec::new())
+}
+
+/// Expand a `/function` argument: `#ns:tag` to the tag's function
+/// ids, a plain id to itself when the file exists. None = unknown.
+fn expand_function_id(world_root: &std::path::Path, id: &str) -> Option<Vec<String>> {
+    if let Some(tag) = id.strip_prefix('#') {
+        resolve_function_tag(world_root, tag)
+    } else if read_datapack_function(world_root, id).is_some() {
+        Some(vec![id.to_owned()])
+    } else {
+        None
+    }
+}
+
+/// Current game time for `/schedule` due times.
+fn world_game_time(world: &PreparedPlayWorld) -> i64 {
+    world
+        .runtime
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .game_time()
 }
 
 fn send_system_chat(
@@ -32468,45 +32686,58 @@ fn handle_chat_command(
     player: &mut PlayerSession,
     world: Option<&PreparedPlayWorld>,
 ) -> Result<(), String> {
-    // /function <id> and /schedule function <id> <time>: datapack
-    // function files under <world>/datapacks/*/data/<ns>/function/.
+    // /function <id|#tag> and /schedule function <id|#tag> <time>:
+    // datapack function files under
+    // <world>/datapacks/*/data/<ns>/function/, tags under
+    // tags/function/. Scheduled functions run as the server source
+    // from the world tick loop (vanilla TimerQueue), whoever
+    // scheduled them.
     {
         let trimmed = command.trim_start_matches('/');
         let words: Vec<&str> = trimmed.split_whitespace().collect();
         if words.first() == Some(&"function") && words.len() >= 2 {
             let id = words[1];
-            match world.and_then(|world| read_datapack_function(world, id)) {
-                Some(lines) => {
+            match world.and_then(|world| expand_function_id(&world.world_root, id)) {
+                Some(function_ids) => {
                     let mut ran = 0usize;
                     player.function_return = None;
-                    for line in lines {
-                        let line = line.trim();
-                        if line.is_empty() || line.starts_with('#') {
+                    for function_id in &function_ids {
+                        let Some(lines) = world.and_then(|world| {
+                            read_datapack_function(&world.world_root, function_id)
+                        }) else {
                             continue;
-                        }
-                        if let Some(rest) = line
-                            .trim_start_matches('/')
-                            .strip_prefix("return")
-                            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-                        {
-                            // `return run <command>` and
-                            // `return <value>` end the function.
-                            let rest = rest.trim();
-                            if let Some(inner) = rest.strip_prefix("run ") {
-                                handle_chat_command(writer, inner, player, world)?;
-                                player.function_return = Some(command_result_value(
-                                    world,
-                                    player,
-                                    &inner.split_whitespace().collect::<Vec<_>>(),
-                                ));
-                            } else {
-                                player.function_return = Some(rest.parse::<i32>().unwrap_or(0));
+                        };
+                        for line in lines {
+                            let line = line.trim();
+                            if line.is_empty() || line.starts_with('#') {
+                                continue;
                             }
+                            if let Some(rest) = line
+                                .trim_start_matches('/')
+                                .strip_prefix("return")
+                                .filter(|rest| {
+                                    rest.is_empty() || rest.starts_with(char::is_whitespace)
+                                })
+                            {
+                                // `return run <command>` and
+                                // `return <value>` end the function.
+                                let rest = rest.trim();
+                                if let Some(inner) = rest.strip_prefix("run ") {
+                                    handle_chat_command(writer, inner, player, world)?;
+                                    player.function_return = Some(command_result_value(
+                                        world,
+                                        player,
+                                        &inner.split_whitespace().collect::<Vec<_>>(),
+                                    ));
+                                } else {
+                                    player.function_return = Some(rest.parse::<i32>().unwrap_or(0));
+                                }
+                                ran += 1;
+                                break;
+                            }
+                            handle_chat_command(writer, line, player, world)?;
                             ran += 1;
-                            break;
                         }
-                        handle_chat_command(writer, line, player, world)?;
-                        ran += 1;
                     }
                     send_system_chat(writer, &format!("Ran {ran} commands from function {id}"))?;
                 }
@@ -32519,26 +32750,35 @@ fn handle_chat_command(
         if words.first() == Some(&"schedule") {
             if words.get(1) == Some(&"function") && words.len() >= 4 {
                 let id = words[2];
-                if let Some(ticks) = parse_schedule_time(words[3]) {
+                if let (Some(world), Some(ticks)) = (world, parse_schedule_time(words[3])) {
+                    let due = world_game_time(world) + ticks as i64;
+                    let mut queue = world
+                        .scheduled_server_functions
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
                     if words.get(4) == Some(&"replace") {
-                        player
-                            .scheduled_functions
-                            .retain(|(_, existing)| existing != id);
+                        queue.retain(|(_, existing)| existing != id);
                     }
-                    player
-                        .scheduled_functions
-                        .push((player.server_tick.wrapping_add(ticks), id.to_string()));
+                    queue.push((due, id.to_string()));
+                    drop(queue);
                     send_system_chat(writer, &format!("Scheduled function {id} in {ticks} ticks"))?;
                 } else {
                     send_system_chat(writer, "Unknown or incomplete command: /schedule")?;
                 }
             } else if words.get(1) == Some(&"clear") && words.len() >= 3 {
                 let id = words[2];
-                let before = player.scheduled_functions.len();
-                player
-                    .scheduled_functions
-                    .retain(|(_, existing)| existing != id);
-                let cleared = before - player.scheduled_functions.len();
+                let cleared = match world {
+                    Some(world) => {
+                        let mut queue = world
+                            .scheduled_server_functions
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let before = queue.len();
+                        queue.retain(|(_, existing)| existing != id);
+                        before - queue.len()
+                    }
+                    None => 0,
+                };
                 send_system_chat(writer, &format!("Cleared {cleared} scheduled functions"))?;
             } else {
                 send_system_chat(writer, "Unknown or incomplete command: /schedule")?;
@@ -58521,22 +58761,6 @@ fn advance_player_mining(
     if let Some(health) = player.health_state.as_mut() {
         health.tick_hurt_cooldown();
     }
-    // Due /schedule functions run as this player.
-    let due: Vec<String> = {
-        let mut due = Vec::new();
-        player.scheduled_functions.retain(|(at, id)| {
-            if player.server_tick >= *at {
-                due.push(id.clone());
-                false
-            } else {
-                true
-            }
-        });
-        due
-    };
-    for id in due {
-        handle_chat_command(writer, &format!("function {id}"), player, Some(world))?;
-    }
     send_pending_block_updates(writer, player, world)?;
     Ok(())
 }
@@ -60179,6 +60403,59 @@ mod tests {
         ));
         drop(writer);
         assert!(client.recv().is_err());
+    }
+
+    #[test]
+    fn datapack_function_tags_resolve_nested_replace_and_override() {
+        let root = test_world_root();
+        let write = |relative: &str, text: &str| {
+            let file = root.join(relative);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        // Pack a defines tick -> [a:one, #a:more]; a:more -> [a:two,
+        // {id: a:three}]. Pack b appends a:four to tick and
+        // overrides a:one's body.
+        write(
+            "datapacks/a/data/minecraft/tags/function/tick.json",
+            r##"{"values":["a:one","#a:more"]}"##,
+        );
+        write(
+            "datapacks/a/data/a/tags/function/more.json",
+            r#"{"values":["a:two",{"id":"a:three","required":false}]}"#,
+        );
+        write("datapacks/a/data/a/function/one.mcfunction", "say a\n");
+        write("datapacks/b/data/a/function/one.mcfunction", "say b\n");
+        write(
+            "datapacks/b/data/minecraft/tags/function/tick.json",
+            r#"{"values":["a:four"]}"#,
+        );
+        assert_eq!(
+            expand_function_id(&root, "#minecraft:tick"),
+            Some(vec![
+                "a:one".to_owned(),
+                "a:two".to_owned(),
+                "a:three".to_owned(),
+                "a:four".to_owned()
+            ])
+        );
+        assert_eq!(
+            read_datapack_function(&root, "a:one"),
+            Some(vec!["say b".to_owned()]),
+            "later pack overrides the function body"
+        );
+        assert_eq!(expand_function_id(&root, "a:missing"), None);
+        assert_eq!(expand_function_id(&root, "#a:missing"), None);
+        // replace:true discards earlier packs' values.
+        write(
+            "datapacks/c/data/minecraft/tags/function/tick.json",
+            r#"{"replace":true,"values":["a:only"]}"#,
+        );
+        assert_eq!(
+            expand_function_id(&root, "#minecraft:tick"),
+            Some(vec!["a:only".to_owned()])
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn test_world_root() -> std::path::PathBuf {
@@ -63102,6 +63379,7 @@ mod tests {
             pending_hero: Mutex::new(Vec::new()),
             pending_breath: Mutex::new(Vec::new()),
             omen_positions: Mutex::new(HashMap::new()),
+            scheduled_server_functions: Mutex::new(Vec::new()),
         };
         PlayServer::tick_shared_world(&world, false)
             .expect("advance global and daylight clocks once through the server owner");

@@ -8978,6 +8978,49 @@ impl PlayServer {
                         }
                     }
                 }
+                if mob.kind == "minecraft:dolphin" {
+                    // TryFindLiquidGoal (priority 0): a dolphin
+                    // stranded on land tries ten random cells within
+                    // 10 blocks (and 2 up to 5 down) for water and
+                    // heads for the first hit. The wanted cell rides
+                    // in the lava_target state slot.
+                    if mob.in_water {
+                        if mob.lava_target.is_some() {
+                            world.mob_entities.set_lava(mob.id, None, 0);
+                        }
+                    } else if mob.on_ground && mob.lava_target.is_none() {
+                        let resident = runtime
+                            .dimension("minecraft:overworld")
+                            .expect("the PLAY Overworld is registered")
+                            .resident();
+                        let mut roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                            ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                        let mut next = move || {
+                            roll ^= roll << 13;
+                            roll ^= roll >> 7;
+                            roll ^= roll << 17;
+                            roll
+                        };
+                        for _ in 0..10 {
+                            let cell = [
+                                feet.x + (next() % 20) as i32 - 10,
+                                feet.y + 2 - (next() % 8) as i32,
+                                feet.z + (next() % 20) as i32 - 10,
+                            ];
+                            let pos = BlockPos::new(cell[0], cell[1], cell[2]);
+                            if resident.level().is_loaded(pos)
+                                && world
+                                    .resources
+                                    .registry
+                                    .state(resident.level().block_state(pos))
+                                    .is_some_and(|state| state.name == "minecraft:water")
+                            {
+                                world.mob_entities.set_lava(mob.id, Some(cell), 0);
+                                break;
+                            }
+                        }
+                    }
+                }
                 if mob.kind == "minecraft:fox" && !mob.sleeping {
                     // FoxSearchForItemsGoal (priority 11) pickup and
                     // Fox.aiStep eating: a fox takes a dropped item it
@@ -13383,6 +13426,34 @@ impl PlayServer {
                             vertical_velocity: None,
                             jump_velocity: None,
                             yaw: mob.yaw,
+                        });
+                    }
+                    // TryFindLiquidGoal (priority 0): flop toward
+                    // the wanted water cell at speed modifier 1.0.
+                    if mob.kind == "minecraft:dolphin"
+                        && !mob.in_water
+                        && let Some(cell) = mob.lava_target
+                    {
+                        let dx = f64::from(cell[0]) + 0.5 - mob.position[0];
+                        let dz = f64::from(cell[2]) + 0.5 - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        let yaw = (-dx).atan2(dz).to_degrees() as f32;
+                        if horizontal < 0.6 {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw,
+                            });
+                        }
+                        let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                            .unwrap_or(0.3)
+                            / 2.0;
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                            vertical_velocity: None,
+                            jump_velocity: mob.on_ground.then_some(0.42),
+                            yaw,
                         });
                     }
                     // StriderGoToLavaGoal (priority 4): walk to the

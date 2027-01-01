@@ -222,6 +222,29 @@ impl<'registry> ResidentDimension<'registry> {
         behaviours.set_block(&mut self.level, &mut self.ticks, pos, state, flags)
     }
 
+    /// `/place feature <id>`: `ConfiguredFeature.place` on this dimension's
+    /// paired level/tick owners. `None` when the feature is unknown or the
+    /// live feature bundle is unavailable.
+    pub fn place_feature(
+        &mut self,
+        behaviours: &Behaviours,
+        name: &str,
+        pos: BlockPos,
+    ) -> Option<bool> {
+        behaviours.place_feature(&mut self.level, &mut self.ticks, name, pos)
+    }
+
+    /// `/place feature {inline}`: the inline value decoded by the feature
+    /// codec, then placed as a named feature is.
+    pub fn place_inline_feature(
+        &mut self,
+        behaviours: &Behaviours,
+        json: &str,
+        pos: BlockPos,
+    ) -> Option<bool> {
+        behaviours.place_inline_feature(&mut self.level, &mut self.ticks, json, pos)
+    }
+
     /// `CopperChestBlock.getFromCopperBlock` through the paired owners:
     /// the copper chest a copper block becomes under a copper golem.
     pub fn copper_chest_from_block(

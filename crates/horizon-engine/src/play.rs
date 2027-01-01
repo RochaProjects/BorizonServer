@@ -7798,9 +7798,14 @@ impl PlayServer {
                 }
             }
             "place" => {
-                // Console /place template ...; feature/structure/
+                // Console /place template|feature ...; structure and
                 // jigsaw placement is not modelled yet.
-                if args.get(1).copied() == Some("template") {
+                if args.get(1).copied() == Some("feature") {
+                    match place_feature_command(world, &args, world.spawn) {
+                        Ok(message) => message,
+                        Err(error) => error,
+                    }
+                } else if args.get(1).copied() == Some("template") {
                     match place_template_args(&args, world.spawn) {
                         Some((id, pos, rotation, mirror, integrity, seed)) => {
                             match place_template(
@@ -7817,7 +7822,7 @@ impl PlayServer {
                         None => "Unknown or incomplete command: /place".to_string(),
                     }
                 } else {
-                    "Feature placement is not available yet".to_string()
+                    "Structure and jigsaw placement is not available yet".to_string()
                 }
             }
             _ => format!("Unknown command: {line}"),
@@ -32078,6 +32083,116 @@ fn place_template_args(
     Some((id, pos, rotation, mirror, integrity, seed))
 }
 
+/// Vanilla `/place feature <feature> [pos]` (PlaceCommand.placeFeature),
+/// shared by the in-game command and the panel console. The feature is a
+/// configured-feature id or an inline SNBT value (`ResourceOrHolderArgument`),
+/// decoded through the same feature codec; `pos` defaults to `origin`.
+/// Feedback mirrors the reference: `Placed "<id>" at x, y, z` named,
+/// `Placed feature at x, y, z` inline, `Failed to place feature` when the
+/// feature does not place. Approximations: an unknown id and a malformed
+/// inline value also answer the plain failure (vanilla rejects both at
+/// parse time), and the 3x3-chunk `checkLoaded` reads the resident level.
+fn place_feature_command(
+    world: &PreparedPlayWorld,
+    args: &[&str],
+    origin: [f64; 3],
+) -> Result<String, String> {
+    // args[0] = "place", args[1] = "feature", args[2..] = feature [pos].
+    let Some(first) = args.get(2) else {
+        return Ok("Unknown or incomplete command: /place".to_string());
+    };
+    let default_pos = [
+        origin[0].floor() as i32,
+        origin[1].floor() as i32,
+        origin[2].floor() as i32,
+    ];
+    let parse_pos = |tokens: &[&str]| -> Option<[i32; 3]> {
+        if tokens.is_empty() {
+            return Some(default_pos);
+        }
+        if tokens.len() != 3 {
+            return None;
+        }
+        let coords = parse_block_coords(tokens, origin)?;
+        Some([coords[0], coords[1], coords[2]])
+    };
+    enum Feature {
+        Named(String),
+        Inline(String),
+    }
+    let (feature, pos) = if first.starts_with('{') {
+        // The inline value may contain spaces: SNBT parsing says where it
+        // ends and the optional position begins.
+        let joined = args[2..].join(" ");
+        let Ok((tag, used)) = horizon_world::nbt::parse_snbt(&joined) else {
+            return Ok("Failed to place feature".to_string());
+        };
+        let rest: Vec<&str> = joined[used..].split_whitespace().collect();
+        let Some(pos) = parse_pos(&rest) else {
+            return Ok("Unknown or incomplete command: /place".to_string());
+        };
+        let json = horizon_world::chat_component::tag_to_json(&tag).to_string();
+        (Feature::Inline(json), pos)
+    } else {
+        let Some(pos) = parse_pos(&args[3..]) else {
+            return Ok("Unknown or incomplete command: /place".to_string());
+        };
+        let name = if first.contains(':') {
+            (*first).to_string()
+        } else {
+            format!("minecraft:{first}")
+        };
+        (Feature::Named(name), pos)
+    };
+    let at = BlockPos::new(pos[0], pos[1], pos[2]);
+    let (placed, changes, events) = {
+        let mut runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut placed = None;
+        if let Some(dimension) = runtime.dimension_mut("minecraft:overworld") {
+            let resident = dimension.resident_mut();
+            // PlaceCommand.checkLoaded: the 3x3 chunks around the position.
+            let (cx, cz) = (pos[0] >> 4, pos[2] >> 4);
+            let loaded = (cx - 1..=cx + 1).all(|x| {
+                (cz - 1..=cz + 1).all(|z| {
+                    resident
+                        .level()
+                        .is_loaded(BlockPos::new(x << 4, pos[1], z << 4))
+                })
+            });
+            if !loaded {
+                return Ok("That position is not loaded".to_string());
+            }
+            placed = match &feature {
+                Feature::Named(name) => {
+                    resident.place_feature(&world.resources.behaviours, name, at)
+                }
+                Feature::Inline(json) => {
+                    resident.place_inline_feature(&world.resources.behaviours, json, at)
+                }
+            };
+        }
+        (
+            placed,
+            runtime.take_block_changes(),
+            runtime.take_level_events(),
+        )
+    };
+    world.publish_block_changes(changes)?;
+    world.publish_level_events(events)?;
+    Ok(match (feature, placed) {
+        (Feature::Named(name), Some(true)) => {
+            format!("Placed \"{name}\" at {}, {}, {}", pos[0], pos[1], pos[2])
+        }
+        (Feature::Inline(_), Some(true)) => {
+            format!("Placed feature at {}, {}, {}", pos[0], pos[1], pos[2])
+        }
+        _ => "Failed to place feature".to_string(),
+    })
+}
+
 /// Shared `/fill` body for the in-game command and the panel console.
 /// `coords` is from(3) + to(3), already volume-capped by the caller.
 /// Returns the vanilla changed count.
@@ -38512,10 +38627,15 @@ fn handle_chat_command(
         }
         "place" => {
             // Vanilla /place feature|structure|template|jigsaw:
-            // template placement is modelled; the generated forms
-            // are not yet, and say so plainly.
+            // template and feature placement are modelled; structure
+            // and jigsaw are not yet, and say so plainly.
             if permission < 2 {
                 "You do not have permission to use this command".to_string()
+            } else if args.get(1).copied() == Some("feature") {
+                match world {
+                    Some(world) => place_feature_command(world, &args, player.position)?,
+                    None => "Unknown or incomplete command: /place".to_string(),
+                }
             } else if args.get(1).copied() == Some("template") {
                 match (world, place_template_args(&args, player.position)) {
                     (Some(world), Some((id, pos, rotation, mirror, integrity, seed))) => {
@@ -38531,7 +38651,7 @@ fn handle_chat_command(
                     _ => "Unknown or incomplete command: /place".to_string(),
                 }
             } else {
-                "Feature placement is not available yet".to_string()
+                "Structure and jigsaw placement is not available yet".to_string()
             }
         }
         "say" => {

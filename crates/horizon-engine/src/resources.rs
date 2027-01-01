@@ -12,7 +12,7 @@ use horizon_world::{
     nbt::{self, Limits},
     registry::BlockRegistry,
     suffocation::{SuffocationDefinition, SuffocationRegistry},
-    worldgen::generator::GeneratorData,
+    worldgen::{generator::GeneratorData, live::LiveFeatures},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -535,6 +535,21 @@ pub(crate) fn load(root: &Path) -> Result<ServerResources, String> {
             ))
         })?;
     crate::status::boot_phase("resources: behaviours+worldgen+loot (parallel)");
+    // Live configured/placed features for block behaviour (sapling and
+    // fungus growth, bone meal) and `/place feature`: decoded lazily by
+    // name from the same worldgen bundle, as the reference installs them.
+    // A bundle without feature resources leaves them unavailable instead
+    // of failing the boot.
+    match LiveFeatures::new(&worldgen) {
+        Ok(Some(features)) => {
+            behaviours.set_live_features(Arc::new(features));
+        }
+        Ok(None) => {}
+        Err(error) => {
+            return Err(format!("load live features: {error}"));
+        }
+    }
+    crate::status::boot_phase("resources: live features");
     let movement_path = root.join("movement-properties.nbt");
     let movement_bytes = fs::read(&movement_path)
         .map_err(|error| format!("read {}: {error}", movement_path.display()))?;

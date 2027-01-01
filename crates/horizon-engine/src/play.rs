@@ -2607,6 +2607,9 @@ struct BroadcastedPlayer {
     sleeping: bool,
     experience_level: i32,
     experience_total: i32,
+    /// Done advancement criteria by advancement id, for the
+    /// `advancements=` selector argument.
+    advancements_done: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// Monotonic hurt sequence standing in for vanilla's
@@ -20806,6 +20809,7 @@ impl PreparedPlayWorld {
             sleeping: false,
             experience_level,
             experience_total,
+            advancements_done: advancements_done.clone(),
         });
         let player_name = configured.profile.name.clone();
         let left_name = player_name.clone();
@@ -30251,6 +30255,15 @@ struct Selector {
     /// command runs (the substitution is internal, but the argument
     /// is accepted wherever selectors parse).
     uuid_filter: Option<u128>,
+    /// `advancements={id=true,id2={crit=false}}`: per advancement,
+    /// either the done flag or per-criterion done flags.
+    advancements: Vec<(String, AdvancementWant)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum AdvancementWant {
+    Done(bool),
+    Criteria(Vec<(String, bool)>),
 }
 
 /// `UUID.toString` form, for scoreboard owners and the internal
@@ -30291,6 +30304,115 @@ fn parse_float_range(value: &str) -> Option<(Option<f32>, Option<f32>)> {
     }
 }
 
+/// Pull a `key={...}` argument (balanced braces, quoted strings
+/// respected) out of a selector body, returning its inner content
+/// and the body with the argument removed.
+fn extract_braced_arg(raw: &str, key: &str) -> Option<(String, String)> {
+    let start = raw.find(key)?;
+    let open = start + key.len();
+    if !raw[open..].starts_with('{') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (offset, ch) in raw[open..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '{' if !quoted => depth += 1,
+            '}' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    let end = open + offset;
+                    let content = raw[open + 1..end].to_string();
+                    let rest = format!("{}{}", &raw[..start], &raw[end + 1..]);
+                    return Some((content, rest.trim_matches(',').to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `advancements=` body: `id=true`, `id=false` or
+/// `id={criterion=true,...}` entries separated by commas.
+fn parse_advancements_arg(content: &str) -> Option<Vec<(String, AdvancementWant)>> {
+    let mut out = Vec::new();
+    let mut rest = content.trim();
+    while !rest.is_empty() {
+        let (id, after) = rest.split_once('=')?;
+        let id = id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let id = if id.contains(':') {
+            id.to_string()
+        } else {
+            format!("minecraft:{id}")
+        };
+        let after = after.trim_start();
+        if let Some(braced) = after.strip_prefix('{') {
+            let end = braced.find('}')?;
+            let mut criteria = Vec::new();
+            for entry in braced[..end].split(',').filter(|e| !e.trim().is_empty()) {
+                let (name, value) = entry.split_once('=')?;
+                criteria.push((name.trim().to_string(), value.trim().parse::<bool>().ok()?));
+            }
+            out.push((id, AdvancementWant::Criteria(criteria)));
+            rest = braced[end + 1..].trim_start_matches(',').trim_start();
+        } else {
+            let (value, tail) = match after.split_once(',') {
+                Some((value, tail)) => (value, tail),
+                None => (after, ""),
+            };
+            out.push((
+                id,
+                AdvancementWant::Done(value.trim().parse::<bool>().ok()?),
+            ));
+            rest = tail.trim_start();
+        }
+    }
+    Some(out)
+}
+
+/// Whether a player's done criteria satisfy one `advancements=`
+/// entry. Done means every requirement group (AND of ORs in the
+/// definition) has a done criterion; an unknown advancement is
+/// never done and has no done criteria.
+fn advancement_want_matches(
+    want: &AdvancementWant,
+    done_criteria: &[String],
+    requirements: Option<&serde_json::Value>,
+) -> bool {
+    match want {
+        AdvancementWant::Done(want_done) => {
+            let done = requirements
+                .and_then(|value| value.as_array())
+                .is_some_and(|groups| {
+                    !groups.is_empty()
+                        && groups.iter().all(|group| {
+                            group.as_array().is_some_and(|names| {
+                                names.iter().any(|name| {
+                                    name.as_str()
+                                        .is_some_and(|name| done_criteria.iter().any(|d| d == name))
+                                })
+                            })
+                        })
+                });
+            done == *want_done
+        }
+        AdvancementWant::Criteria(criteria) => criteria
+            .iter()
+            .all(|(name, want_done)| done_criteria.iter().any(|done| done == name) == *want_done),
+    }
+}
+
 fn parse_selector(arg: &str) -> Option<Selector> {
     let rest = arg.strip_prefix('@')?;
     let mut chars = rest.chars();
@@ -30327,6 +30449,7 @@ fn parse_selector(arg: &str) -> Option<Selector> {
         x_rotation: (None, None),
         y_rotation: (None, None),
         uuid_filter: None,
+        advancements: Vec::new(),
     };
     if tail.is_empty() {
         return Some(selector);
@@ -30334,6 +30457,14 @@ fn parse_selector(arg: &str) -> Option<Selector> {
     let inner_owned;
     let inner = {
         let raw = tail.strip_prefix('[')?.strip_suffix(']')?;
+        let raw_owned;
+        let raw = if let Some((content, rest)) = extract_braced_arg(raw, "advancements=") {
+            selector.advancements = parse_advancements_arg(&content)?;
+            raw_owned = rest;
+            raw_owned.as_str()
+        } else {
+            raw
+        };
         if let Some(start) = raw.find("scores={") {
             let rest = &raw[start + "scores={".len()..];
             let end = rest.find('}')?;
@@ -30557,7 +30688,9 @@ fn resolve_mob_selector(
     let Some(selector) = parse_selector(arg) else {
         return Vec::new();
     };
-    if !matches!(selector.base, 'e' | 'n') {
+    if !matches!(selector.base, 'e' | 'n') || !selector.advancements.is_empty() {
+        // Only players have advancements; a mob never matches
+        // `advancements=`.
         return Vec::new();
     }
     let center = [
@@ -30565,6 +30698,13 @@ fn resolve_mob_selector(
         selector.center[1].unwrap_or(executor_position[1]),
         selector.center[2].unwrap_or(executor_position[2]),
     ];
+    let teams = selector.team_filter.as_ref().map(|_| {
+        world
+            .teams
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    });
     let mut mobs: Vec<_> = world
         .mob_entities
         .all()
@@ -30580,6 +30720,16 @@ fn resolve_mob_selector(
                 })
                 && selector.tag_filter.as_deref().is_none_or(|tag| {
                     mob.tags.iter().any(|held| held == tag) != selector.tag_negated
+                })
+                && selector.team_filter.as_deref().is_none_or(|team| {
+                    let uuid = format_uuid(mob.uuid);
+                    let mut names: Vec<&str> = vec![&uuid];
+                    if let Some(name) = &mob.custom_name {
+                        names.push(name);
+                    }
+                    teams.as_ref().is_some_and(|teams| {
+                        team_filter_matches(teams, team, selector.team_negated, &names)
+                    })
                 })
         })
         .filter(|mob| {
@@ -30652,6 +30802,7 @@ fn resolve_aux_selector(
     };
     if !matches!(selector.base, 'e' | 'n')
         || (selector.name_filter.is_some() && !selector.name_negated)
+        || !selector.advancements.is_empty()
     {
         return Vec::new();
     }
@@ -30735,6 +30886,14 @@ fn resolve_aux_selector(
                             .is_some_and(|held| held.iter().any(|t| t == tag))
                     }) != selector.tag_negated
                 })
+                && selector.team_filter.as_deref().is_none_or(|team| {
+                    let uuid = format_uuid(*uuid);
+                    let teams = world
+                        .teams
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    team_filter_matches(&teams, team, selector.team_negated, &[&uuid])
+                })
                 && {
                     let distance = (0..3)
                         .map(|axis| (position[axis] - center[axis]).powi(2))
@@ -30792,6 +30951,33 @@ fn remove_aux_entity(world: &PreparedPlayWorld, entity: &AuxEntityRef) -> bool {
         AuxEntityKind::Frame => world.frame_entities.remove(entity.id).is_some(),
         AuxEntityKind::Painting => world.painting_entities.remove(entity.id).is_some(),
     }
+}
+
+/// Vanilla `team=` matching: empty selects the teamless, a name
+/// selects its members, `!` negates either. Members are scoreboard
+/// names (player name, or a mob's UUID/custom name).
+fn team_filter_matches(
+    teams: &std::collections::HashMap<String, TeamState>,
+    team: &str,
+    negated: bool,
+    member_names: &[&str],
+) -> bool {
+    let matches = if team.is_empty() {
+        !teams.values().any(|state| {
+            state
+                .members
+                .iter()
+                .any(|m| member_names.contains(&m.as_str()))
+        })
+    } else {
+        teams.get(team).is_some_and(|state| {
+            state
+                .members
+                .iter()
+                .any(|m| member_names.contains(&m.as_str()))
+        })
+    };
+    matches != negated
 }
 
 fn resolve_player_selector(
@@ -30857,16 +31043,24 @@ fn resolve_player_selector(
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         candidates.retain(|candidate| {
-            let on_team = if team.is_empty() {
-                teams
-                    .values()
-                    .any(|state| state.members.contains(&candidate.name))
-            } else {
-                teams
-                    .get(team)
-                    .is_some_and(|state| state.members.contains(&candidate.name))
-            };
-            on_team != selector.team_negated
+            team_filter_matches(&teams, team, selector.team_negated, &[&candidate.name])
+        });
+    }
+    if !selector.advancements.is_empty() {
+        let definitions = world.resources.loot.advancements();
+        candidates.retain(|candidate| {
+            selector.advancements.iter().all(|(id, want)| {
+                let done = candidate
+                    .advancements_done
+                    .get(id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let requirements = definitions
+                    .iter()
+                    .find(|(candidate_id, _)| candidate_id == id)
+                    .map(|(_, value)| &value["requirements"]);
+                advancement_want_matches(want, done, requirements)
+            })
         });
     }
     if !selector.scores.is_empty() {
@@ -58275,6 +58469,7 @@ fn publish_player_state(player: &PlayerSession, world: &PreparedPlayWorld) {
         entry.sleeping = player.sleeping;
         entry.experience_level = player.experience_level;
         entry.experience_total = player.experience_total;
+        entry.advancements_done = player.advancements_done.clone();
     }
     // If the entry was removed by finish_player_session racing with a final
     // tick, do not re-insert a stale snapshot.
@@ -63073,6 +63268,17 @@ mod tests {
         assert!(negations.gamemode_negated && negations.name_negated && negations.team_negated);
         let teamless = parse_selector("@a[team=]").expect("teamless selector");
         assert_eq!(teamless.team_filter.as_deref(), Some(""));
+        let adv = parse_selector(
+            "@a[advancements={minecraft:story/root=true,minecraft:story/mine_stone={mine_stone=false}},team=]",
+        )
+        .expect("advancements selector");
+        assert_eq!(adv.advancements.len(), 2);
+        assert_eq!(adv.team_filter.as_deref(), Some(""));
+        assert!(matches!(adv.advancements[0].1, AdvancementWant::Done(true)));
+        assert!(matches!(
+            adv.advancements[1].1,
+            AdvancementWant::Criteria(_)
+        ));
         assert!(parse_selector("@x").is_none());
         assert!(parse_selector("@a[foo=bar]").is_none());
         assert!(parse_selector("Steve").is_none());
@@ -64260,6 +64466,7 @@ mod tests {
             sleeping: false,
             experience_level: 0,
             experience_total: 0,
+            advancements_done: Default::default(),
         };
         let mob = [0.5, 64.0, 0.5];
         // Player due south (+z): yaw 0. Due east (+x): yaw -90.
@@ -64302,6 +64509,7 @@ mod tests {
             sleeping: false,
             experience_level: 0,
             experience_total: 0,
+            advancements_done: Default::default(),
         };
         assert_eq!(visibility_percent(&player), 1.0);
         player.pose = PlayerPose::Crouching;
@@ -66392,6 +66600,7 @@ mod tests {
             sleeping: false,
             experience_level: 0,
             experience_total: 0,
+            advancements_done: Default::default(),
         });
         world
             .set_player_chunk(drop_viewer.entity_id, ChunkPos::new(0, 0))
@@ -66478,6 +66687,7 @@ mod tests {
             sleeping: false,
             experience_level: 0,
             experience_total: 0,
+            advancements_done: Default::default(),
         });
         let far_id = world
             .mob_entities
@@ -66531,6 +66741,7 @@ mod tests {
             sleeping: false,
             experience_level: 0,
             experience_total: 0,
+            advancements_done: Default::default(),
         });
         world
             .set_player_chunk(drop_viewer.entity_id, ChunkPos::new(0, 0))

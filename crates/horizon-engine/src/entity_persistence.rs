@@ -1757,6 +1757,15 @@ mod tests {
             fox_faceplanted_until: 0,
             fox_crouch_since: 0,
             fox_perch_until: 0,
+            berry_target: None,
+            berry_next_search: 0,
+            berry_reached_since: 0,
+            fox_took_item_at: 0,
+            egg_target: None,
+            egg_next_search: 0,
+            egg_reached_since: 0,
+            lava_target: None,
+            lava_next_search: 0,
             tags: vec!["marked".to_owned()],
         };
         let saved = encode_mob(&mob, Some(&raw), &nbt);

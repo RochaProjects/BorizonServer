@@ -2144,6 +2144,9 @@ pub(crate) struct MobEntity {
     pub(crate) fox_pouncing: bool,
     pub(crate) fox_faceplanted_until: u64,
     pub(crate) fox_crouch_since: u64,
+    /// Fox `PerchAndSearchGoal` window end (age tick); sitting flag
+    /// bit 1 while it runs. Runtime only.
+    pub(crate) fox_perch_until: u64,
     /// Vanilla entity tags (`/tag`, saved as the `Tags` list).
     pub(crate) tags: Vec<String>,
 }
@@ -2477,6 +2480,7 @@ impl MobEntityStore {
                 fox_pouncing: false,
                 fox_faceplanted_until: 0,
                 fox_crouch_since: 0,
+                fox_perch_until: 0,
                 tags: Vec::new(),
                 eat_until: 0,
                 offer_until: 0,
@@ -2682,6 +2686,7 @@ impl MobEntityStore {
                 fox_pouncing: false,
                 fox_faceplanted_until: 0,
                 fox_crouch_since: 0,
+                fox_perch_until: 0,
                 tags: Vec::new(),
                 eat_until: 0,
                 offer_until: 0,
@@ -3967,6 +3972,13 @@ impl MobEntityStore {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.school_followers = (mob.school_followers + delta).max(0);
+        }
+    }
+
+    pub(crate) fn set_fox_perch(&self, id: i32, until: u64) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.fox_perch_until = until;
         }
     }
 

@@ -1756,6 +1756,7 @@ mod tests {
             fox_pouncing: false,
             fox_faceplanted_until: 0,
             fox_crouch_since: 0,
+            fox_perch_until: 0,
             tags: vec!["marked".to_owned()],
         };
         let saved = encode_mob(&mob, Some(&raw), &nbt);

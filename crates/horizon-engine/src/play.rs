@@ -12728,6 +12728,40 @@ impl PlayServer {
                             yaw: mob.yaw,
                         });
                     }
+                    // Fox.PerchAndSearchGoal (priority 13): now and
+                    // then (2% a tick) an idle fox sits and looks
+                    // around for 2-4 looks of 80-100 ticks.
+                    if mob.kind == "minecraft:fox"
+                        && !mob.sleeping
+                        && mob.prey_target.is_none()
+                        && !mob.fox_crouching
+                        && !mob.fox_pouncing
+                        && mob.age_ticks >= mob.frightened_until
+                    {
+                        if mob.age_ticks >= mob.fox_perch_until {
+                            let roll = (mob.uuid as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                                ^ mob.age_ticks.wrapping_mul(0xbf58476d1ce4e5b9);
+                            if roll % 50 == 0 {
+                                let looks = 2 + roll / 50 % 3;
+                                let look_ticks = 80 + roll / 150 % 20;
+                                world
+                                    .mob_entities
+                                    .set_fox_perch(mob.id, mob.age_ticks + looks * look_ticks);
+                            }
+                        }
+                        if mob.age_ticks < mob.fox_perch_until {
+                            let segment = (mob.fox_perch_until - mob.age_ticks) / 90;
+                            let yaw = ((mob.uuid as u64).wrapping_add(segment.wrapping_mul(137))
+                                % 360) as f32
+                                - 180.0;
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw,
+                            });
+                        }
+                    }
                     // Cat goals (tamed, not ordered to sit):
                     // RelaxOnOwner (3) beside a sleeping owner,
                     // LieOnBlock (5) on beds/furnaces, SitOnBlock (7)
@@ -60291,10 +60325,15 @@ fn send_mob_metadata(
                 EntityDataValue::Int(i32::from(mob.fox_variant)),
             ));
         }
-        // Fox.DATA_FLAGS_ID (19): crouching 4, interested 8,
-        // pouncing 16, sleeping 32, faceplanted 64, defending 128.
+        // Fox.DATA_FLAGS_ID (19): sitting 1, crouching 4,
+        // interested 8, pouncing 16, sleeping 32, faceplanted 64,
+        // defending 128.
         let flags = |m: &MobEntity| {
-            (if m.fox_crouching { 4 | 8 } else { 0 })
+            (if m.age_ticks < m.fox_perch_until {
+                1
+            } else {
+                0
+            }) | (if m.fox_crouching { 4 | 8 } else { 0 })
                 | (if m.fox_pouncing { 16 } else { 0 })
                 | (if m.sleeping { 32 } else { 0 })
                 | (if m.age_ticks < m.fox_faceplanted_until {

@@ -13499,6 +13499,56 @@ impl PlayServer {
                             yaw: mob.yaw,
                         });
                     }
+                    // BreathAirGoal (priority 0): a dolphin whose
+                    // air supply runs low (under 140) swims up to
+                    // the nearest air column.
+                    if mob.kind == "minecraft:dolphin" && mob.in_water && mob.air < 140 {
+                        let feet = BlockPos::new(
+                            mob.position[0].floor() as i32,
+                            mob.position[1].floor() as i32,
+                            mob.position[2].floor() as i32,
+                        );
+                        let mut target = [mob.position[0], mob.position[2]];
+                        'columns: for (dx, dz) in [(0, 0), (0, -1), (1, 0), (0, 1), (-1, 0)] {
+                            for yy in feet.y..=feet.y + 8 {
+                                let pos = BlockPos::new(feet.x + dx, yy, feet.z + dz);
+                                if resident.level().is_loaded(pos)
+                                    && world
+                                        .resources
+                                        .registry
+                                        .state(resident.level().block_state(pos))
+                                        .is_some_and(|state| {
+                                            matches!(
+                                                state.name.as_str(),
+                                                "minecraft:air" | "minecraft:cave_air"
+                                            )
+                                        })
+                                {
+                                    target = [
+                                        f64::from(feet.x + dx) + 0.5,
+                                        f64::from(feet.z + dz) + 0.5,
+                                    ];
+                                    break 'columns;
+                                }
+                            }
+                        }
+                        let dx = target[0] - mob.position[0];
+                        let dz = target[1] - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                            .unwrap_or(0.3)
+                            / 2.0;
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: if horizontal > 0.1 {
+                                [dx / horizontal * speed, dz / horizontal * speed]
+                            } else {
+                                [0.0, 0.0]
+                            },
+                            vertical_velocity: Some(0.12),
+                            jump_velocity: None,
+                            yaw: mob.yaw,
+                        });
+                    }
                     // TryFindLiquidGoal (priority 0): flop toward
                     // the wanted water cell at speed modifier 1.0.
                     if mob.kind == "minecraft:dolphin"
@@ -18232,7 +18282,6 @@ impl PlayServer {
                     | "minecraft:salmon"
                     | "minecraft:pufferfish"
                     | "minecraft:tropical_fish"
-                    | "minecraft:dolphin"
                     | "minecraft:squid"
                     | "minecraft:glow_squid"
                     | "minecraft:axolotl"
@@ -18259,9 +18308,14 @@ impl PlayServer {
                         .index(),
                     1 | 2
                 );
-            if world.mob_entities.tick_air(
+            if world.mob_entities.tick_air_max(
                 mob.id,
                 head_in_water && mob.age_ticks >= mob.water_breathing_until,
+                if mob.kind == "minecraft:dolphin" {
+                    4800
+                } else {
+                    300
+                },
             ) && let Some(outcome) = world.mob_entities.hurt(mob.id, 2.0, [0.0; 3])
             {
                 world.publish_entity_status(

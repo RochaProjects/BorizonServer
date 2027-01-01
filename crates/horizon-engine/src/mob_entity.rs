@@ -2410,7 +2410,11 @@ impl MobEntityStore {
                 leashed_to: None,
                 baby: false,
                 in_water: false,
-                air: 300,
+                air: if definition.kind == "minecraft:dolphin" {
+                    4800
+                } else {
+                    300
+                },
                 fall_distance: 0.0,
                 sheared: false,
                 owner: None,
@@ -3216,6 +3220,25 @@ impl MobEntityStore {
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.in_water = in_water;
         }
+    }
+
+    /// Tick air supply against a kind's maximum (dolphin 4800);
+    /// returns true when drowning damage is due.
+    pub(crate) fn tick_air_max(&self, id: i32, head_in_water: bool, max_air: i32) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return false;
+        };
+        if head_in_water {
+            mob.air -= 1;
+            if mob.air <= -20 {
+                mob.air = 0;
+                return true;
+            }
+        } else {
+            mob.air = max_air;
+        }
+        false
     }
 
     /// Tick air supply; returns true when drowning damage is due.

@@ -6413,7 +6413,7 @@ impl PlayServer {
                 if args.len() >= 3 {
                     let raw = args[2..].join(" ");
                     let component = serde_json::from_str::<serde_json::Value>(&raw)
-                        .map(|value| text_component_tag(&value))
+                        .map(|value| text_component_tag_resolved(&value, Some(world), None))
                         .unwrap_or_else(|_| horizon_world::nbt::Tag::String(raw.as_str().into()));
                     let targets: Vec<BroadcastedPlayer> = match args[1] {
                         "@a" | "@p" | "@r" => world.player_broadcast.all(),
@@ -30963,12 +30963,71 @@ fn format_snbt(tag: &horizon_world::nbt::Tag) -> String {
 /// The numeric result a command reports to `execute store result`
 /// for the query commands modelled so far; other completed commands
 /// report 1 (their success count approximation).
+/// Plain text of a component JSON value (text + extra), for
+/// selector separators.
+fn component_plain_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(items) => items.iter().map(component_plain_text).collect(),
+        serde_json::Value::Object(map) => {
+            let mut out = map
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            if let Some(extra) = map.get("extra").and_then(|v| v.as_array()) {
+                out.extend(extra.iter().map(component_plain_text));
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+/// Generic JSON to NBT for click/hover event payloads.
+fn json_value_tag(value: &serde_json::Value) -> horizon_world::nbt::Tag {
+    use horizon_world::nbt::{Compound, JavaString, Tag};
+    match value {
+        serde_json::Value::Null => Tag::String("".into()),
+        serde_json::Value::Bool(flag) => Tag::Byte(i8::from(*flag)),
+        serde_json::Value::Number(number) => match number.as_i64() {
+            Some(int) => Tag::Int(int as i32),
+            None => Tag::Double(number.as_f64().unwrap_or(0.0).to_bits()),
+        },
+        serde_json::Value::String(text) => Tag::String(JavaString::from(text.as_str())),
+        serde_json::Value::Array(items) => Tag::List(items.iter().map(json_value_tag).collect()),
+        serde_json::Value::Object(map) => {
+            let mut fields = Compound::new();
+            for (key, item) in map {
+                fields.insert(JavaString::from(key.as_str()), json_value_tag(item));
+            }
+            Tag::Compound(fields)
+        }
+    }
+}
+
 fn text_component_tag(value: &serde_json::Value) -> horizon_world::nbt::Tag {
+    text_component_tag_resolved(value, None, None)
+}
+
+/// Component JSON to NBT with vanilla server-side resolution of
+/// `score`/`selector`/`nbt` (storage) contents, like
+/// `ComponentUtils.updateForEntity`; style, translate, keybind,
+/// click/hover events pass through. Selector contents resolve to
+/// player names joined by the separator (mobs not modelled);
+/// `nbt` block/entity sources are not modelled.
+fn text_component_tag_resolved(
+    value: &serde_json::Value,
+    world: Option<&PreparedPlayWorld>,
+    self_name: Option<&str>,
+) -> horizon_world::nbt::Tag {
     use horizon_world::nbt::{Compound, JavaString, Tag};
     match value {
         serde_json::Value::String(text) => Tag::String(JavaString::from(text.as_str())),
         serde_json::Value::Array(items) => {
-            let mut parts = items.iter().map(text_component_tag);
+            let mut parts = items
+                .iter()
+                .map(|item| text_component_tag_resolved(item, world, self_name));
             match parts.next() {
                 Some(first) => {
                     let mut fields = Compound::new();
@@ -31003,14 +31062,111 @@ fn text_component_tag(value: &serde_json::Value) -> horizon_world::nbt::Tag {
             if let Some(extra) = map.get("extra").and_then(|v| v.as_array()) {
                 fields.insert(
                     JavaString::from("extra"),
-                    Tag::List(extra.iter().map(text_component_tag).collect()),
+                    Tag::List(
+                        extra
+                            .iter()
+                            .map(|item| text_component_tag_resolved(item, world, self_name))
+                            .collect(),
+                    ),
                 );
             }
             if let Some(with) = map.get("with").and_then(|v| v.as_array()) {
                 fields.insert(
                     JavaString::from("with"),
-                    Tag::List(with.iter().map(text_component_tag).collect()),
+                    Tag::List(
+                        with.iter()
+                            .map(|item| text_component_tag_resolved(item, world, self_name))
+                            .collect(),
+                    ),
                 );
+            }
+            // click_event/hover_event/shadow_color pass through as
+            // generic JSON-to-NBT.
+            for key in ["click_event", "hover_event", "shadow_color"] {
+                if let Some(event) = map.get(key) {
+                    fields.insert(JavaString::from(key), json_value_tag(event));
+                }
+            }
+            if !fields.contains_key(&JavaString::from("text")) {
+                if let Some(score) = map.get("score").and_then(|v| v.as_object()) {
+                    let name = score.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let objective = score
+                        .get("objective")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let holder = if name.starts_with('@') {
+                        self_name.unwrap_or_default()
+                    } else {
+                        name
+                    };
+                    let value = world
+                        .map(|world| {
+                            world
+                                .scoreboard_scores
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .get(&(holder.to_owned(), objective.to_owned()))
+                                .copied()
+                                .unwrap_or(0)
+                        })
+                        .unwrap_or(0);
+                    fields.insert(
+                        JavaString::from("text"),
+                        Tag::String(JavaString::from(value.to_string().as_str())),
+                    );
+                } else if let Some(selector) = map.get("selector").and_then(|v| v.as_str()) {
+                    let separator = map
+                        .get("separator")
+                        .map(|sep| component_plain_text(sep))
+                        .unwrap_or_else(|| ", ".to_owned());
+                    let names: Vec<String> = match (world, selector) {
+                        (Some(world), "@a" | "@p" | "@r") => world
+                            .player_broadcast
+                            .all()
+                            .into_iter()
+                            .map(|player| player.name)
+                            .collect(),
+                        (_, "@s") => self_name.map(str::to_owned).into_iter().collect(),
+                        _ => Vec::new(),
+                    };
+                    fields.insert(
+                        JavaString::from("text"),
+                        Tag::String(JavaString::from(names.join(&separator).as_str())),
+                    );
+                } else if let (Some(path), Some(storage_id)) = (
+                    map.get("nbt").and_then(|v| v.as_str()),
+                    map.get("storage").and_then(|v| v.as_str()),
+                ) {
+                    let interpret = map
+                        .get("interpret")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let text = world
+                        .and_then(|world| {
+                            let storage = world
+                                .command_storage
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            storage.get(storage_id).and_then(|root| {
+                                parse_nbt_path(path)
+                                    .and_then(|segments| nbt_get_path(root, &segments).cloned())
+                            })
+                        })
+                        .map(|value| match &value {
+                            Tag::String(text) => text.to_string_lossy(),
+                            other => format_snbt(other),
+                        })
+                        .unwrap_or_default();
+                    if interpret
+                        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text)
+                    {
+                        return text_component_tag_resolved(&parsed, world, self_name);
+                    }
+                    fields.insert(
+                        JavaString::from("text"),
+                        Tag::String(JavaString::from(text.as_str())),
+                    );
+                }
             }
             if fields.is_empty() {
                 fields.insert(JavaString::from("text"), Tag::String("".into()));
@@ -35668,7 +35824,9 @@ fn handle_chat_command(
             } else if args.len() >= 3 {
                 let raw = args[2..].join(" ");
                 let component = serde_json::from_str::<serde_json::Value>(&raw)
-                    .map(|value| text_component_tag(&value))
+                    .map(|value| {
+                        text_component_tag_resolved(&value, world, Some(player.name.as_str()))
+                    })
                     .unwrap_or_else(|_| {
                         horizon_world::nbt::Tag::String(raw.as_str().into())
                     });
@@ -60926,6 +61084,26 @@ mod tests {
         ));
         drop(writer);
         assert!(client.recv().is_err());
+    }
+
+    #[test]
+    fn text_component_resolves_score_selector_and_events() {
+        let score: serde_json::Value =
+            serde_json::from_str(r##"{"score":{"name":"#x","objective":"obj"},"color":"gold"}"##)
+                .unwrap();
+        let tag = text_component_tag_resolved(&score, None, Some("ProbeBot"));
+        let text = format_snbt(&tag);
+        assert!(text.contains("text:\"0\""), "{text}");
+        assert!(text.contains("color:\"gold\""), "{text}");
+        let selector: serde_json::Value = serde_json::from_str(
+            r#"{"selector":"@s","click_event":{"action":"run_command","command":"/say oi"}}"#,
+        )
+        .unwrap();
+        let tag = text_component_tag_resolved(&selector, None, Some("ProbeBot"));
+        let text = format_snbt(&tag);
+        assert!(text.contains("ProbeBot"), "{text}");
+        assert!(text.contains("click_event"), "{text}");
+        assert!(text.contains("run_command"), "{text}");
     }
 
     #[test]

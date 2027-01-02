@@ -1794,6 +1794,8 @@ mod tests {
             door_break_time: 0,
             banner_target: None,
             trading_with: None,
+            patrolling: false,
+            patrol_target: None,
             golem_held: None,
             golem_target: None,
             golem_visited: Vec::new(),

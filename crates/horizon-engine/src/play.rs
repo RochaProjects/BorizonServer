@@ -11828,6 +11828,71 @@ impl PlayServer {
                         vertical_velocity: None,
                     });
                 }
+                // LongDistancePatrolGoal (speed 0.7, leader 0.595):
+                // a patrolling raider walks the curved line toward
+                // its patrol target; alone (no raider companion
+                // within 16) it stops patrolling, and a leader
+                // reaching the target picks a new one within 500.
+                // Approximations: straight steering to the curved
+                // point, no 10-block hops/heightmap/cooldown.
+                if mob.patrolling
+                    && mob.prey_target.is_none()
+                    && let Some(target) = mob.patrol_target
+                {
+                    let companion = prey_positions.iter().any(|(id, kind, pos, _)| {
+                        *id != mob.id
+                            && matches!(
+                                kind.as_str(),
+                                "minecraft:pillager"
+                                    | "minecraft:vindicator"
+                                    | "minecraft:evoker"
+                                    | "minecraft:illusioner"
+                                    | "minecraft:witch"
+                                    | "minecraft:ravager"
+                            )
+                            && (pos[0] - mob.position[0]).abs() <= 16.0
+                            && (pos[2] - mob.position[2]).abs() <= 16.0
+                    });
+                    if !companion {
+                        world.mob_entities.set_patrol(mob.id, None);
+                    } else {
+                        let to = [f64::from(target[0]) + 0.5, f64::from(target[2]) + 0.5];
+                        let dx = to[0] - mob.position[0];
+                        let dz = to[1] - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        if mob.patrol_leader && horizontal < 10.0 {
+                            let seed = mob.uuid ^ (mob.age_ticks as u128);
+                            let ndx = (seed.wrapping_mul(0x9e3779b97f4a7c15) >> 64) % 1000;
+                            let ndz = (seed.wrapping_mul(0xbf58476d1ce4e5b9) >> 64) % 1000;
+                            world.mob_entities.set_patrol(
+                                mob.id,
+                                Some([
+                                    mob.position[0] as i32 - 500 + ndx as i32,
+                                    mob.position[1] as i32,
+                                    mob.position[2] as i32 - 500 + ndz as i32,
+                                ]),
+                            );
+                        } else if horizontal > 0.5 {
+                            // Curve: aim at the target offset by the
+                            // rotated approach vector scaled 0.4.
+                            let aim = [to[0] - dz * 0.4, to[1] + dx * 0.4];
+                            let adx = aim[0] - mob.position[0];
+                            let adz = aim[1] - mob.position[2];
+                            let ah = (adx * adx + adz * adz).sqrt();
+                            let modifier = if mob.patrol_leader { 0.595 } else { 0.7 };
+                            let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                                .unwrap_or(0.35)
+                                * modifier
+                                / 2.0;
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [adx / ah * speed, adz / ah * speed],
+                                vertical_velocity: None,
+                                jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                yaw: (-adx).atan2(adz).to_degrees() as f32,
+                            });
+                        }
+                    }
+                }
                 // Ridden mount: the rider's MoveVehicle drives it.
                 if !mob.passengers.is_empty() {
                     return Some(crate::mob_entity::MobSteer {
@@ -18930,11 +18995,25 @@ impl PlayServer {
                         position,
                         player.yaw,
                         definition.max_health,
-                    ) && index == 0
-                    {
-                        // PatrolSpawner: the first pillager leads,
-                        // wearing the ominous banner (captain).
-                        world.mob_entities.set_patrol_leader(id);
+                    ) {
+                        // findPatrolTarget: somewhere within 500
+                        // blocks; the whole patrol shares it.
+                        let seed = runtime.game_time() as u64;
+                        let dx = (seed.wrapping_mul(0x9e3779b97f4a7c15) >> 32) % 1000;
+                        let dz = (seed.wrapping_mul(0xbf58476d1ce4e5b9) >> 32) % 1000;
+                        world.mob_entities.set_patrol(
+                            id,
+                            Some([
+                                position[0] as i32 - 500 + dx as i32,
+                                position[1] as i32,
+                                position[2] as i32 - 500 + dz as i32,
+                            ]),
+                        );
+                        if index == 0 {
+                            // PatrolSpawner: the first pillager leads,
+                            // wearing the ominous banner (captain).
+                            world.mob_entities.set_patrol_leader(id);
+                        }
                     }
                 }
             }
@@ -38817,6 +38896,26 @@ fn handle_chat_command(
                                             || nbt.contains("Tame:true")
                                         {
                                             world.mob_entities.set_tamed(id, true);
+                                        }
+                                        if let Some(rest) = nbt.split("PatrolTarget:").nth(1) {
+                                            let coord = |key: &str| {
+                                                rest.split(key).nth(1).and_then(|tail| {
+                                                    tail.trim_start_matches([':', ' '])
+                                                        .split(|c: char| {
+                                                            !(c.is_ascii_digit() || c == '-')
+                                                        })
+                                                        .next()
+                                                        .and_then(|v| v.parse::<i32>().ok())
+                                                })
+                                            };
+                                            if let (Some(x), Some(z)) =
+                                                (coord("X"), coord("Z"))
+                                            {
+                                                world.mob_entities.set_patrol(
+                                                    id,
+                                                    Some([x, coord("Y").unwrap_or(0), z]),
+                                                );
+                                            }
                                         }
                                         if let Some(name) = summon_custom_name(nbt) {
                                             world.mob_entities.set_custom_name(id, name);

@@ -11607,6 +11607,15 @@ impl PlayServer {
             .into_iter()
             .filter(|mob| mob.kind == "minecraft:villager")
             .collect();
+        // Raiders of a lost raid (status 2), for RaiderCelebration.
+        let celebrating: std::collections::HashSet<i32> = world
+            .raids
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .filter(|raid| raid.status == 2)
+            .flat_map(|raid| raid.members.iter().copied())
+            .collect();
         // Adults by kind, for FollowParentGoal steering of babies.
         let parent_snapshot: Vec<(String, [f64; 3])> = world
             .mob_entities
@@ -11826,6 +11835,31 @@ impl PlayServer {
                         jump_velocity: None,
                         yaw: mob.yaw,
                         vertical_velocity: None,
+                    });
+                }
+                // RaiderCelebration: after a lost raid, a raider
+                // with no target stands, cheers (1/100 per tick) and
+                // jumps (1/50, not while riding). Deterministic
+                // hash rolls stand in for the random ones.
+                if celebrating.contains(&mob.id) && mob.prey_target.is_none() {
+                    let roll = mob.uuid.wrapping_mul(0x9e3779b97f4a7c15)
+                        ^ (mob.age_ticks as u128).wrapping_mul(0xbf58476d1ce4e5b9);
+                    if roll % 100 == 0 {
+                        let sound = match mob.kind.as_str() {
+                            "minecraft:pillager" => "minecraft:entity.pillager.celebrate",
+                            "minecraft:vindicator" => "minecraft:entity.vindicator.celebrate",
+                            "minecraft:evoker" => "minecraft:entity.evoker.celebrate",
+                            "minecraft:ravager" => "minecraft:entity.ravager.celebrate",
+                            _ => "minecraft:entity.witch.celebrate",
+                        };
+                        let _ = world.publish_named_sound(mob.position, sound, 1.0, 1.0);
+                    }
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity: [0.0, 0.0],
+                        vertical_velocity: None,
+                        jump_velocity: (mob.passengers.is_empty() && roll % 50 == 0)
+                            .then_some(0.42),
+                        yaw: mob.yaw,
                     });
                 }
                 // LongDistancePatrolGoal (speed 0.7, leader 0.595):

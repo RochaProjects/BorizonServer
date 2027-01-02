@@ -2148,6 +2148,7 @@ pub(crate) struct MobEntity {
     /// `ObtainRaidLeaderBannerGoal` target: the fallen ominous
     /// banner this raider walks to. Runtime only.
     pub(crate) banner_target: Option<[f64; 3]>,
+    pub(crate) trading_with: Option<u128>,
     /// Copper golem transport (`TransportItemsBetweenContainers`):
     /// carried stack, target chest, visited chests, cooldown end age
     /// tick and interaction ticks at the chest. Runtime only.
@@ -2522,6 +2523,7 @@ impl MobEntityStore {
                 door_break_target: None,
                 door_break_time: 0,
                 banner_target: None,
+                trading_with: None,
                 golem_held: None,
                 golem_target: None,
                 golem_visited: Vec::new(),
@@ -2744,6 +2746,7 @@ impl MobEntityStore {
                 door_break_target: None,
                 door_break_time: 0,
                 banner_target: None,
+                trading_with: None,
                 golem_held: None,
                 golem_target: None,
                 golem_visited: Vec::new(),
@@ -3078,6 +3081,12 @@ impl MobEntityStore {
         }
     }
 
+    pub(crate) fn set_trading_with(&self, id: i32, player: Option<u128>) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.trading_with = player;
+        }
+    }
     pub(crate) fn set_banner_target(&self, id: i32, target: Option<[f64; 3]>) {
         let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(mob) = store.mobs.get_mut(&id) {

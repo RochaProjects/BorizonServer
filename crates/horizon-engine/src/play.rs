@@ -12367,6 +12367,31 @@ impl PlayServer {
                             });
                         }
                     }
+                    // TradeWithPlayerGoal + LookAtTradingPlayerGoal:
+                    // while a merchant menu is open the trader stands
+                    // still (within four blocks of the customer) and
+                    // faces them. Panic above still wins. Approx.:
+                    // no hurt-time/water/on-ground gate on standing.
+                    if matches!(
+                        mob.kind.as_str(),
+                        "minecraft:villager" | "minecraft:wandering_trader"
+                    ) && let Some(customer) = mob
+                        .trading_with
+                        .and_then(|uuid| all_players.iter().find(|player| player.uuid == uuid))
+                    {
+                        let dx = customer.position[0] - mob.position[0];
+                        let dz = customer.position[2] - mob.position[2];
+                        let dist2 =
+                            dx * dx + (customer.position[1] - mob.position[1]).powi(2) + dz * dz;
+                        if dist2 <= 16.0 {
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [0.0, 0.0],
+                                vertical_velocity: None,
+                                jump_velocity: None,
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
+                    }
                     // Villager sleep (brain schedule: SLEEP activity
                     // from 12000): claim the nearest unoccupied bed
                     // within 16 blocks, walk to it and lie down
@@ -52642,6 +52667,9 @@ fn open_merchant_menu(
             .map_err(|error| format!("send merchant offers: {error}"))?;
     }
     player.merchant = Some(menu.clone());
+    world
+        .mob_entities
+        .set_trading_with(menu.villager_id, Some(player.uuid));
     send_merchant_state(writer, player, world, &menu)
 }
 
@@ -52654,6 +52682,9 @@ fn close_merchant_menu(
     let Some(mut menu) = player.merchant.take() else {
         return Ok(());
     };
+    if let Some(world) = world {
+        world.mob_entities.set_trading_with(menu.villager_id, None);
+    }
     if notify_client {
         writer
             .send(

@@ -11871,6 +11871,43 @@ impl PlayServer {
                         yaw: mob.yaw,
                     });
                 }
+                // HoldGroundAttackGoal (hostile radius 10): a
+                // patrolling raider that spots a player beyond 10
+                // blocks holds its ground facing them (ambient shout
+                // 1/50) instead of charging; inside 10, or once
+                // hurt, the normal attack takes over. Approx.: no
+                // shout-targeting of companions or aggressive flag
+                // separate from having a target.
+                if mob.patrolling
+                    && mob.age_ticks >= mob.frightened_until
+                    && matches!(
+                        mob.kind.as_str(),
+                        "minecraft:pillager" | "minecraft:vindicator"
+                    )
+                    && let Some(target) = nearest_target(mob.position, 32.0)
+                {
+                    let dx = target.position[0] - mob.position[0];
+                    let dz = target.position[2] - mob.position[2];
+                    let horizontal = (dx * dx + dz * dz).sqrt();
+                    if horizontal > 10.0 {
+                        let roll = mob.uuid.wrapping_mul(0x9e3779b97f4a7c15)
+                            ^ (mob.age_ticks as u128).wrapping_mul(0xbf58476d1ce4e5b9);
+                        if roll % 50 == 0 {
+                            let sound = if mob.kind == "minecraft:pillager" {
+                                "minecraft:entity.pillager.ambient"
+                            } else {
+                                "minecraft:entity.vindicator.ambient"
+                            };
+                            let _ = world.publish_named_sound(mob.position, sound, 1.0, 1.0);
+                        }
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [0.0, 0.0],
+                            vertical_velocity: None,
+                            jump_velocity: None,
+                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                        });
+                    }
+                }
                 // PathfindToRaidGoal (speed 1.0): a raid member with
                 // no target outside the village heads for the raid
                 // centre. Approximations: straight steering instead

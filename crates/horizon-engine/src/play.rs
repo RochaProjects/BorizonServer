@@ -11894,6 +11894,37 @@ impl PlayServer {
                         });
                     }
                 }
+                // RaiderMoveThroughVillageGoal (speed 1.05): a raid
+                // member with no target inside the village walks
+                // through it toward its homes (villager centroid
+                // proxy for bed POIs). Approximations: no visited
+                // list or per-bed picks.
+                if mob.prey_target.is_none()
+                    && raid_centers.contains_key(&mob.id)
+                    && !villager_snapshot.is_empty()
+                {
+                    let center = [
+                        villager_snapshot.iter().map(|v| v.position[0]).sum::<f64>()
+                            / villager_snapshot.len() as f64,
+                        villager_snapshot.iter().map(|v| v.position[2]).sum::<f64>()
+                            / villager_snapshot.len() as f64,
+                    ];
+                    let dx = center[0] - mob.position[0];
+                    let dz = center[1] - mob.position[2];
+                    let horizontal = (dx * dx + dz * dz).sqrt();
+                    if horizontal > 2.0 && horizontal <= 48.0 {
+                        let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                            .unwrap_or(0.35)
+                            * 1.05
+                            / 2.0;
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                            vertical_velocity: None,
+                            jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                        });
+                    }
+                }
                 // LongDistancePatrolGoal (speed 0.7, leader 0.595):
                 // a patrolling raider walks the curved line toward
                 // its patrol target; alone (no raider companion

@@ -1790,6 +1790,8 @@ mod tests {
             skeleton_trap_time: 0,
             trap_rider: false,
             tamed: false,
+            door_break_target: None,
+            door_break_time: 0,
             golem_held: None,
             golem_target: None,
             golem_visited: Vec::new(),

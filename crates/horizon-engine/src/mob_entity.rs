@@ -2141,6 +2141,10 @@ pub(crate) struct MobEntity {
     /// tames its horses); persisted as `Tame`. An owner also implies
     /// tamed, as before.
     pub(crate) tamed: bool,
+    /// `BreakDoorGoal` progress: the wooden door being cracked and
+    /// ticks spent on it (240 breaks it). Runtime only.
+    pub(crate) door_break_target: Option<[i32; 3]>,
+    pub(crate) door_break_time: i32,
     /// Copper golem transport (`TransportItemsBetweenContainers`):
     /// carried stack, target chest, visited chests, cooldown end age
     /// tick and interaction ticks at the chest. Runtime only.
@@ -2512,6 +2516,8 @@ impl MobEntityStore {
                 skeleton_trap_time: 0,
                 trap_rider: false,
                 tamed: false,
+                door_break_target: None,
+                door_break_time: 0,
                 golem_held: None,
                 golem_target: None,
                 golem_visited: Vec::new(),
@@ -2731,6 +2737,8 @@ impl MobEntityStore {
                 skeleton_trap_time: 0,
                 trap_rider: false,
                 tamed: false,
+                door_break_target: None,
+                door_break_time: 0,
                 golem_held: None,
                 golem_target: None,
                 golem_visited: Vec::new(),
@@ -3054,6 +3062,14 @@ impl MobEntityStore {
                 mob.tamed = true;
                 mob.baby = false;
             }
+        }
+    }
+
+    pub(crate) fn set_door_break(&self, id: i32, target: Option<[i32; 3]>, time: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.door_break_target = target;
+            mob.door_break_time = time;
         }
     }
 

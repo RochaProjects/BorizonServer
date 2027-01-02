@@ -11792,6 +11792,15 @@ impl PlayServer {
                         }
                     }
                 }
+                // BreakDoorGoal (vindicator) holds movement (MOVE).
+                if mob.door_break_time > 0 {
+                    return Some(crate::mob_entity::MobSteer {
+                        velocity: [0.0, 0.0],
+                        jump_velocity: None,
+                        yaw: mob.yaw,
+                        vertical_velocity: None,
+                    });
+                }
                 // Ridden mount: the rider's MoveVehicle drives it.
                 if !mob.passengers.is_empty() {
                     return Some(crate::mob_entity::MobSteer {
@@ -21474,6 +21483,7 @@ impl PlayServer {
         }
         tick_copper_golems(world)?;
         tick_raids(world)?;
+        tick_vindicator_doors(world)?;
         save_result?;
         Ok(())
     }
@@ -29079,6 +29089,174 @@ fn save_raids(world_root: &Path, raids: &[RaidState]) {
 /// centre, boss-bar progress from living member health, victory and
 /// the celebration bar. Members that died or despawned simply stop
 /// resolving; raiders far outside are dropped from the raid.
+/// What a raid vindicator does at a closed wooden door:
+/// `VindicatorBreakDoorGoal` (normal/hard + `mob_griefing`, 240
+/// ticks) outranks `RaiderOpenDoorGoal` (open it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VindicatorDoor {
+    Break,
+    Open,
+}
+
+fn vindicator_door_action(difficulty: i32, mob_griefing: bool) -> VindicatorDoor {
+    if difficulty >= 2 && mob_griefing {
+        VindicatorDoor::Break
+    } else {
+        VindicatorDoor::Open
+    }
+}
+
+/// `VindicatorBreakDoorGoal` + `RaiderOpenDoorGoal`: a vindicator in
+/// an active raid pushing on a closed wooden door cracks it for 240
+/// ticks and breaks it (normal/hard, `mob_griefing` on), otherwise
+/// opens it. Approximations against the reference: the door is the
+/// adjacent closed wooden door it is blocked by (no path-node scan,
+/// no 1-in-10 start roll), no crack-progress packet, and an opened
+/// door stays open (the reference goal closes it again on stop).
+fn tick_vindicator_doors(world: &PreparedPlayWorld) -> Result<(), String> {
+    let members: std::collections::HashSet<i32> = {
+        let raids = world
+            .raids
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        raids
+            .iter()
+            .filter(|raid| raid.status == 0)
+            .flat_map(|raid| raid.members.iter().copied())
+            .collect()
+    };
+    if members.is_empty() {
+        return Ok(());
+    }
+    let difficulty = world.difficulty();
+    let mut sounds: Vec<([f64; 3], &'static str)> = Vec::new();
+    let (changes, events) = {
+        let mut runtime = world
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let griefing = runtime.game_rules().bool("mob_griefing");
+        let action = vindicator_door_action(difficulty, griefing);
+        for mob in world.mob_entities.all() {
+            if mob.kind != "minecraft:vindicator" || !members.contains(&mob.id) {
+                continue;
+            }
+            // The closed wooden door beside it (lower half at feet).
+            let feet = BlockPos::new(
+                mob.position[0].floor() as i32,
+                mob.position[1].floor() as i32,
+                mob.position[2].floor() as i32,
+            );
+            let mut door: Option<BlockPos> = None;
+            if mob.blocked_horizontal || mob.door_break_time > 0 {
+                if let Some(dimension) = runtime.dimension("minecraft:overworld") {
+                    let resident = dimension.resident();
+                    for offset in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let pos = BlockPos::new(feet.x + offset.0, feet.y, feet.z + offset.1);
+                        if !resident.level().is_loaded(pos) {
+                            continue;
+                        }
+                        if let Some(state) = world
+                            .resources
+                            .registry
+                            .state(resident.level().block_state(pos))
+                            && state.name.ends_with("_door")
+                            && state.name != "minecraft:iron_door"
+                            && state.properties.get("open").map(String::as_str) != Some("true")
+                            && state.properties.get("half").map(String::as_str) != Some("upper")
+                        {
+                            door = Some(pos);
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(pos) = door else {
+                if mob.door_break_time > 0 {
+                    world.mob_entities.set_door_break(mob.id, None, 0);
+                }
+                continue;
+            };
+            match action {
+                VindicatorDoor::Open => {
+                    if mob.door_break_time > 0 {
+                        world.mob_entities.set_door_break(mob.id, None, 0);
+                    }
+                    for dy in [0, 1] {
+                        let at = BlockPos::new(pos.x, pos.y + dy, pos.z);
+                        let current = {
+                            let Some(dimension) = runtime.dimension("minecraft:overworld") else {
+                                continue;
+                            };
+                            dimension.resident().level().block_state(at)
+                        };
+                        if let Some(state) = world.resources.registry.state(current)
+                            && state.name.ends_with("_door")
+                        {
+                            let mut opened = state.clone();
+                            opened
+                                .properties
+                                .insert("open".to_owned(), "true".to_owned());
+                            if let Some(id) = world.resources.registry.id(&opened)
+                                && let Some(dimension) =
+                                    runtime.dimension_mut("minecraft:overworld")
+                            {
+                                dimension.resident_mut().set_block(
+                                    &world.resources.behaviours,
+                                    at,
+                                    id,
+                                    3,
+                                );
+                            }
+                        }
+                    }
+                    sounds.push((mob.position, "minecraft:block.wooden_door.open"));
+                }
+                VindicatorDoor::Break => {
+                    let target = [pos.x, pos.y, pos.z];
+                    let time = if mob.door_break_target == Some(target) {
+                        mob.door_break_time + 1
+                    } else {
+                        1
+                    };
+                    if time >= 240 {
+                        if let Some(air) = world.resources.registry.default_state("minecraft:air")
+                            && let Some(dimension) = runtime.dimension_mut("minecraft:overworld")
+                        {
+                            for dy in [0, 1] {
+                                dimension.resident_mut().set_block(
+                                    &world.resources.behaviours,
+                                    BlockPos::new(pos.x, pos.y + dy, pos.z),
+                                    air,
+                                    3,
+                                );
+                            }
+                        }
+                        world.mob_entities.set_door_break(mob.id, None, 0);
+                        sounds.push((mob.position, "minecraft:entity.zombie.break_wooden_door"));
+                    } else {
+                        world
+                            .mob_entities
+                            .set_door_break(mob.id, Some(target), time);
+                        // Level event 1019's bang, roughly 1 tick in 20.
+                        if mob.age_ticks % 20 == 0 {
+                            sounds
+                                .push((mob.position, "minecraft:entity.zombie.attack_wooden_door"));
+                        }
+                    }
+                }
+            }
+        }
+        (runtime.take_block_changes(), runtime.take_level_events())
+    };
+    world.publish_block_changes(changes)?;
+    world.publish_level_events(events)?;
+    for (position, sound) in sounds {
+        world.publish_named_sound(position, sound, 2.0, 1.0)?;
+    }
+    Ok(())
+}
+
 fn tick_raids(world: &PreparedPlayWorld) -> Result<(), String> {
     let difficulty = world.difficulty();
     let mobs = world.mob_entities.all();
@@ -63805,6 +63983,16 @@ mod tests {
     use super::*;
     use crate::login::OfflineProfile;
     use horizon_protocol::connection::{Connection, Pipe};
+
+    #[test]
+    fn vindicator_door_breaks_only_on_normal_or_hard_with_griefing() {
+        // VindicatorBreakDoorGoal predicate; RaiderOpenDoorGoal else.
+        assert_eq!(vindicator_door_action(2, true), VindicatorDoor::Break);
+        assert_eq!(vindicator_door_action(3, true), VindicatorDoor::Break);
+        assert_eq!(vindicator_door_action(1, true), VindicatorDoor::Open);
+        assert_eq!(vindicator_door_action(2, false), VindicatorDoor::Open);
+        assert_eq!(vindicator_door_action(0, true), VindicatorDoor::Open);
+    }
 
     #[test]
     fn explosion_visual_particles_match_vanilla() {

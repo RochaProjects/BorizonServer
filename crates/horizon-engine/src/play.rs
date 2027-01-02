@@ -15426,6 +15426,64 @@ impl PlayServer {
                             }
                         }
                     }
+                    // Village stroll goals, with the villager centroid
+                    // standing in for occupied POI sections (the same
+                    // proxy the raid centre uses): the fox's
+                    // StrollThroughVillageGoal at night near a village
+                    // heads for its heart; the iron golem's
+                    // MoveBackToVillageGoal returns from outside and
+                    // GolemRandomStrollInVillageGoal mostly strolls
+                    // toward villagers/POIs. Approximations: no POI
+                    // sections, wanted-spot picks or path-node steps;
+                    // deterministic phase gating stands in for the
+                    // goals' start rolls/intervals.
+                    if matches!(mob.kind.as_str(), "minecraft:fox" | "minecraft:iron_golem")
+                        && !villager_snapshot.is_empty()
+                    {
+                        let center = [
+                            villager_snapshot.iter().map(|v| v.position[0]).sum::<f64>()
+                                / villager_snapshot.len() as f64,
+                            villager_snapshot.iter().map(|v| v.position[2]).sum::<f64>()
+                                / villager_snapshot.len() as f64,
+                        ];
+                        let dx = center[0] - mob.position[0];
+                        let dz = center[1] - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        let phase = mob.age_ticks / 80;
+                        let hash = mob.uuid.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(23)
+                            ^ (phase as u128).wrapping_mul(0xbf58476d1ce4e5b9);
+                        let night = !(1_000..13_000).contains(&day_time);
+                        let wanted = if mob.kind == "minecraft:fox" {
+                            // canFoxMove + isCloseToVillage(6 sections)
+                            // + not already at the heart.
+                            night
+                                && !mob.sleeping
+                                && !mob.defending
+                                && mob.prey_target.is_none()
+                                && horizontal > 10.0
+                                && horizontal <= 96.0
+                                && hash % 2 == 0
+                        } else if horizontal > 24.0 {
+                            // MoveBackToVillageGoal: outside the village.
+                            horizontal <= 96.0
+                        } else {
+                            // Stroll in village: mostly toward the
+                            // villagers, stopping short of them.
+                            horizontal > 6.0 && hash % 10 < 7
+                        };
+                        if wanted && horizontal > 0.5 {
+                            let speed =
+                                mob_attribute_value(world, &mob, "minecraft:movement_speed")
+                                    .unwrap_or(0.25)
+                                    / 2.0;
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                                vertical_velocity: None,
+                                jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
+                    }
                     // Passive wander: a deterministic heading per mob per
                     // 4-second phase, idle one phase in three. The idle
                     // phase runs vanilla's look goals: LookAtPlayer

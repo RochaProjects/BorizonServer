@@ -1792,6 +1792,7 @@ mod tests {
             tamed: false,
             door_break_target: None,
             door_break_time: 0,
+            banner_target: None,
             golem_held: None,
             golem_target: None,
             golem_visited: Vec::new(),

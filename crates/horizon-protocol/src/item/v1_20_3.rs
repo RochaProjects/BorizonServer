@@ -109,6 +109,7 @@ const KINDS: &[(&str, i32)] = &[
     ("custom_name", 6),
     ("item_name", 9),
     ("lore", 11),
+    ("rarity", 12),
     ("enchantments", 13),
     ("can_place_on", 14),
     ("can_break", 15),
@@ -259,6 +260,12 @@ fn from_tag(saved: &Tag, known: Option<(i32, i32)>) -> Result<Stack> {
             4 => Component::Unit,
             6 | 9 => Component::Text(text_component(value)),
             11 => Component::Lore(list(Some(value)).iter().map(text_component).collect()),
+            12 => Component::Int(
+                ["common", "uncommon", "rare", "epic"]
+                    .iter()
+                    .position(|name| text(Some(value)).as_deref() == Some(name))
+                    .unwrap_or(0) as i32,
+            ),
             13 | 45 => {
                 let levels = value.get("levels").unwrap_or(value);
                 let mut out = Vec::new();
@@ -505,6 +512,18 @@ pub(super) fn to_saved_nbt(stack: &Stack) -> Result<Tag> {
     // `painting/variant` has no legacy `tag` field for the DataFixer
     // bridge to carry (a broken painting drops it); write the current
     // components form directly, as vanilla saves it.
+    if let Some(Component::Int(rarity)) = stack.component(super::component::RARITY) {
+        let name = ["common", "uncommon", "rare", "epic"]
+            .get(*rarity as usize)
+            .copied()
+            .unwrap_or("common");
+        let mut components = match saved.get("components") {
+            Some(Tag::Compound(map)) => Tag::Compound(map.clone()),
+            _ => d::empty_map(),
+        };
+        d::set(&mut components, "minecraft:rarity", d::string(name));
+        d::set(&mut saved, "components", components);
+    }
     if let Some(Component::PaintingVariant(id)) =
         stack.component(super::component::PAINTING_VARIANT)
     {

@@ -11792,6 +11792,25 @@ impl PlayServer {
                         }
                     }
                 }
+                // ObtainRaidLeaderBannerGoal (priority 1, speed
+                // modifier 1.15): walk to the fallen banner.
+                if let Some(target) = mob.banner_target {
+                    let dx = target[0] - mob.position[0];
+                    let dz = target[2] - mob.position[2];
+                    let horizontal = (dx * dx + dz * dz).sqrt();
+                    if horizontal > 0.5 {
+                        let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                            .unwrap_or(0.35)
+                            * 1.15
+                            / 2.0;
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                            vertical_velocity: None,
+                            jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                        });
+                    }
+                }
                 // BreakDoorGoal (vindicator) holds movement (MOVE).
                 if mob.door_break_time > 0 {
                     return Some(crate::mob_entity::MobSteer {
@@ -21542,6 +21561,7 @@ impl PlayServer {
         tick_copper_golems(world)?;
         tick_raids(world)?;
         tick_vindicator_doors(world)?;
+        tick_obtain_banner(world);
         save_result?;
         Ok(())
     }
@@ -29147,6 +29167,101 @@ fn save_raids(world_root: &Path, raids: &[RaidState]) {
 /// centre, boss-bar progress from living member health, victory and
 /// the celebration bar. Members that died or despawned simply stop
 /// resolving; raiders far outside are dropped from the raid.
+/// `Raider.ObtainRaidLeaderBannerGoal`: while a raid wave has no
+/// living leader, a raider that can lead walks to the fallen ominous
+/// banner within follow range and picks it up, becoming the leader.
+/// Approximations: the dropped banner is a plain white banner here
+/// (patterns not modelled on the drop, so any dropped white banner
+/// counts), no unreachable-banner cache, steering is straight-line.
+fn tick_obtain_banner(world: &PreparedPlayWorld) {
+    let raids: Vec<Vec<i32>> = {
+        let raids = world
+            .raids
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        raids
+            .iter()
+            .filter(|raid| raid.status == 0)
+            .map(|raid| raid.members.clone())
+            .collect()
+    };
+    if raids.is_empty() {
+        return;
+    }
+    let mobs = world.mob_entities.all();
+    let banners: Vec<(i32, [f64; 3])> = world
+        .item_entities
+        .all()
+        .into_iter()
+        .filter(|item| {
+            item.pickup_delay <= 0
+                && world.resources.item_ids.name(item.stack.item) == Some("minecraft:white_banner")
+        })
+        .map(|item| (item.id, item.position))
+        .collect();
+    for members in raids {
+        let leader_alive = members.iter().any(|id| {
+            mobs.iter()
+                .any(|mob| mob.id == *id && mob.patrol_leader && mob.health > 0.0)
+        });
+        for mob in mobs.iter().filter(|mob| members.contains(&mob.id)) {
+            let can_lead = matches!(
+                mob.kind.as_str(),
+                "minecraft:pillager"
+                    | "minecraft:vindicator"
+                    | "minecraft:evoker"
+                    | "minecraft:illusioner"
+            ) && !mob.patrol_leader
+                && mob.health > 0.0;
+            if leader_alive || !can_lead || banners.is_empty() {
+                if mob.banner_target.is_some() {
+                    world.mob_entities.set_banner_target(mob.id, None);
+                }
+                continue;
+            }
+            let follow_range = world
+                .resources
+                .entity_attribute_default(&mob.kind, "minecraft:follow_range")
+                .unwrap_or(32.0);
+            let nearest = banners
+                .iter()
+                .filter(|(_, pos)| {
+                    (pos[0] - mob.position[0]).abs() <= follow_range
+                        && (pos[2] - mob.position[2]).abs() <= follow_range
+                        && (pos[1] - mob.position[1]).abs() <= 8.0
+                })
+                .min_by(|a, b| {
+                    let dist = |pos: &[f64; 3]| {
+                        (0..3)
+                            .map(|axis| (pos[axis] - mob.position[axis]).powi(2))
+                            .sum::<f64>()
+                    };
+                    dist(&a.1).total_cmp(&dist(&b.1))
+                });
+            match nearest {
+                Some((item_id, pos)) => {
+                    let distance_squared = (0..3)
+                        .map(|axis| (pos[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>();
+                    if distance_squared < 2.0 {
+                        // pickUpItem: the banner makes it the leader.
+                        world.item_entities.remove(*item_id);
+                        world.mob_entities.set_patrol_leader(mob.id);
+                        world.mob_entities.set_banner_target(mob.id, None);
+                    } else if mob.banner_target != Some(*pos) {
+                        world.mob_entities.set_banner_target(mob.id, Some(*pos));
+                    }
+                }
+                None => {
+                    if mob.banner_target.is_some() {
+                        world.mob_entities.set_banner_target(mob.id, None);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// What a raid vindicator does at a closed wooden door:
 /// `VindicatorBreakDoorGoal` (normal/hard + `mob_griefing`, 240
 /// ticks) outranks `RaiderOpenDoorGoal` (open it).
@@ -32658,7 +32773,9 @@ fn resolve_aux_selector(
             .unwrap_or_else(|error| error.into_inner())
             .clone()
     });
-    let mut candidates: Vec<(i32, AuxEntityKind, String, u128, [f64; 3])> = Vec::new();
+    // Extra NBT fields per candidate (a dropped item's `Item`
+    // compound), so `nbt={Item:{id:...}}` selects like vanilla.
+    let mut candidates: Vec<(i32, AuxEntityKind, String, u128, [f64; 3], Option<Tag>)> = Vec::new();
     for projectile in world.projectile_entities.all() {
         candidates.push((
             projectile.id,
@@ -32666,6 +32783,7 @@ fn resolve_aux_selector(
             projectile.kind,
             projectile.uuid,
             projectile.position,
+            None,
         ));
     }
     for item in world.item_entities.all() {
@@ -32675,6 +32793,20 @@ fn resolve_aux_selector(
             "minecraft:item".to_string(),
             item.uuid,
             item.position,
+            Some(Tag::compound([
+                (
+                    "id",
+                    Tag::String(
+                        world
+                            .resources
+                            .item_ids
+                            .name(item.stack.item)
+                            .unwrap_or_default()
+                            .into(),
+                    ),
+                ),
+                ("count", Tag::Int(item.stack.count)),
+            ])),
         ));
     }
     for orb in world.experience_orbs.all() {
@@ -32684,6 +32816,7 @@ fn resolve_aux_selector(
             "minecraft:experience_orb".to_string(),
             orb.uuid,
             orb.position,
+            None,
         ));
     }
     for frame in world.frame_entities.all() {
@@ -32701,6 +32834,7 @@ fn resolve_aux_selector(
                 f64::from(frame.pos[1]) + 0.5,
                 f64::from(frame.pos[2]) + 0.5,
             ],
+            None,
         ));
     }
     for painting in world.painting_entities.all() {
@@ -32710,11 +32844,12 @@ fn resolve_aux_selector(
             "minecraft:painting".to_string(),
             painting.uuid,
             painting.center(),
+            None,
         ));
     }
     let mut matched: Vec<AuxEntityRef> = candidates
         .into_iter()
-        .filter(|(id, _, kind, uuid, position)| {
+        .filter(|(id, _, kind, uuid, position, item_tag)| {
             selector.uuid_filter.is_none_or(|want| want == *uuid)
                 && selector
                     .type_filter
@@ -32739,22 +32874,24 @@ fn resolve_aux_selector(
                     entity.living = false;
                     selector_predicates_match(world, &selector, &entity)
                 }
-                && (selector.nbt.is_empty()
-                    || selector_nbt_matches(
-                        &selector,
-                        &Tag::compound([
-                            ("id", Tag::String(kind.as_str().into())),
-                            (
-                                "Pos",
-                                Tag::List(
-                                    position
-                                        .iter()
-                                        .map(|axis| Tag::Double(axis.to_bits()))
-                                        .collect(),
-                                ),
+                && (selector.nbt.is_empty() || {
+                    let mut fields = vec![
+                        ("id", Tag::String(kind.as_str().into())),
+                        (
+                            "Pos",
+                            Tag::List(
+                                position
+                                    .iter()
+                                    .map(|axis| Tag::Double(axis.to_bits()))
+                                    .collect(),
                             ),
-                        ]),
-                    ))
+                        ),
+                    ];
+                    if let Some(item) = item_tag {
+                        fields.push(("Item", item.clone()));
+                    }
+                    selector_nbt_matches(&selector, &Tag::compound(fields))
+                })
                 && {
                     let distance = (0..3)
                         .map(|axis| (position[axis] - center[axis]).powi(2))
@@ -32764,7 +32901,7 @@ fn resolve_aux_selector(
                         && selector.distance_max.is_none_or(|max| distance <= max)
                 }
         })
-        .map(|(id, kind, _, uuid, position)| AuxEntityRef {
+        .map(|(id, kind, _, uuid, position, _)| AuxEntityRef {
             id,
             kind,
             uuid,
@@ -41283,7 +41420,56 @@ fn handle_chat_command(
                                             None => "No entity was found".to_string(),
                                         }
                                     }
-                                    _ => "No entity was found".to_string(),
+                                    Some(aux) => {
+                                        // Dropped items, projectiles and
+                                        // orbs answer Pos/id, and an
+                                        // item its Item compound.
+                                        let kind = match aux.kind {
+                                            AuxEntityKind::Item => "minecraft:item",
+                                            AuxEntityKind::Orb => {
+                                                "minecraft:experience_orb"
+                                            }
+                                            _ => "minecraft:entity",
+                                        };
+                                        match path {
+                                            Some("Pos") => format!(
+                                                "{kind} has the following entity data: [{}, {}, {}]",
+                                                aux.position[0],
+                                                aux.position[1],
+                                                aux.position[2]
+                                            ),
+                                            Some("id") => format!(
+                                                "{kind} has the following entity data: \"{kind}\""
+                                            ),
+                                            Some("Item") => world
+                                                .item_entities
+                                                .all()
+                                                .into_iter()
+                                                .find(|item| item.id == aux.id)
+                                                .map(|item| {
+                                                    format!(
+                                                        "minecraft:item has the following entity data: {{id: \"{}\", count: {}}}",
+                                                        world
+                                                            .resources
+                                                            .item_ids
+                                                            .name(item.stack.item)
+                                                            .unwrap_or_default(),
+                                                        item.stack.count
+                                                    )
+                                                })
+                                                .unwrap_or_else(|| {
+                                                    "Found no elements matching the path"
+                                                        .to_string()
+                                                }),
+                                            _ => format!(
+                                                "{kind} has the following entity data: {{Pos: [{}, {}, {}]}}",
+                                                aux.position[0],
+                                                aux.position[1],
+                                                aux.position[2]
+                                            ),
+                                        }
+                                    }
+                                    None => "No entity was found".to_string(),
                                 },
                             }
                         } else {
@@ -61066,6 +61252,24 @@ fn sync_mob_entities(
                         .encode(),
                     )
                     .map_err(|error| format!("send allay held item: {error}"))?;
+            }
+            if previous.patrol_leader != mob.patrol_leader {
+                // A raider that just picked up the banner wears it.
+                let stack = if mob.patrol_leader {
+                    ominous_banner_stack(world)
+                } else {
+                    None
+                };
+                writer
+                    .send(
+                        &play::Clientbound::SetEquipment(play::SetEquipment {
+                            id: mob.id,
+                            // EquipmentSlot.HEAD ordinal.
+                            slots: vec![(5, stack)],
+                        })
+                        .encode(),
+                    )
+                    .map_err(|error| format!("send mob banner: {error}"))?;
             }
             if previous.sulfur_content != mob.sulfur_content {
                 let stack = mob

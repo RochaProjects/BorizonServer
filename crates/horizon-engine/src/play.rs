@@ -15778,6 +15778,71 @@ impl PlayServer {
                         yaw: angle.to_degrees() as f32,
                     });
                 }
+                // DrownedGoToBeachGoal (MoveToBlock speed 1.0,
+                // range 8): at night in water, head for the nearest
+                // standable land block. Approximations: nearest
+                // scan instead of the goal's start delay, no sea
+                // level gate.
+                if mob.kind == "minecraft:drowned"
+                    && mob.in_water
+                    && !(1_000..13_000).contains(&day_time)
+                {
+                    let feet = [
+                        mob.position[0].floor() as i32,
+                        mob.position[1].floor() as i32,
+                        mob.position[2].floor() as i32,
+                    ];
+                    let name_at = |at: [i32; 3]| -> String {
+                        let pos = BlockPos::new(at[0], at[1], at[2]);
+                        if resident.level().is_loaded(pos) {
+                            world
+                                .resources
+                                .registry
+                                .state(resident.level().block_state(pos))
+                                .map(|state| state.name.to_string())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        }
+                    };
+                    let mut best: Option<(i32, [i32; 3])> = None;
+                    for dx in -8..=8 {
+                        for dz in -8..=8 {
+                            for dy in -2..=1 {
+                                let at = [feet[0] + dx, feet[1] + dy, feet[2] + dz];
+                                let ground = name_at(at);
+                                let land = !ground.is_empty()
+                                    && ground != "minecraft:water"
+                                    && ground != "minecraft:air"
+                                    && ground != "minecraft:cave_air"
+                                    && name_at([at[0], at[1] + 1, at[2]]) == "minecraft:air"
+                                    && name_at([at[0], at[1] + 2, at[2]]) == "minecraft:air";
+                                if land {
+                                    let dist = dx * dx + dz * dz;
+                                    if dist > 0 && best.is_none_or(|(known, _)| dist < known) {
+                                        best = Some((dist, at));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, at)) = best {
+                        let dx = f64::from(at[0]) + 0.5 - mob.position[0];
+                        let dz = f64::from(at[2]) + 0.5 - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        if horizontal > 0.5 {
+                            let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                                .unwrap_or(0.23)
+                                / 2.0;
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                                vertical_velocity: Some(0.04),
+                                jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
+                    }
+                }
                 // DrownedGoToWaterGoal (priority 1, speed 1.0): by
                 // day and out of water, walk to nearby water. The
                 // goal's ten random tries in a +-10 box become the

@@ -15712,6 +15712,62 @@ impl PlayServer {
                         yaw: angle.to_degrees() as f32,
                     });
                 }
+                // DrownedGoToWaterGoal (priority 1, speed 1.0): by
+                // day and out of water, walk to nearby water. The
+                // goal's ten random tries in a +-10 box become the
+                // nearest water block in that box here.
+                if mob.kind == "minecraft:drowned"
+                    && !mob.in_water
+                    && (1_000..13_000).contains(&day_time)
+                {
+                    let feet = [
+                        mob.position[0].floor() as i32,
+                        mob.position[1].floor() as i32,
+                        mob.position[2].floor() as i32,
+                    ];
+                    let mut best: Option<(i32, [i32; 3])> = None;
+                    for dx in -10..=10 {
+                        for dz in -10..=10 {
+                            for dy in -5..=2 {
+                                let at = [feet[0] + dx, feet[1] + dy, feet[2] + dz];
+                                let is_water = resident
+                                    .level()
+                                    .is_loaded(BlockPos::new(at[0], at[1], at[2]))
+                                    && world
+                                        .resources
+                                        .registry
+                                        .state(
+                                            resident
+                                                .level()
+                                                .block_state(BlockPos::new(at[0], at[1], at[2])),
+                                        )
+                                        .is_some_and(|state| state.name == "minecraft:water");
+                                if is_water {
+                                    let dist = dx * dx + dz * dz;
+                                    if best.is_none_or(|(known, _)| dist < known) {
+                                        best = Some((dist, at));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, at)) = best {
+                        let dx = f64::from(at[0]) + 0.5 - mob.position[0];
+                        let dz = f64::from(at[2]) + 0.5 - mob.position[2];
+                        let horizontal = (dx * dx + dz * dz).sqrt();
+                        if horizontal > 0.5 {
+                            let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                                .unwrap_or(0.23)
+                                / 2.0;
+                            return Some(crate::mob_entity::MobSteer {
+                                velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                                vertical_velocity: None,
+                                jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                yaw: (-dx).atan2(dz).to_degrees() as f32,
+                            });
+                        }
+                    }
+                }
                 // MoveThroughVillageGoal (zombie/husk/zombie
                 // villager, priority 6, speed 1.0, only at night):
                 // with no target, walk toward the village (villager

@@ -11607,6 +11607,14 @@ impl PlayServer {
             .into_iter()
             .filter(|mob| mob.kind == "minecraft:villager")
             .collect();
+        // Adults by kind, for FollowParentGoal steering of babies.
+        let parent_snapshot: Vec<(String, [f64; 3])> = world
+            .mob_entities
+            .all()
+            .into_iter()
+            .filter(|mob| !mob.baby && mob.health > 0.0)
+            .map(|mob| (mob.kind.clone(), mob.position))
+            .collect();
         let bees_stay = {
             let daytime = runtime
                 .dimension("minecraft:overworld")
@@ -15442,6 +15450,74 @@ impl PlayServer {
                                     jump_velocity: mob.blocked_horizontal.then_some(0.42),
                                     yaw: (-dx).atan2(dz).to_degrees() as f32,
                                 });
+                            }
+                        }
+                    }
+                    // FollowParentGoal: a baby walks to the nearest
+                    // adult of its kind inside the goal's start box
+                    // (|dx|,|dz| <= 8, |dy| <= 4) once at least 3
+                    // blocks away, at the species' speed modifier.
+                    // Approximations: straight-line steering, no
+                    // path recalc cadence; piglin babies (retreat
+                    // wrapper) are not covered.
+                    if mob.baby {
+                        let modifier = match mob.kind.as_str() {
+                            "minecraft:pig" | "minecraft:sheep" | "minecraft:chicken" => Some(1.1),
+                            "minecraft:cow"
+                            | "minecraft:mooshroom"
+                            | "minecraft:fox"
+                            | "minecraft:bee"
+                            | "minecraft:goat"
+                            | "minecraft:panda"
+                            | "minecraft:polar_bear" => Some(1.25),
+                            "minecraft:camel" => Some(2.5),
+                            "minecraft:horse"
+                            | "minecraft:donkey"
+                            | "minecraft:mule"
+                            | "minecraft:llama"
+                            | "minecraft:trader_llama"
+                            | "minecraft:strider" => Some(1.0),
+                            _ => None,
+                        };
+                        if let Some(modifier) = modifier {
+                            let parent = parent_snapshot
+                                .iter()
+                                .filter(|(kind, pos)| {
+                                    kind == &mob.kind
+                                        && (pos[0] - mob.position[0]).abs() <= 8.0
+                                        && (pos[1] - mob.position[1]).abs() <= 4.0
+                                        && (pos[2] - mob.position[2]).abs() <= 8.0
+                                })
+                                .min_by(|a, b| {
+                                    let da = (a.1[0] - mob.position[0]).powi(2)
+                                        + (a.1[2] - mob.position[2]).powi(2);
+                                    let db = (b.1[0] - mob.position[0]).powi(2)
+                                        + (b.1[2] - mob.position[2]).powi(2);
+                                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                                });
+                            if let Some((_, pos)) = parent {
+                                let dx = pos[0] - mob.position[0];
+                                let dz = pos[2] - mob.position[2];
+                                let horizontal = (dx * dx + dz * dz).sqrt();
+                                if horizontal >= 3.0 {
+                                    let speed = mob_attribute_value(
+                                        world,
+                                        &mob,
+                                        "minecraft:movement_speed",
+                                    )
+                                    .unwrap_or(0.2)
+                                        * modifier
+                                        / 2.0;
+                                    return Some(crate::mob_entity::MobSteer {
+                                        velocity: [
+                                            dx / horizontal * speed,
+                                            dz / horizontal * speed,
+                                        ],
+                                        vertical_velocity: None,
+                                        jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                                        yaw: (-dx).atan2(dz).to_degrees() as f32,
+                                    });
+                                }
                             }
                         }
                     }

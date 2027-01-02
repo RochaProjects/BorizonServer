@@ -15712,6 +15712,41 @@ impl PlayServer {
                         yaw: angle.to_degrees() as f32,
                     });
                 }
+                // MoveThroughVillageGoal (zombie/husk/zombie
+                // villager, priority 6, speed 1.0, only at night):
+                // with no target, walk toward the village (villager
+                // centroid proxy for occupied POIs, as in the fox
+                // stroll) when within six sections, stopping at the
+                // goal's distance 4. Approximations: no POI/visited
+                // list or door path trimming.
+                if matches!(
+                    mob.kind.as_str(),
+                    "minecraft:zombie" | "minecraft:husk" | "minecraft:zombie_villager"
+                ) && mob.prey_target.is_none()
+                    && !(1_000..13_000).contains(&day_time)
+                    && !villager_snapshot.is_empty()
+                {
+                    let center = [
+                        villager_snapshot.iter().map(|v| v.position[0]).sum::<f64>()
+                            / villager_snapshot.len() as f64,
+                        villager_snapshot.iter().map(|v| v.position[2]).sum::<f64>()
+                            / villager_snapshot.len() as f64,
+                    ];
+                    let dx = center[0] - mob.position[0];
+                    let dz = center[1] - mob.position[2];
+                    let horizontal = (dx * dx + dz * dz).sqrt();
+                    if horizontal > 4.0 && horizontal <= 96.0 {
+                        let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                            .unwrap_or(0.23)
+                            / 2.0;
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                            vertical_velocity: None,
+                            jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                        });
+                    }
+                }
                 // ZombieAttackTurtleEggGoal (priority 4, below
                 // melee): walk to the egg at speed modifier 1.0
                 // and stop beside it to trample.

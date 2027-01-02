@@ -2102,6 +2102,9 @@ fn load_runtime_entity_chunk(
                 tags,
                 age,
                 is_baby,
+                skeleton_trap,
+                skeleton_trap_time,
+                tamed,
             }) => {
                 let restored = crate::mob_entity::definition(&kind)
                     .ok_or_else(|| format!("mob kind {kind} lost its definition during restore"));
@@ -2117,6 +2120,16 @@ fn load_runtime_entity_chunk(
                         }
                         if sheared {
                             stores.mob_entities.set_sheared(id, true);
+                        }
+                        if skeleton_trap || skeleton_trap_time != 0 {
+                            stores.mob_entities.set_skeleton_trap(
+                                id,
+                                skeleton_trap,
+                                skeleton_trap_time,
+                            );
+                        }
+                        if tamed {
+                            stores.mob_entities.set_tamed(id, true);
                         }
                         if wool_color != 0 {
                             stores.mob_entities.set_wool_color(id, wool_color);
@@ -3215,6 +3228,20 @@ impl PlayServer {
                                     "{} has the following entity data: {}b",
                                     mob.kind,
                                     i32::from(mob.baby)
+                                ),
+                                Some("SkeletonTrap") => format!(
+                                    "{} has the following entity data: {}b",
+                                    mob.kind,
+                                    i32::from(mob.skeleton_trap)
+                                ),
+                                Some("SkeletonTrapTime") => format!(
+                                    "{} has the following entity data: {}",
+                                    mob.kind, mob.skeleton_trap_time
+                                ),
+                                Some("Tame") => format!(
+                                    "{} has the following entity data: {}b",
+                                    mob.kind,
+                                    i32::from(mob.tamed || mob.owner.is_some())
                                 ),
                                 Some("Inventory") => format!(
                                     "{} has the following entity data: [{}]",
@@ -18379,6 +18406,110 @@ impl PlayServer {
                 }
             }
         }
+        // Mob passengers sit on their vehicle: the client renders
+        // them there from SetPassengers, and the server position
+        // must agree (raid riders, trap skeletons).
+        {
+            let mobs = world.mob_entities.all();
+            let ids: std::collections::HashSet<i32> = mobs.iter().map(|mob| mob.id).collect();
+            for mob in &mobs {
+                for passenger in &mob.passengers {
+                    if ids.contains(passenger) {
+                        world.mob_entities.seat_passenger(
+                            *passenger,
+                            [
+                                mob.position[0],
+                                mob.position[1] + mob.height * 0.75,
+                                mob.position[2],
+                            ],
+                        );
+                    }
+                }
+            }
+        }
+        // SkeletonTrapGoal: a trap horse waits 15 minutes; a living
+        // non-spectator player within 10 blocks springs it (the
+        // reference checks alive + not spectator, creative counts).
+        {
+            let players: Vec<[f64; 3]> = world
+                .player_broadcast
+                .all()
+                .into_iter()
+                .filter(|player| player.game_mode != 3)
+                .map(|player| player.position)
+                .collect();
+            for mob in world.mob_entities.all() {
+                if mob.kind != "minecraft:skeleton_horse" || !mob.skeleton_trap {
+                    continue;
+                }
+                if world.mob_entities.tick_skeleton_trap(mob.id) {
+                    world.mob_entities.remove(mob.id);
+                    continue;
+                }
+                let sprung = players.iter().any(|player| {
+                    (0..3)
+                        .map(|axis| (player[axis] - mob.position[axis]).powi(2))
+                        .sum::<f64>()
+                        < 100.0
+                });
+                if !sprung {
+                    continue;
+                }
+                world.mob_entities.spring_skeleton_trap(mob.id);
+                world.publish_named_sound(
+                    mob.position,
+                    "minecraft:entity.lightning_bolt.thunder",
+                    10000.0,
+                    1.0,
+                )?;
+                // createSkeleton + createHorse x3: riders wear an
+                // iron helmet; weapon/helmet enchantment and the
+                // visual bolt are not modelled (no bolt entity or
+                // mob equipment enchantments in this line yet).
+                let mut horses = vec![mob.id];
+                for _ in 0..3 {
+                    if let Some(definition) =
+                        crate::mob_entity::definition("minecraft:skeleton_horse")
+                        && let Ok(id) = world.mob_entities.spawn(
+                            definition,
+                            mob.position,
+                            mob.yaw,
+                            definition.max_health,
+                        )
+                    {
+                        world.mob_entities.set_trap_spawn(id, false);
+                        let scatter = {
+                            let mut random = world
+                                .loot_random
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            // triangle(0, 1.1485) per axis.
+                            (
+                                (random.next_double() - random.next_double()) * 1.1485,
+                                (random.next_double() - random.next_double()) * 1.1485,
+                            )
+                        };
+                        world
+                            .mob_entities
+                            .add_velocity(id, [scatter.0, 0.0, scatter.1]);
+                        horses.push(id);
+                    }
+                }
+                for horse in horses {
+                    if let Some(definition) = crate::mob_entity::definition("minecraft:skeleton")
+                        && let Ok(rider) = world.mob_entities.spawn(
+                            definition,
+                            mob.position,
+                            mob.yaw,
+                            definition.max_health,
+                        )
+                    {
+                        world.mob_entities.set_trap_spawn(rider, true);
+                        world.mob_entities.add_passenger(horse, rider);
+                    }
+                }
+            }
+        }
         // Lightning during thunder: rare strikes near a survival player
         // damage and ignite nearby mobs, damage the player if close, and
         // play the thunder sound. The bolt entity visual is a later slice.
@@ -18409,19 +18540,25 @@ impl PlayServer {
                         10000.0,
                         1.0,
                     )?;
-                    // Skeleton trap: rare lightning spawns a skeleton
-                    // horse with a skeleton rider beside it.
-                    if roll < 0.0001 {
-                        for kind in ["minecraft:skeleton_horse", "minecraft:skeleton"] {
-                            if let Some(definition) = crate::mob_entity::definition(kind) {
-                                let _ = world.mob_entities.spawn(
-                                    definition,
-                                    strike,
-                                    player.yaw,
-                                    definition.max_health,
-                                );
-                            }
-                        }
+                    // Skeleton trap: rare lightning leaves a trap
+                    // skeleton horse waiting for a player
+                    // (SkeletonTrapGoal springs it within 10
+                    // blocks). The reference rolls the local
+                    // effective difficulty / 100 per strike and
+                    // skips lightning rods; this line's strike
+                    // cadence is already an approximation, so the
+                    // trap keeps its rare share of strikes.
+                    if roll < 0.0001
+                        && let Some(definition) =
+                            crate::mob_entity::definition("minecraft:skeleton_horse")
+                        && let Ok(id) = world.mob_entities.spawn(
+                            definition,
+                            strike,
+                            player.yaw,
+                            definition.max_health,
+                        )
+                    {
+                        world.mob_entities.set_skeleton_trap(id, true, 0);
                     }
                     for mob in world.mob_entities.all() {
                         let distance = (0..3)
@@ -27616,7 +27753,7 @@ fn process_mob_interact(
     // (`AbstractHorse.mobInteract`: secondary use, tamed, adult).
     if (secondary || player.input_flags & 0x20 != 0)
         && mob.has_mount_menu()
-        && mob.owner.is_some()
+        && (mob.owner.is_some() || mob.tamed)
         && !mob.baby
     {
         return open_mount_menu(writer, player, world, &mob);
@@ -38180,6 +38317,33 @@ fn handle_chat_command(
                                         {
                                             world.mob_entities.set_persistent(id);
                                         }
+                                        // SkeletonHorse trap / AbstractHorse
+                                        // tame summon NBT.
+                                        if kind == "minecraft:skeleton_horse"
+                                            && (nbt.contains("SkeletonTrap:1")
+                                                || nbt.contains("SkeletonTrap:true"))
+                                        {
+                                            let trap_time = nbt
+                                                .split("SkeletonTrapTime:")
+                                                .nth(1)
+                                                .and_then(|rest| {
+                                                    rest.trim_start()
+                                                        .split(|c: char| {
+                                                            !(c.is_ascii_digit() || c == '-')
+                                                        })
+                                                        .next()
+                                                })
+                                                .and_then(|v| v.parse::<i32>().ok())
+                                                .unwrap_or(0);
+                                            world.mob_entities.set_skeleton_trap(
+                                                id, true, trap_time,
+                                            );
+                                        }
+                                        if nbt.contains("Tame:1")
+                                            || nbt.contains("Tame:true")
+                                        {
+                                            world.mob_entities.set_tamed(id, true);
+                                        }
                                         if let Some(name) = summon_custom_name(nbt) {
                                             world.mob_entities.set_custom_name(id, name);
                                         }
@@ -40676,6 +40840,20 @@ fn handle_chat_command(
                                         "{} has the following entity data: {}b",
                                         mob.kind,
                                         i32::from(mob.baby)
+                                    ),
+                                    Some("SkeletonTrap") => format!(
+                                        "{} has the following entity data: {}b",
+                                        mob.kind,
+                                        i32::from(mob.skeleton_trap)
+                                    ),
+                                    Some("SkeletonTrapTime") => format!(
+                                        "{} has the following entity data: {}",
+                                        mob.kind, mob.skeleton_trap_time
+                                    ),
+                                    Some("Tame") => format!(
+                                        "{} has the following entity data: {}b",
+                                        mob.kind,
+                                        i32::from(mob.tamed || mob.owner.is_some())
                                     ),
                                     Some("Inventory") => format!(
                                         "{} has the following entity data: [{}]",
@@ -60734,7 +60912,7 @@ fn sync_mob_entities(
         if matches!(
             mob.kind.as_str(),
             "minecraft:zombie" | "minecraft:skeleton" | "minecraft:husk" | "minecraft:stray"
-        ) && mob.uuid % 4 == 0
+        ) && (mob.uuid % 4 == 0 || mob.trap_rider)
             && let Some(stack) = item_stack_by_name(world, "minecraft:iron_helmet", 1)
         {
             slots.push((5, Some(stack)));
@@ -61982,7 +62160,7 @@ fn send_mob_metadata(
     ) {
         // AbstractHorse.DATA_ID_FLAGS (18): tame 2, standing 32.
         let flags = |m: &MobEntity| {
-            (if m.owner.is_some() { 2 } else { 0 })
+            (if m.owner.is_some() || m.tamed { 2 } else { 0 })
                 | if m.age_ticks < m.stand_until { 32 } else { 0 }
         };
         if previous.map_or(flags(mob) != 0, |prev| flags(prev) != flags(mob)) {

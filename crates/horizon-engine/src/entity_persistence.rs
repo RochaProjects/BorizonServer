@@ -124,6 +124,11 @@ pub(crate) enum RestoredEntity {
         /// `IsBaby` for the never-growing baby kinds (zombie family,
         /// piglin, zoglin), which have no `Age`.
         is_baby: bool,
+        /// `SkeletonHorse` trap state (`SkeletonTrap` /
+        /// `SkeletonTrapTime`) and `AbstractHorse` `Tame`.
+        skeleton_trap: bool,
+        skeleton_trap_time: i32,
+        tamed: bool,
     },
 }
 
@@ -509,6 +514,11 @@ pub(crate) fn decode(tag: &Tag, nbt: &SavedNbtContext) -> Option<RestoredEntity>
                 max_health,
                 on_ground,
                 persistent: number(tag.get("PersistenceRequired")).is_some_and(|value| value != 0),
+                skeleton_trap: number(tag.get("SkeletonTrap")).is_some_and(|value| value != 0),
+                skeleton_trap_time: number(tag.get("SkeletonTrapTime"))
+                    .map(|value| value.clamp(0, i64::from(i32::MAX)) as i32)
+                    .unwrap_or(0),
+                tamed: number(tag.get("Tame")).is_some_and(|value| value != 0),
                 player_created: number(tag.get("PlayerCreated")).is_some_and(|value| value != 0),
                 sheared: number(tag.get("Sheared")).is_some_and(|value| value != 0),
                 owner: match tag.get("OwnerName") {
@@ -1047,6 +1057,37 @@ pub(crate) fn encode_mob(mob: &MobEntity, raw: Option<&Tag>, nbt: &SavedNbtConte
     if mob.kind == "minecraft:sheep" {
         put(&mut tag, "Sheared", Tag::Byte(i8::from(mob.sheared)));
         put(&mut tag, "Color", Tag::Byte(mob.wool_color as i8));
+    }
+    if mob.kind == "minecraft:skeleton_horse" {
+        put(
+            &mut tag,
+            "SkeletonTrap",
+            Tag::Byte(i8::from(mob.skeleton_trap)),
+        );
+        put(
+            &mut tag,
+            "SkeletonTrapTime",
+            Tag::Int(mob.skeleton_trap_time),
+        );
+    }
+    if matches!(
+        mob.kind.as_str(),
+        "minecraft:horse"
+            | "minecraft:donkey"
+            | "minecraft:mule"
+            | "minecraft:llama"
+            | "minecraft:trader_llama"
+            | "minecraft:skeleton_horse"
+            | "minecraft:zombie_horse"
+            | "minecraft:camel"
+            | "minecraft:camel_husk"
+    ) {
+        // `AbstractHorse` tame flag; an owner implies it.
+        put(
+            &mut tag,
+            "Tame",
+            Tag::Byte(i8::from(mob.tamed || mob.owner.is_some())),
+        );
     }
     if mob.kind == "minecraft:rabbit" {
         put(
@@ -1745,6 +1786,10 @@ mod tests {
             defending: false,
             defend_hurt_seq: 0,
             patrol_leader: false,
+            skeleton_trap: false,
+            skeleton_trap_time: 0,
+            trap_rider: false,
+            tamed: false,
             golem_held: None,
             golem_target: None,
             golem_visited: Vec::new(),

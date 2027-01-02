@@ -2126,6 +2126,21 @@ pub(crate) struct MobEntity {
     /// `PatrollingMonster.patrolLeader`: a raider captain wearing the
     /// ominous banner on its head (patrol leader or raid wave leader).
     pub(crate) patrol_leader: bool,
+    /// `SkeletonHorse.isTrap` / `trapTime`: a trap horse waits up to
+    /// 18000 ticks for a player within 10 blocks
+    /// (`SkeletonTrapGoal`); persisted as `SkeletonTrap` /
+    /// `SkeletonTrapTime`.
+    pub(crate) skeleton_trap: bool,
+    pub(crate) skeleton_trap_time: i32,
+    /// Skeleton spawned by a sprung trap: always wears an iron
+    /// helmet (`SkeletonTrapGoal.createSkeleton`). Runtime only;
+    /// the helmet enchantment is not modelled (equipment here is
+    /// cosmetic by kind, like the patrol leader's banner).
+    pub(crate) trap_rider: bool,
+    /// `AbstractHorse.isTamed` without an owner (a sprung trap only
+    /// tames its horses); persisted as `Tame`. An owner also implies
+    /// tamed, as before.
+    pub(crate) tamed: bool,
     /// Copper golem transport (`TransportItemsBetweenContainers`):
     /// carried stack, target chest, visited chests, cooldown end age
     /// tick and interaction ticks at the chest. Runtime only.
@@ -2493,6 +2508,10 @@ impl MobEntityStore {
                 defending: false,
                 defend_hurt_seq: 0,
                 patrol_leader: false,
+                skeleton_trap: false,
+                skeleton_trap_time: 0,
+                trap_rider: false,
+                tamed: false,
                 golem_held: None,
                 golem_target: None,
                 golem_visited: Vec::new(),
@@ -2708,6 +2727,10 @@ impl MobEntityStore {
                 defending: false,
                 defend_hurt_seq: 0,
                 patrol_leader: false,
+                skeleton_trap: false,
+                skeleton_trap_time: 0,
+                trap_rider: false,
+                tamed: false,
                 golem_held: None,
                 golem_target: None,
                 golem_visited: Vec::new(),
@@ -2980,6 +3003,76 @@ impl MobEntityStore {
         if let Some(mob) = store.mobs.get_mut(&id) {
             mob.patrol_leader = true;
             mob.persistent = true;
+        }
+    }
+
+    /// `SkeletonHorse.setTrap` plus the saved `trapTime` (summon NBT
+    /// and persistence restore).
+    pub(crate) fn set_skeleton_trap(&self, id: i32, trap: bool, trap_time: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.skeleton_trap = trap;
+            mob.skeleton_trap_time = trap_time;
+        }
+    }
+
+    /// One `SkeletonHorse.customServerAiStep` trap tick: a
+    /// non-persistent trap ages and is removed past 18000 ticks
+    /// (15 minutes). Returns true when it expired this tick.
+    pub(crate) fn tick_skeleton_trap(&self, id: i32) -> bool {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(mob) = store.mobs.get_mut(&id) else {
+            return false;
+        };
+        if !mob.skeleton_trap || mob.persistent {
+            return false;
+        }
+        mob.skeleton_trap_time += 1;
+        mob.skeleton_trap_time > 18_000
+    }
+
+    /// `SkeletonTrapGoal.tick` springing on the original horse:
+    /// no longer a trap, tamed, adult.
+    pub(crate) fn spring_skeleton_trap(&self, id: i32) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.skeleton_trap = false;
+            mob.tamed = true;
+            mob.baby = false;
+        }
+    }
+
+    /// A trap's extra horse / rider starts with 60 ticks of
+    /// invulnerability; the rider also keeps its iron helmet.
+    pub(crate) fn set_trap_spawn(&self, id: i32, rider: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.invulnerable_time = 60;
+            if rider {
+                mob.trap_rider = true;
+            } else {
+                mob.tamed = true;
+                mob.baby = false;
+            }
+        }
+    }
+
+    pub(crate) fn set_tamed(&self, id: i32, tamed: bool) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.tamed = tamed;
+        }
+    }
+
+    /// Keep a mob passenger seated on its vehicle (the client
+    /// renders it there from `SetPassengers`; the server position
+    /// must agree for targeting and persistence).
+    pub(crate) fn seat_passenger(&self, id: i32, position: [f64; 3]) {
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(mob) = store.mobs.get_mut(&id) {
+            mob.position = position;
+            mob.velocity = [0.0; 3];
+            mob.fall_distance = 0.0;
         }
     }
 

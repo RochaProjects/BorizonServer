@@ -11616,6 +11616,15 @@ impl PlayServer {
             .filter(|raid| raid.status == 2)
             .flat_map(|raid| raid.members.iter().copied())
             .collect();
+        // Active raid members and their centre, for PathfindToRaid.
+        let raid_centers: std::collections::HashMap<i32, [f64; 3]> = world
+            .raids
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .filter(|raid| raid.status == 0)
+            .flat_map(|raid| raid.members.iter().map(move |id| (*id, raid.center)))
+            .collect();
         // Adults by kind, for FollowParentGoal steering of babies.
         let parent_snapshot: Vec<(String, [f64; 3])> = world
             .mob_entities
@@ -11861,6 +11870,29 @@ impl PlayServer {
                             .then_some(0.42),
                         yaw: mob.yaw,
                     });
+                }
+                // PathfindToRaidGoal (speed 1.0): a raid member with
+                // no target outside the village heads for the raid
+                // centre. Approximations: straight steering instead
+                // of 15-block hops, outside-the-village as more
+                // than 24 blocks from the centre, no recruitment.
+                if mob.prey_target.is_none()
+                    && let Some(center) = raid_centers.get(&mob.id)
+                {
+                    let dx = center[0] - mob.position[0];
+                    let dz = center[2] - mob.position[2];
+                    let horizontal = (dx * dx + dz * dz).sqrt();
+                    if horizontal > 24.0 {
+                        let speed = mob_attribute_value(world, mob, "minecraft:movement_speed")
+                            .unwrap_or(0.35)
+                            / 2.0;
+                        return Some(crate::mob_entity::MobSteer {
+                            velocity: [dx / horizontal * speed, dz / horizontal * speed],
+                            vertical_velocity: None,
+                            jump_velocity: mob.blocked_horizontal.then_some(0.42),
+                            yaw: (-dx).atan2(dz).to_degrees() as f32,
+                        });
+                    }
                 }
                 // LongDistancePatrolGoal (speed 0.7, leader 0.595):
                 // a patrolling raider walks the curved line toward
